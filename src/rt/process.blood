@@ -56,18 +56,25 @@ priv fn env_text(mut c: Cx, name: str) -> str needs { Os } {
     let p = c.getenv(USER_TEXT)
     if p == 0 { "" } else { str_at(c, p) }
 }
-/// A user's line of /etc/passwd. On macOS people are not in that file, so for the one who runs the
+/// A user's line of /etc/passwd. On macOS and Windows people are not in that file, so for the one who runs the
 /// program the environment tells.
 priv fn find_user(mut c: Cx, id: u32, name: str) -> Vec<str> needs { Os } {
-    let f = find_line("/etc/passwd", id, name)
-    if f.len() >= 7 { return f }
+    if !(std.os.target() is .Windows) {
+        let f = find_line("/etc/passwd", id, name)
+        if f.len() >= 7 { return f }
+    }
     let me = env_text(mut c, "USER")
     if me == "" { me = env_text(mut c, "LOGNAME") }
+    if me == "" && std.os.target() is .Windows { me = env_text(mut c, "USERNAME") }
     let own = Os.uid()
     if me == "" || (if name == "" { id != own } else { name != me }) { return [] }
     let home = env_text(mut c, "HOME")
+    if home == "" && std.os.target() is .Windows { home = env_text(mut c, "USERPROFILE") }
     let shell = env_text(mut c, "SHELL")
-    [me.clone(), "*", "$own", "${Os.gid()}", me.clone(), if home == "" { "/" } else { home }, if shell == "" { "/bin/sh" } else { shell }]
+    if shell == "" && std.os.target() is .Windows { shell = env_text(mut c, "COMSPEC") }
+    let def_home = if std.os.target() is .Windows { "C:\\" } else { "/" }
+    let def_shell = if std.os.target() is .Windows { "cmd.exe" } else { "/bin/sh" }
+    [me.clone(), "*", "$own", "${Os.gid()}", me.clone(), if home == "" { def_home } else { home }, if shell == "" { def_shell } else { shell }]
 }
 /// Writes a `struct passwd` (48 bytes) at `to` and its text at `at`. False if there is no room.
 @overflow(wrap) priv fn put_user(mut c: Cx, f: Vec<str>, to: u32, at: u32, room: u32) -> bool {
@@ -264,17 +271,21 @@ pub fn Cx.spawn_program(mut c: Cx, path: u32, search: bool, args: u32, env: u32,
     if path == 0 || args == 0 { c.set_errno(EFAULT); return -1 }
     let vars = text_list(c, if env == 0 { c.u32(var_environ) } else { env })
     let name = text(c, path)
-    let slash = std.bytes.find_byte(name, 0, name.len(), '/') != name.len()
+    let slash = std.bytes.find_byte(name, 0, name.len(), '/') != name.len() || (std.os.target() is .Windows && std.bytes.find_byte(name, 0, name.len(), '\\') != name.len())
     if search && !slash {
         let where = find_program(mut c, str_at(c, path), vars)
         if where == "" { return -1 }
         return answer(mut c, Os.spawn(where, text_list(c, args), vars, dir_text(c, dir), files))
     }
     if name.len() == 0 { c.set_errno(ENOENT); return -1 }
-    let full = std.text.from_utf8_lossy(host_path(c, path))
+    let full_b = host_path(c, path)
+    let full = std.text.from_utf8_lossy(full_b)
     // A bare name is a file of this directory. The system would look for it in PATH, and by its own
     // directory if the program starts in another one.
-    if !full.starts_with("/") { full = if dir == 0 { "./$full" } else { "${std.text.from_utf8_lossy(Os.cwd())}/$full" } }
+    if !is_abs_path(full_b.view_of()) {
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        full = if dir == 0 { ".$sep$full" } else { "${std.text.from_utf8_lossy(Os.cwd())}$sep$full" }
+    }
     answer(mut c, Os.spawn(full, text_list(c, args), vars, dir_text(c, dir), files))
 }
 /// Where a program is to start: "" if that is where the whole program is.
@@ -293,23 +304,40 @@ priv fn dir_text(c: Cx, dir: u32) -> str {
 }
 /// The first program of that name in the directories of PATH, or "" with errno set.
 priv fn find_program(mut c: Cx, name: str, vars: Vec<str>) -> str needs { Os } {
-    let path = "/usr/bin:/bin"
-    for v in vars { if v.starts_with("PATH=") { path = v[5..v.len()].clone(); break } }
+    let win = std.os.target() is .Windows
+    let path = if win { "C:\\Windows\\System32;C:\\Windows" } else { "/usr/bin:/bin" }
+    for v in vars {
+        if v.starts_with("PATH=") || (win && v.len() >= 5u64 && v[0..5].lower() == "path=") {
+            path = v[5..v.len()].clone()
+            break
+        }
+    }
+    let sep = if win { ";" } else { ":" }
+    let psep = if win { "\\" } else { "/" }
     let best = ENOENT
-    for dir in path.split(":") {
-        let at = if dir == "" { "./$name" } else { "$dir/$name" }
-        if c.u32(CWD) != 0 && !at.starts_with("/") { at = "${str_at(c, c.u32(CWD))}/$at" }
-        let s = no_info()
-        if name == "" || Os.stat(std.bytes.of_str(at), true, mut s) != 0 || (s.mode.to_u32() & S_IFMT) != S_IFREG { continue }
-        if (s.mode & 0o111) != 0 { return at }
-        best = EACCES
+    let tries: Vec<str> = [name.clone()]
+    if win && name != "" && !name.lower().ends_with(".exe") { tries.push("$name.exe") }
+    for dir in path.split(sep) {
+        for cand in tries {
+            let at = if dir == "" { ".$psep$cand" } else { "$dir$psep$cand" }
+            if c.u32(CWD) != 0 && !is_abs_path(std.bytes.of_str(at)) { at = "${str_at(c, c.u32(CWD))}$psep$at" }
+            let s = no_info()
+            if cand == "" || Os.stat(std.bytes.of_str(at), true, mut s) != 0 || (s.mode.to_u32() & S_IFMT) != S_IFREG { continue }
+            if (s.mode & 0o111) != 0 { return at }
+            best = EACCES
+        }
     }
     c.set_errno(best)
     ""
 }
 
-/// `sh -c command`. Returns its number, or -1.
+/// `sh -c command` (or `cmd.exe /c command` on Windows). Returns its number, or -1.
 priv fn run_shell(mut c: Cx, command: u32, files: Vec<(i32, i32)>) -> i32 needs { Os } {
+    if std.os.target() is .Windows {
+        let shell = env_text(mut c, "COMSPEC")
+        if shell == "" { shell = "C:\\Windows\\System32\\cmd.exe" }
+        return answer(mut c, Os.spawn(shell, ["cmd.exe", "/c", str_at(c, command)], text_list(c, c.u32(var_environ)), dir_text(c, 0), files))
+    }
     answer(mut c, Os.spawn("/bin/sh", ["sh", "-c", str_at(c, command)], text_list(c, c.u32(var_environ)), dir_text(c, 0), files))
 }
 /// Waits until a program has ended, and says how.

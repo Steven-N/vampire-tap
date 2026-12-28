@@ -21,11 +21,17 @@ namespace rt
 
 priv fn say_error(mut c: Cx, code: i32) -> str needs { World } fails { Thrown } { let s = c.g_strerror(code)?; str_at(c, s) }
 
-/// When `path` is `dumpcap` or ends with `/dumpcap`, returns the sibling path for `sibling`
-/// (e.g. `.../vamptap-dumpcap` or `.../vamptap`), or `""` if `path` is not a `dumpcap` path.
+/// When `path` is `dumpcap` / `dumpcap.exe` or ends with `/dumpcap` / `\dumpcap` (optionally `.exe`),
+/// returns the sibling path for `sibling` (preserving `.exe` when present on `path`), or `""` otherwise.
 pub fn dumpcap_sibling_path(path: str, sibling: str) -> str {
-    if path == "dumpcap" { return sibling.clone() }
-    if path.ends_with("/dumpcap") { return "${path[0..path.len() - 7u64]}$sibling" }
+    let low = path.lower()
+    let ext = if low.ends_with(".exe") { ".exe" } else { "" }
+    let stem = if ext == "" { path.clone() } else { path[0..path.len() - 4u64].clone() }
+    let stem_low = stem.lower()
+    if stem_low == "dumpcap" { return "$sibling$ext" }
+    if stem_low.ends_with("/dumpcap") || stem_low.ends_with("\\dumpcap") {
+        return "${stem[0..stem.len() - 7u64]}$sibling$ext"
+    }
     ""
 }
 
@@ -49,14 +55,24 @@ priv fn is_executable_regular(c: Cx, path: u32) -> bool needs { Os } {
 pub fn resolve_dumpcap_exe(mut c: Cx, orig: u32) -> (u32, bool) needs { Os } {
     if orig == 0 { return (orig, false) }
     let orig_str = str_at(c, orig)
+    let win = std.os.target() is .Windows
+    let need_ext = win && !orig_str.lower().ends_with(".exe")
     let dedicated = dumpcap_sibling_path(orig_str, "vamptap-dumpcap")
     if dedicated == "" { return (orig, false) }
+    if need_ext { dedicated = "$dedicated.exe" }
     let cand = new_text(mut c, std.bytes.of_str(dedicated))
     if is_executable_regular(c, cand) { return (cand, true) }
     c.free(cand)
     let s = no_info()
     if Os.stat(host_path(c, orig), true, mut s) == 0 { return (orig, false) }
-    let fallback = new_text(mut c, std.bytes.of_str(dumpcap_sibling_path(orig_str, "vamptap")))
+    if need_ext {
+        let orig_exe = new_text(mut c, std.bytes.of_str("$orig_str.exe"))
+        if is_executable_regular(c, orig_exe) { return (orig_exe, true) }
+        c.free(orig_exe)
+    }
+    let fb = dumpcap_sibling_path(orig_str, "vamptap")
+    if need_ext { fb = "$fb.exe" }
+    let fallback = new_text(mut c, std.bytes.of_str(fb))
     if is_executable_regular(c, fallback) { return (fallback, true) }
     c.free(fallback)
     (orig, false)
@@ -111,7 +127,9 @@ pub fn Cx.sync_pipe_open_command(mut c: Cx, argv: u32, data_read_fd: u32, messag
         // In C a second copy of us would be there by now, which says that it could not become dumpcap and
         // ends with 1. Whoever reads the pipe and waits for that program finds the same here.
         c.sync_pipe_write_int_msg(tell, 88, error)?
-        pid = Os.spawn("/bin/sh", ["sh", "-c", "exit 1"], [], "", [(-1, 0), (-1, 1), (-1, 2)])
+        if !(std.os.target() is .Windows) {
+            pid = Os.spawn("/bin/sh", ["sh", "-c", "exit 1"], [], "", [(-1, 0), (-1, 1), (-1, 2)])
+        }
     }
     for p in [args, option, number] { c.free(p) }
     c.g_strfreev(argv)?
@@ -173,7 +191,7 @@ priv const ENODEV: i32 = 19
 /// Starts a program at `path`; one that the system cannot run is a script for the shell, as in `execvp`.
 @overflow(wrap) priv fn spawn_or_script(mut c: Cx, path: u32, args: u32, env: u32, files: Vec<(i32, i32)>) -> i32 needs { Os } {
     let pid = c.spawn_program(path, false, args, env, 0, files)
-    if pid >= 0 || c.errno() != ENOEXEC { return pid }
+    if pid >= 0 || c.errno() != ENOEXEC || std.os.target() is .Windows { return pid }
     let n: u32 = 0
     while c.u32(args + n * 4) != 0 { n = n + 1 }
     let list = c.malloc((n + 2) * 4)
@@ -189,17 +207,24 @@ priv const ENODEV: i32 = 19
 /// The same for a name that is looked for in the directories of `where`, unless it has a slash.
 @overflow(wrap) priv fn spawn_from(mut c: Cx, name: u32, args: u32, env: u32, where: str, files: Vec<(i32, i32)>) -> i32 needs { Os } {
     let file = str_at(c, name)
-    if where == "" || file.contains("/") { return spawn_or_script(mut c, name, args, env, files) }
+    let win = std.os.target() is .Windows
+    if where == "" || file.contains("/") || (win && file.contains("\\")) { return spawn_or_script(mut c, name, args, env, files) }
+    let sep = if win { ";" } else { ":" }
+    let psep = if win { "\\" } else { "/" }
+    let tries: Vec<str> = [file.clone()]
+    if win && file != "" && !file.lower().ends_with(".exe") { tries.push("$file.exe") }
     let refused = false
-    for dir in where.split(":") {
-        let path = new_text(mut c, std.bytes.of_str(if dir == "" { file.clone() } else { "$dir/$file" }))
-        let pid = spawn_or_script(mut c, path, args, env, files)
-        c.free(path)
-        if pid >= 0 { return pid }
-        match c.errno() {
-            EACCES => { refused = true }
-            ENOENT | ESTALE | ENOTDIR | ENODEV | ETIMEDOUT => {}
-            _ => { return -1 }
+    for dir in where.split(sep) {
+        for cand in tries {
+            let path = new_text(mut c, std.bytes.of_str(if dir == "" { cand.clone() } else { "$dir$psep$cand" }))
+            let pid = spawn_or_script(mut c, path, args, env, files)
+            c.free(path)
+            if pid >= 0 { return pid }
+            match c.errno() {
+                EACCES => { refused = true }
+                ENOENT | ESTALE | ENOTDIR | ENODEV | ETIMEDOUT => {}
+                _ => { return -1 }
+            }
         }
     }
     if refused { c.set_errno(EACCES) }
@@ -363,11 +388,15 @@ test "dumpcap_sibling_path rewrites dumpcap paths only" {
 test "resolve_dumpcap_exe prefers executable sibling vamptap-dumpcap over dumpcap and vamptap" {
     provide { std.sys.Host, System } {
         let c = Cx.new_machine([])
-        let base = "/tmp/vt_spawn_test_${Os.pid()}"
+        let win = std.os.target() is .Windows
+        let base_tmp = if win { std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "." } else { "/tmp" }
+        let sep = if win { "\\" } else { "/" }
+        let ext = if win { ".exe" } else { "" }
+        let base = "$base_tmp${sep}vt_spawn_test_${Os.pid()}"
         let _ = Os.mkdir(std.bytes.of_str(base), 0o755u32)
-        let orig_s = "$base/dumpcap"
-        let ded_s = "$base/vamptap-dumpcap"
-        let vt_s = "$base/vamptap"
+        let orig_s = "$base${sep}dumpcap$ext"
+        let ded_s = "$base${sep}vamptap-dumpcap$ext"
+        let vt_s = "$base${sep}vamptap$ext"
         let orig = new_text(mut c, std.bytes.of_str(orig_s))
 
         // Helper: create file with given mode.
@@ -381,17 +410,25 @@ test "resolve_dumpcap_exe prefers executable sibling vamptap-dumpcap over dumpca
         assert f1 && str_at(c, e1) == vt_s
         c.free(e1)
 
-        // 2. Non-executable `vamptap-dumpcap` is ignored; explicit `dumpcap` wins over `vamptap`.
+        // 2. On POSIX, non-executable `vamptap-dumpcap` is ignored; explicit `dumpcap` wins over `vamptap`.
         let fd_dc = Os.open(std.bytes.of_str(orig_s), 1i32 | O_CREAT | O_TRUNC, 0o755u32)
         assert fd_dc >= 0
         let _ = Os.close(fd_dc)
         let _ = Os.chmod(std.bytes.of_str(orig_s), 0o755u32)
-        let fd_ded = Os.open(std.bytes.of_str(ded_s), 1i32 | O_CREAT | O_TRUNC, 0o644u32)
-        assert fd_ded >= 0
-        let _ = Os.close(fd_ded)
-        let _ = Os.chmod(std.bytes.of_str(ded_s), 0o644u32)
-        let (e2, f2) = resolve_dumpcap_exe(mut c, orig)
-        assert !f2 && e2 == orig
+        if !win {
+            let fd_ded = Os.open(std.bytes.of_str(ded_s), 1i32 | O_CREAT | O_TRUNC, 0o644u32)
+            assert fd_ded >= 0
+            let _ = Os.close(fd_ded)
+            let _ = Os.chmod(std.bytes.of_str(ded_s), 0o644u32)
+            let (e2, f2) = resolve_dumpcap_exe(mut c, orig)
+            assert !f2 && e2 == orig
+        } else {
+            let (e2, f2) = resolve_dumpcap_exe(mut c, orig)
+            assert !f2 && e2 == orig
+            let fd_ded = Os.open(std.bytes.of_str(ded_s), 1i32 | O_CREAT | O_TRUNC, 0o755u32)
+            assert fd_ded >= 0
+            let _ = Os.close(fd_ded)
+        }
 
         // 3. Executable `vamptap-dumpcap` takes priority over `dumpcap` and `vamptap`.
         let _ = Os.chmod(std.bytes.of_str(ded_s), 0o755u32)

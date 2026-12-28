@@ -38,16 +38,17 @@ priv const COW_OPEN_MODE: u32 = 0o600u32
     (n + (COW_PAGE_SIZE - 1u64)) & ~(COW_PAGE_SIZE - 1u64)
 }
 
-/// Reads `TMPDIR` from guest `environ` without mutating `c`. Returns empty vec if unset or invalid.
-@overflow(wrap) priv fn guest_tmpdir(c: Cx) -> Vec<u8> {
+/// Reads `TMPDIR` (and `TEMP`/`TMP` on Windows) from guest `environ` without mutating `c`.
+@overflow(wrap) priv fn guest_env_key(c: Cx, key: [u8]) -> Vec<u8> {
     let at = c.u32(var_environ)
     if at == 0u32 || at.to_u64() + 4u64 > c.m.len() { return [] }
+    let klen = key.len()
     let n: u32 = 0u32
     while n < 65536u32 && at.to_u64() + 4u64 <= c.m.len() {
         let p = c.u32(at)
         if p == 0u32 { return [] }
-        if p.to_u64() + 7u64 <= c.m.len() && c.m[p.to_u64()..p.to_u64() + 7u64].eq(b"TMPDIR=") {
-            let val = text(c, p + 7u32)
+        if p.to_u64() + klen <= c.m.len() && c.m[p.to_u64()..p.to_u64() + klen].eq(key) {
+            let val = text(c, p + klen.to_u32())
             if val.len() > 0u64 && val.len() <= 2048u64 {
                 let v: Vec<u8> = []
                 v.push_bytes(val)
@@ -59,6 +60,16 @@ priv const COW_OPEN_MODE: u32 = 0o600u32
         n = n + 1u32
     }
     []
+}
+
+@overflow(wrap) priv fn guest_tmpdir(c: Cx) -> Vec<u8> {
+    if std.os.target() is .Windows {
+        let d = guest_env_key(c, b"TEMP=")
+        if d.len() > 0u64 { return d }
+        let d2 = guest_env_key(c, b"TMP=")
+        if d2.len() > 0u64 { return d2 }
+    }
+    guest_env_key(c, b"TMPDIR=")
 }
 
 /// Creates a unique temporary file in `dir` with `O_RDWR | O_CREAT | O_EXCL` (`0600`) and
@@ -92,6 +103,13 @@ priv fn create_unlinked_in(dir: [u8]) -> i32 needs { Os } {
 
 priv fn open_unlinked_cow_file(c: Cx) -> i32 needs { Os } {
     let dir = guest_tmpdir(c)
+    if std.os.target() is .Windows {
+        if dir.len() > 0u64 {
+            let fd = Os.open_temp_unlinked(dir.view_of())
+            if fd >= 0i32 { return fd }
+        }
+        return Os.open_temp_unlinked(b"")
+    }
     if dir.len() > 0u64 {
         let fd = create_unlinked_in(dir.view_of())
         if fd >= 0i32 { return fd }
@@ -171,7 +189,7 @@ pub fn Cx.begin_cow_clone(c: Cx) -> Option<CowClone> needs { Os } {
 pub fn CowClone.spawn(cc: CowClone) -> Option<Cx> needs { Os } {
     if cc.fd < 0i32 || cc.payload_len < COW_PAGE_SIZE || cc.payload_len > HEAP_MAX { return .None }
     if cc.brk <= DATA_LO.to_u64() || cc.brk > cc.payload_len || cc.sp < STACK_LO || cc.sp > STACK_HI { return .None }
-    let w = empty_machine()
+    let w = empty_machine_sized(cc.payload_len + WIN_HEADROOM)
     let ok = Os.lay_over_at(cc.fd, 0i64, mut w.m[0u64..cc.payload_len])
     if !ok {
         ok = read_cow_payload(mut w, cc)
