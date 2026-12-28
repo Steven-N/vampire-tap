@@ -1,0 +1,419 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Windows Npcap live-capture backend for libpcap-1.10.1 (`pcap_create_interface`,
+// `pcap_platform_finddevs`, and `pcap_t` operation callbacks).
+//
+// Dispatched via reserved function slots `ws.at.libpcap_1_10_1_pcap_bpf_fn + 113..125`
+// only when `std.os.target() is .Windows`, leaving macOS BPF and Linux AF_PACKET
+// 100% untouched and avoiding any rebuild of `share/vamptap/image.bin.gz`.
+
+namespace rt
+
+priv const WIN_FN_BASE: u32 = ws.at.libpcap_1_10_1_pcap_bpf_fn + 113u32
+priv const FN_WIN_ACTIVATE: u32 = WIN_FN_BASE + 0u32
+priv const FN_WIN_CAN_SET_RFMON: u32 = WIN_FN_BASE + 1u32
+priv const FN_WIN_CAN_BE_BOUND: u32 = WIN_FN_BASE + 2u32
+priv const FN_WIN_GET_IF_FLAGS: u32 = WIN_FN_BASE + 3u32
+priv const FN_WIN_READ: u32 = WIN_FN_BASE + 4u32
+priv const FN_WIN_INJECT: u32 = WIN_FN_BASE + 5u32
+priv const FN_WIN_SETFILTER: u32 = WIN_FN_BASE + 6u32
+priv const FN_WIN_SETDIRECTION: u32 = WIN_FN_BASE + 7u32
+priv const FN_WIN_SET_DATALINK: u32 = WIN_FN_BASE + 8u32
+priv const FN_WIN_GETNONBLOCK: u32 = WIN_FN_BASE + 9u32
+priv const FN_WIN_SETNONBLOCK: u32 = WIN_FN_BASE + 10u32
+priv const FN_WIN_STATS: u32 = WIN_FN_BASE + 11u32
+priv const FN_WIN_CLEANUP: u32 = WIN_FN_BASE + 12u32
+
+// Private `pcap_win` struct offsets (from `p->priv` at `c.u32(p + 32)`).
+priv const PW_HANDLE: u32 = 0u32
+priv const PW_EVENT_FD: u32 = 4u32
+priv const PW_NONBLOCK: u32 = 8u32
+
+priv const WIN_DISPATCH_BATCH: i32 = 64i32
+
+@overflow(wrap)
+priv fn win_write_errbuf(mut c: Cx, errbuf: u32, err: [u8]) {
+    if errbuf == 0u32 { return }
+    let n = std.num.min(err.len(), 255u64)
+    if n > 0u64 { put_bytes(mut c, errbuf, err[0u64..n]) }
+    c.set_u8(errbuf + n.to_u32(), 0u8)
+}
+
+@overflow(wrap)
+priv fn win_read_u32(buf: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    let v = buf.load_u32_le(pos)
+    pos += 4u64
+    .Some(v)
+}
+
+@overflow(wrap)
+priv fn win_read_slice(buf: [u8], mut pos: u64) -> Option<[u8]> from { buf } {
+    let n = win_read_u32(buf, mut pos)?.to_u64()
+    if pos + n > buf.len() { return .None }
+    let s = buf[pos..pos + n]
+    pos += n
+    .Some(s)
+}
+
+// ---------------------------------------------------------------------------
+// Entry hooks called from `ws.libpcap_1_10_1_pcap_bpf` on Windows
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn Cx.win_pcap_create_interface(mut c: Cx, device: u32, ebuf: u32) -> u32 needs { World } fails { Thrown } {
+    let _ = device
+    let p = c.pcap_create_common(ebuf, PCAP_TOTAL_SIZE, PCAP_T_SIZE)?
+    if p == 0u32 { return 0u32 }
+    c.set_u32(p + 456u32, FN_WIN_ACTIVATE)
+    c.set_u32(p + 460u32, FN_WIN_CAN_SET_RFMON)
+    p
+}
+
+@overflow(wrap)
+pub fn Cx.win_pcap_platform_finddevs(mut c: Cx, devlistp: u32, errbuf: u32) -> i32 needs { World } fails { Thrown } {
+    let raw: Vec<u8> = []
+    let err: Vec<u8> = []
+    let rc = Os.npcap_findalldevs(mut raw, mut err)
+    if rc < 0i32 {
+        win_write_errbuf(mut c, errbuf, err.view_of())
+        return -1i32
+    }
+    let view = raw.view_of()
+    let pos: u64 = 0u64
+    while pos < view.len() {
+        let name = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+        let descr = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+        let flags = match win_read_u32(view, mut pos) { .Some(v) => v, .None => break }
+        let acount = match win_read_u32(view, mut pos) { .Some(v) => v, .None => break }
+
+        let name_p = new_text(mut c, name)
+        let descr_p = if descr.len() > 0u64 { new_text(mut c, descr) } else { 0u32 }
+        if name_p == 0u32 {
+            if descr_p != 0u32 { c.free(descr_p) }
+            write_errbuf(mut c, errbuf, "malloc: out of memory")
+            return -1i32
+        }
+        let dev = c.add_dev(devlistp, name_p, flags, descr_p, errbuf)?
+        c.free(name_p)
+        if descr_p != 0u32 { c.free(descr_p) }
+        if dev == 0u32 { return -1i32 }
+
+        for _ in 0u32..acount {
+            let a_sa = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+            let m_sa = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+            let b_sa = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+            let d_sa = match win_read_slice(view, mut pos) { .Some(s) => s, .None => break }
+            if a_sa.len() == 0u64 { continue }
+            let ap = c.malloc(a_sa.len().to_u32())
+            if ap == 0u32 { continue }
+            put_bytes(mut c, ap, a_sa)
+            let mp = if m_sa.len() > 0u64 { let q = c.malloc(m_sa.len().to_u32()); if q != 0u32 { put_bytes(mut c, q, m_sa) }; q } else { 0u32 }
+            let bp = if b_sa.len() > 0u64 { let q = c.malloc(b_sa.len().to_u32()); if q != 0u32 { put_bytes(mut c, q, b_sa) }; q } else { 0u32 }
+            let dp = if d_sa.len() > 0u64 { let q = c.malloc(d_sa.len().to_u32()); if q != 0u32 { put_bytes(mut c, q, d_sa) }; q } else { 0u32 }
+            let _ = c.add_addr_to_dev(dev, ap, a_sa.len().to_u32(), mp, m_sa.len().to_u32(), bp, b_sa.len().to_u32(), dp, d_sa.len().to_u32(), errbuf)?
+            c.free(ap)
+            if mp != 0u32 { c.free(mp) }
+            if bp != 0u32 { c.free(bp) }
+            if dp != 0u32 { c.free(dp) }
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+pub fn Cx.win_pcap_dispatch(mut c: Cx, k: u32, a: [u64]) -> u64 needs { World } fails { Thrown } {
+    match k {
+        0u32 => win_activate(mut c, arg(a, 0u64).to_u32())?.to_u64()
+        1u32 => win_can_set_rfmon(mut c, arg(a, 0u64).to_u32()).to_u64()
+        2u32 => win_can_be_bound(mut c, arg(a, 0u64).to_u32()).to_u64()
+        3u32 => win_get_if_flags(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32(), arg(a, 2u64).to_u32()).to_u64()
+        4u32 => win_read(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32(), arg(a, 2u64).to_u32(), arg(a, 3u64).to_u32())?.to_u64()
+        5u32 => win_inject(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32(), arg(a, 2u64).to_i32()).to_u64()
+        6u32 => win_setfilter(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32())?.to_u64()
+        7u32 => win_setdirection(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32()).to_u64()
+        8u32 => win_set_datalink(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32()).to_u64()
+        9u32 => win_getnonblock(mut c, arg(a, 0u64).to_u32()).to_u64()
+        10u32 => win_setnonblock(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32()).to_u64()
+        11u32 => win_stats(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32()).to_u64()
+        12u32 => { win_cleanup(mut c, arg(a, 0u64).to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}
+
+priv fn win_can_set_rfmon(mut c: Cx, p: u32) -> i32 { let _ = (c.brk, p); 0i32 }
+priv fn win_can_be_bound(mut c: Cx, name: u32) -> i32 { if name != 0u32 && text(c, name).len() > 0u64 { 1i32 } else { 0i32 } }
+priv fn win_get_if_flags(mut c: Cx, name: u32, flags_ptr: u32, errbuf: u32) -> i32 { let _ = (c.brk, name, flags_ptr, errbuf); 0i32 }
+
+// ---------------------------------------------------------------------------
+// Activation, filter, read loop, inject, datalink, nonblock, stats, cleanup
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn win_activate(mut c: Cx, p: u32) -> i32 needs { World } fails { Thrown } {
+    let errbuf = p + 148u32
+    let pw = c.u32(p + 32u32)
+    let dev_ptr = c.u32(p + 84u32)
+    if dev_ptr == 0u32 {
+        write_errbuf(mut c, errbuf, "No capture device specified")
+        return PCAP_ERROR_NO_SUCH_DEVICE
+    }
+    let dev_name = str_at(c, dev_ptr)
+    if c.i32(p + 100u32) != 0i32 {
+        write_errbuf(mut c, errbuf, "$dev_name: Monitor mode is not supported on this device")
+        return PCAP_ERROR_RFMON_NOTSUP
+    }
+    if c.i32(p + 60u32) <= 0i32 || c.i32(p + 60u32) > PCAP_MAXIMUM_SNAPLEN {
+        c.set_i32(p + 60u32, PCAP_MAXIMUM_SNAPLEN)
+    }
+    let snaplen = c.i32(p + 60u32)
+    let promisc = c.i32(p + 96u32)
+    let timeout_ms = c.i32(p + 88u32)
+    let req_buf = std.num.min(c.u32(p + 92u32), 0x7fffffffu32).to_i32()
+    let immediate = c.i32(p + 108u32)
+    let nano = if c.i32(p + 116u32) == 1i32 { 1i32 } else { 0i32 }
+
+    let event_fd: i32 = -1i32
+    let err: Vec<u8> = []
+    let handle = Os.npcap_open(std.bytes.of_str(dev_name), snaplen, promisc, timeout_ms, req_buf, immediate, nano, mut event_fd, mut err)
+    if handle <= 0i32 {
+        win_write_errbuf(mut c, errbuf, err.view_of())
+        return if handle < 0i32 { handle } else { PCAP_ERROR }
+    }
+
+    let bufsize = std.num.max(snaplen.to_u32() + 64u32, 2048u32)
+    let buf = c.malloc(bufsize)
+    if buf == 0u32 {
+        Os.npcap_close(handle, event_fd)
+        write_errbuf(mut c, errbuf, "malloc: out of memory")
+        return PCAP_ERROR
+    }
+
+    let dlt = Os.npcap_datalink(handle)
+    if dlt < 0i32 { dlt = 1i32 } // DLT_EN10MB fallback
+
+    c.set_i32(p + 8u32, event_fd)
+    c.set_i32(p + 132u32, event_fd)
+    c.set_u32(p + 12u32, bufsize)
+    c.set_u32(p + 16u32, buf)
+    c.set_u32(p + 44u32, 0u32)
+    c.set_i32(p + 64u32, dlt)
+
+    let dlt_list: Vec<i32> = []
+    let ndlts = Os.npcap_list_datalinks(handle, mut dlt_list)
+    if ndlts > 0i32 && dlt_list.len() > 0u64 {
+        let dlts = c.malloc(dlt_list.len().to_u32() * 4u32)
+        if dlts != 0u32 {
+            for i in 0u64..dlt_list.len() { c.set_i32(dlts + i.to_u32() * 4u32, dlt_list[i]) }
+            c.set_i32(p + 408u32, dlt_list.len().to_i32())
+            c.set_u32(p + 412u32, dlts)
+        }
+    } else {
+        let dlts = c.malloc(4u32)
+        if dlts != 0u32 {
+            c.set_i32(dlts, dlt)
+            c.set_i32(p + 408u32, 1i32)
+            c.set_u32(p + 412u32, dlts)
+        }
+    }
+
+    c.set_i32(pw + PW_HANDLE, handle)
+    c.set_i32(pw + PW_EVENT_FD, event_fd)
+    c.set_i32(pw + PW_NONBLOCK, 0i32)
+
+    c.set_u32(p, FN_WIN_READ)
+    c.set_u32(p + 464u32, FN_WIN_INJECT)
+    c.set_u32(p + 472u32, FN_WIN_SETFILTER)
+    c.set_u32(p + 476u32, FN_WIN_SETDIRECTION)
+    c.set_u32(p + 480u32, FN_WIN_SET_DATALINK)
+    c.set_u32(p + 484u32, FN_WIN_GETNONBLOCK)
+    c.set_u32(p + 488u32, FN_WIN_SETNONBLOCK)
+    c.set_u32(p + 492u32, FN_WIN_STATS)
+    c.set_u32(p + 504u32, FN_WIN_CLEANUP)
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_setfilter(mut c: Cx, p: u32, fp_: u32) -> i32 needs { World } fails { Thrown } {
+    let errbuf = p + 148u32
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    if fp_ == 0u32 {
+        write_errbuf(mut c, errbuf, "Null BPF filter program")
+        return -1i32
+    }
+    if c.install_bpf_program(p, fp_)? < 0i32 { return -1i32 }
+    let bf_len = c.u32(fp_)
+    let bf_insns = c.u32(fp_ + 4u32)
+    if bf_len == 0u32 || bf_insns == 0u32 { return 0i32 }
+    let nbytes = bf_len.to_u64() * 8u64
+    let lo = bf_insns.to_u64()
+    if lo + nbytes > c.m.len() { return 0i32 }
+    let err: Vec<u8> = []
+    let rc = Os.npcap_setfilter(handle, c.m[lo..lo + nbytes], mut err)
+    if rc < 0i32 {
+        // Fall back to userland `p->fcode` if Npcap rejects filter.
+        return 0i32
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_read(mut c: Cx, p: u32, cnt: i32, callback: u32, user: u32) -> i32 needs { World } fails { Thrown } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    if c.i32(p + 28u32) != 0i32 {
+        c.set_i32(p + 28u32, 0i32)
+        Os.npcap_breakloop(handle)
+        return PCAP_ERROR_BREAK
+    }
+    let buf = c.u32(p + 16u32)
+    let bufsize = c.u32(p + 12u32)
+    let snaplen = c.i32(p + 60u32).to_u32()
+    let errbuf = p + 148u32
+    if handle <= 0i32 || buf == 0u32 || snaplen == 0u32 || bufsize < snaplen {
+        write_errbuf(mut c, errbuf, "Invalid Npcap capture handle state")
+        return PCAP_ERROR
+    }
+
+    let max_pkts = if cnt > 0i32 { cnt } else { WIN_DISPATCH_BATCH }
+    let fp = c.enter(24u32)?
+    let pkthdr = fp
+    let n: i32 = 0i32
+    let err: Vec<u8> = []
+
+    while n < max_pkts {
+        if c.i32(p + 28u32) != 0i32 {
+            if n == 0i32 {
+                c.set_i32(p + 28u32, 0i32)
+                c.leave(fp)
+                return PCAP_ERROR_BREAK
+            }
+            break
+        }
+        let sec: i64 = 0i64
+        let usec: i32 = 0i32
+        let caplen: u32 = 0u32
+        let wirelen: u32 = 0u32
+        let lo = buf.to_u64()
+        let hi = std.num.min(lo + snaplen.to_u64(), c.m.len())
+        let rc = Os.npcap_next_ex(handle, mut sec, mut usec, mut caplen, mut wirelen, mut c.m[lo..hi], mut err)
+        if rc == 0i32 { break } // timeout or non-blocking empty
+        if rc == -2i32 {
+            if n == 0i32 { c.leave(fp); return PCAP_ERROR_BREAK }
+            break
+        }
+        if rc < 0i32 {
+            win_write_errbuf(mut c, errbuf, err.view_of())
+            c.leave(fp)
+            return PCAP_ERROR
+        }
+
+        let fcode = c.u32(p + 144u32)
+        if fcode != 0u32 {
+            let fret = c.pcap_filter(fcode, buf, wirelen, caplen)?
+            if fret == 0u32 { continue }
+            if fret < caplen { caplen = fret }
+        }
+
+        c.set_i64(pkthdr, sec)
+        c.set_i32(pkthdr + 8u32, usec)
+        c.set_i32(pkthdr + 12u32, 0i32)
+        c.set_u32(pkthdr + 16u32, caplen)
+        c.set_u32(pkthdr + 20u32, wirelen)
+
+        let _ = c.call(callback, [user.to_u64(), pkthdr.to_u64(), buf.to_u64()])?
+        n += 1i32
+    }
+
+    c.leave(fp)
+    n
+}
+
+@overflow(wrap)
+priv fn win_inject(mut c: Cx, p: u32, buf: u32, size: i32) -> i32 needs { Os } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    let errbuf = p + 148u32
+    if size < 0i32 || !readable(mut c, buf, size.to_u32()) {
+        write_errbuf(mut c, errbuf, "Invalid inject buffer")
+        return PCAP_ERROR
+    }
+    let lo = buf.to_u64()
+    let err: Vec<u8> = []
+    let rc = Os.npcap_inject(handle, c.m[lo..lo + size.to_u64()], mut err)
+    if rc < 0i32 { win_write_errbuf(mut c, errbuf, err.view_of()); return PCAP_ERROR }
+    rc
+}
+
+priv fn win_setdirection(mut c: Cx, p: u32, d: u32) -> i32 {
+    let _ = (c.brk, p, d)
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_set_datalink(mut c: Cx, p: u32, dlt: i32) -> i32 needs { Os } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    let err: Vec<u8> = []
+    let rc = Os.npcap_set_datalink(handle, dlt, mut err)
+    if rc < 0i32 { win_write_errbuf(mut c, p + 148u32, err.view_of()); return -1i32 }
+    c.set_i32(p + 64u32, dlt)
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_getnonblock(mut c: Cx, p: u32) -> i32 needs { Os } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    let err: Vec<u8> = []
+    let rc = Os.npcap_getnonblock(handle, mut err)
+    if rc < 0i32 { win_write_errbuf(mut c, p + 148u32, err.view_of()); return -1i32 }
+    rc
+}
+
+@overflow(wrap)
+priv fn win_setnonblock(mut c: Cx, p: u32, nonblock: i32) -> i32 needs { Os } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    let err: Vec<u8> = []
+    let rc = Os.npcap_setnonblock(handle, nonblock, mut err)
+    if rc < 0i32 { win_write_errbuf(mut c, p + 148u32, err.view_of()); return -1i32 }
+    c.set_i32(pw + PW_NONBLOCK, if nonblock != 0i32 { 1i32 } else { 0i32 })
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_stats(mut c: Cx, p: u32, ps: u32) -> i32 needs { Os } {
+    let pw = c.u32(p + 32u32)
+    let handle = c.i32(pw + PW_HANDLE)
+    let recv: u32 = 0u32
+    let drop: u32 = 0u32
+    let ifdrop: u32 = 0u32
+    let err: Vec<u8> = []
+    let rc = Os.npcap_stats(handle, mut recv, mut drop, mut ifdrop, mut err)
+    if rc < 0i32 { win_write_errbuf(mut c, p + 148u32, err.view_of()); return PCAP_ERROR }
+    c.set_u32(ps, recv)
+    c.set_u32(ps + 4u32, drop)
+    c.set_u32(ps + 8u32, ifdrop)
+    0i32
+}
+
+@overflow(wrap)
+priv fn win_cleanup(mut c: Cx, p: u32) needs { World } fails { Thrown } {
+    let pw = c.u32(p + 32u32)
+    if pw != 0u32 {
+        let handle = c.i32(pw + PW_HANDLE)
+        let event_fd = c.i32(pw + PW_EVENT_FD)
+        if handle > 0i32 {
+            Os.npcap_close(handle, event_fd)
+            c.set_i32(pw + PW_HANDLE, 0i32)
+            c.set_i32(pw + PW_EVENT_FD, -1i32)
+        }
+    }
+    // Clear fd before `pcap_cleanup_live_common` so it does not double-close `event_fd`.
+    c.set_i32(p + 8u32, -1i32)
+    c.set_i32(p + 132u32, -1i32)
+    c.pcap_cleanup_live_common(p)?
+}
