@@ -8,6 +8,7 @@
 #   sh make.sh test         builds engine if needed, then runs GUI/window unit tests
 #   sh make.sh test-engine  runs engine & runtime unit tests (tests/rt_*.blood, desk_tests)
 #   sh make.sh dist         builds it, and packs dist/vamptap-VERSION-SYSTEM.tar.gz
+#   sh make.sh dist-x86_64  cross-compiles macos-x86_64 (Intel Mac, macOS 14.4+) on Apple silicon
 #   sh make.sh pack         packs what is in out
 set -eu
 cd "$(dirname "$0")"
@@ -32,10 +33,49 @@ src/gui/block/paper_width.blood
 src/gui/screen/export_paper.blood
 "
 
-system() {
+host_system() {
   case $OS in Darwin) s=macos ;; Linux) s=linux ;; *) s=$(echo "$OS" | tr 'A-Z' 'a-z') ;; esac
   case $(uname -m) in arm64 | aarch64) m=arm64 ;; *) m=$(uname -m) ;; esac
   echo "$s-$m"
+}
+
+HOST_SYSTEM=$(host_system)
+TARGET=${VT_TARGET:-$HOST_SYSTEM}
+
+configure_target() {
+  case $TARGET in
+    macos-x64 | darwin-x86_64 | x86_64-apple-darwin) TARGET=macos-x86_64 ;;
+    macos-arm64 | darwin-arm64 | aarch64-apple-darwin) TARGET=macos-arm64 ;;
+  esac
+  IS_CROSS=0
+  [ "$TARGET" != "$HOST_SYSTEM" ] && IS_CROSS=1
+  TARGET_ARCH=${TARGET#*-}
+  BLOOD_TARGET_FLAG=""
+  ENGINE_KIND=staticlib
+  ENGINE_LIB=libvamptap_engine.a
+  OUT_DIR=out
+  CACHE_PREFIX=""
+  if [ "$IS_CROSS" = 1 ]; then
+    case "$HOST_SYSTEM:$TARGET" in
+      macos-arm64:macos-x86_64)
+        BLOOD_TARGET_FLAG="--target macos-x64"
+        ENGINE_KIND=cdylib
+        ENGINE_LIB=libvamptap_engine.dylib
+        OUT_DIR="out/$TARGET"
+        CACHE_PREFIX="$TARGET."
+        export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
+        export BLOOD_CPU="${BLOOD_CPU:-generic}"
+        ;;
+      *)
+        printf 'make.sh: unsupported cross-build target %s on host %s\n' "$TARGET" "$HOST_SYSTEM" >&2
+        exit 2
+        ;;
+    esac
+  fi
+}
+
+system() {
+  echo "$TARGET"
 }
 
 sha256_stdin() {
@@ -338,10 +378,13 @@ watch_build() {
 
 build_engine() {
   unpack
-  mkdir -p out .dist/.cache
+  mkdir -p "$OUT_DIR" .dist/.cache
   ek=$(engine_key)
-  if [ -f out/libvamptap_engine.a ] && [ "$(cat .dist/.cache/engine.key 2>/dev/null || true)" = "$ek" ]; then
-    say "[engine] up to date (out/libvamptap_engine.a)"
+  if [ "$IS_CROSS" = 1 ]; then
+    ek=$(printf '%s\n%s\n%s\n%s\n%s\n' "$ek" "$TARGET" "$ENGINE_KIND" "${MACOSX_DEPLOYMENT_TARGET:-}" "${BLOOD_CPU:-}" | sha256_stdin | cut -c1-24)
+  fi
+  if [ -f "$OUT_DIR/$ENGINE_LIB" ] && [ "$(cat ".dist/.cache/${CACHE_PREFIX}engine.key" 2>/dev/null || true)" = "$ek" ]; then
+    say "[engine] up to date ($OUT_DIR/$ENGINE_LIB)"
     return 0
   fi
   say "[engine] staging .engine..."
@@ -362,7 +405,7 @@ build_engine() {
   export BLOOD_QUERY_CACHE_MB
   if [ -z "${BLOOD_JOBS:-}" ] && [ "$ram_gb" -lt 12 ]; then export BLOOD_JOBS=1; fi
   export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-0}"
-  case $(uname -m) in
+  case "$TARGET_ARCH" in
     arm64 | aarch64) export BLOOD_CPU="${BLOOD_CPU:--mno-outline}" ;;
   esac
   pgo_flag=""
@@ -378,13 +421,13 @@ build_engine() {
   mark=.dist/.cache/engine.start
   : > "$mark"
   t0=$(date +%s)
-  say "[engine] building libvamptap_engine.a (RAM=${ram_gb}GB, BLOOD_QUERY_CACHE_MB=$BLOOD_QUERY_CACHE_MB, BLOOD_JOBS=${BLOOD_JOBS:-auto}, PGO=$([ -n "$pgo_flag" ] && echo on || echo off))..."
+  say "[engine] building $OUT_DIR/$ENGINE_LIB (target=$TARGET, RAM=${ram_gb}GB, BLOOD_QUERY_CACHE_MB=$BLOOD_QUERY_CACHE_MB, BLOOD_JOBS=${BLOOD_JOBS:-auto}, CPU=${BLOOD_CPU:-default}, PGO=$([ -n "$pgo_flag" ] && echo on || echo off))..."
   if [ -n "$pgo_flag" ]; then
     # shellcheck disable=SC2086
-    (cd .engine && blood build vamptap_engine --emit staticlib --opt 2 --pgo use="$here/port/profile.profdata" --rt-prefix vt_eng $prof_flag -o "$here/out/libvamptap_engine.a") &
+    (cd .engine && blood build vamptap_engine --emit "$ENGINE_KIND" $BLOOD_TARGET_FLAG --opt 2 --pgo use="$here/port/profile.profdata" --rt-prefix vt_eng $prof_flag -o "$here/$OUT_DIR/$ENGINE_LIB") &
   else
     # shellcheck disable=SC2086
-    (cd .engine && blood build vamptap_engine --emit staticlib --opt 2 --rt-prefix vt_eng $prof_flag -o "$here/out/libvamptap_engine.a") &
+    (cd .engine && blood build vamptap_engine --emit "$ENGINE_KIND" $BLOOD_TARGET_FLAG --opt 2 --rt-prefix vt_eng $prof_flag -o "$here/$OUT_DIR/$ENGINE_LIB") &
   fi
   bpid=$!
   watch_build "$bpid" "$t0" "$mark" &
@@ -397,15 +440,47 @@ build_engine() {
   [ "$rc" -eq 0 ] || exit "$rc"
   dt=$(($(date +%s) - t0))
   say "[engine] done in $((dt / 60))m$(printf '%02d' $((dt % 60)))s"
-  printf '%s\n' "$ek" > .dist/.cache/engine.key
+  printf '%s\n' "$ek" > ".dist/.cache/${CACHE_PREFIX}engine.key"
   printf '%s\n' "$rk" > .dist/.cache/rt.key
+}
+
+# Wraps clang for cross-compiled Mach-O cdylib links so `-L$OUT_DIR` precedes package.blood's `lib_dirs: ["out"]`
+# and embeds `@loader_path` + `@loader_path/../Frameworks` rpaths for both `out/macos-x86_64/` and `Vampire Tap.app`.
+prepare_cross_cc() {
+  CROSS_CC=""
+  [ "$IS_CROSS" = 1 ] || return 0
+  mkdir -p .dist/.cache
+  real_cc="${BLOOD_CC:-/usr/bin/clang}"
+  out_abs="$PWD/$OUT_DIR"
+  ckey=$(printf '%s\n%s\n%s\n' "$real_cc" "$out_abs" "$TARGET" | sha256_stdin | cut -c1-16)
+  cc_dir="$PWD/.dist/.cache/cc-$ckey"
+  cc_wrap="$cc_dir/x86_64-apple-darwin-clang"
+  if [ ! -x "$cc_wrap" ]; then
+    rm -rf "$PWD/.dist/.cache"/cc-*
+    mkdir -p "$cc_dir"
+    cat > "$cc_wrap" <<SH
+#!/bin/sh
+is_link=1
+for a in "\$@"; do
+  case "\$a" in
+    -c|-E|-S|-###|--version|-v|-dumpmachine|-print-*) is_link=0; break ;;
+  esac
+done
+if [ "\$is_link" = 1 ]; then
+  exec "$real_cc" -L"$out_abs" -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../Frameworks "\$@"
+fi
+exec "$real_cc" "\$@"
+SH
+    chmod +x "$cc_wrap"
+  fi
+  CROSS_CC="$cc_wrap"
 }
 
 # Packs the top 2,500 PGO-hot engine symbols into contiguous 16 KiB pages at Mach-O link time
 # (reduces Apple Silicon L1I/ITLB page footprint from ~520 pages to ~160 pages, well under M4's 192-entry L1 ITLB).
 prepare_orderfile() {
   ORDER_CC=""
-  [ "$OS" = Darwin ] && [ "${VT_NO_ORDER:-0}" != "1" ] || return 0
+  [ "$OS" = Darwin ] && [ "$ENGINE_KIND" = staticlib ] && [ "${VT_NO_ORDER:-0}" != "1" ] || return 0
   [ -f out/libvamptap_engine.a ] || return 0
   [ -f port/profile.profdata ] || unpack_pgo || return 0
   command -v xcrun >/dev/null 2>&1 || return 0
@@ -466,14 +541,23 @@ SH
 }
 
 build_dumpcap() {
-  mkdir -p out
-  say "[dumpcap] building out/vamptap-dumpcap..."
-  lp="$PWD/out${LIBRARY_PATH:+:$LIBRARY_PATH}"
-  if [ "${1:-}" = dev ]; then LIBRARY_PATH="$lp" blood build vamptap_dumpcap.main --dev --symbols -o out/vamptap-dumpcap
+  mkdir -p "$OUT_DIR"
+  say "[dumpcap] building $OUT_DIR/vamptap-dumpcap..."
+  lp="$PWD/$OUT_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  if [ "$IS_CROSS" = 1 ]; then
+    prepare_cross_cc
+    if [ "${1:-}" = dev ]; then
+      # shellcheck disable=SC2086
+      LIBRARY_PATH="$lp" BLOOD_CC="$CROSS_CC" blood build vamptap_dumpcap.main $BLOOD_TARGET_FLAG --dev --symbols -o "$OUT_DIR/vamptap-dumpcap"
+    else
+      # shellcheck disable=SC2086
+      LIBRARY_PATH="$lp" BLOOD_CC="$CROSS_CC" blood build vamptap_dumpcap.main $BLOOD_TARGET_FLAG --opt 2 -o "$OUT_DIR/vamptap-dumpcap"
+    fi
+  elif [ "${1:-}" = dev ]; then LIBRARY_PATH="$lp" blood build vamptap_dumpcap.main --dev --symbols -o "$OUT_DIR/vamptap-dumpcap"
   else
     prepare_orderfile
-    if [ -n "$ORDER_CC" ]; then LIBRARY_PATH="$lp" BLOOD_CC="$ORDER_CC" blood build vamptap_dumpcap.main --opt 2 -o out/vamptap-dumpcap
-    else LIBRARY_PATH="$lp" blood build vamptap_dumpcap.main --opt 2 -o out/vamptap-dumpcap; fi
+    if [ -n "$ORDER_CC" ]; then LIBRARY_PATH="$lp" BLOOD_CC="$ORDER_CC" blood build vamptap_dumpcap.main --opt 2 -o "$OUT_DIR/vamptap-dumpcap"
+    else LIBRARY_PATH="$lp" blood build vamptap_dumpcap.main --opt 2 -o "$OUT_DIR/vamptap-dumpcap"; fi
   fi
 }
 
@@ -481,16 +565,28 @@ build_dumpcap() {
 # environment so `tshark`, `dftest`, `rawshark`, `sharkd`, and the GUI desk skip protocol registration.
 make_snapshot() {
   [ "${VT_NO_SNAPSHOT:-0}" != "1" ] || return 0
-  [ -x out/vamptap ] && [ -f share/vamptap/image.bin ] || return 0
+  snap_bin="$OUT_DIR/vamptap"
+  if [ "$IS_CROSS" = 1 ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+    if [ -x out/vamptap ]; then
+      snap_bin=out/vamptap
+    elif [ -f share/vamptap/epan.snap ]; then
+      say "[snapshot] reusing existing share/vamptap/epan.snap (Rosetta 2 unavailable)"
+      return 0
+    else
+      say "[snapshot] skipping share/vamptap/epan.snap (Rosetta 2 unavailable and no native out/vamptap)"
+      return 0
+    fi
+  fi
+  [ -x "$snap_bin" ] && [ -f share/vamptap/image.bin ] || return 0
   mkdir -p .dist/.cache
-  skey=$(python3 - "$PWD" <<'PY'
+  skey=$(python3 - "$PWD" "$snap_bin" ".dist/.cache/${CACHE_PREFIX}engine.key" <<'PY'
 import hashlib, os, sys
-root = sys.argv[1]
+root, snap_bin, ek_rel = sys.argv[1], sys.argv[2], sys.argv[3]
 h = hashlib.sha256()
-ek_path = os.path.join(root, ".dist", ".cache", "engine.key")
+ek_path = os.path.join(root, ek_rel)
 if os.path.exists(ek_path):
     h.update(open(ek_path, "rb").read().strip() + b"\n")
-for rel in ("share/vamptap/image.bin", "out/vamptap"):
+for rel in ("share/vamptap/image.bin", snap_bin):
     p = os.path.join(root, rel)
     if os.path.exists(p):
         st = os.stat(p)
@@ -523,7 +619,7 @@ PY
     WIRESHARK_DATA_DIR="$snap_tmp/data" \
     VAMPTAP_SHARE="$here_snap/share/vamptap" \
     PATH="/usr/bin:/bin" \
-    "$here_snap/out/vamptap" --make-snapshot "$here_snap/share/vamptap/epan.snap") || rc=$?
+    "$here_snap/$snap_bin" --make-snapshot "$here_snap/share/vamptap/epan.snap") || rc=$?
   rm -rf "$snap_tmp"
   [ "$rc" -eq 0 ] || exit "$rc"
   printf '%s\n' "$skey" > .dist/.cache/snap.key
@@ -532,13 +628,22 @@ PY
 
 build() {
   build_engine
-  mkdir -p out
-  say "[gui] building out/vamptap..."
-  if [ "${1:-}" = dev ]; then blood build vamptap.main --dev --symbols -o out/vamptap
+  mkdir -p "$OUT_DIR"
+  say "[gui] building $OUT_DIR/vamptap..."
+  if [ "$IS_CROSS" = 1 ]; then
+    prepare_cross_cc
+    if [ "${1:-}" = dev ]; then
+      # shellcheck disable=SC2086
+      BLOOD_CC="$CROSS_CC" blood build vamptap.main $BLOOD_TARGET_FLAG --dev --symbols -o "$OUT_DIR/vamptap"
+    else
+      # shellcheck disable=SC2086
+      BLOOD_CC="$CROSS_CC" blood build vamptap.main $BLOOD_TARGET_FLAG --opt 2 -o "$OUT_DIR/vamptap"
+    fi
+  elif [ "${1:-}" = dev ]; then blood build vamptap.main --dev --symbols -o "$OUT_DIR/vamptap"
   else
     prepare_orderfile
-    if [ -n "$ORDER_CC" ]; then BLOOD_CC="$ORDER_CC" blood build vamptap.main --opt 2 -o out/vamptap
-    else blood build vamptap.main --opt 2 -o out/vamptap; fi
+    if [ -n "$ORDER_CC" ]; then BLOOD_CC="$ORDER_CC" blood build vamptap.main --opt 2 -o "$OUT_DIR/vamptap"
+    else blood build vamptap.main --opt 2 -o "$OUT_DIR/vamptap"; fi
   fi
   build_dumpcap "${1:-}"
   if [ "${1:-}" != dev ]; then make_snapshot; fi
@@ -577,8 +682,8 @@ pack() {
     folder=$name
     rm -rf ".dist/$folder"
     mkdir -p ".dist/$folder/bin"
-    copy_file out/vamptap ".dist/$folder/bin/vamptap"
-    copy_file out/vamptap-dumpcap ".dist/$folder/bin/vamptap-dumpcap"
+    copy_file "$OUT_DIR/vamptap" ".dist/$folder/bin/vamptap"
+    copy_file "$OUT_DIR/vamptap-dumpcap" ".dist/$folder/bin/vamptap-dumpcap"
     # shellcheck disable=SC2086
     links ".dist/$folder/bin" vamptap $LINKS
     ln -sf vamptap-dumpcap ".dist/$folder/bin/dumpcap"
@@ -600,10 +705,15 @@ pack() {
 # app VERSION DIR
 app() {
   mkdir -p "$2/Contents/MacOS" "$2/Contents/Resources"
-  copy_file out/vamptap "$2/Contents/MacOS/vamptap"
+  copy_file "$OUT_DIR/vamptap" "$2/Contents/MacOS/vamptap"
   touch "$2/Contents/MacOS/vamptap"
-  copy_file out/vamptap-dumpcap "$2/Contents/MacOS/vamptap-dumpcap"
+  copy_file "$OUT_DIR/vamptap-dumpcap" "$2/Contents/MacOS/vamptap-dumpcap"
   touch "$2/Contents/MacOS/vamptap-dumpcap"
+  if [ "$ENGINE_KIND" = cdylib ]; then
+    mkdir -p "$2/Contents/Frameworks"
+    copy_file "$OUT_DIR/$ENGINE_LIB" "$2/Contents/Frameworks/$ENGINE_LIB"
+    touch "$2/Contents/Frameworks/$ENGINE_LIB"
+  fi
   # shellcheck disable=SC2086
   links "$2/Contents/MacOS" vamptap $LINKS
   ln -sf vamptap-dumpcap "$2/Contents/MacOS/dumpcap"
@@ -617,11 +727,16 @@ app() {
     printf "\t\t<dict><key>CFBundleTypeName</key><string>%s</string><key>CFBundleTypeRole</key><string>Viewer</string><key>CFBundleTypeExtensions</key><array>", $1
     n = split($2, e, " "); for (i = 1; i <= n; i++) printf "<string>%s</string>", e[i]
     print "</array></dict>" }')
-  TYPES=$types awk -v v="$1" '{ gsub(/VERSION/, v) } /^TYPES/ { print ENVIRON["TYPES"]; sub(/^TYPES/, "") } { print }' assets/mac/Info.plist > "$2/Contents/Info.plist"
+  min_os=$(otool -l "$OUT_DIR/vamptap" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
+  [ -n "$min_os" ] || min_os=14.4
+  TYPES=$types awk -v v="$1" -v m="$min_os" '{ gsub(/VERSION/, v); gsub(/MIN_OS/, m) } /^TYPES/ { print ENVIRON["TYPES"]; sub(/^TYPES/, "") } { print }' assets/mac/Info.plist > "$2/Contents/Info.plist"
   printf 'APPL????' > "$2/Contents/PkgInfo"
   icons "$2/Contents/Resources/vamptap.icns"
   chmodbpf "$2/Contents/Resources/Extras"
   # Signed for no one in particular: macOS wants some signature on every program for Apple's processors.
+  if [ -f "$2/Contents/Frameworks/$ENGINE_LIB" ]; then
+    codesign --force --sign - "$2/Contents/Frameworks/$ENGINE_LIB" 2> /dev/null || echo "not signed: $2/Contents/Frameworks/$ENGINE_LIB" >&2
+  fi
   codesign --force --sign - "$2/Contents/MacOS/vamptap-dumpcap" 2> /dev/null || echo "not signed: $2/Contents/MacOS/vamptap-dumpcap" >&2
   codesign --force --sign - "$2" 2> /dev/null || echo "not signed: $2" >&2
 }
@@ -691,16 +806,17 @@ icons() {
 }
 
 case ${1:-} in
-  '') build ;;
-  dev) build dev ;;
-  dumpcap) build_engine; build_dumpcap ;;
-  engine) build_engine ;;
-  stage-engine) stage_engine ;;
-  pgo-check) unpack_pgo && say "[pgo] verified port/profile.profdata with ${BLOOD_CC:-clang}" ;;
-  snapshot) unpack; make_snapshot ;;
-  test) shift; build_engine; LIBRARY_PATH="$PWD/out${LIBRARY_PATH:+:$LIBRARY_PATH}" blood test "$@" ;;
-  test-engine) shift; stage_engine_test; (cd .dist/.engine-test && blood test "$@") ;;
-  dist) build; pack ;;
-  pack) pack ;;
-  *) sed -n '5,10s/^# *//p' "$0"; exit 2 ;;
+  '') configure_target; build ;;
+  dev) configure_target; build dev ;;
+  dumpcap) configure_target; build_engine; build_dumpcap ;;
+  engine) configure_target; build_engine ;;
+  stage-engine) configure_target; stage_engine ;;
+  pgo-check) configure_target; unpack_pgo && say "[pgo] verified port/profile.profdata with ${BLOOD_CC:-clang}" ;;
+  snapshot) configure_target; unpack; make_snapshot ;;
+  test) shift; configure_target; build_engine; LIBRARY_PATH="$PWD/$OUT_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}" blood test "$@" ;;
+  test-engine) shift; configure_target; stage_engine_test; (cd .dist/.engine-test && blood test "$@") ;;
+  dist) configure_target; build; pack ;;
+  dist-x86_64) TARGET=macos-x86_64; configure_target; build; pack ;;
+  pack) configure_target; pack ;;
+  *) sed -n '5,12s/^# *//p' "$0"; exit 2 ;;
 esac

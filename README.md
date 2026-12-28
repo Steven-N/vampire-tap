@@ -17,7 +17,7 @@ through the cable of an early Ethernet to listen in.
 curl -fsSL https://raw.githubusercontent.com/Steven-N/vampire-tap/main/install.sh | sh
 ```
 
-On a Mac with Apple silicon this puts **Vampire Tap** in `~/Applications`. On Linux it goes to `~/.local`. Both also get the
+On macOS (Apple silicon or Intel, macOS 14.4+) this puts **Vampire Tap** in `~/Applications`. On Linux it goes to `~/.local`. Both also get the
 command `vamptap`. You can also download archives from the [releases](https://github.com/Steven-N/vampire-tap/releases) page.
 
 > **macOS note:** `install.sh` uses `curl`, so Gatekeeper lets the app open directly. If you download a `.tar.gz` through a browser instead, clear macOS's quarantine flag before opening it: `xattr -dr com.apple.quarantine ~/Applications/"Vampire Tap.app"`. To capture live on local interfaces on macOS, click **Install ChmodBPF…** on the welcome page — interfaces appear automatically once installation finishes, without restarting the app.
@@ -124,6 +124,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.24, `clang`, and 16 GB 
 ```sh
 sh make.sh              # out/vamptap (~85 s clean; ~4–10 s after window edits)
 sh make.sh dist         # and the app / release archive
+sh make.sh dist-x86_64  # cross-compile Intel macOS (macos-x86_64, macOS 14.4+) on Apple silicon
 sh make.sh test         # window and GUI unit tests
 sh make.sh test-engine  # runtime (src/rt) and desk unit tests
 ```

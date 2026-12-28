@@ -22,10 +22,30 @@ die() { printf 'vamptap install: %s\n' "$*" >&2; exit 1; }
 
 case "$(uname -sm)" in
   "Darwin arm64") target=macos-arm64 ;;
+  "Darwin x86_64") target=macos-x86_64 ;;
   "Linux x86_64") target=linux-x86_64 ;;
   "Linux aarch64") target=linux-arm64 ;;
   *) die "there is no release for $(uname -sm). Build it from source instead." ;;
 esac
+
+if [ "$(uname -s)" = Darwin ] && command -v sw_vers >/dev/null 2>&1; then
+  macos_ver=$(sw_vers -productVersion 2>/dev/null || true)
+  macos_major=${macos_ver%%.*}
+  case "$macos_ver" in
+    *.*) macos_rest=${macos_ver#*.}; macos_minor=${macos_rest%%.*} ;;
+    *) macos_minor=0 ;;
+  esac
+  case "$macos_major:$macos_minor" in
+    *[!0-9:]*) ;;
+    *)
+      if [ -n "$macos_major" ] && [ -n "$macos_minor" ]; then
+        if [ "$macos_major" -lt 14 ] || { [ "$macos_major" -eq 14 ] && [ "$macos_minor" -lt 4 ]; }; then
+          die "Vampire Tap requires macOS 14.4 or newer (this Mac is running macOS $macos_ver)."
+        fi
+      fi
+      ;;
+  esac
+fi
 
 if [ "$VERSION" = latest ]; then
   url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") || die "could not find the latest release of $REPO"
