@@ -1,0 +1,263 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Which packets to save, print or export: Wireshark's packet range box.
+//
+//     let c = vamptap.range.Choice { displayed: true }          what the reader chose
+//     let n = vamptap.range.Counts.none()                       how many packets that is; from the desk
+//     vamptap.range.draw(mut v, "range", c, n, look)
+//     if vamptap.range.hear(mut c, n, act) is .Some(typed) { ask .Count { win, selected, typed } }
+//     c.settle(n)                                               after new counts have come
+//     c.good(n), c.total(n)                                     may it be saved; how many packets that makes
+//     c.text(), Choice.of(text)                                 the value of a form's item: `displayed -ignored range 10,20-40`
+//
+// Nothing here counts packets: a typed range is checked at once, its counts come later from the desk
+// (`Ask.Count`, `Told.Counts`) and are shown as `…` until then.
+//
+// Ported from Wireshark: ui/qt/packet_range_group_box.cpp, ui/packet_range.c, epan/range.c
+//   Copyright 1998 Gerald Combs
+
+namespace vamptap.range
+
+@derive(Copy, Eq, Show)
+pub enum Which { All, Selected, Marked, FirstToLast, Range }
+
+pub struct Choice {
+    /// Only packets that the filter shows. Otherwise all that were captured.
+    displayed: bool = true
+    which: Which = .All
+    /// What stands in the field, whether it is chosen or not: `10,20-40,60-`.
+    typed: str = ""
+    /// Leaves out the packets marked as ignored.
+    no_ignored: bool = false
+    /// Takes the packets with it that a chosen one was put together from.
+    depended: bool = false
+}
+
+/// One line of the box. The first number of a pair is for all packets, the second for those displayed.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Row {
+    captured: u32 = 0u32
+    displayed: u32 = 0u32
+    /// With the packets they depend upon. For `All` the first is the same as `captured`.
+    captured_more: u32 = 0u32
+    displayed_more: u32 = 0u32
+    /// How many of them are ignored.
+    captured_ignored: u32 = 0u32
+    displayed_ignored: u32 = 0u32
+}
+
+@derive(bind.Pack)
+pub struct Counts {
+    all: Row
+    selected: Row
+    marked: Row
+    first_to_last: Row
+    /// Belongs to the range `typed` and to no other.
+    range: Row
+    typed: str
+}
+
+pub enum Act {
+    /// The range was edited. That also chooses it.
+    Type { text: str }
+    Displayed { on: bool }
+    Pick { which: Which }
+    /// Up and down in the list of choices, over those that cannot be chosen.
+    Step { down: bool }
+    Ignored
+    Depended
+}
+
+pub fn Counts.none() -> Counts {
+    Counts { all: Row {}, selected: Row {}, marked: Row {}, first_to_last: Row {}, range: Row {}, typed: "" }
+}
+
+pub fn Counts.row(n: Counts, which: Which) -> Row {
+    match which { .All => n.all, .Selected => n.selected, .Marked => n.marked, .FirstToLast => n.first_to_last, .Range => n.range }
+}
+
+// ----------------------------------------------------------------------------
+// What the reader chose
+// ----------------------------------------------------------------------------
+
+/// Does what the reader asked for. Gives the typed range if its packets have to be counted again.
+pub fn hear(mut c: Choice, n: Counts, move act: Act) -> Option<str> {
+    let ask: Option<str> = .None
+    match move act {
+        .Type { text } => { c.typed = text; c.which = .Range; if check(c.typed, n.all.captured) is .Ok(_) { ask = .Some(c.typed.clone()) } }
+        .Displayed { on } => { c.displayed = on }
+        .Pick { which } => { if c.can(n, which) { c.which = which } }
+        .Step { down } => {
+            let k = place(c.which)
+            loop {
+                if down { if k == 4u64 { break }; k += 1u64 } else { if k == 0u64 { break }; k -= 1u64 }
+                if c.can(n, WHICH[k]) { c.which = WHICH[k]; break }
+            }
+        }
+        .Ignored => { c.no_ignored = !c.no_ignored }
+        .Depended => { c.depended = !c.depended }
+    }
+    c.settle(n)
+    ask
+}
+
+pub const WHICH: [Which; 5] = [Which.All, Which.Selected, Which.Marked, Which.FirstToLast, Which.Range]
+
+fn place(w: Which) -> u64 { match w { .All => 0u64, .Selected => 1u64, .Marked => 2u64, .FirstToLast => 3u64, .Range => 4u64 } }
+
+/// Whether this can be chosen: Wireshark greys out what holds no packet.
+pub fn Choice.can(c: Choice, n: Counts, which: Which) -> bool {
+    match which {
+        .All | .Range => true
+        .Selected => n.selected.captured > 0u32 || n.selected.displayed > 0u32
+        .Marked => if c.displayed { n.marked.displayed > 0u32 } else { n.marked.captured > 0u32 }
+        .FirstToLast => if c.displayed { n.first_to_last.displayed > 0u32 } else { n.first_to_last.captured > 0u32 }
+    }
+}
+
+/// Goes back to what is possible with these counts: from an empty choice to All, and to Captured if nothing is displayed.
+pub fn Choice.settle(mut c: Choice, n: Counts) {
+    // No counts yet: what was wished for stays.
+    if n.all.captured == 0u32 { return }
+    if n.all.displayed == 0u32 { c.displayed = false }
+    if !c.can(n, c.which) { c.which = .All }
+}
+
+/// Whether the counts of the typed range have come.
+pub fn Counts.fresh(n: Counts, c: Choice) -> bool { n.typed == c.typed || blank(c.typed) }
+
+/// The number shown on a line, in the captured or in the displayed column.
+pub fn Choice.shown(c: Choice, n: Counts, which: Which, displayed: bool) -> u32 {
+    let r: Row = n.row(which)
+    let all = if displayed { if c.depended { r.displayed_more } else { r.displayed } } else if c.depended && which != Which.All { r.captured_more } else { r.captured }
+    let gone = if !c.no_ignored { 0u32 } else if displayed { r.displayed_ignored } else { r.captured_ignored }
+    if all > gone { all - gone } else { 0u32 }
+}
+
+/// How many packets this makes.
+pub fn Choice.total(c: Choice, n: Counts) -> u32 { c.shown(n, c.which, c.displayed) }
+
+/// Whether something can be done with it. A range that is empty is allowed, as in Wireshark; one that cannot be read is not.
+pub fn Choice.good(c: Choice, n: Counts) -> bool { c.which != Which.Range || check(c.typed, n.all.captured).is_ok() }
+
+/// The choice as text: `displayed -ignored +depended range 10,20-40`.
+pub fn Choice.text(c: Choice) -> str {
+    let o = if c.displayed { "displayed" } else { "captured" }
+    let out: str = o.clone()
+    if c.no_ignored { out.push(" -ignored") }
+    if c.depended { out.push(" +depended") }
+    out.push(" ")
+    out.push(word(c.which))
+    if c.typed.len() > 0u64 { out.push(" "); out.push(c.typed) }
+    out
+}
+
+priv fn word(w: Which) -> str { match w { .All => "all", .Selected => "selected", .Marked => "marked", .FirstToLast => "first-to-last", .Range => "range" } }
+
+/// Reads what [[Choice.text]] wrote. Text that is something else gives the choice Wireshark starts with.
+pub fn Choice.of(text: str) -> Choice {
+    let c = Choice {}
+    let at: u64 = 0u64
+    while at < text.len() {
+        let to = at
+        while to < text.len() && text.byte(to) != 32u8 { to += 1u64 }
+        let next = if to < text.len() { to + 1u64 } else { to }
+        let w = text[at..to]
+        let done = false
+        if w == "displayed" { c.displayed = true }
+        else if w == "captured" { c.displayed = false }
+        else if w == "-ignored" { c.no_ignored = true }
+        else if w == "+depended" { c.depended = true }
+        else { for k in 0u64..5u64 { if word(WHICH[k]) == w { c.which = WHICH[k]; done = true } } }
+        at = next
+        if done { c.typed = text[at..text.len()].clone(); break }
+    }
+    c
+}
+
+// ----------------------------------------------------------------------------
+// A range as text
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Fault { Syntax, TooBig }
+
+/// What Wireshark says about it.
+pub fn Fault.why(f: Fault) -> str { match f { .Syntax => "Bad range", .TooBig => "Number too large" } }
+
+@derive(Copy, Eq, Show)
+pub struct Span { low: u32, high: u32 }
+
+priv fn blank(s: str) -> bool { for i in 0u64..s.len() { if !space(s.byte(i)) { return false } }; true }
+@inline priv fn space(c: u8) -> bool { c == 32u8 || c == 9u8 }
+
+/// Reads `10,20-40,-5,60-`. The largest number allowed is `most`, which is also where `60-` ends.
+pub fn check(s: str, most: u32) -> Result<Vec<Span>, Fault> {
+    let out: Vec<Span> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    loop {
+        while i < n && space(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let low: u32 = 1u32
+        if s.byte(i) != 45u8 {
+            match number(s, i, most) { .Ok((v, to)) => { low = v; i = to }, .Err(f) => return .Err(f) }
+            while i < n && space(s.byte(i)) { i += 1u64 }
+        }
+        let high = low
+        if i < n && s.byte(i) == 45u8 {
+            i += 1u64
+            while i < n && space(s.byte(i)) { i += 1u64 }
+            if i >= n || s.byte(i) == 44u8 { high = most }
+            else {
+                match number(s, i, most) { .Ok((v, to)) => { high = v; i = to }, .Err(f) => return .Err(f) }
+                while i < n && space(s.byte(i)) { i += 1u64 }
+            }
+        }
+        if i < n && s.byte(i) != 44u8 && !(low != high && digit(s.byte(i))) { return .Err(.Syntax) }
+        if i < n && s.byte(i) == 44u8 { i += 1u64 }
+        out.push(if low > high { Span { low: high, high: low } } else { Span { low, high } })
+    }
+    .Ok(out)
+}
+
+@inline priv fn digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// The number at `i` and where it ends. As in C, `0x10` is 16 and `010` is 8.
+priv fn number(s: str, i: u64, most: u32) -> Result<(u32, u64), Fault> {
+    let n = s.len()
+    if i >= n || !digit(s.byte(i)) { return .Err(.Syntax) }
+    let base: u64 = 10u64
+    let k = i
+    if s.byte(i) == 48u8 {
+        base = 8u64
+        if i + 2u64 < n && (s.byte(i + 1u64) | 32u8) == 120u8 && vamptap.hex_digit(s.byte(i + 2u64)) < 16u64 { base = 16u64; k = i + 2u64 }
+    }
+    let v: u64 = 0u64
+    let big = false
+    while k < n {
+        let d = vamptap.hex_digit(s.byte(k))
+        if d >= base { break }
+        v = v * base + d
+        if v > 4294967295u64 { big = true; v = 4294967295u64 }
+        k += 1u64
+    }
+    if big || v > most.to_u64() { return .Err(.TooBig) }
+    .Ok((v.to_u32(), k))
+}
+
+/// How many packets of a capture of `most` are in these ranges, each counted once.
+pub fn covered(spans: Vec<Span>, most: u32) -> u32 {
+    let list = spans.clone()
+    list.sort_by({ (a: Span, b: Span) -> Ordering => a.low.cmp(b.low) })
+    let total: u64 = 0u64
+    // The first number that is not counted yet. Packets begin at 1.
+    let next: u64 = 1u64
+    for x in list {
+        let from = vamptap.max64(x.low.to_u64(), next)
+        let to = vamptap.min64(x.high.to_u64(), most.to_u64())
+        if to >= from { total += to - from + 1u64; next = to + 1u64 }
+    }
+    total.to_u32()
+}

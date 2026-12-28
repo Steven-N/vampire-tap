@@ -1,0 +1,412 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Every window but the main one. The shape of a screen is described in docs/ui/SCREENS.md;
+// the table of all screens is in screen/all.blood.
+
+namespace vamptap.windows
+
+// ============================================================================
+// What a screen sees, and what it can ask for
+// ============================================================================
+
+/// What a window knows about the rest of the program. New facts get a default, so no screen has to change.
+pub struct Here {
+    /// The number of this window: the `win` of every question to the desk. The main window is 0.
+    win: u32 = 0u32
+    /// The title line, as it stands now.
+    title: str = ""
+    about: str = ""
+    look: vamptap.Look
+    /// The size of the window.
+    w: f32 = 900.0
+    h: f32 = 560.0
+    /// The size of the main window.
+    main_w: f32 = 0.0
+    main_h: f32 = 0.0
+    /// The name of the capture that is open, or empty.
+    file: str = ""
+    /// Packets in the capture, and those the filter shows.
+    count: u32 = 0u32
+    shown: u32 = 0u32
+    /// The display filter in use.
+    filter: str = ""
+    /// The packet selected in the main window, or 0.
+    frame: u32 = 0u32
+    /// All packets selected there.
+    picked: Vec<u32> = []
+    /// Frames of sound that went to the output so far: the place of the play line.
+    heard: u64 = 0u64
+    /// The clock, for windows that asked for ticks.
+    now_ns: u64 = 0u64
+    /// Every name a filter can use, the last filters and the saved ones: `.display` and `.capture`. One collection for the whole program,
+    /// over 8 MB, lent for as long as `hear`, `told` or `tick` runs. Hand it on to a block; never clone it. In `open` and `draw` it is empty.
+    books: vamptap.filter_field.Books = no_books()
+}
+
+pub fn no_books() -> vamptap.filter_field.Books {
+    vamptap.filter_field.Books { display: vamptap.filter_field.Book { names: vamptap.filter_field.Names.new() }, capture: vamptap.filter_field.Book { names: vamptap.filter_field.Names.new() } }
+}
+
+/// What `open` gives back.
+pub struct Opened<S> {
+    state: S
+    title: str
+    /// Beside the title, dimmed: what the window is about.
+    about: str = ""
+    w: f32 = 900.0
+    h: f32 = 560.0
+    /// The report to watch, as `tshark -z` names it, or empty. It stops by itself when the window closes.
+    report: str = ""
+    filter: str = ""
+    /// Wanted at once, as if `hear` had given it back.
+    first: Vec<Effect> = []
+}
+
+/// What a screen wants done, from `hear` and `told`.
+pub enum Effect {
+    /// A question for the library. Its `win` is `here.win`.
+    Ask { ask: vamptap.desk.Ask }
+    /// Opens another window, or brings it to the front.
+    Open { kind: Kind, about: str }
+    /// Closes this window.
+    Close
+    Copy { text: str }
+    /// Puts a PNG picture on the clipboard.
+    CopyPicture { bytes: Vec<u8> }
+    /// Reads the clipboard. The answer is `Told.Text` with this verb; nothing comes if there is no text in it.
+    Paste { verb: str }
+    /// Does what a command of the menus does, by its id in commands_table.blood; nothing if it cannot be used now.
+    Run { id: str }
+    /// The same for one command exactly: some ids stand for several.
+    Do { run: vamptap.commands.Run }
+    /// Selects a packet in the main window, and a field in it if one is named.
+    Go { frame: u32, field: str }
+    /// Sets the display filter of the main window; without `apply` it is only written there.
+    Filter { text: str, apply: bool }
+    /// Changes the title line.
+    Title { title: str, about: str }
+    /// Asks for a file. The answer is `Told.Text` with this verb and the path; nothing comes if the user changes their mind.
+    /// With `folder` it asks for a folder.
+    Choose { verb: str, save: bool, name: str, folder: bool = false }
+    /// Asks where to, and writes a file. The answer is `Told.Text` with this verb and the path.
+    Save { verb: str, name: str, bytes: Vec<u8> }
+    /// Draws a graph or a ladder, asks where to, and saves it. The end of the name says how: .png, .jpg or .bmp. The answer is `Told.Text`
+    /// with this verb and the path. (PDF and CSV need no window: give their bytes to `Save`.)
+    Picture { verb: str, name: str, of: Shot, w: f32, h: f32 }
+    /// Puts a picture on the graphics card for this window: four bytes for a point. The answer is `Told.Pixels` with this verb. The window owns
+    /// it: a newer one with the same verb takes its place, and all of them go when the window closes.
+    Pixels { verb: str, rgba: Vec<u8>, w: u32, h: u32 }
+    /// Opens a web page, a file or a folder with the program the system has for it.
+    Page { url: str }
+    /// The loudspeaker: one stream of 16-bit samples, for the RTP player.
+    Sound { play: Play }
+    /// Shows a file or a folder in the Finder, or in the file manager.
+    Reveal { path: str }
+    /// Starts or stops ticks: `tick` is then called before every frame, 60 times a second.
+    Tick { on: bool }
+    /// Gives a control the keyboard.
+    Focus { id: ui.Id }
+}
+
+pub enum Play {
+    /// Asks for the names of the outputs. The answer is `Told.Text { verb: "sound.outputs", text }`, one name a line.
+    Outputs
+    /// Opens an output; "" is the usual one. The answer is `Told.Text { verb: "sound.open", text: "1" or "" }`.
+    Open { name: str, rate: u32, channels: u32 }
+    /// The answer is `Told.Text { verb: "sound.put", text }`: how many were taken.
+    Put { samples: Vec<i16> }
+    Run { on: bool }
+    /// Comes by itself when the window that opened it closes.
+    Close
+}
+
+/// What can be saved as a picture.
+pub enum Shot { Graph { s: vamptap.graph.State }, Ladder { s: vamptap.ladder.State, d: vamptap.data.Ladder }, Table { t: vamptap.table.Table, s: vamptap.data.Sheet }, Theme { theme: vamptap.theme.Theme, dark: bool, high: bool, rules: bool, shown: u8 } }
+
+/// Stands in a window that has not been written yet.
+pub fn unbuilt<Msg>(mut v: ui.View<Msg>, here: Here) {
+    let l = here.look
+    v.col("unbuilt", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.page) }) }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(l.bar), pad: ui.Insets { left: if std.os.target() is .MacOs { vamptap.GUTTER } else { 14.0 }, right: 14.0 } }) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 43.0, w: here.w, h: 1.0 }, fill: l.line })
+            v.text("name", here.title, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(13.5, ui.FACE_SEMIBOLD) }))
+            v.text("about", here.about, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+        }
+        v.col("page", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("why", "This window is not built yet.", v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.5, ui.FACE_REGULAR) }))
+        }
+    }
+}
+
+// ============================================================================
+// The windows that are open
+// ============================================================================
+
+pub struct Win {
+    id: u32
+    kind: Kind
+    /// What it was opened for: `conv,tcp`, a packet's number, the name of a preference page.
+    about: str
+    title: str
+    line: str
+    w: f32
+    h: f32
+    /// It asked for ticks.
+    ticks: bool
+    screen: Screen
+    /// The capture it shows, if that one is closed: see [[Windows.told]].
+    left: Option<Left> = .None
+}
+
+/// What a window still knows of a capture that is closed.
+pub struct Left { file: str = "", count: u32 = 0u32, shown: u32 = 0u32 }
+
+/// Place and size of a kind of window, kept under Wireshark's own name (`gui.geom.NAME`).
+pub struct Place { name: str, w: f32, h: f32, x: Option<i32> = .None, y: Option<i32> = .None }
+
+pub struct Windows {
+    list: Vec<Win>
+    /// Grows for ever, so that a late answer never reaches a newer window.
+    last: u32
+    places: Vec<Place>
+    /// The names for filters. The loop puts them here, and takes them back when the main window needs them.
+    books: vamptap.filter_field.Books
+    /// What the desk said last to every window, of each sort one: a new window is told it when it opens.
+    kept: Vec<vamptap.desk.Told>
+    /// The capture that was open last.
+    last_file: Left = Left {}
+}
+
+pub fn Windows.new() -> Windows { Windows { list: Vec.new(), last: 0u32, places: Vec.new(), books: no_books(), kept: Vec.new() } }
+
+/// Where a window is in the list.
+pub fn Windows.at(s: Windows, id: u32) -> Option<u64> {
+    for k in 0u64..s.list.len() { if s.list[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// The place of a screen in `here` for one window.
+priv fn Win.here(w: Win, base: Here) -> Here {
+    let out = Here { win: w.id, title: w.title.clone(), about: w.line.clone(), w: w.w, h: w.h, ..base.clone() }
+    if w.left is .Some(x) {
+        out.about = if w.line.len() == 0u64 || w.line == x.file { "no capture file" } else { "${w.line} · no capture file" }
+        out.file = x.file.clone()
+        out.count = x.count
+        out.shown = x.shown
+    }
+    out
+}
+
+/// Windows that show what was counted. When the capture is closed Wireshark leaves it there, and says so in the title.
+priv fn Kind.lasts(k: Kind) -> bool {
+    match k {
+        .Traffic | .Counters | .Hierarchy | .Expert | .Objects | .Addresses | .Follow | .Summaries | .Credentials | .Firewall | .ShowBytes => true
+        .Voip | .RtpStreams | .Sctp | .Multicast | .Lbm | .Lte | .ImsiDis | .Bluetooth | .Wlan => true
+        .IoGraph | .Plots | .TcpGraphs | .RlcGraph | .SctpGraphs | .StreamAnalysis | .Player | .Flow => true
+        _ => false
+    }
+}
+
+/// What window `k` sees, with the books in it. They have to be put back.
+pub fn Windows.lend(mut s: Windows, k: u64, base: Here) -> Here {
+    let out = s.list[k].here(base)
+    out.books = std.mem.replace(mut s.books, no_books())
+    out
+}
+
+/// Opens a window. A kind of which there is only one, or one that is open for the same thing, comes to the front instead.
+/// Gives back its number and what it wants done.
+pub fn Windows.open(mut s: Windows, base: Here, kind: Kind, about: str) -> (u32, Vec<Effect>) {
+    for k in 0u64..s.list.len() {
+        if s.list[k].kind != kind || !(kind.alone() || s.list[k].about == about) { continue }
+        let id = s.list[k].id
+        // The only one of its kind hears what it is opened for now.
+        let got: Vec<(u32, Effect)> = []
+        if kind.alone() && about.len() > 0u64 { s.tell(k, base, .Text { win: id, verb: "about", text: about.clone() }, mut got) }
+        let out: Vec<Effect> = []
+        for x in move got { let (_, e) = move x; out.push(move e) }
+        return (id, out)
+    }
+    s.last += 1u32
+    let id = s.last
+    let start = open_screen(kind, about, Here { win: id, ..base.clone() })
+    let w = start.w
+    let h = start.h
+    for p in s.places { if p.name == place_of(kind, about) && p.w >= 200.0 && p.h >= 100.0 { w = p.w; h = p.h } }
+    let asks: Vec<Effect> = []
+    if start.report.len() > 0u64 { asks.push(.Ask { ask: .Watch { win: id, report: start.report.clone(), filter: start.filter.clone() } }) }
+    let Opened { state, title, about: line, first, .. } = move start
+    s.list.push(Win { id, kind, about: about.clone(), title, line, w, h, ticks: false, screen: move state })
+    let k = s.list.len() - 1u64
+    for e in move s.settle(k, move first) { asks.push(move e) }
+    let more: Vec<(u32, Effect)> = []
+    for t in move s.kept.clone() { s.tell(k, base, move t, mut more) }
+    s.tell(k, base, .Text { win: id, verb: "sized", text: "" }, mut more)
+    for x in move more { let (_, e) = move x; asks.push(move e) }
+    (id, asks)
+}
+
+/// Asks a window that can hold something unsaved whether it may go. If anything comes back it asks the user, and stays.
+pub fn Windows.may_go(mut s: Windows, base: Here, id: u32) -> Vec<(u32, Effect)> {
+    if s.at(id) is .Some(k) && (s.list[k].kind == .LuaDebugger || s.list[k].kind == .ThemeDesigner) { return s.tell_one(base, id, .Text { win: id, verb: "closing", text: "" }) }
+    []
+}
+
+/// Closes a window and stops its report.
+pub fn Windows.close(mut s: Windows, id: u32) -> Vec<Effect> {
+    if s.at(id) is .Some(k) {
+        s.keep_place(k)
+        let _ = try std.Vec.remove(mut s.list, k)
+        return [.Ask { ask: .Unwatch { win: id } }]
+    }
+    []
+}
+
+/// Wireshark keeps the two windows of a capture apart.
+pub fn place_of(kind: Kind, about: str) -> str { if kind == .LuaWindows && about.starts_with("dialog,") { return "FunnelStringDialog" }; if kind == .Capture && about == "info" { "CaptureInfoDialog" } else { kind.place() } }
+
+priv fn Windows.keep_place(mut s: Windows, k: u64) {
+    let p = Place { name: place_of(s.list[k].kind, s.list[k].about), w: s.list[k].w, h: s.list[k].h }
+    for j in 0u64..s.places.len() { if s.places[j].name == p.name { s.places[j].w = p.w; s.places[j].h = p.h; return } }
+    s.places.push(p)
+}
+
+pub fn Windows.sized(mut s: Windows, base: Here, id: u32, w: f32, h: f32) -> Vec<(u32, Effect)> {
+    let out: Vec<(u32, Effect)> = []
+    if s.at(id) is .Some(k) {
+        if s.list[k].w == w && s.list[k].h == h { return out }
+        s.list[k].w = w
+        s.list[k].h = h
+        s.tell(k, base, .Text { win: id, verb: "sized", text: "" }, mut out)
+    }
+    out
+}
+
+pub fn Windows.draw(s: Windows, base: Here, id: u32, mut v: ui.View<Act>) { s.draw_in(base, id, mut v, |move act: Act| -> Act { act }) }
+
+/// The same in the program, whose messages are of another kind. The keys of the parts are the same in both.
+pub fn Windows.draw_in<M>(s: Windows, base: Here, id: u32, mut v: ui.View<M>, wrap: |move Act| -> M) {
+    if s.at(id) is .Some(k) { draw_screen(s.list[k].screen, s.list[k].here(base), mut v, wrap) }
+}
+
+/// Something was done in a window.
+pub fn Windows.hear(mut s: Windows, base: Here, id: u32, move act: Act) -> Vec<Effect> {
+    if s.at(id) is .Some(k) {
+        let here = s.lend(k, base)
+        let (screen, out) = hear_screen(std.mem.replace(mut s.list[k].screen, Screen.Out), here, move act)
+        s.books = move here.books
+        s.list[k].screen = move screen
+        return s.settle(k, move out)
+    }
+    []
+}
+
+/// Does at once what concerns only the window itself, and hands the rest on.
+priv fn Windows.settle(mut s: Windows, k: u64, move out: Vec<Effect>) -> Vec<Effect> {
+    let rest: Vec<Effect> = []
+    for e in move out {
+        match move e {
+            .Title { title, about } => { s.list[k].title = title; s.list[k].line = about }
+            .Tick { on } => { s.list[k].ticks = on }
+            x => rest.push(move x)
+        }
+    }
+    rest
+}
+
+/// Gives an answer of the desk to the window it is for. What is for no window in particular goes to every one: `Shown` without its
+/// packets, how many there are is in `here.shown`. `Names`, `Times`, `Go` and the like are the main window's own.
+/// Gives back what each window wants done.
+pub fn Windows.told(mut s: Windows, base: Here, move t: vamptap.desk.Told) -> Vec<(u32, Effect)> {
+    if base.file.len() > 0u64 { s.last_file = Left { file: base.file.clone(), count: base.count, shown: base.shown } }
+    let to: u32 = 0u32
+    let all = false
+    match t {
+        .File { .. } | .Shown { .. } => { all = true }
+        .Settings { .. } | .Columns { .. } | .Interfaces { .. } | .Filters { .. } | .CaptureFilters { .. } | .Profiles { .. } | .Recent { .. } | .Facts { .. } => { all = true; s.keep(t) }
+        .Traffic { .. } => { all = true }
+        .Lines { win, .. } => { to = win }
+        .Packet { win, .. } => { to = win }
+        .Body { win, .. } => { to = win }
+        .Text { win, .. } => { to = win }
+        .Trouble { win, .. } => { to = win }
+        .Verdict { win, .. } => { to = win }
+        .Values { win, .. } => { to = win }
+        .Counts { win, .. } => { to = win }
+        _ => {}
+    }
+    let out: Vec<(u32, Effect)> = []
+    if all {
+        let small: vamptap.desk.Told = match move t { .Shown { filter, .. } => .Shown { picks: Vec.new(), filter }, x => x }
+        let closed = base.file.len() == 0u64 && small is .File { name, .. } && name.len() == 0u64
+        let opened = small is .File { name, .. } && name.len() > 0u64
+        for k in 0u64..s.list.len() {
+            if closed && s.list[k].kind.lasts() { if s.list[k].left is .None && s.last_file.file.len() > 0u64 { s.list[k].left = .Some(s.last_file.clone()) }; continue }
+            // Another capture: only now does it forget the old one.
+            if opened && s.list[k].left is .Some(_) { s.list[k].left = .None; s.tell(k, base, .File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 }, mut out) }
+            s.tell(k, base, small.clone(), mut out)
+        }
+    } else if s.at(to) is .Some(k) { s.tell(k, base, move t, mut out) }
+    out
+}
+
+/// Remembers it for windows that open later. Of settings only those that changed are told, so they are added to the others.
+priv fn Windows.keep(mut s: Windows, t: vamptap.desk.Told) {
+    for k in 0u64..s.kept.len() {
+        if !same_sort(s.kept[k], t) { continue }
+        if t is .Settings { of: fresh } {
+            let old = std.mem.replace(mut s.kept[k], vamptap.desk.Told.Idle)
+            if move old is .Settings { of } {
+                let all = [x.clone() for x in of if !has_setting(fresh, x.name)]
+                for x in fresh { all.push(x.clone()) }
+                s.kept[k] = .Settings { of: move all }
+            }
+        } else { s.kept[k] = t.clone() }
+        return
+    }
+    s.kept.push(t.clone())
+}
+
+priv fn has_setting(all: Vec<vamptap.desk.Setting>, name: str) -> bool { for x in all { if x.name == name { return true } }; false }
+
+priv fn same_sort(a: vamptap.desk.Told, b: vamptap.desk.Told) -> bool { sort_of(a) == sort_of(b) }
+priv fn sort_of(t: vamptap.desk.Told) -> u8 {
+    match t { .Settings { .. } => 1u8, .Columns { .. } => 2u8, .Interfaces { .. } => 3u8, .Filters { .. } => 4u8, .CaptureFilters { .. } => 5u8, .Profiles { .. } => 6u8, .Recent { .. } => 7u8, .Facts { .. } => 8u8, _ => 0u8 }
+}
+
+priv fn Windows.tell(mut s: Windows, k: u64, base: Here, move t: vamptap.desk.Told, mut out: Vec<(u32, Effect)>) {
+    let here = s.lend(k, base)
+    let (screen, got) = told_screen(std.mem.replace(mut s.list[k].screen, Screen.Out), here, move t)
+    s.books = move here.books
+    s.list[k].screen = move screen
+    let id = s.list[k].id
+    for e in move s.settle(k, move got) { out.push((id, move e)) }
+}
+
+/// Whether a window wants ticks: the loop then wakes up for every frame.
+pub fn Windows.wants_ticks(s: Windows) -> bool {
+    for w in s.list { if w.ticks { return true } }
+    false
+}
+
+pub fn Windows.tick(mut s: Windows, base: Here) -> Vec<(u32, Effect)> {
+    let out: Vec<(u32, Effect)> = []
+    for k in 0u64..s.list.len() {
+        if !s.list[k].ticks { continue }
+        let here = s.lend(k, base)
+        let (screen, got) = tick_screen(std.mem.replace(mut s.list[k].screen, Screen.Out), here)
+        s.books = move here.books
+        s.list[k].screen = move screen
+        let id = s.list[k].id
+        for e in move s.settle(k, move got) { out.push((id, move e)) }
+    }
+    out
+}
+
+/// Something for one window that carries no number of its own, as `Told.Pixels`.
+pub fn Windows.tell_one(mut s: Windows, base: Here, id: u32, move t: vamptap.desk.Told) -> Vec<(u32, Effect)> {
+    let out: Vec<(u32, Effect)> = []
+    if s.at(id) is .Some(k) { s.tell(k, base, move t, mut out) }
+    out
+}

@@ -1,0 +1,195 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// The list of packets while a capture runs.
+
+priv fn live_facts(live: bool) -> vamptap.desk.FileFacts {
+    vamptap.desk.FileFacts { severity: 0u8, comments: 0u32, marked: 0u32, ignored: 0u32, size: 0u64, load_ms: 0u32, comment: false, live }
+}
+
+test "the list follows a running capture, until somebody scrolls up" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 420.0
+    f.app.desk = true
+    f.look_at("tests/data/odd.pcap")
+    f.settle()
+    let all = f.app.picks.len().to_u32()
+    assert all > 30u32
+    f.app.info.live = true
+    f.told(.Shown { picks: [k for k in 1u32..all - 8u32], filter: "" })
+    f.told(.Shown { picks: [k for k in 1u32..all - 4u32], filter: "" })
+    let end = f.app.top
+    assert end > 0.0
+    f.told(.Shown { picks: [k for k in 1u32..all - 2u32], filter: "" })
+    assert f.app.top > end
+    f.hear(.Main { act: .ScrollList { by: -60.0 } })
+    assert !f.app.view.auto_scroll
+    let here = f.app.top
+    f.told(.Shown { picks: [k for k in 1u32..all], filter: "" })
+    assert f.app.top == here
+    f.hear(.Main { act: .ScrollList { by: 9999.0 } })
+    assert f.app.view.auto_scroll
+    f.finish()
+} } }
+
+test "live capture from welcome screen pins to bottom from the first batch and through 0->N and rollover" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 420.0
+    f.app.desk = true
+    // live_start closes any old file and sends .Facts { live: true } before the temp file opens.
+    f.told(.Facts { of: live_facts(true) })
+    // First packets_came sends .File -> .Shown -> .Facts.
+    f.told(.File { name: "Wi-Fi: en0", count: 60u32, shown: 60u32, dropped: 0u32 })
+    f.told(.Shown { picks: [k for k in 0u32..60u32], filter: "" })
+    assert f.app.info.live
+    assert f.app.view.auto_scroll
+    assert f.app.most() > 0.0
+    assert (f.app.top - f.app.most()).abs() < 0.01
+    f.told(.Facts { of: live_facts(true) })
+    f.settle()
+    // Lines requested must cover the bottom viewport, not row 0.
+    let asked_bottom = false
+    for a in f.asks { if a is .Lines { first, .. } && first > 20u32 { asked_bottom = true } }
+    assert asked_bottom
+
+    // 0 -> N batch (when capture_cb_capture_update_started fires before packets arrive).
+    let g = Front.new(true)
+    g.app.w = 1280.0
+    g.app.h = 420.0
+    g.app.desk = true
+    g.told(.Facts { of: live_facts(true) })
+    g.told(.File { name: "Loopback: lo0", count: 0u32, shown: 0u32, dropped: 0u32 })
+    g.told(.Shown { picks: [], filter: "" })
+    g.told(.Facts { of: live_facts(true) })
+    assert g.app.top == 0.0 && g.app.view.auto_scroll
+    g.told(.File { name: "Loopback: lo0", count: 50u32, shown: 50u32, dropped: 0u32 })
+    g.told(.Shown { picks: [k for k in 0u32..50u32], filter: "" })
+    g.told(.Facts { of: live_facts(true) })
+    assert g.app.most() > 0.0 && (g.app.top - g.app.most()).abs() < 0.01
+
+    // Ring-buffer rollover (file count drops back to a smaller batch).
+    g.told(.File { name: "ring_00002.pcapng", count: 40u32, shown: 40u32, dropped: 0u32 })
+    g.told(.Shown { picks: [k for k in 0u32..40u32], filter: "" })
+    g.told(.Facts { of: live_facts(true) })
+    assert g.app.most() > 0.0 && (g.app.top - g.app.most()).abs() < 0.01
+
+    f.finish()
+    g.finish()
+} } }
+
+test "zero-delta trackpad phase events and sub-page scroll never kill auto-scroll" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 420.0
+    f.app.desk = true
+    f.told(.Facts { of: live_facts(true) })
+    // Fewer than one screen of packets: most() == 0.0.
+    f.told(.File { name: "Wi-Fi: en0", count: 3u32, shown: 3u32, dropped: 0u32 })
+    f.told(.Shown { picks: [0u32, 1u32, 2u32], filter: "" })
+    f.told(.Facts { of: live_facts(true) })
+    assert f.app.most() == 0.0
+    // Brushing trackpad up or zero-delta MayBegin/Ended while nothing overflows must not unpin.
+    f.hear(.Main { act: .ScrollList { by: -20.0 } })
+    f.hear(.Main { act: .ScrollList { by: 0.0 } })
+    assert f.app.view.auto_scroll
+
+    // Once packets overflow, list auto-scrolls to bottom.
+    f.told(.File { name: "Wi-Fi: en0", count: 60u32, shown: 60u32, dropped: 0u32 })
+    f.told(.Shown { picks: [k for k in 0u32..60u32], filter: "" })
+    assert f.app.most() > 0.0 && (f.app.top - f.app.most()).abs() < 0.01
+
+    // Resting fingers / phase-end (dy == 0) at bottom must keep auto_scroll enabled.
+    f.hear(.Main { act: .ScrollList { by: 0.0 } })
+    assert f.app.view.auto_scroll
+
+    // Scroll up pauses auto-scroll; scrolling back down + trailing dy == 0 (macOS trackpad Ended) resumes and keeps it.
+    f.hear(.Main { act: .ScrollList { by: -80.0 } })
+    assert !f.app.view.auto_scroll
+    f.hear(.Main { act: .ScrollList { by: 0.0 } })
+    assert !f.app.view.auto_scroll
+    let paused = f.app.top
+    f.told(.Shown { picks: [k for k in 0u32..80u32], filter: "" })
+    assert f.app.top == paused
+
+    f.hear(.Main { act: .ScrollList { by: 9999.0 } })
+    assert f.app.view.auto_scroll
+    // Trailing macOS NSEventPhaseEnded / MomentumEnded delivers by == 0.0.
+    f.hear(.Main { act: .ScrollList { by: 0.0 } })
+    assert f.app.view.auto_scroll
+    f.told(.Shown { picks: [k for k in 0u32..100u32], filter: "" })
+    assert (f.app.top - f.app.most()).abs() < 0.01
+    f.finish()
+} } }
+
+test "scrollbar drag, row click, keyboard nav, resize, toggle, and second capture handle auto-scroll" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 420.0
+    f.app.desk = true
+    f.told(.Facts { of: live_facts(true) })
+    f.told(.File { name: "Wi-Fi: en0", count: 80u32, shown: 80u32, dropped: 0u32 })
+    f.told(.Shown { picks: [k for k in 0u32..80u32], filter: "" })
+    f.told(.Facts { of: live_facts(true) })
+    assert (f.app.top - f.app.most()).abs() < 0.01
+
+    // Clicking a visible row at the bottom does not break auto-scroll.
+    f.hear(.Main { act: .Pick { row: 75u64 } })
+    assert f.app.view.auto_scroll
+    f.told(.Shown { picks: [k for k in 0u32..90u32], filter: "" })
+    assert (f.app.top - f.app.most()).abs() < 0.01
+
+    // Shrinking the window height keeps viewport pinned to the new bottom.
+    f.app.sized(1280.0, 320.0)
+    assert (f.app.top - f.app.most()).abs() < 0.01
+
+    // Dragging scrollbar up pauses auto-scroll and clears GRAB_STRIP on release.
+    f.hear(.Main { act: .ListTo { share: 0.2, grab: .Some(GRAB_STRIP) } })
+    assert f.app.grab == GRAB_STRIP && !f.app.view.auto_scroll
+    f.hear(.Main { act: .ListTo { share: 0.25, grab: .Some(GRAB_NONE) } })
+    assert f.app.grab == GRAB_NONE && !f.app.view.auto_scroll
+    let mid = f.app.top
+    f.told(.Shown { picks: [k for k in 0u32..110u32], filter: "" })
+    assert f.app.top == mid
+
+    // Dragging scrollbar back to bottom resumes auto-scroll.
+    f.hear(.Main { act: .ListTo { share: 1.0, grab: .Some(GRAB_NONE) } })
+    assert f.app.view.auto_scroll && (f.app.top - f.app.most()).abs() < 0.01
+    f.told(.Shown { picks: [k for k in 0u32..120u32], filter: "" })
+    assert (f.app.top - f.app.most()).abs() < 0.01
+
+    // Keyboard Home pauses; End resumes; toggling AutoScroll on jumps to bottom immediately.
+    f.hear(.Main { act: .Move { by: -10000 } })
+    assert !f.app.view.auto_scroll && f.app.top == 0.0
+    f.run(.AutoScroll)
+    assert f.app.view.auto_scroll && (f.app.top - f.app.most()).abs() < 0.01
+    f.hear(.Main { act: .Move { by: -10000 } })
+    assert !f.app.view.auto_scroll
+    f.hear(.Main { act: .Move { by: 10000 } })
+    assert f.app.view.auto_scroll && (f.app.top - f.app.most()).abs() < 0.01
+
+    // Scrolling up in capture 1 must NOT leave auto-scroll disabled for capture 2.
+    f.hear(.Main { act: .ScrollList { by: -100.0 } })
+    assert !f.app.view.auto_scroll && f.app.auto_scroll_pref
+    f.told(.Facts { of: live_facts(false) })
+    f.told(.Facts { of: live_facts(true) })
+    assert f.app.view.auto_scroll
+    f.told(.File { name: "Loopback: lo0", count: 70u32, shown: 70u32, dropped: 0u32 })
+    f.told(.Shown { picks: [k for k in 0u32..70u32], filter: "" })
+    f.told(.Facts { of: live_facts(true) })
+    assert (f.app.top - f.app.most()).abs() < 0.01
+
+    // Explicit capture.auto_scroll: FALSE setting is honored across new captures.
+    f.told(.Facts { of: live_facts(false) })
+    f.told(.Settings { of: [vamptap.desk.Setting { name: "capture.auto_scroll", value: "FALSE" }] })
+    assert !f.app.auto_scroll_pref && !f.app.view.auto_scroll
+    f.told(.Facts { of: live_facts(true) })
+    f.told(.File { name: "Wi-Fi: en0", count: 70u32, shown: 70u32, dropped: 0u32 })
+    f.told(.Shown { picks: [k for k in 0u32..70u32], filter: "" })
+    f.told(.Facts { of: live_facts(true) })
+    assert !f.app.view.auto_scroll && f.app.top == 0.0
+    f.finish()
+} } }

@@ -1,0 +1,214 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The tree as in Wireshark's sharkd_session.c, what a field knows as in ui/qt/utils/field_information.cpp.
+//   Copyright (C) 2016 Jakub Zawadzki
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// One packet: its tree, its bytes, and what the library knows of each field
+// ============================================================================
+
+/// `frame` 0 of the main window: no packet is looked at any more, because several are selected.
+fn answer_packet(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, frame: u32) needs { rt.World } fails { rt.Thrown } {
+    if win == 0 && frame == 0 { s.fields = []; if state_of(c) != ws.at_of.FILE_CLOSED { c.cf_unselect_packet(CF)? }; return }
+    let fd = frame_at(mut c, frame)?
+    if fd == 0 { return }
+    if win == 0 {
+        // The library keeps the packet of the main window: filters and menus can refer to it.
+        c.cf_select_packet(CF, fd)?
+        if c.u32(CF + ws.at_of.capture_file_current_frame) == fd {
+            let (parts, fields) = parts_of(mut c, c.u32(CF + ws.at_of.capture_file_edt), fd, CF + ws.at_of.capture_file_rec)?
+            s.fields = move fields
+            tell(mut c, out, .Packet { win, frame, parts: move parts })
+            tell(mut c, out, .Text { win: 0, verb: "packet.encoding", text: if (c.u32(fd + ws.at_of.frame_data_encoding) & 4) != 0 { "EBCDIC" } else { "ASCII" } })
+            tell_proto_settings(mut c, mut s, out, frame)?
+        }
+        return
+    }
+    let rec = c.enter(ws.at_of.size_wtap_rec)?
+    c.wtap_rec_init(rec, 2048)?
+    if c.cf_read_record(CF, fd, rec)? {
+        let edt = c.epan_dissect_new(c.u32(CF + ws.at_of.capture_file_epan), true, true)?
+        c.epan_dissect_run(edt, c.u16(CF + ws.at_of.capture_file_cd_t).to_i32(), rec, fd, 0)?
+        let (parts, _) = parts_of(mut c, edt, fd, rec)?
+        tell(mut c, out, .Packet { win, frame, parts: move parts })
+        c.epan_dissect_free(edt)?
+    }
+    c.wtap_rec_cleanup(rec)?
+    c.leave(rec)
+}
+
+/// What is needed while the tree is walked.
+priv struct Walk { edt: u32, room: u32, tvbs: Vec<u32>, fields: Vec<u32>, parts: Parts }
+
+/// And the `field_info` of each line.
+@overflow(wrap)
+pub fn parts_of(mut c: rt.Cx, edt: u32, fd: u32, rec: u32) -> (Parts, Vec<u32>) needs { rt.World } fails { rt.Thrown } {
+    let pi = edt + ws.at_of.epan_dissect_pi
+    let w = Walk { edt, room: c.enter(LABEL)?, tvbs: [], fields: [], parts: Parts { tree: vamptap.Tree.new(), sources: [], source_of: [], links: [] } }
+    for src in list_at(c, c.u32(pi + ws.at_of.packet_info_data_src)) {
+        let tvb = c.get_data_source_tvb(src)?
+        let n = c.tvb_captured_length(tvb)?
+        w.tvbs.push(tvb)
+        w.parts.sources.push(Source {
+            name: text_at(c, c.get_data_source_name(src)?)
+            bytes: if n == 0 { [] } else { bytes_at(c, c.tvb_get_ptr(tvb, 0, n)?, n).to_vec() }
+            json: c.get_data_source_media_type(src)? == ws.at_of.DS_MEDIA_TYPE_APPLICATION_JSON
+        })
+    }
+    let tree = c.u32(edt + ws.at_of.epan_dissect_tree)
+    if tree != 0 { walk(mut c, mut w, tree, 0, false)? }
+    w.parts.comments = comments_of(mut c, block_of(mut c, fd, rec)?)?
+    let conv = c.find_conversation_pinfo_ro(pi, 0)?
+    if conv != 0 { w.parts.conv = c.u32(conv + ws.at_of.conversation_conv_index) }
+    let f = c.conversation_filter_from_packet(pi)?
+    if f != 0 { w.parts.conv_filter = text_at(c, f); c.g_free(f)? }
+    w.parts.streams = streams_of(mut c, edt)?
+    c.leave(w.room)
+    (w.parts, w.fields)
+}
+
+/// Longest text of a line: C's ITEM_LABEL_LENGTH.
+priv const LABEL: u32 = 240
+/// Bits of `field_info.flags`.
+priv const HIDDEN: u32 = 1
+priv const GENERATED: u32 = 2
+priv const URL: u32 = 4
+
+@overflow(wrap)
+priv fn walk(mut c: rt.Cx, mut w: Walk, parent: u32, depth: u8, hidden: bool) needs { rt.World } fails { rt.Thrown } {
+    let node = c.u32(parent + ws.at_of._proto_node_first_child)
+    while node != 0 {
+        let fi = c.u32(node + ws.at_of._proto_node_finfo)
+        if fi != 0 {
+            // What is below a hidden line is hidden with it.
+            let out_of_sight = hidden || (c.u32(fi + ws.at_of.field_info_flags) & HIDDEN) != 0
+            note_field(mut c, mut w, node, fi, depth, out_of_sight)?
+            walk(mut c, mut w, node, depth + 1, out_of_sight)?
+        }
+        node = c.u32(node + ws.at_of._proto_node_next)
+    }
+}
+
+@overflow(wrap)
+priv fn note_field(mut c: rt.Cx, mut w: Walk, node: u32, fi: u32, depth: u8, hidden: bool) needs { rt.World } fails { rt.Thrown } {
+    let hf = c.u32(fi + ws.at_of.field_info_hfinfo)
+    let flags = c.u32(fi + ws.at_of.field_info_flags)
+    let line = w.parts.tree.nodes.len().to_u32()
+    let type_ = c.u32(hf + ws.at_of.header_field_info_type)
+    let abbrev = raw_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev)).to_vec()
+    let name = text_at(c, c.u32(hf + ws.at_of.header_field_info_name))
+
+    let rep = c.u32(fi + ws.at_of.field_info_rep)
+    if rep == 0 {
+        c.set_u8(w.room, 0)
+        c.proto_item_fill_label(fi, w.room, 0)?
+        rep = w.room
+    }
+    let label = text_at(c, rep)
+
+    // The bytes: first where it is, else what is added to it. In no source: none.
+    let tvb = c.u32(fi + ws.at_of.field_info_ds_tvb)
+    let source: u64 = 0
+    for i in 0..w.tvbs.len() { if w.tvbs[i] == tvb { source = i } }
+    let size = if w.parts.sources.is_empty() || tvb == 0 { 0u32 } else { w.parts.sources[source].bytes.len().to_u32() }
+    let at = c.u32(fi + ws.at_of.field_info_start)
+    let len = c.i32(fi + ws.at_of.field_info_length)
+    let more_at = c.u32(fi + ws.at_of.field_info_appendix_start)
+    let more_len = c.i32(fi + ws.at_of.field_info_appendix_length)
+    if at >= size && more_len > 0 && more_at < size { at = more_at; len = more_len }
+    if at >= size || len < 0 { len = 0 }
+    if len == 0 { at = std.num.min(at, size) }
+    len = std.num.min(len, (size - at).to_i32())
+
+    let from = w.parts.tree.o.len().to_u32()
+    w.parts.tree.o.push_str(label)
+    let field = w.parts.tree.names.len().to_u32()
+    w.parts.tree.names.push_bytes(abbrev)
+    w.parts.tree.nodes.push(vamptap.Node {
+        field, field_len: abbrev.len().to_u32(), at, len: len.to_u32(), from, to: w.parts.tree.o.len().to_u32()
+        name: if label.len() > name.len() && label.starts_with(name) && std.bytes.of_str(label)[name.len()] == ':' { name.len().to_u32() } else { 0u32 }
+        depth, gen: (flags & GENERATED) != 0, raw: abbrev == b"data" || abbrev == b"data.data", sev: severity_of(flags), val: 0, known: false, hidden
+    })
+    w.parts.source_of.push(source.to_u8())
+    w.fields.push(fi)
+
+    let value = c.u32(fi + ws.at_of.field_info_value)
+    if type_ == ws.at_of.FT_FRAMENUM {
+        let frame = c.fvalue_get_uinteger(value)?
+        w.parts.links.push(Link { line, frame, url: "" })
+        w.parts.related.push(Related { frame, tie: tie_of(c.u32(hf + ws.at_of.header_field_info_strings)) })
+    }
+    // C's small types are where they were in `ftenum`; a text is one of six.
+    if (flags & URL) != 0 && is_text(type_) {
+        let p = c.fvalue_to_string_repr(0, value, ws.at_of.FTREPR_DISPLAY, c.i32(hf + ws.at_of.header_field_info_display))?
+        w.parts.links.push(Link { line, frame: 0, url: text_at(c, p) })
+        c.wmem_free(0, p)?
+    }
+    let branch = c.i32(fi + ws.at_of.field_info_tree_type)
+    let f = Fact {
+        name: move name, about: text_at(c, c.u32(hf + ws.at_of.header_field_info_blurb)), filter: "", value: ""
+        kind: if type_ == ws.at_of.FT_NONE { "" } else { text_at(c, c.ftype_pretty_name(type_)?) }
+        branch: branch, open: branch >= 0 && c.tree_expanded(branch)?
+        bit: ((flags >> 5) & 63).to_u8(), bits: ((flags >> 12) & 63).to_u8()
+        more_at: if more_len > 0 { more_at } else { 0u32 }, more_len: std.num.max(more_len, 0).to_u32()
+    }
+    let p = c.proto_construct_match_selected_string(fi, w.edt)?
+    if p != 0 { f.filter = text_at(c, p); c.wmem_free(0, p)? }
+    let n = c.proto_item_fill_display_label(fi, w.room, 80)?
+    if n > 0 { f.value = std.text.from_utf8_lossy(bytes_at(c, w.room, n.to_u32())) }
+    if abbrev == b"frame.protocols" { w.parts.tree.protos.push_str(f.value) }
+    if abbrev == b"_ws.malformed" { w.parts.tree.cut = 2 }
+    if abbrev == b"_ws.short" { w.parts.tree.cut = 1 }
+    w.parts.facts.push(move f)
+}
+
+priv fn is_text(t: u32) -> bool {
+    t == ws.at_of.FT_STRING || t == ws.at_of.FT_STRINGZ || t == ws.at_of.FT_STRINGZPAD || t == ws.at_of.FT_STRINGZTRUNC || t == ws.at_of.FT_UINT_STRING || t == ws.at_of.FT_AX25
+}
+
+priv fn tie_of(n: u32) -> Tie {
+    match n {
+        1 => .Request
+        2 => .Response
+        3 => .Ack
+        4 => .DupAck
+        5 => .SentBefore
+        6 => .SentAgain
+        _ => .Other
+    }
+}
+
+/// The streams the packet is in, whose text can be followed.
+@overflow(wrap)
+priv fn streams_of(mut c: rt.Cx, edt: u32) -> Vec<Stream> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Stream> = []
+    let pi = edt + ws.at_of.epan_dissect_pi
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.follow_iterate_followers(ws.f.cb_note_value, fp)?
+    for f in list_at(c, c.u32(fp)) {
+        let id = c.get_follow_proto_id(f)?
+        if !c.proto_is_frame_protocol(c.u32(pi + ws.at_of.packet_info_layers), c.proto_get_protocol_filter_name(id)?)? { continue }
+        let name = text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(id)?)?)
+        c.set_u32(fp + 4, 0)
+        c.set_u32(fp + 8, 0)
+        let filter = c.call(c.get_follow_conv_func(f)?, [edt.to_u64(), pi.to_u64(), (fp + 4).to_u64(), (fp + 8).to_u64()])?.to_u32()
+        if filter == 0 { continue }
+        let sub = if c.get_follow_sub_stream_id_func(f)? != 0 { ",${c.u32(fp + 8)}" } else { "" }
+        v.push(Stream { report: "follow,${text_at(c, c.proto_get_protocol_filter_name(id)?)},ascii,${c.u32(fp + 4)}$sub", name: move name, filter: text_at(c, filter) })
+        c.g_free(filter)?
+    }
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    v
+}
+
+/// Puts a value of a tree into a GSList, in order.
+pub fn rt.Cx.cb_note_value(mut c: rt.Cx, key: u32, value: u32, list: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(list, c.g_slist_append(c.u32(list), value)?)
+    0
+}

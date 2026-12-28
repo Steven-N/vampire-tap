@@ -1,0 +1,454 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Tests for Wave 4C-1: cross-platform CoW-backed `rt.Cx` cloner (`src/rt/cow_clone.blood`),
+// thread-safe `vamptap.over.on_copies` (`src/over/many.blood`), and parallel stable
+// `vamptap.desk.merge_sort_texts` (`src/gui/desk/list.blood`).
+
+namespace rt_tests
+
+priv fn set_guest_env(mut c: rt.Cx, key: str, val: str) {
+    let k = put(mut c, key)
+    let v = put(mut c, val)
+    let _ = c.setenv(k, v, 1i32)
+    c.free(k)
+    c.free(v)
+}
+
+priv fn dir_is_empty(path: str) -> bool needs { rt.Os } {
+    let entries: Vec<u8> = []
+    rt.Os.list(std.bytes.of_str(path), mut entries) == 0i32 && entries.is_empty()
+}
+
+@overflow(wrap) priv fn mix_item(i: u32, salt: u8) -> u32 {
+    ((i * 2654435761u32) ^ (salt.to_u32() * 0x01010101u32)) ^ (i >> 7u32)
+}
+
+test "CowClone round-trip isolation, NoMmapOs fallback, invalid state rejection, and unlinked TMPDIR" {
+    provide { std.sys.Host, rt.System } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-cow-test-${std.sys.Clock.now()}"
+        assert rt.Os.mkdir(std.bytes.of_str(dir), 0o700u32) == 0i32
+
+        let c = new_machine()
+        set_guest_env(mut c, "TMPDIR", dir)
+        c.restored = true
+
+        // Populate static memory, small slab + large TLSF heap blocks, and non-base shadow stack frame.
+        c.set_u64(rt.DATA_LO + 64u32, 0xfeedfacecafebeefu64)
+        let p_small = c.malloc(48u32)
+        let p_large = c.malloc(24576u32)
+        assert p_small != 0u32 && p_large != 0u32
+        for k in 0u32..48u32 { c.set_u8(p_small + k, (k ^ 0x5au32).to_u8()) }
+        c.set_u64(p_large, 0x1122334455667788u64)
+        c.set_u64(p_large + 24568u32, 0x9988776655443322u64)
+        let saved_sp = rt.STACK_LO + 64u32
+        c.sp = saved_sp
+        c.set_u64(rt.STACK_LO + 16u32, 0xaabbccddeeff0011u64)
+
+        // Pollute process-private transient state that wake_cow_worker must clear on workers.
+        assert c.atexit(0x8888u32) == 0i32
+        c.set_errno(rt.ENOENT)
+        c.set_u32(0x5e80u32, 99u32)     // SIGNAL_FILE
+        c.set_u32(0x11b8u32, 0x3333u32)  // FIRST_THREAD
+        c.set_u32(0x1170u32, 0x7777u32)  // FILES (stale heap stream head)
+        c.srand(0x13579bdfu32)
+
+        let cc_opt = c.begin_cow_clone()
+        assert cc_opt is .Some(_)
+        // Temp file must already be unlinked immediately on creation (zero leftovers in TMPDIR).
+        assert dir_is_empty(dir)
+
+        if cc_opt is .Some(cc) {
+            assert cc.brk == c.brk
+            assert cc.payload_len >= c.brk && (cc.payload_len % 16384u64) == 0u64
+
+            let w1_opt = cc.spawn()
+            let w2_opt = cc.spawn()
+            assert w1_opt is .Some(_) && w2_opt is .Some(_)
+            if w1_opt is .Some(w1) && w2_opt is .Some(w2) {
+                // Both workers inherit exact static, heap, stack, brk, sp, restored, and live environ.
+                assert w1.brk == c.brk && w1.sp == saved_sp && w1.restored && !w1.fault && w1.heap_is_sound()
+                assert w2.brk == c.brk && w2.sp == saved_sp && w2.restored && !w2.fault && w2.heap_is_sound()
+                assert w1.u64(rt.DATA_LO + 64u32) == 0xfeedfacecafebeefu64
+                assert w1.u64(rt.STACK_LO + 16u32) == 0xaabbccddeeff0011u64
+                assert w1.u64(p_large) == 0x1122334455667788u64
+                assert w1.u64(p_large + 24568u32) == 0x9988776655443322u64
+                for k in 0u32..48u32 { assert w1.u8(p_small + k) == (k ^ 0x5au32).to_u8() }
+
+                // Live guest environment (`FOO`, `TMPDIR`) preserved.
+                let k_foo = put(mut w1, "FOO")
+                let v_foo = w1.getenv(k_foo)
+                assert v_foo != 0u32 && get(w1, v_foo) == "bar"
+                w1.free(k_foo)
+
+                // Process-private transient state cleanly reset without touching parent.
+                assert w1.errno() == 0i32
+                assert w1.u32(0x11acu32) == 0u32      // AT_EXIT_COUNT
+                assert w1.u32(0x5e80u32) == 0u32      // SIGNAL_FILE
+                assert w1.u32(0x11b8u32) == 0u32      // FIRST_THREAD
+                assert w1.u32(0x1170u32) == 0x5080u32 // fresh STD_FILES chain
+                assert c.errno() == rt.ENOENT && c.u32(0x5e80u32) == 99u32 && c.u32(0x11b8u32) == 0x3333u32
+
+                // Raw host POSIX pipe read/write works directly on spawned worker Cx.
+                provide { Functions } {
+                    let pipe_fds = (-1i32, -1i32)
+                    assert rt.Os.pipe(mut pipe_fds) == 0i32
+                    let tx = put(mut w1, "cow-ok")
+                    let rx = w1.malloc(16u32)
+                    assert w1.write(pipe_fds.1, tx, 6u32) == 6i32
+                    assert w1.read(pipe_fds.0, rx, 6u32)? == 6i32
+                    w1.set_u8(rx + 6u32, 0u8)
+                    assert get(w1, rx) == "cow-ok"
+                    w1.free(tx)
+                    w1.free(rx)
+                    let _ = rt.Os.close(pipe_fds.0)
+                    let _ = rt.Os.close(pipe_fds.1)
+                }
+
+                // CoW isolation: mutating w1 does not affect parent c or sibling w2.
+                w1.set_u64(rt.DATA_LO + 64u32, 0x1111111111111111u64)
+                w1.set_u64(rt.STACK_LO + 16u32, 0x2222222222222222u64)
+                w1.set_u64(p_large, 0x3333333333333333u64)
+                w1.free(p_small)
+                let p_extra = w1.malloc(32768u32)
+                assert p_extra != 0u32 && w1.heap_is_sound()
+
+                assert c.u64(rt.DATA_LO + 64u32) == 0xfeedfacecafebeefu64
+                assert c.u64(rt.STACK_LO + 16u32) == 0xaabbccddeeff0011u64
+                assert c.u64(p_large) == 0x1122334455667788u64
+                assert w2.u64(rt.DATA_LO + 64u32) == 0xfeedfacecafebeefu64
+                assert w2.u64(rt.STACK_LO + 16u32) == 0xaabbccddeeff0011u64
+                assert w2.u64(p_large) == 0x1122334455667788u64
+                for k in 0u32..48u32 { assert w2.u8(p_small + k) == (k ^ 0x5au32).to_u8() }
+
+                // Mutating w2 does not affect parent c or w1.
+                w2.set_u64(rt.DATA_LO + 64u32, 0x4444444444444444u64)
+                assert c.u64(rt.DATA_LO + 64u32) == 0xfeedfacecafebeefu64
+                assert w1.u64(rt.DATA_LO + 64u32) == 0x1111111111111111u64
+            }
+
+            // NoMmapOs fallback (`lay_over_at` fails -> `pread` copy) + deterministic rand reseed.
+            provide { NoMmapOs } {
+                let w3_opt = cc.spawn()
+                assert w3_opt is .Some(_)
+                if w3_opt is .Some(w3) {
+                    assert w3.brk == c.brk && w3.sp == saved_sp && w3.restored && !w3.fault && w3.heap_is_sound()
+                    assert w3.u64(rt.DATA_LO + 64u32) == 0xfeedfacecafebeefu64
+                    assert w3.u64(p_large) == 0x1122334455667788u64
+                    assert w3.u32(0x11a0u32) == (0x12345678u32 ^ 1u32)
+                }
+            }
+
+            cc.close()
+        }
+
+        // Invalid machine state rejections.
+        c.fault = true
+        assert c.begin_cow_clone() is .None
+        c.fault = false
+
+        let good_brk = c.brk
+        c.brk = 0u64
+        assert c.begin_cow_clone() is .None
+        c.brk = rt.DATA_LO.to_u64()
+        assert c.begin_cow_clone() is .None
+        c.brk = good_brk
+
+        c.sp = 0u32
+        assert c.begin_cow_clone() is .None
+        c.sp = saved_sp
+
+        provide { rt.NoOs } {
+            assert c.begin_cow_clone() is .None
+        }
+
+        assert dir_is_empty(dir)
+        assert rt.Os.rmdir(std.bytes.of_str(dir)) == 0i32
+    }
+}
+
+test "threaded on_copies across VAMPTAP_CORES=1,2,4,8, desk mode, TICK, cancel without SIGPIPE, and WtapOrigin" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        // Populate a 256-byte salt table in guest heap to verify workers read parent memory cleanly.
+        let salt_ptr = c.malloc(256u32)
+        assert salt_ptr != 0u32
+        for k in 0u32..256u32 { c.set_u8(salt_ptr + k, ((k * 37u32 + 13u32) & 0xffu32).to_u8()) }
+
+        let count: u32 = 2048u32
+        let piece: u32 = 128u32
+        let expected: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for i in 1u32..count + 1u32 {
+            expected.push(mix_item(i, c.u8(salt_ptr + (i & 255u32))))
+        }
+
+        // Below minimum count threshold (< 256) returns false cleanly (also exercises vt_many BIR lowering).
+        set_guest_env(mut c, "VAMPTAP_CORES", "4")
+        assert !vamptap.over.on_copies(mut c, 128u32, 32u32, |mut w, h| { let _ = (w.brk, h.work) }, |mut c, i, b| { let _ = (c.brk, i, b.len()); true })
+        assert !c.vt_many(0u32, 0u32, 0u32, 0u32, 0u32)?
+
+        // VAMPTAP_CORES=1 returns false (exact single-core baseline).
+        set_guest_env(mut c, "VAMPTAP_CORES", "1")
+        assert !vamptap.over.on_copies(mut c, count, piece, |mut w, h| { let _ = (w.brk, h.work) }, |mut c, i, b| { let _ = (c.brk, i, b.len()); true })
+
+        // VAMPTAP_CORES=2, 4, 8 produce bit-identical outputs and leave parent memory untouched.
+        for cores_str in ["2", "4", "8"] {
+            set_guest_env(mut c, "VAMPTAP_CORES", cores_str)
+            let got_vals = Vec.filled<u32>(count.to_u64(), 0u32)
+            let seen = Vec.filled<u32>(count.to_u64(), 0u32)
+            let bad_alloc = std.sync.Atomic.new(0u32)
+            let ok = vamptap.over.on_copies(mut c, count, piece, |mut w, h| {
+                // Verify each worker can mutate its own CoW copy without affecting parent or siblings.
+                let scratch = w.malloc(128u32)
+                if scratch == 0u32 { bad_alloc.fetch_add(1u32, .Relaxed) }
+                while h.next() is .Some(first) {
+                    let end = std.num.min(first + piece, count + 1u32)
+                    let out = std.bytes.Bytes.with_capacity((end - first).to_u64() * 4u64)
+                    for i in first..end {
+                        let v = mix_item(i, w.u8(salt_ptr + (i & 255u32)))
+                        out.push_u32_le(v)
+                    }
+                    h.say(first, out.view_of())
+                }
+                w.set_u8(salt_ptr, 0u8)
+                w.free(scratch)
+            }, |mut c, first, b| {
+                let _ = c.brk
+                if first != vamptap.over.TICK {
+                    let n_items = b.len() / 4u64
+                    for k in 0u64..n_items {
+                        let idx = (first - 1u32).to_u64() + k
+                        got_vals[idx] = b.load_u32_le(k * 4u64)
+                        seen[idx] = seen[idx] + 1u32
+                    }
+                }
+                true
+            })
+            assert ok && bad_alloc.load(.Acquire) == 0u32
+            for idx in 0u64..count.to_u64() {
+                assert seen[idx] == 1u32
+                assert got_vals[idx] == expected[idx]
+            }
+            // Parent salt table must be untouched by worker CoW writes.
+            assert c.u8(salt_ptr) == 13u8
+        }
+
+        // Desk mode (BELL != 0) + active PoolTasks thread: succeeds safely, detaches BELL/DOOR on workers.
+        set_guest_env(mut c, "VAMPTAP_CORES", "4")
+        c.set_u32(vamptap.over.BELL, 1u32)
+        c.set_u32(vamptap.over.DOOR, 2u32)
+        let desk_vals = Vec.filled<u32>(count.to_u64(), 0u32)
+        let desk_bad_pipes = std.sync.Atomic.new(0u32)
+        let started = std.sync.Channel.unbounded<bool>()
+        let stop = std.sync.Channel.unbounded<bool>()
+        let desk_ok = scope {
+            let bg = fork {
+                let _ = started.send(true)
+                let _ = try { stop.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+            }
+            let _ = try { started.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+            assert !rt.Os.is_single_threaded()
+            let r = vamptap.over.on_copies(mut c, count, piece, |mut w, h| {
+                if w.u32(vamptap.over.BELL) != 0u32 || w.u32(vamptap.over.DOOR) != 0u32 {
+                    desk_bad_pipes.fetch_add(1u32, .Relaxed)
+                }
+                while h.next() is .Some(first) {
+                    let end = std.num.min(first + piece, count + 1u32)
+                    let out = std.bytes.Bytes.with_capacity((end - first).to_u64() * 4u64)
+                    for i in first..end {
+                        out.push_u32_le(mix_item(i, w.u8(salt_ptr + (i & 255u32))))
+                    }
+                    h.say(first, out.view_of())
+                }
+            }, |mut c, first, b| {
+                let _ = c.brk
+                if first != vamptap.over.TICK {
+                    for k in 0u64..b.len() / 4u64 {
+                        desk_vals[(first - 1u32).to_u64() + k] = b.load_u32_le(k * 4u64)
+                    }
+                }
+                true
+            })
+            let _ = stop.send(true)
+            let _ = std.tasks.Task.join(move bg)
+            r
+        }
+        std.sync.Channel.release(move started)
+        std.sync.Channel.release(move stop)
+        assert desk_ok && desk_bad_pipes.load(.Acquire) == 0u32
+        assert c.u32(vamptap.over.BELL) == 1u32 && c.u32(vamptap.over.DOOR) == 2u32
+        for idx in 0u64..count.to_u64() { assert desk_vals[idx] == expected[idx] }
+        c.set_u32(vamptap.over.BELL, 0u32)
+        c.set_u32(vamptap.over.DOOR, 0u32)
+
+        // TICK fires when work exceeds 50 ms.
+        set_guest_env(mut c, "VAMPTAP_CORES", "2")
+        let ticks: u32 = 0u32
+        let tick_items: u32 = 0u32
+        let tick_ok = vamptap.over.on_copies(mut c, 512u32, 32u32, |mut w, h| {
+            let _ = w.brk
+            while h.next() is .Some(first) {
+                rt.Os.sleep(15000000i64)
+                h.say(first, b"ok")
+            }
+        }, |mut c, first, b| {
+            let _ = (c.brk, b.len())
+            if first == vamptap.over.TICK { ticks = ticks + 1u32 } else { tick_items = tick_items + 1u32 }
+            true
+        })
+        assert tick_ok && ticks >= 1u32 && tick_items == 16u32
+
+        // Early cancellation (`got` returning false) with large 32 KiB payloads joins cleanly with zero SIGPIPE/hang.
+        set_guest_env(mut c, "VAMPTAP_CORES", "4")
+        let cancel_msgs: u32 = 0u32
+        let cancel_workers_done = std.sync.Atomic.new(0u32)
+        let cancel_ok = vamptap.over.on_copies(mut c, 4096u32, 64u32, |mut w, h| {
+            let _ = w.brk
+            let big = Vec.filled<u8>(32768u64, 0xabu8)
+            while h.next() is .Some(first) {
+                h.say(first, big.view_of())
+            }
+            let _ = cancel_workers_done.fetch_add(1u32, .Release)
+        }, |mut c, first, b| {
+            let _ = (c.brk, b.len())
+            if first != vamptap.over.TICK {
+                cancel_msgs = cancel_msgs + 1u32
+                if cancel_msgs >= 2u32 { return false }
+            }
+            true
+        })
+        assert cancel_ok && cancel_msgs == 2u32 && cancel_workers_done.load(.Acquire) == 4u32
+
+        // WtapOrigin worker reopen/close preserves parent's open capture fd & file offset with zero leaks.
+        let tmp_path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-wtap-origin-${std.sys.Clock.now()}.bin"
+        let sample = Vec.with_capacity(1024u64)
+        for i in 0u64..1024u64 { sample.push(((i * 53u64 + 7u64) & 0xffu64).to_u8()) }
+        std.sys.Fs.write(tmp_path, sample)?
+        let p_fname = put(mut c, tmp_path)
+        let parent_fd = rt.Os.open(std.bytes.of_str(tmp_path), 0i32, 0u32)
+        assert parent_fd >= 0i32
+        assert rt.Os.seek(parent_fd, 37i64, 0i32) == 37i64
+
+        let mock_wth = c.calloc(1u32, 16u32)
+        let mock_fh = c.calloc(1u32, 16u32)
+        c.set_u32(mock_wth + 4u32, mock_fh)
+        c.set_i32(mock_fh, parent_fd)
+        let origin = vamptap.over.prepare_wtap_origin(c, mock_wth)
+        assert origin.has_parent && origin.parent_fd == parent_fd && origin.pos == 37i64
+
+        let wtap_bad = std.sync.Atomic.new(0u32)
+        let wtap_ok = vamptap.over.on_copies(mut c, 512u32, 64u32, |mut w, h| {
+            if !vamptap.over.reopen_wtap_for_worker(mut w, origin, p_fname) {
+                wtap_bad.fetch_add(1u32, .Relaxed)
+                return
+            }
+            let wfd = w.i32(origin.random_fh)
+            if wfd < 0i32 || wfd == origin.parent_fd { wtap_bad.fetch_add(1u32, .Relaxed) }
+            let buf = [0u8; 16]
+            if rt.Os.read(wfd, mut buf[0..16]) != 16i64 { wtap_bad.fetch_add(1u32, .Relaxed) }
+            for j in 0u64..16u64 {
+                if buf[j] != ((((37u64 + j) * 53u64 + 7u64) & 0xffu64).to_u8()) { wtap_bad.fetch_add(1u32, .Relaxed) }
+            }
+            while h.next() is .Some(first) {
+                let _ = rt.Os.seek(wfd, (first % 500u32).to_i64(), 0i32)
+                let one = [0u8; 1]
+                let _ = rt.Os.read(wfd, mut one[0..1])
+                h.say(first, one[0..1])
+            }
+            vamptap.over.close_wtap_for_worker(mut w, origin)
+        }, |mut c, first, b| {
+            let _ = (c.brk, first, b.len())
+            true
+        })
+        assert wtap_ok && wtap_bad.load(.Acquire) == 0u32
+        // Parent's fd must still be open, still at exact offset 37, and read matching bytes.
+        assert rt.Os.seek(parent_fd, 0i64, 1i32) == 37i64
+        let pbuf = [0u8; 16]
+        assert rt.Os.read(parent_fd, mut pbuf[0..16]) == 16i64
+        for j in 0u64..16u64 { assert pbuf[j] == sample[37u64 + j] }
+        assert rt.Os.close(parent_fd) == 0i32
+        std.sys.Fs.remove(tmp_path)?
+    }
+}
+
+@overflow(wrap) priv fn make_sort_keys(n: u64) -> Vec<vamptap.desk.Key> {
+    // Each entry has a consistent `(is_num, num, text)` triple matching real `number_of(text)` so the
+    // comparator defines a strict total order (no non-transitive cycles from identical text with different num).
+    let entries: [(bool, f64, str); 18] = [
+        (false, 0.0, ""),
+        (false, 0.0, "alpha"),
+        (false, 0.0, "beta"),
+        (false, 0.0, "Beta"),
+        (false, 0.0, "gamma"),
+        (false, 0.0, "delta"),
+        (false, 0.0, "dns"),
+        (false, 0.0, "tcp"),
+        (false, 0.0, "udp"),
+        (false, 0.0, "über"),
+        (true, -100.5, "-100.5ms"),
+        (true, -1.0, "-1"),
+        (true, 0.0, "0"),
+        (true, 0.0, "0.00"),
+        (true, 12.25, "12.25"),
+        (true, 12.25, "12.250"),
+        (true, 42.0, "42"),
+        (true, 9999.5, "9999.5"),
+    ]
+    let out: Vec<vamptap.desk.Key> = Vec.with_capacity(n)
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    for i in 0u64..n {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let sel = (state >> 32u64) % 18u64
+        let (is_num, num, base_text) = entries[sel]
+        // Mix exact ties (same text/num across many frames) with unique suffixed non-numeric strings.
+        if (i & 3u64) == 3u64 && !is_num {
+            let text = "$base_text-${(state >> 48u64) & 31u64}"
+            out.push(vamptap.desk.Key { frame: (i + 1u64).to_u32(), text: move text, num: 0.0, is_num: false, made: true })
+        } else {
+            out.push(vamptap.desk.Key { frame: (i + 1u64).to_u32(), text: base_text.clone(), num, is_num, made: true })
+        }
+    }
+    out
+}
+
+test "parallel merge_sort matches sequential across 12288 keys (strings, numbers, ties, asc/desc, cancel)" {
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let n: u64 = 12288u64
+        let of = make_sort_keys(n)
+        let base: Vec<u32> = Vec.with_capacity(n)
+        for i in 0u64..n { base.push(i.to_u32()) }
+
+        for numbers in [false, true] {
+            for down in [false, true] {
+                let seq = base.clone()
+                assert vamptap.desk.merge_sort_texts_seq(mut c, mut seq, of.view_of(), numbers, down)
+                for cores_str in ["1", "2", "4", "8"] {
+                    set_guest_env(mut c, "VAMPTAP_CORES", cores_str)
+                    let par = base.clone()
+                    assert vamptap.desk.merge_sort_texts(mut c, mut par, of.view_of(), numbers, down)
+                    assert par.len() == seq.len()
+                    for idx in 0u64..n { assert par[idx] == seq[idx] }
+                }
+            }
+        }
+
+        // Small list below PAR_SORT_MIN (< 4096) matches sequential.
+        set_guest_env(mut c, "VAMPTAP_CORES", "4")
+        let small_n: u64 = 512u64
+        let small_seq: Vec<u32> = Vec.with_capacity(small_n)
+        for i in 0u64..small_n { small_seq.push(i.to_u32()) }
+        let small_par = small_seq.clone()
+        assert vamptap.desk.merge_sort_texts_seq(mut c, mut small_seq, of.view_of(), true, true)
+        assert vamptap.desk.merge_sort_texts(mut c, mut small_par, of.view_of(), true, true)
+        assert small_par == small_seq
+
+        // Cancellation (`is_halted(mut c) == true`) aborts parallel merge_sort cleanly.
+        c.set_u32(vamptap.over.JOB, 7u32)
+        c.set_u32(vamptap.over.HALTED, 7u32)
+        let halted_list = base.clone()
+        assert !vamptap.desk.merge_sort_texts(mut c, mut halted_list, of.view_of(), false, false)
+        c.set_u32(vamptap.over.JOB, 0u32)
+        c.set_u32(vamptap.over.HALTED, 0u32)
+    }
+}

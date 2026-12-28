@@ -1,0 +1,350 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The Lua console, and the windows, dialogs and menu entries of Lua scripts.
+//   From ui/qt/io_console_dialog.cpp, funnel_statistics.cpp and wireshark_main_window_slots.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+//     lua,console                   Lua's console; lua,console,NAME another one
+//     lua,window,NUMBER             a window that a script opened with `TextWindow.new` or `new_dialog`
+//         part 0    a Talk with one turn: the text
+//         part 1    a Form: its title, and what it is by `ok`: "text", "edit" for a text that can be changed, "console",
+//                   "dialog", or "gone" when the script closed it. Its items are the buttons, or the fields of a dialog.
+//
+//     lua.run       value: Lua for the console of this window. Answered with "0", "-1" or "1", a line end and a hint
+//     lua.clear     empties the console
+//     lua.text      value: the text as the user changed it
+//     lua.press     keys: which button of the window
+//     lua.answer    value: the fields of the dialog, a line each
+//     lua.menu      value: the number of a menu entry
+//     lua.reload    loads all scripts again
+//
+// The main window is told: `Text { win: 0, verb: "lua.menus" }`, a line for each entry of a menu: number, menu, name, fields
+// a packet must have, with tabs between; `lua.filter`, a text for the filter field; `lua.browse`, a page or a file;
+// `copy`, a text for the clipboard.
+//
+// What scripts want at other times is noted in src/gui/desk/lua_windows_ops.blood. Screen: src/gui/screen/lua_windows.blood.
+
+namespace vamptap.desk
+
+/// After the library has started: the entries that scripts made while it did.
+fn lua_ready(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    c.funnel_ops_init(ws.f.cb_lua_menu, ws.f.cb_lua_console)?
+    c.funnel_register_all_packet_menus(ws.f.cb_lua_packet_menu)?
+    lua_after(mut c, mut s, out)?
+}
+
+/// Notes what the filter field says: scripts may ask for it.
+@overflow(wrap)
+fn lua_hear(mut c: rt.Cx, a: Ask) needs { rt.World } fails { rt.Thrown } {
+    let text = match a {
+        .Check { win, text, capture } => { if win != 0 || capture { return }; text.clone() }
+        .Filter { text } => text.clone()
+        _ => { return }
+    }
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    c.g_free(c.u32(at + LUA_TYPED))?
+    c.set_u32(at + LUA_TYPED, give_text(mut c, text))
+}
+
+/// Called after each answer: what the scripts and the debugger did meanwhile.
+fn lua_after(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    lua_wants(mut c, mut s, out)?
+    debug_after(mut c, s.live.running)?
+}
+
+/// Does what scripts asked for while the library was at work.
+@overflow(wrap)
+priv fn lua_wants(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    if c.funnel_packet_menus_modified()? {
+        lua_menus_drop(mut c, LM_IS_PACKET, 0)?
+        c.funnel_register_all_packet_menus(ws.f.cb_lua_packet_menu)?
+    }
+    if c.u32(at + LUA_MENUS_NEW) == 1 {
+        // Said when there are some, and when the last ones are gone.
+        let text = lua_menus(c, at)
+        if !text.is_empty() || c.u32(at + LUA_MENUS_TOLD) != 0 { tell(mut c, out, .Text { win: 0, verb: "lua.menus", text: text.clone() }) }
+        c.set_u32(at + LUA_MENUS_NEW, 0)
+        c.set_u32(at + LUA_MENUS_TOLD, if text.is_empty() { 0 } else { 1 })
+    }
+    lua_windows_look(mut c, mut s, out, at)?
+    // What is wanted may lead to more, so the list is taken first.
+    let list = c.u32(at + LUA_WANTS)
+    let wants = [take_text(mut c, p) for p in array_at(c, list)]
+    if wants.is_empty() { return }
+    c.g_ptr_array_set_size(list, 0)?
+    let redissect = false
+    for w in wants {
+        let with = w[1..w.len()].clone()
+        match w[0..1] {
+            "t" => { s.retap = true }
+            "c" => { tell(mut c, out, .Text { win: 0, verb: "copy", text: with }) }
+            "p" => { tell(mut c, out, .Text { win: 0, verb: "lua.filter", text: with }) }
+            "a" => { tell(mut c, out, .Text { win: 0, verb: "filter", text: with }) }
+            "l" => list_anew(mut c, mut s, out)?
+            "o" => { tell(mut c, out, .Text { win: 0, verb: "open", text: with }) }
+            "u" => { tell(mut c, out, .Text { win: 0, verb: "lua.browse", text: with }) }
+            "f" => { tell(mut c, out, .Text { win: 0, verb: "lua.browse", text: file_url(with) }) }
+            "r" => reload_file(mut c, mut s, out)?
+            "d" => { redissect = true }
+            "R" => reload_lua(mut c, mut s, out)?
+            _ => { tell(mut c, out, .Trouble { win: 0, title: "", text: with }) }
+        }
+    }
+    if redissect { look_again(mut c, mut s, out)? }
+}
+
+/// Opens the windows that are new, and lets those that changed be drawn.
+@overflow(wrap)
+priv fn lua_windows_look(mut c: rt.Cx, mut s: Lib, out: Post, at: u32) needs { rt.World } fails { rt.Thrown } {
+    let all = array_at(c, c.u32(at + LUA_WINDOWS))
+    for i in 0..all.len() {
+        let w = all[i]
+        if w == 0 { continue }
+        if c.u32(w + LW_SHOWN) == 0 { c.set_u32(w + LW_SHOWN, 1); tell(mut c, out, .Open { report: if c.u32(w + LW_DIALOG) != 0 { "lua,dialog,${i + 1},${array_at(c, c.u32(w + LW_LABELS)).len()}" } else { "lua,window,${i + 1}" } }) }
+    }
+    for i in 0..s.reports.len() {
+        if !(s.reports[i].group is .LuaWindows) || s.reports[i].data == 0 { continue }
+        let changed = s.reports[i].data + if s.reports[i].flags == IS_CONSOLE { LM_CHANGED } else { LW_CHANGED }
+        if c.u32(changed) != 0 { c.set_u32(changed, 0); s.reports[i].drawn = false }
+    }
+}
+/// `Report.flags` of a console.
+priv const IS_CONSOLE: u32 = 1
+
+/// See reloadLuaPlugins in wireshark_main_window_slots.cpp.
+fn reload_lua(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    // Not while the file is read: once more when that is over.
+    if s.reading is .Some(_) { c.cb_lua_reload_plugins(0)?; return }
+    let wth = c.u32(CF.wrapping_add(ws.at_of.capture_file_provider).wrapping_add(ws.at_of.packet_provider_data_wth))
+    let by_lua = wth != 0 && c.wtap_uses_lua_filehandler(wth)?
+    if by_lua && c.bool(CF.wrapping_add(ws.at_of.capture_file_unsaved_changes)) {
+        tell(mut c, out, .Trouble { win: 0, title: "Save the file before reloading Lua plugins.", text: "A Lua script reads this file. Its changes would be lost, because it has to be read again." })
+        debug_reload(mut c)?
+        return
+    }
+    let prefix = c.application_configuration_environment_prefix()?
+    if s.unsaved { save_settings(mut c, mut s)? }
+    // The debugger stands in the middle of a script: it asks again when that is over.
+    if !c.wslua_reload_plugins(0, 0, prefix)? { debug_reload(mut c)?; return }
+    c.funnel_reload_menus(ws.f.cb_lua_menu_gone, ws.f.cb_lua_menu)?
+    lua_menus_drop(mut c, LM_IS_PACKET, 0)?
+    c.funnel_register_all_packet_menus(ws.f.cb_lua_packet_menu)?
+    c.prefs_reset(prefix, c.application_columns()?, c.application_num_columns()?.to_i32())?
+    c.proto_reenable_all()?
+    let _ = c.epan_load_settings()?
+    c.commandline_options_reapply()?
+    settle(mut c, mut s, out, EFFECT_COLUMNS | EFFECT_CAPTURE)?
+    s.unsaved = false
+    tell_settings(mut c, mut s, out)?
+    if by_lua { reload_file(mut c, mut s, out)? } else { look_again(mut c, mut s, out)? }
+    c.proto_free_deregistered_fields()?
+    begin_names(mut c, mut s)?
+    debug_reload(mut c)?
+    tell(mut c, out, .Text { win: 0, verb: "lua.reloaded", text: "" })
+}
+
+// ---------------------------------------------------------------------------
+// Menu entries
+// ---------------------------------------------------------------------------
+
+/// The menu of a group, and the menu in that one, as `addMenuActions` in wireshark_main_window.cpp sorts them.
+priv fn menu_of(group: u32) -> (str, str) {
+    if group == ws.at_of.REGISTER_TOOLS_GROUP_UNSORTED { return ("Tools", "") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_UNSORTED { return ("Telephony", "") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_ANSI { return ("Telephony", "ANSI/") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_GSM { return ("Telephony", "GSM/") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_3GPP_UU { return ("Telephony", "LTE/") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_MTP3 { return ("Telephony", "MTP3/") }
+    if group == ws.at_of.REGISTER_TELEPHONY_GROUP_SCTP { return ("Telephony", "SCTP/") }
+    if group == ws.at_of.REGISTER_STAT_GROUP_RESPONSE_TIME { return ("Statistics", "Service Response Time/") }
+    if group == ws.at_of.REGISTER_STAT_GROUP_RSERPOOL { return ("Statistics", "Reliable Server Pooling (RSerPool)/") }
+    ("Statistics", "")
+}
+
+/// One line each. Lua's own console is in the Tools menu already.
+@overflow(wrap)
+priv fn lua_menus(c: rt.Cx, at: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    let all = array_at(c, c.u32(at + LUA_MENUS))
+    for i in 0..all.len() {
+        let m = all[i]
+        if m == 0 { continue }
+        let name = text_at(c, c.u32(m + LM_NAME)).replace("\t", " ").replace("\n", " ")
+        let kind = c.u32(m + LM_KIND)
+        if kind == LM_IS_CONSOLE && name == "Lua" { continue }
+        let (menu, below) = if kind == LM_IS_PACKET { ("Packet", "") } else if kind == LM_IS_CONSOLE { ("Tools", "") } else { menu_of(c.u32(m + LM_GROUP)) }
+        let words = if kind == LM_IS_CONSOLE { "$name Console" } else { name }
+        o.push_str("${i + 1}\t$menu\t$below$words\t${text_at(c, c.u32(m + LM_FIELDS)).replace("\t", " ").replace("\n", " ")}\n")
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// Runs a menu entry.
+@overflow(wrap)
+priv fn lua_menu(mut c: rt.Cx, out: Post, at: u32, no: u64) needs { rt.World } fails { rt.Thrown } {
+    let all = array_at(c, c.u32(at + LUA_MENUS))
+    if no == 0 || no > all.len() || all[no - 1] == 0 { return }
+    let m = all[no - 1]
+    let data = c.u32(m + LM_DATA).to_u64()
+    if c.u32(m + LM_KIND) == LM_IS_CONSOLE {
+        let name = text_at(c, c.u32(m + LM_NAME))
+        tell(mut c, out, .Open { report: if name == "Lua" { "lua,console" } else { "lua,console,$name" } })
+    } else if c.u32(m + LM_KIND) == LM_IS_PACKET {
+        let edt = c.u32(CF + ws.at_of.capture_file_edt)
+        if edt == 0 { return }
+        let fields = c.proto_all_finfos(c.u32(edt + ws.at_of.epan_dissect_tree))?
+        let _ = c.call(c.u32(m + LM_CALL), [data, fields.to_u64()])?
+        let _ = c.g_ptr_array_free(fields, 1)?
+    } else { let _ = c.call(c.u32(m + LM_CALL), [data])? }
+}
+
+// ---------------------------------------------------------------------------
+// A window
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn lua_windows_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return "This program was built without Lua." }
+    let (what, which) = cut_at_comma(args)
+    if what == "console" {
+        let name = if which.is_empty() { "Lua" } else { which.clone() }
+        for m in array_at(c, c.u32(at + LUA_MENUS)) {
+            if m == 0 || c.u32(m + LM_KIND) != LM_IS_CONSOLE || text_at(c, c.u32(m + LM_NAME)) != name { continue }
+            if c.u32(m + LM_SAID) != 0 { return "The console is open already." }
+            c.set_u32(m + LM_SAID, c.g_string_new(0)?)
+            c.set_u32(m + LM_CHANGED, 0)
+            r.data = m
+            r.flags = IS_CONSOLE
+            let _ = c.call(c.u32(m + LM_OPEN), [ws.f.cb_lua_print.to_u64(), m.to_u64(), c.u32(m + LM_DATA).to_u64()])?
+            return ""
+        }
+        return "There is no console “$name”."
+    }
+    let all = array_at(c, c.u32(at + LUA_WINDOWS))
+    let no = std.num.parse_u64(which) ?? 0u64
+    // The script may have closed it by now: then the window hears that.
+    if no > 0 && no <= all.len() { r.data = all[no - 1] }
+    if r.data != 0 { c.set_u32(r.data + LW_CHANGED, 0) }
+    ""
+}
+
+@overflow(wrap)
+fn lua_windows_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let w = r.data
+    let items: Vec<vamptap.data.Item> = []
+    if r.flags == IS_CONSOLE {
+        let text = c.u32(w + LM_SAID)
+        return [one_text(bytes_at(c, c.u32(text), c.u32(text + 4))), .Form { of: vamptap.data.Form { title: "${text_at(c, c.u32(w + LM_NAME))} Console", items, ok: "console" } }]
+    }
+    if w == 0 || c.u32(w + LW_GONE) != 0 { return [one_text(c.m[0..0]), .Form { of: vamptap.data.Form { title: "", items, ok: "gone" } }] }
+    let labels = array_at(c, c.u32(w + LW_LABELS))
+    let values = array_at(c, c.u32(w + LW_BUTTONS))
+    let dialog = c.u32(w + LW_DIALOG) != 0
+    for i in 0..labels.len() {
+        items.push(vamptap.data.Item {
+            id: "$i", label: text_at(c, labels[i]), help: "", control: if dialog { .Line } else { .Button }, value: if dialog && i < values.len() { text_at(c, values[i]) } else { "" }, first: "", fault: ""
+        })
+    }
+    let text = c.u32(w + LW_TEXT)
+    [
+        one_text(if text == 0 { c.m[0..0] } else { bytes_at(c, c.u32(text), c.u32(text + 4)) })
+        .Form { of: vamptap.data.Form { title: text_at(c, c.u32(w + LW_TITLE)), items, ok: if dialog { "dialog" } else if c.u32(w + LW_EDITABLE) != 0 { "edit" } else { "text" } } }
+    ]
+}
+priv fn one_text(b: [u8]) -> vamptap.data.Body {
+    .Talk { of: vamptap.data.Talk { bytes: b.to_vec(), turns: [vamptap.data.Turn { at: 0, len: b.len(), side: 0, frame: 0, time: 0.0 }], sides: [], note: "" } }
+}
+
+fn lua_windows_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+@overflow(wrap)
+fn lua_windows_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    let w = r.data
+    r.data = 0
+    if r.flags == IS_CONSOLE {
+        let _ = c.call(c.u32(w + LM_CLOSE), [c.u32(w + LM_DATA).to_u64()])?
+        let _ = c.g_string_free(c.u32(w + LM_SAID), 1)?
+        c.set_u32(w + LM_SAID, 0)
+        return
+    }
+    lua_window_ends(mut c, w)?
+    lua_window_free(mut c, w)?
+}
+
+@overflow(wrap)
+fn lua_windows_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    match verb {
+        "lua.menu" => { lua_menu(mut c, out, at, std.num.parse_u64(value) ?? 0u64)?; return }
+        "lua.reload" => { reload_lua(mut c, mut s, out)?; return }
+        _ => {}
+    }
+    let i = match report_of(s, win) { .Some(i) => i, .None => { return } }
+    let w = s.reports[i].data
+    if w == 0 { return }
+    if s.reports[i].flags == IS_CONSOLE {
+        match verb {
+            "lua.run" => { let said = lua_run(mut c, w, value)?; tell(mut c, out, .Text { win, verb: verb.clone(), text: said }) }
+            "lua.clear" => { let _ = c.g_string_truncate(c.u32(w + LM_SAID), 0)?; c.set_u32(w + LM_CHANGED, 1) }
+            _ => {}
+        }
+        return
+    }
+    if c.u32(w + LW_GONE) != 0 { return }
+    match verb {
+        "lua.text" => { let p = give_text(mut c, value); let _ = c.g_string_assign(c.u32(w + LW_TEXT), p)?; c.free(p) }
+        "lua.press" => {
+            let all = array_at(c, c.u32(w + LW_BUTTONS))
+            if keys.is_empty() || keys[0] >= all.len() { return }
+            let b = all[keys[0]]
+            let _ = c.call(c.u32(b + ws.at_of.funnel_bt_t_func), [w.to_u64(), c.u32(b + ws.at_of.funnel_bt_t_data).to_u64()])?
+        }
+        "lua.answer" => {
+            // The function frees the list and each text in it.
+            let n = array_at(c, c.u32(w + LW_LABELS)).len()
+            let given = value.split("\n")
+            let list = c.g_malloc0((n.to_u32() + 1) * 4)?
+            for k in 0..n { c.set_u32(list + k.to_u32() * 4, give_text(mut c, if k < given.len() { given[k] } else { "" })) }
+            let _ = c.call(c.u32(w + LW_CALL), [list.to_u64(), c.u32(w + LW_DATA).to_u64()])?
+        }
+        _ => {}
+    }
+}
+
+/// Runs a piece of Lua. What it prints, and what is wrong with it, goes to the output.
+@overflow(wrap)
+priv fn lua_run(mut c: rt.Cx, m: u32, text: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    c.set_u32(e + 4, 0)
+    let p = give_text(mut c, text)
+    let r = c.call(c.u32(m + LM_CALL), [p.to_u64(), e.to_u64(), (e + 4).to_u64(), c.u32(m + LM_DATA).to_u64()])?.to_u32().to_i32()
+    c.free(p)
+    let hint = if r == 0 { "Code evaluated successfully" } else if c.u32(e + 4) != 0 {
+        let h = text_at(c, c.u32(e + 4))
+        if h.is_empty() { "" } else { "${h[0..1].upper()}${h[1..h.len()]}" }
+    } else if r < 0 { "Error loading string" } else { "Error running chunk" }
+    if r != 0 && c.u32(e) != 0 { c.cb_lua_print(c.u32(e), m)? }
+    c.g_free(c.u32(e))?
+    c.g_free(c.u32(e + 4))?
+    c.leave(e)
+    "$r\n$hint"
+}
+
+/// A path as the address of a page.
+priv fn file_url(path: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(path.len() + 16)
+    o.push_str("file://")
+    for b in std.bytes.of_str(path) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { o.push_byte(b); continue }
+        o.push_byte('%')
+        for h in [b >> 4, b & 15] { o.push_byte(if h < 10 { '0' + h } else { 'A' + (h - 10) }) }
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}

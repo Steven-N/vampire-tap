@@ -1,0 +1,417 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From ui/qt/plot_dialog.cpp and plot.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Every value of a field over time: `plot,table`
+// ============================================================================
+//
+// The plots are the rows of the user's table `Plots`: see io_graph_table.blood. Parts:
+//
+//     0   the table, with what is wrong in it
+//     1   a form that nobody sees: `groups` the numbers of the groups that have a plot, `origin` nanoseconds since 1970 of the zero on
+//         the axis, `parent`, `child`, `again` and `zone` as for I/O graphs, `timeless` 1 when the file does not say when its capture started
+//     2…  a graph for each of the groups. A series has the key of its row
+//
+// What can be done: cell, copy, remove, move, clear, add, profiles, from, parent, again and hold as for I/O graphs, and
+//
+//     plot       a plot that is on: lines `name: `, `filter: ` and `field: `; none if there is one like it. `always: 1` adds it all the same
+//     default    the two plots Wireshark begins with when the table is empty
+//     origin     value: 1 for the time since the capture started, 0 for the time since the first value
+//     csv        key: a plot; answers with its numbers as Wireshark saves them
+//
+// `distribution,FIELD[,FIELD…]` is in plots_distribution.blood. Screen: src/gui/screen/plots.blood. Ledger: D-STAT-78 to 114.
+
+/// `r.flags`: rows were kept in the profile; nothing is counted again by itself; something changed while it was held; the time since the
+/// capture started; and it is a distribution.
+priv const PLOT_KEPT: u32 = 1
+priv const PLOT_HOLD: u32 = 2
+priv const PLOT_DUE: u32 = 4
+priv const PLOT_CAPTURE: u32 = 8
+const PLOT_COUNTS: u32 = 16
+
+priv const PLOT_GROUPS: u32 = 20
+
+/// What the tap gathers in: the field, its points and the first time among them. `r.data` is the address of the first one.
+priv const PL_FIELD: u32 = 0
+priv const PL_LIST: u32 = 4
+priv const PL_COUNT: u32 = 8
+priv const PL_ROOM: u32 = 12
+priv const PL_KEY: u32 = 16
+priv const PL_NEXT: u32 = 20
+/// `nstime_t`; and whether there is one.
+priv const PL_START: u32 = 24
+priv const PL_HAS: u32 = 40
+priv const PL_SIZE: u32 = 48
+/// A point: seconds since 1970, since the start of the capture (NaN if unknown), the value, the packet.
+priv const PP_TIME: u32 = 0
+priv const PP_SINCE: u32 = 8
+priv const PP_VALUE: u32 = 16
+priv const PP_FRAME: u32 = 24
+priv const PP_SIZE: u32 = 32
+
+@overflow(wrap)
+fn plots_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.name.starts_with("distribution") { return counts_start(mut c, mut r, args)? }
+    if args != "table" { return "“$args” is not known." }
+    r.data = c.g_malloc0(16)?
+    r.heed = .Packets
+    r.rows = graph_rows(mut c, graphs_table(mut c, .Plots)?)?
+    if !r.rows.is_empty() { r.flags = PLOT_KEPT }
+    for i in 0..r.rows.len() { if !r.rows[i].fixed { r.rows[i].key = i } }
+    r.next_key = r.rows.len()
+    let _ = gather_rows(mut c, mut r)?
+    ""
+}
+
+@overflow(wrap)
+fn plots_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if (r.flags & PLOT_COUNTS) != 0 { return counts_stop(mut c, mut r)? }
+    if r.data == 0 { return }
+    for p in gatherers_of(c, r) { drop_gatherer(mut c, p)? }
+    c.g_free(r.data)?
+}
+
+// ---------------------------------------------------------------------------
+// Gathering
+// ---------------------------------------------------------------------------
+
+priv struct PlotWant { filter: str, field: i32 }
+
+/// Reads a row, and says what is wrong with it: `Plot::setFilterField`.
+priv fn plot_wanted(mut c: rt.Cx, cells: Vec<str>, mut wrong: Vec<(u16, str)>) -> Option<PlotWant> needs { rt.World } fails { rt.Thrown } {
+    let (filter, field) = (cells[P_FILTER].trim(), cells[P_FIELD].trim())
+    if !filter.is_empty() { if fault_in(mut c, filter)? is .Some(e) { wrong.push((P_FILTER.to_u16(), e)); return .None } }
+    if field.is_empty() { wrong.push((P_FIELD.to_u16(), "Field cannot be empty.")); return .None }
+    if fault_in(mut c, field)? is .Some(e) { wrong.push((P_FIELD.to_u16(), e)); return .None }
+    let name = give_text(mut c, field)
+    let info = c.proto_registrar_get_byname(name)?
+    c.free(name)
+    if info == 0 { wrong.push((P_FIELD.to_u16(), "“$field” is not a field.")); return .None }
+    .Some(PlotWant { filter: if filter.is_empty() { field } else { "($filter) && ($field)" }, field: c.i32(info + ws.at_of.header_field_info_id) })
+}
+
+@overflow(wrap)
+priv fn gatherers_of(c: rt.Cx, r: Report) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let p = c.u32(r.data)
+    while p != 0 { v.push(p); p = c.u32(p + PL_NEXT) }
+    v
+}
+@overflow(wrap)
+priv fn gatherer_for(c: rt.Cx, r: Report, w: PlotWant) -> u32 {
+    let key = "${w.field} ${w.filter}"
+    for p in gatherers_of(c, r) { if text_at(c, c.u32(p + PL_KEY)) == key { return p } }
+    0
+}
+
+/// Gives each row that is on what it needs and stops what nobody needs. Says whether there is something new, for which the packets have
+/// to go by again.
+@overflow(wrap)
+priv fn gather_rows(mut c: rt.Cx, mut r: Report) -> bool needs { rt.World } fails { rt.Thrown } {
+    let used: Vec<u32> = []
+    let again = false
+    for i in 0..r.rows.len() {
+        let wrong: Vec<(u16, str)> = []
+        let .Some(w) = plot_wanted(mut c, r.rows[i].cells, mut wrong)? else { continue }
+        let p = gatherer_for(c, r, w)
+        if p == 0 && r.rows[i].cells[P_ON] == "TRUE" {
+            p = c.g_malloc0(PL_SIZE)?
+            c.set_i32(p + PL_FIELD, w.field)
+            c.set_u32(p + PL_KEY, give_text(mut c, "${w.field} ${w.filter}"))
+            let tap = give_text(mut c, "frame")
+            let e = listen_too(mut c, mut r, p, tap, w.filter, 1, ws.f.cb_plot_reset, ws.f.cb_plot_packet)?
+            c.free(tap)
+            if !e.is_empty() { drop_gatherer(mut c, p)?; continue }
+            c.set_u32(p + PL_NEXT, c.u32(r.data))
+            c.set_u32(r.data, p)
+            again = true
+        }
+        if p != 0 { used.push(p) }
+    }
+    let all = gatherers_of(c, r)
+    c.set_u32(r.data, 0)
+    for p in all {
+        if used.contains(p) { c.set_u32(p + PL_NEXT, c.u32(r.data)); c.set_u32(r.data, p); continue }
+        c.remove_tap_listener(p)?
+        r.others.retain({ o => o != p })
+        drop_gatherer(mut c, p)?
+    }
+    again
+}
+
+@overflow(wrap)
+priv fn drop_gatherer(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } {
+    c.free(c.u32(p + PL_LIST))
+    c.free(c.u32(p + PL_KEY))
+    c.g_free(p)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_plot_reset(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } {
+    c.free(c.u32(p + PL_LIST))
+    c.set_u32(p + PL_LIST, 0)
+    c.set_u32(p + PL_COUNT, 0)
+    c.set_u32(p + PL_ROOM, 0)
+    c.set_u32(p + PL_HAS, 0)
+}
+
+/// `Plot::tapPacket`
+@overflow(wrap)
+pub fn rt.Cx.cb_plot_packet(mut c: rt.Cx, p: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if edt == 0 { return 0 }
+    let rec = c.u32(pinfo + ws.at_of.packet_info_rec)
+    // WTAP_HAS_TS
+    if rec == 0 || (c.u32(rec + ws.at_of.wtap_rec_presence_flags) & 1) == 0 { return 0 }
+    let found = c.proto_get_finfo_ptr_array(c.u32(edt + ws.at_of.epan_dissect_t_tree), c.i32(p + PL_FIELD))?
+    if found == 0 { return 0 }
+    let at = c.enter(16)?
+    let some = 0u32
+    for k in 0..c.u32(found + 4) {
+        let info = c.u32(c.u32(found) + k * 4)
+        if info == 0 || c.fvalue_to_double(c.u32(info + ws.at_of.field_info_value), at)? != ws.at_of.FT_OK { continue }
+        let n = c.u32(p + PL_COUNT)
+        if n == c.u32(p + PL_ROOM) {
+            let room = if n == 0 { 256u32 } else { n * 2 }
+            let list = c.realloc(c.u32(p + PL_LIST), room * PP_SIZE)
+            if list == 0 { break }
+            c.set_u32(p + PL_LIST, list)
+            c.set_u32(p + PL_ROOM, room)
+        }
+        let when = pinfo + ws.at_of.packet_info_abs_ts
+        let (s, ns) = (c.i64(when), c.i32(when + 8))
+        let first = p + PL_START
+        if c.u32(p + PL_HAS) == 0 || s < c.i64(first) || (s == c.i64(first) && ns < c.i32(first + 8)) { c.set_i64(first, s); c.set_i32(first + 8, ns); c.set_u32(p + PL_HAS, 1) }
+        let since = pinfo + ws.at_of.packet_info_rel_cap_ts
+        let q = c.u32(p + PL_LIST) + n * PP_SIZE
+        c.set_f64(q + PP_TIME, s.to_f64() + ns.to_f64() / 1000000000.0)
+        c.set_f64(q + PP_SINCE, if c.bool(pinfo + ws.at_of.packet_info_rel_cap_ts_present) { c.i64(since).to_f64() + c.i32(since + 8).to_f64() / 1000000000.0 } else { 0.0 / 0.0 })
+        c.set_f64(q + PP_VALUE, c.f64(at))
+        c.set_u32(q + PP_FRAME, c.u32(pinfo + ws.at_of.packet_info_num))
+        c.set_u32(p + PL_COUNT, n + 1)
+        some = 1
+    }
+    c.leave(at)
+    some
+}
+
+// ---------------------------------------------------------------------------
+// The numbers
+// ---------------------------------------------------------------------------
+
+/// What is unknown stands at the end.
+priv fn plot_order(a: f64, b: f64) -> std.Ordering { if a < b || (b != b && a == a) { .Less } else if a > b || (a != a && b == b) { .Greater } else { .Equal } }
+
+/// The points of a plot in the order of their times: seconds since 1970, since the start of the capture, value and packet.
+@overflow(wrap)
+priv fn plot_points(c: rt.Cx, p: u32, capture: bool) -> Vec<(f64, f64, f64, u32)> {
+    let out: Vec<(f64, f64, f64, u32)> = Vec.with_capacity(c.u32(p + PL_COUNT).to_u64())
+    let sorted = true
+    let last = 0.0 - 1.0e300
+    for i in 0..c.u32(p + PL_COUNT) {
+        let q = c.u32(p + PL_LIST) + i * PP_SIZE
+        let one = (c.f64(q + PP_TIME), c.f64(q + PP_SINCE), c.f64(q + PP_VALUE), c.u32(q + PP_FRAME))
+        let at = if capture { one.1 } else { one.0 }
+        if at < last { sorted = false }
+        last = at
+        out.push(one)
+    }
+    // Packets nearly always come in order; those that do not are put there, and equal times stay as they came.
+    if !sorted { if capture { out.sort_by(|a, b| plot_order(a.1, b.1)) } else { out.sort_by(|a, b| plot_order(a.0, b.0)) } }
+    out
+}
+
+/// The time of the first value among the plots that are on, nothing if there is none: it is the zero of the axis.
+@overflow(wrap)
+priv fn plots_begin(mut c: rt.Cx, r: Report) -> Option<(i64, i32)> needs { rt.World } fails { rt.Thrown } {
+    let out: Option<(i64, i32)> = .None
+    for w in r.rows {
+        if w.cells[P_ON] != "TRUE" { continue }
+        let wrong: Vec<(u16, str)> = []
+        let .Some(want) = plot_wanted(mut c, w.cells, mut wrong)? else { continue }
+        let p = gatherer_for(c, r, want)
+        if p == 0 || c.u32(p + PL_HAS) == 0 { continue }
+        let (s, ns) = (c.i64(p + PL_START), c.i32(p + PL_START + 8))
+        if out is .Some((a, b)) && (a < s || (a == s && b <= ns)) { continue }
+        out = .Some((s, ns))
+    }
+    out
+}
+
+@overflow(wrap)
+fn plots_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if (r.flags & PLOT_COUNTS) != 0 { return counts_body(mut c, r)? }
+    let table = graphs_table(mut c, .Plots)?
+    // Another profile, or another window that changed the plots.
+    let again = false
+    let now = graph_rows(mut c, table)?
+    if (!now.is_empty() || (r.flags & PLOT_KEPT) != 0) && rows_differ(now, r.rows) {
+        for i in 0..now.len() {
+            if now[i].fixed { continue }
+            if i < r.rows.len() && !r.rows[i].fixed && r.rows[i].cells[P_NAME] == now[i].cells[P_NAME] { now[i].key = r.rows[i].key } else { now[i].key = r.next_key; r.next_key = r.next_key + 1 }
+        }
+        r.rows = now
+        r.flags = r.flags | PLOT_KEPT
+        again = gather_rows(mut c, mut r)?
+    }
+    let capture = (r.flags & PLOT_CAPTURE) != 0
+    let open = count_of(c) > 0
+    let f = Filler.new(graph_columns(mut c, table)?)
+    let begin = plots_begin(mut c, r)?
+    let zero = if begin is .Some((s, ns)) { s.to_f64() + ns.to_f64() / 1000000000.0 } else { 0.0 }
+    let (origin, since) = (0i64, false)
+    if begin is .Some((s, ns)) { origin = s * 1000000000 + ns.to_i64() }
+    let groups: Vec<u32> = []
+    for w in r.rows { let g = std.num.parse_u32(w.cells[P_GROUP]) ?? 1u32; if w.cells[P_ON] == "TRUE" && !groups.contains(g) { groups.push(g) } }
+    groups.sort()
+    let graphs: Vec<vamptap.data.Graph> = []
+    for _ in groups { graphs.push(vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: "", unit: .Count }, series: [], note: "" }) }
+    let named: Vec<Vec<str>> = []
+    let timed: Vec<bool> = []
+    for _ in groups { named.push([]); timed.push(true) }
+    for i in 0..r.rows.len() {
+        let w = r.rows[i].clone()
+        f.row(w.key, 0)
+        for t in w.cells { f.text(t) }
+        f.sheet.fixed.push(w.fixed)
+        let wrong = if w.fixed { [] } else { faults_of(mut c, .Uat { at: table }, w.cells)? }
+        let want = if wrong.is_empty() { plot_wanted(mut c, w.cells, mut wrong)? } else { Option.None<PlotWant> }
+        for (at, text) in wrong { f.sheet.faults.push(vamptap.data.Fault { row: i.to_u32(), column: at, text: text.clone() }) }
+        let .Some(want) = want else { continue }
+        let on = w.cells[P_ON] == "TRUE"
+        let g = std.num.parse_u32(w.cells[P_GROUP]) ?? 1u32
+        let at = groups.len()
+        for k in 0..groups.len() { if groups[k] == g { at = k } }
+        if at == groups.len() { continue }
+        if on {
+            let field = w.cells[P_FIELD].trim()
+            if !named[at].contains(field) { named[at].push(field) }
+            let t = c.proto_registrar_get_ftype(want.field)?
+            if t != ws.at_of.FT_RELATIVE_TIME { timed[at] = false }
+        }
+        let p = gatherer_for(c, r, want)
+        if p == 0 || !open { continue }
+        let factor = std.num.parse_f64(w.cells[P_FACTOR].trim()) ?? 1.0
+        let (mark, dots) = mark_of(w.cells[P_STYLE])
+        let s = vamptap.data.Series { key: w.key, name: w.cells[P_NAME].clone(), mark, ink: graph_ink(w.cells[P_COLOUR]), shown: on, dots, x: [], y: [], to: [], frame: [] }
+        for (time, rel, value, frame) in plot_points(c, p, capture) {
+            // A packet without a time since the start of the capture has no place there.
+            if capture && rel != rel { continue }
+            if capture && on && !since { since = true; origin = ((time - rel) * 1000000.0 + 0.5).to_i64() * 1000 }
+            s.x.push(if capture { rel } else { time - zero })
+            s.y.push(value * factor)
+            s.frame.push(frame)
+        }
+        graphs[at].series.push(move s)
+    }
+    for k in 0..groups.len() {
+        // One field for all has its name on the axis.
+        if named[k].len() == 1 { graphs[k].up.title = named[k][0].clone() }
+        if timed[k] && !named[k].is_empty() { graphs[k].up.unit = .Seconds }
+    }
+    let words: Vec<str> = ["$g" for g in groups]
+    let facts: Vec<vamptap.data.Item> = [
+        fact_item("groups", std.text.join(words, " ")), fact_item("origin", "$origin"), fact_item("parent", if c.uat_get_include_parent(table)? { "1" } else { "0" })
+        fact_item("child", if c.profile_has_parent(c.get_profile_name()?)? { "1" } else { "0" }), fact_item("again", if again || r.flags & PLOT_DUE != 0 { "1" } else { "0" }), fact_item("zone", "${zone_at(mut c, origin / 1000000000)?}")
+        // Without a start in the file there is nothing to count from.
+        fact_item("timeless", if capture && !since && begin is .Some(_) { "1" } else { "0" })
+    ]
+    let out: Vec<vamptap.data.Body> = [.Sheet { of: move f.sheet }, .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }]
+    for g in move graphs { out.push(.Graph { of: move g }) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Changing it
+// ---------------------------------------------------------------------------
+
+/// The group after the last one, `PlotDialog::getLastPlotIdx`.
+priv fn next_group(rows: Vec<Row>) -> str {
+    let last = 0u32
+    for w in rows { let g = std.num.parse_u32(w.cells[P_GROUP]) ?? 0u32; if g <= PLOT_GROUPS { last = std.num.max(last, g) } }
+    "${std.num.min(last + 1, PLOT_GROUPS)}"
+}
+priv fn new_plot(mut r: Report, on: bool, name: str, filter: str, style: str, field: str) {
+    let cells: Vec<str> = [if on { "TRUE" } else { "FALSE" }, next_group(r.rows), name.clone(), filter.clone(), graph_colour(r.rows.len()), style.clone(), field.clone(), "1"]
+    add_row(mut r, move cells)
+}
+
+@overflow(wrap)
+fn plots_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if (r.flags & PLOT_COUNTS) != 0 { return counts_do(mut c, mut r, verb, keys, value)? }
+    let table = graphs_table(mut c, .Plots)?
+    match verb {
+        "origin" => { r.flags = if value == "1" { r.flags | PLOT_CAPTURE } else { r.flags & (0xFFFFFFFF ^ PLOT_CAPTURE) }; return .Draw }
+        "again" => { r.flags = r.flags & (0xFFFFFFFF ^ PLOT_DUE); return .Again }
+        "hold" => {
+            if value == "1" { r.flags = r.flags | PLOT_HOLD; return .Nothing }
+            let due = r.flags & PLOT_DUE != 0
+            r.flags = r.flags & (0xFFFFFFFF ^ PLOT_HOLD ^ PLOT_DUE)
+            return if due { .Again } else { .Draw }
+        }
+        "csv" => { return if keys.is_empty() { .Wrong { text: "Select a plot in the table first." } } else { plot_csv(mut c, r, keys[0])? } }
+        "profiles" => { return .Text { text: profiles_with(mut c, "plots")? } }
+        "from" => {
+            let e = add_from(mut c, mut r, .Plots, value)?
+            if !e.is_empty() { return .Wrong { text: e } }
+        }
+        "parent" => {
+            let e = include_parent(mut c, .Plots, value == "1")?
+            return if e.is_empty() { .Draw } else { .Wrong { text: e } }
+        }
+        "clear" => { r.rows.retain({ w => w.fixed }) }
+        "add" => new_plot(mut r, false, "Frame num.", "", "Line", "frame.number")
+        "default" => {
+            if !r.rows.is_empty() { return .Nothing }
+            new_plot(mut r, true, "Frame num.", "", "Line", "frame.number")
+            new_plot(mut r, true, "Seq. num.", "tcp.srcport == 80", "Dot Step Line", "tcp.seq")
+        }
+        "plot" => {
+            let p = pairs_in(value)
+            let (filter, field, name) = (value_in(p, "filter").trim(), value_in(p, "field").trim(), value_in(p, "name"))
+            if value_in(p, "always") != "1" { for w in r.rows { if w.cells[P_FILTER] == filter && w.cells[P_FIELD] == field { return .Nothing } } }
+            new_plot(mut r, true, if name.is_empty() { field.clone() } else { name }, filter, "Line", field)
+        }
+        "cell" | "copy" | "remove" | "move" => {
+            let columns = graph_columns(mut c, table)?
+            change_rows(mut r, columns, verb, keys, value)
+        }
+        _ => { return .Nothing }
+    }
+    let e = keep_rows(mut c, mut r, .Plots)?
+    r.flags = r.flags | PLOT_KEPT
+    let again = gather_rows(mut c, mut r)?
+    if !e.is_empty() { return .Wrong { text: e } }
+    if !again { return .Draw }
+    if r.flags & PLOT_HOLD == 0 { return .Again }
+    r.flags = r.flags | PLOT_DUE
+    .Draw
+}
+
+/// `Plot::makeCsv`: always both times, and the values without the factor.
+@overflow(wrap)
+priv fn plot_csv(mut c: rt.Cx, r: Report, key: u64) -> Done needs { rt.World } fails { rt.Thrown } {
+    let begin = plots_begin(mut c, r)?
+    let zero = if begin is .Some((s, ns)) { s.to_f64() + ns.to_f64() / 1000000000.0 } else { 0.0 }
+    for w in r.rows {
+        if w.key != key { continue }
+        let wrong: Vec<(u16, str)> = []
+        let .Some(want) = plot_wanted(mut c, w.cells, mut wrong)? else { break }
+        let p = gatherer_for(c, r, want)
+        if p == 0 || w.cells[P_ON] != "TRUE" { break }
+        let o = std.bytes.Bytes.with_capacity(c.u32(p + PL_COUNT).to_u64() * 48 + 100)
+        o.push_str("\"Time (s)\",\"Time from capture start (s)\",\"Packet number\",\"${w.cells[P_NAME].replace("\"", "\"\"")}\"\n")
+        for (time, rel, value, frame) in plot_points(c, p, false) {
+            o.push_str(fixed_words(time - zero, 9))
+            o.push_str(",")
+            if rel == rel { o.push_str(fixed_words(rel, 9)) }
+            o.push_str(",$frame,${plain_number(value)}\n")
+        }
+        return .Text { text: o.into_str_lossy() }
+    }
+    .Wrong { text: "Error exporting plot as CSV. Please select one visible plot." }
+}

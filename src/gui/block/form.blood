@@ -1,0 +1,311 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Forms: preferences, capture options, extcap, import from hex dump, the export windows, Decode As and all the small ones.
+//
+// HOW TO USE IT
+//
+//   The screen keeps two things: the data, a `vamptap.data.Form`, and what the reader does with it, a `State`.
+//
+//       let s = vamptap.form.State.new()            // s.finds = true for a line to find items with
+//       s.sized(f, w, h)                            // whenever its place in the window changes
+//       s.show(f)                                   // whenever `f` was replaced or changed by you
+//       v.scope("form", |move act: vamptap.form.Act| -> Act { .Form { act } }, |mut v: ui.View<vamptap.form.Act>| -> () {
+//           vamptap.form.draw(mut v, "form", f, s, here.look)
+//       })
+//       s.hear(mut f, books, act)                   // for each `Act.Form { act }`
+//       for w in move s.wanted() { … }              // after each hear; see `Want`
+//       if s.focus(scope) is .Some(id) { …Effect.Focus { id } }     // after each hear. `scope`: the id of the scope, then the key,
+//                                                   // here ui.key("root").child("form").child("form")
+//       s.good(f)                                   // whether everything can be used: dim your button with it
+//       s.help(f)                                   // the words for the foot of the window: help of the item under the mouse
+//       s.first_fault(f)                            // shows the first item that is wrong and gives it the keyboard
+//
+//   Return in a field is yours: `v.key(.Enter, …)` for the button that finishes the form. Escape too, when no list is open.
+//
+// THE DATA. `Item.value` is text, as Wireshark's preferences file writes it; `first` is the value it goes back to.
+//
+//   Heading   a new card. value "open" or "shut": it can be folded, and is at first as it says. help: a line below it.
+//   Note      a paragraph: its text is the label.
+//   Switch    TRUE or FALSE; it keeps `true` or `1` if `first` is written so.
+//   Number    `10`, or `10 MB` with several units. Arrows up and down count, with Shift by ten.
+//   Choice    one of `names`; a name is what is shown, or `VALUE<tab>shown`. Two or three short ones stand side by side.
+//   Many      several of them, with commas between.
+//   Line, Secret, Lines       text. A secret is shown as dots until the reader asks for it.
+//   File, Folder   a path, with a button: `Want.Choose`, answer with `s.set(mut f, id, path)`.
+//   Colour    `rrggbb`, with `#` if `first` has it.
+//   Font      Qt's words: `Menlo,13,-1,5,50,0,0,0,0,0`. Name and size can be changed, the rest stays.
+//   Time      `2026-12-27 10:30:00.25`.
+//   Filter    a filter, with completion. `Want.Filter` has the questions for the desk; answer with `s.judged`, `s.valued`.
+//   Range     `vamptap.range.Choice.text`: which packets. Give the counts with `s.counts(…)`; `Want.Count` asks for more.
+//             When the form is done read it with `s.range(value)`.
+//   Rows      a small table: a line for each row, tabs between the cells, titles in a first line that begins with `#`.
+//             A click on it, or its button, is `Want.Rows`: open the table that belongs to it.
+//   Button    its caption is the value, or the label. `Want.Press`.
+//
+//   `depth` moves an item to the right, below the switch it belongs to. `on: false` dims it. `fault` stands below it in red.
+//   A form checks numbers, times and colours itself. An item that differs from `first` is marked, and can be put back.
+//   `help` shows in the foot, not in the form: 6,000 settings have to be read quickly.
+
+namespace vamptap.form
+
+pub struct State {
+    /// Shows a line at the top to find items with. ⌘F goes to it.
+    finds: bool = false
+    find: str = ""
+    /// Only what differs from its first value.
+    changed_only: bool = false
+    /// The item under the mouse, and the one that has the keyboard.
+    under: Option<u32> = .None
+    here: Option<u32> = .None
+    /// What only the window can do. Take it out with `wanted`.
+    wants: Vec<Want> = []
+    priv w: f32 = 600.0
+    priv h: f32 = 400.0
+    priv top: f32 = 0.0
+    priv shut: Vec<str> = []
+    /// Headings that were seen before, so that one is folded only the first time.
+    priv known: Vec<str> = []
+    priv words: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv words_at: Vec<u32> = []
+    priv label_wide: Vec<f32> = []
+    /// For each item: which part of it takes the keys.
+    priv kinds: Vec<u8> = []
+    priv order: Vec<u32> = []
+    priv rows: Vec<Row> = []
+    priv tall: f32 = 0.0
+    /// How many items were found.
+    priv found: u64 = 0u64
+    /// Where in the bar it was taken.
+    priv hold: Option<f32> = .None
+    priv over: Option<Over> = .None
+    priv filters: Vec<FilterPart> = []
+    priv secrets: Vec<SecretPart> = []
+    priv pads: Vec<PadPart> = []
+    priv count: vamptap.range.Counts = vamptap.range.Counts.none()
+    priv goal: Goal = .None
+}
+
+struct FilterPart { id: str, item: u32, field: vamptap.filter_field.Field }
+fn FilterPart.is_capture(p: FilterPart) -> bool { p.field.style == .Capture }
+struct SecretPart { id: str, text: ui.TextField, seen: bool }
+struct PadPart { id: str, pad: vamptap.lines.Pad }
+
+/// What gets the keyboard next.
+enum Goal { None, Item { item: u32 }, Find }
+
+/// What the window shall do now. `id` is that of the item.
+pub enum Want {
+    /// The value was changed, with each letter. `f` has it already.
+    Changed { id: str }
+    /// A button was pressed.
+    Press { id: str }
+    /// A file or folder is to be chosen. Answer with `set`.
+    Choose { id: str, save: bool, folder: bool, name: str }
+    /// The table behind a `Rows` item is wanted, at this row if one was clicked.
+    Rows { id: str, row: Option<u64> }
+    /// A question of a filter field: `Check` and `Values` go to the desk. Answer with `judged` and `valued`.
+    Filter { id: str, want: vamptap.filter_field.Want }
+    /// The counts for a range that was typed: `Ask.Count`. Answer with `counts`.
+    Count { typed: str }
+    Copy { text: str }
+    /// The text of the clipboard. Answer with `pasted`.
+    Paste { id: str }
+}
+
+pub enum Act {
+    Set { item: u32, value: str }
+    Flip { item: u32 }
+    Step { item: u32, by: f64 }
+    Name { item: u32, k: u64 }
+    Font { item: u32, name: str, size: str }
+    /// Opens the list, menu or colours that belong to an item.
+    Open { item: u32, what: Popup, x: f32 = 0.0, y: f32 = 0.0 }
+    Shut
+    Menu { act: vamptap.menu.Act }
+    /// A letter on a choice goes to the next name that begins with it.
+    Letter { item: u32, text: str }
+    Under { item: Option<u32> }
+    /// An item has the keyboard. `around`: its neighbours have to be in sight as well, because Tab only finds what is.
+    Came { item: u32, around: bool = false }
+    /// Tab, and the next stop is out of sight. `go`: there is no other stop in this row.
+    Near { item: u32, back: bool, go: bool }
+    /// Tab into the form, and its first item is out of sight.
+    First
+    Fold { item: u32 }
+    Find { text: str }
+    GoFind
+    ChangedOnly
+    Scroll { by: f32 }
+    /// The bar at the right was taken, moved, let go.
+    Grab { y: f32 }
+    Pull { y: f32 }
+    Let
+    Browse { item: u32 }
+    Press { item: u32 }
+    Rows { item: u32, row: Option<u64> }
+    PutBack { item: u32 }
+    Filter { item: u32, act: vamptap.filter_field.Act }
+    Range { item: u32, act: vamptap.range.Act }
+    Lines { item: u32, act: vamptap.lines.Act }
+    Secret { item: u32, change: ui.FieldChange }
+    See { item: u32 }
+    Hue { hue: f32 }
+    Shade { sat: f32, val: f32 }
+    Colour { item: u32, rgb: u32 }
+}
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.wanted(mut s: State) -> Vec<Want> { std.mem.replace(mut s.wants, []) }
+
+// ----------------------------------------------------------------------------
+// The data came, or the window changed
+// ----------------------------------------------------------------------------
+
+/// The form is new, or was changed by the screen. What the reader had folded, found and scrolled to stays.
+pub fn State.show(mut s: State, f: vamptap.data.Form) {
+    for n in 0u64..f.items.len() {
+        let i = f.items[n]
+        if i.control is .Heading && i.value.len() > 0u64 && !s.knows(i.id) { s.known.push(i.id.clone()); if i.value == "shut" { s.shut.push(i.id.clone()) } }
+        match i.control {
+            .Filter { capture } => {
+                if s.filter_at(i.id) is .Some(k) { s.filters[k].item = n.to_u32(); if s.filters[k].field.value() != i.value { s.filters[k].field.text.set(i.value) } }
+                else {
+                    let x = vamptap.filter_field.Field.new(if capture { .Capture } else { .Form })
+                    x.text.set(i.value)
+                    x.hint = i.hint.clone()
+                    s.filters.push(FilterPart { id: i.id.clone(), item: n.to_u32(), field: move x })
+                }
+            }
+            .Secret => {
+                if s.secret_at(i.id) is .Some(k) { if s.secrets[k].text.value != i.value { s.secrets[k].text.set(i.value) } }
+                else { let t = ui.TextField {}; t.set(i.value); s.secrets.push(SecretPart { id: i.id.clone(), text: move t, seen: false }) }
+            }
+            .Lines => {
+                if s.pad_at(i.id) is .Some(k) { if s.pads[k].pad.text != i.value { s.pads[k].pad.set(i.value) } }
+                else { let p = vamptap.lines.Pad.new(); p.set(i.value); s.pads.push(PadPart { id: i.id.clone(), pad: move p }) }
+            }
+            _ => {}
+        }
+    }
+    s.kinds = [match i.control { .Lines => 2u8, .Range => 3u8, .Many { names } => if names.len() <= TICKS { 4u8 } else { 0u8 }, .Number { .. } | .File { .. } | .Folder | .Secret | .Colour => 5u8, .Font => 6u8, _ => 0u8 } for i in f.items]
+    s.label_wide = [wide(label_of(i)) for i in f.items]
+    s.index_items(f)
+    s.fit_pads()
+    s.sift(f)
+    s.lay(f)
+}
+
+pub fn State.sized(mut s: State, f: vamptap.data.Form, w: f32, h: f32) {
+    if s.w == w && s.h == h { return }
+    s.w = w
+    s.h = h
+    s.over = .None
+    s.fit_pads()
+    s.lay(f)
+}
+
+priv fn State.fit_pads(mut s: State) { let w = s.width() - PAD * 2.0; for k in 0u64..s.pads.len() { s.pads[k].pad.sized(w) } }
+
+priv fn State.knows(s: State, id: str) -> bool { for x in s.known { if x == id { return true } }; false }
+fn State.filter_at(s: State, id: str) -> Option<u64> { for k in 0u64..s.filters.len() { if s.filters[k].id == id { return .Some(k) } }; .None }
+fn State.secret_at(s: State, id: str) -> Option<u64> { for k in 0u64..s.secrets.len() { if s.secrets[k].id == id { return .Some(k) } }; .None }
+fn State.pad_at(s: State, id: str) -> Option<u64> { for k in 0u64..s.pads.len() { if s.pads[k].id == id { return .Some(k) } }; .None }
+fn State.pad_lines(s: State, id: str) -> u64 { if s.pad_at(id) is .Some(k) { s.pads[k].pad.lines() } else { 1u64 } }
+
+pub fn item_at(f: vamptap.data.Form, id: str) -> Option<u64> { for k in 0u64..f.items.len() { if f.items[k].id == id { return .Some(k) } }; .None }
+
+/// What is wrong with an item, as it stands below it. A filter that is being typed says it itself.
+pub fn State.says(s: State, i: vamptap.data.Item) -> str {
+    let own = fault_of(i)
+    if own.len() > 0u64 || !i.on { return own }
+    if i.control is .Filter { .. } && s.filter_at(i.id) is .Some(k) { if !s.filters[k].field.live && s.filters[k].field.shown() == .Bad { return s.filters[k].field.verdict.why.clone() } }
+    ""
+}
+
+pub fn State.good(s: State, f: vamptap.data.Form) -> bool {
+    for i in f.items {
+        if i.on && s.says(i).len() > 0u64 { return false }
+        if i.control is .Range && !s.range(i.value).good(s.count) { return false }
+        if i.control is .Filter { .. } && i.on && s.filter_at(i.id) is .Some(k) && !s.filters[k].field.good() { return false }
+    }
+    true
+}
+
+/// Shows the first item that is wrong and gives it the keyboard. False if there is none.
+pub fn State.first_fault(mut s: State, f: vamptap.data.Form) -> bool {
+    for k in 0u64..f.items.len() { if f.items[k].on && s.says(f.items[k]).len() > 0u64 { s.go(f, f.items[k].id); return true } }
+    false
+}
+
+/// Shows an item, unfolds its card, and gives it the keyboard.
+pub fn State.go(mut s: State, f: vamptap.data.Form, id: str) {
+    let .Some(k) = item_at(f, id) else { return }
+    s.find = ""
+    s.changed_only = false
+    let h = k
+    while h > 0u64 && !(f.items[h].control is .Heading) { h -= 1u64 }
+    s.shut = [x.clone() for x in s.shut if x != f.items[h].id]
+    s.sift(f)
+    s.lay(f)
+    s.reveal(k.to_u32())
+    s.goal = .Item { item: k.to_u32() }
+}
+
+/// The help of the item under the mouse, or else of the one with the keyboard.
+pub fn State.help(s: State, f: vamptap.data.Form) -> str {
+    for x in [s.under, s.here] { if x is .Some(k) && k.to_u64() < f.items.len() && f.items[k.to_u64()].help.len() > 0u64 { return f.items[k.to_u64()].help.clone() } }
+    ""
+}
+
+/// Which control wants the keyboard now, once.
+pub fn State.focus(mut s: State, scope: ui.Id) -> Option<ui.Id> {
+    let at = scope.child("page").child("body").child("in").child("rows").child("row")
+    match std.mem.replace(mut s.goal, .None) {
+        .None => .None
+        .Find => .Some(scope.child("page").child("bar").child("mid").child("find"))
+        .Item { item } => {
+            s.here = .Some(item)
+            let place = at.index(item.to_u64()).child("place")
+            let c = place.child("c")
+            .Some(match s.inner(item) { 1u8 => c.child("box").child("mid").child("text"), 2u8 => c.child("pad"), 3u8 => c.child("box").child("choices").child("rows"), 4u8 => c.index(0u64), 5u8 => place.child("line").child("c"), 6u8 => place.child("line").child("name").child("c"), _ => c })
+        }
+    }
+}
+
+/// Whether the part that takes the keys lies deeper: in a filter, in many lines, in the range box, in a column of ticks, beside a button.
+priv fn State.inner(s: State, item: u32) -> u8 {
+    for x in s.filters { if x.item == item { return 1u8 } }
+    if item.to_u64() < s.kinds.len() { s.kinds[item.to_u64()] } else { 0u8 }
+}
+
+// ---- answers ----
+
+/// The value of an item, from the screen: a file was chosen, or something else depends on it.
+pub fn State.set(mut s: State, mut f: vamptap.data.Form, id: str, value: str) {
+    if item_at(f, id) is .Some(k) { f.items[k].value = value.clone(); s.show(f) }
+}
+
+pub fn State.judged(mut s: State, f: vamptap.data.Form, b: vamptap.filter_field.Books, id: str, move v: vamptap.filter_field.Verdict) {
+    if s.filter_at(id) is .Some(k) { if s.filters[k].is_capture() { s.filters[k].field.judged(b.capture, move v) } else { s.filters[k].field.judged(b.display, move v) }; s.lay(f) }
+}
+
+pub fn State.valued(mut s: State, b: vamptap.filter_field.Books, id: str, field: str, move values: Vec<vamptap.filter_field.Value>) {
+    if s.filter_at(id) is .Some(k) { s.filters[k].field.valued(b.display, field, move values) }
+}
+
+pub fn State.counts(mut s: State, move n: vamptap.range.Counts) { s.count = move n }
+
+/// Which packets the value of a range item means, now that the counts are known: never an empty choice.
+pub fn State.range(s: State, value: str) -> vamptap.range.Choice {
+    let c = vamptap.range.Choice.of(value)
+    c.settle(s.count)
+    c
+}
+
+pub fn State.pasted(mut s: State, mut f: vamptap.data.Form, b: vamptap.filter_field.Books, id: str, text: str) {
+    let .Some(k) = item_at(f, id) else { return }
+    if s.pad_at(id) is .Some(p) { s.pads[p].pad.insert(text); s.write(mut f, k, s.pads[p].pad.text.clone()) }
+    if s.filter_at(id) is .Some(p) { if s.filters[p].is_capture() { s.filters[p].field.paste(b.capture, text) } else { s.filters[p].field.paste(b.display, text) }; s.write(mut f, k, s.filters[p].field.value()) }
+}

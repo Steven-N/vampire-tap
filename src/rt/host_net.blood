@@ -1,0 +1,190 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Sockets and signals of the real system, for `HostOs`
+// ============================================================================
+//
+// Addresses, options and numbers are macOS's on our side. Linux has other numbers for a few of them, and
+// an address there starts with two bytes for its family instead of its length and its family.
+
+priv fn host_family(f: i32) -> i32 { if std.os.linux() && f == 30 { 10 } else { f } }
+
+/// An address as the system wants it.
+priv fn host_address(a: [u8]) -> std.os.SockAddrIn {
+    let b: [u8; 128] = [0u8; 128]
+    for i in 0u64..std.num.min(a.len(), 128u64) { b[i] = a[i] }
+    let zero: [u8; 120] = [0u8; 120]
+    for i in 0u64..120 { zero[i] = b[i + 8] }
+    let family = b[1].to_i32()
+    std.os.SockAddrIn {
+        len: if std.os.linux() { host_family(family).to_u8() } else { b[0] }, family: if std.os.linux() { 0u8 } else { b[1] },
+        port: b[2].to_u16() | (b[3].to_u16() << 8), addr: b[4].to_u32() | (b[5].to_u32() << 8) | (b[6].to_u32() << 16) | (b[7].to_u32() << 24), zero
+    }
+}
+priv fn no_address() -> std.os.SockAddrIn { std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] } }
+/// The same the other way: the first `len` bytes of it.
+priv fn our_address(a: std.os.SockAddrIn, len: u32, mut into: Vec<u8>) {
+    let family = if std.os.linux() { if a.len == 10 { 30u8 } else { a.len } } else { a.family }
+    let b: Vec<u8> = [if std.os.linux() { len.to_u8() } else { a.len }, family, (a.port & 255).to_u8(), (a.port >> 8).to_u8()]
+    for i in 0u32..4 { b.push(((a.addr >> (i * 8)) & 255).to_u8()) }
+    b.push_bytes(a.zero[0..120])
+    into.clear()
+    into.push_bytes(b[0..std.num.min(len.to_u64(), 128u64)])
+}
+
+priv fn new_socket(family: i32, kind: i32, proto: i32) -> i32 needs { std.os.Libc } {
+    try {
+        let fd = std.os.Libc.socket(host_family(family), kind, proto)?
+        std.os.Libc.fcntl(fd, 2, 1)?
+        // To write to somebody who has gone is an error, not the end of the program.
+        if !std.os.linux() { let _ = std.os.Libc.setsockopt(fd, 0xffff, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4) ?? 0i32 }
+        fd
+    } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+priv fn take_guest(fd: i32, mut from: Vec<u8>) -> i32 needs { std.os.Libc } {
+    let a = no_address()
+    let n = std.os.SockLen { len: 128 }
+    try {
+        let r = std.os.Libc.accept(fd, mut a, mut n)?
+        std.os.Libc.fcntl(r, 2, 1)?
+        if !std.os.linux() { let _ = std.os.Libc.setsockopt(r, 0xffff, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4) ?? 0i32 }
+        our_address(a, n.len, mut from)
+        r
+    } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+priv fn name_of_socket(fd: i32, other: bool, mut into: Vec<u8>) -> i32 needs { std.os.Libc } {
+    let a = no_address()
+    let n = std.os.SockLen { len: 128 }
+    try {
+        if other { std.os.Libc.getpeername(fd, mut a, mut n)? } else { std.os.Libc.getsockname(fd, mut a, mut n)? }
+        our_address(a, n.len, mut into)
+        0i32
+    } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+
+/// Options of a socket that Linux numbers in another way: ours, theirs.
+priv const LINUX_OPTIONS: [(i32, i32); 10] = [(4, 2), (8, 9), (0x20, 6), (0x80, 13), (0x100, 10), (0x200, 15), (0x1001, 7), (0x1002, 8), (0x1007, 4), (0x1008, 3)]
+priv fn host_option(level: i32, name: i32) -> (i32, i32) {
+    if !std.os.linux() { return (level, name) }
+    if level == 41 && name == 27 { return (41, 26) }
+    if level != 0xffff { return (level, name) }
+    for (a, b) in LINUX_OPTIONS { if a == name { return (1, b) } }
+    (1, -1)
+}
+priv fn set_socket_option(fd: i32, level: i32, name: i32, v: i32) -> i32 needs { std.os.Libc } {
+    let (l, n) = host_option(level, name)
+    try { std.os.Libc.setsockopt(fd, l, n, std.os.SockOpt { value: v }, 4)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+priv fn socket_option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32 needs { std.os.Libc } {
+    let (l, n) = host_option(level, name)
+    let v = std.os.SockValue { bytes: [0u8; 128] }
+    let len = std.os.SockLen { len: 128 }
+    let r = try { std.os.Libc.getsockopt(fd, l, n, mut v, mut len)? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+    // What went wrong with the socket is an error code of the system.
+    if level == 0xffff && name == 0x1007 { v.put_u32_le(0, mac_code(v.load_u32_le(0).to_i32()).to_u32()) }
+    into.clear()
+    into.push_bytes(v.bytes[0..std.num.min(len.len.to_u64(), 128u64)])
+    r
+}
+
+/// Sends one packet to an address of IPv4 or IPv6.
+priv fn send_packet(fd: i32, b: [u8], a: [u8]) -> i64 needs { std.os.Libc } {
+    if a.len() < 16 || (a[1] == 30 && a.len() < 28) { return 0i64 - EINVAL.to_i64() }
+    let port = (a[2].to_u16() << 8) | a[3].to_u16()
+    let to = if a[1] == 30 {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: big_u64(a[8..16]), lo: big_u64(a[16..24]) }, port)
+    } else {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: (big_u64([0, 0, 0, 0, a[4], a[5], a[6], a[7]]) & 0xffffffff).to_u32() }, port)
+    }
+    let s = std.os.from_raw(fd)
+    let r = try { std.os.send_to(s, to, b)?.to_i64() } catch { std.os.Errno { code } => minus(code) }
+    let _ = std.os.into_raw(move s)
+    r
+}
+priv fn big_u64(b: [u8]) -> u64 { let v: u64 = 0; for x in b { v = (v << 8) | x.to_u64() }; v }
+/// Receives one packet and tells who sent it. Only UDP says so: for all others it is a plain read, with
+/// nobody in `from`.
+priv fn receive_packet(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 needs { std.os.Libc } {
+    from.clear()
+    let kind: Vec<u8> = []
+    let own: Vec<u8> = []
+    if socket_option(fd, 0xffff, 0x1008, mut kind) != 0 || name_of_socket(fd, false, mut own) != 0 || kind[0] != 2 || own.len() < 2 || (own[1] != 2 && own[1] != 30) {
+        return try { std.os.Libc.read(fd, mut into)? } catch { std.os.Errno { code } => minus(code) }
+    }
+    let s = std.os.from_raw(fd)
+    // A packet from nobody, after a `shutdown`, is one of length 0.
+    let r = try {
+        let d = std.os.recv_from_slice(s, mut into)?
+        let port = d.addr.port()
+        from.clear()
+        match d.addr {
+            .V4 { ip, .. } => {
+                from.push_bytes([16u8, 2, (port >> 8).to_u8(), (port & 255).to_u8()])
+                for i in 0u32..4 { from.push(((ip.addr >> (24 - i * 8)) & 255).to_u8()) }
+                for _ in 0u32..8 { from.push(0) }
+            }
+            .V6 { ip, scope_id, .. } => {
+                from.push_bytes([28u8, 30, (port >> 8).to_u8(), (port & 255).to_u8(), 0, 0, 0, 0])
+                for v in [ip.hi, ip.lo] { for i in 0u32..8 { from.push(((v >> (56 - i * 8)) & 255).to_u8()) } }
+                for i in 0u32..4 { from.push(((scope_id >> (i * 8)) & 255).to_u8()) }
+            }
+        }
+        d.len.to_i64()
+    } catch { std.os.Errno { code } => if mac_code(code) == EAFNOSUPPORT { 0i64 } else { minus(code) } }
+    let _ = std.os.into_raw(move s)
+    r
+}
+
+
+// ---------------------------------------------------------------------------
+// Signals. Blood code cannot be called by the system in the middle of something, so a signal that
+// somebody wants to know of is only noted, in a file that can be waited for.
+// ---------------------------------------------------------------------------
+
+/// `how` 0: the signal does what it always does; 1: nothing; 2: it is noted in `file`, which is made
+/// if it is below 0. `watched` has a bit for each signal that is noted from now on. Returns `file`.
+priv fn note_signal(file: i32, s: i32, how: i32, watched: u32) -> i32 needs { std.sys.ProcSys, std.os.KqueueSys, std.os.EpollSys, std.os.Libc } {
+    let host = host_signal(s)
+    if host == 0 { return file }
+    try {
+        if std.os.linux() {
+            let one = std.sys.SigSet { words: [0u64; 16] }
+            one.words[0] = 1u64 << (host - 1).to_u64()
+            let old = std.sys.SigSet { words: [0u64; 16] }
+            let _ = std.sys.ProcSys.sigmask(if how == 2 { 0 } else { std.os.SIG_UNBLOCK }, mut one, mut old)
+            let _ = std.sys.ProcSys.signal(host, if how == 1 { 1u64 } else { 0u64 })
+            if file < 0 && how != 2 { return file }
+            let all = std.sys.SigSet { words: [0u64; 16] }
+            for i in 1i32..32 {
+                if (watched >> i.to_u32()) & 1 != 0 && host_signal(i) != 0 { all.words[0] = all.words[0] | (1u64 << (host_signal(i) - 1).to_u64()) }
+            }
+            return std.os.EpollSys.signalfd(file, all, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?
+        }
+        let kq = file
+        if kq < 0 && how == 2 { kq = std.os.KqueueSys.kqueue()?; std.os.Libc.fcntl(kq, 2, 1)? }
+        // A program that does not care about its children does not get to wait for them either.
+        let _ = std.sys.ProcSys.signal(host, if how == 0 || s == 20 { 0u64 } else { 1u64 })
+        if kq >= 0 {
+            let change = std.os.Kevent64 { ident: host.to_u64(), filter: std.os.EVFILT_SIGNAL, flags: if how == 2 { std.os.EV_ADD | std.os.EV_CLEAR } else { std.os.EV_DELETE }, udata: 0 }
+            let got = change
+            let r = try { std.os.KqueueSys.kevent64_one(kq, change, 1, mut got, 0, 0, .None)? } catch { std.os.Errno { code } => if how == 2 { 0i32 - code } else { 0i32 } }
+            if r < 0 { return r }
+        }
+        kq
+    } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+/// The next signal that has come, or 0.
+priv fn noted_signal(file: i32) -> i32 needs { std.os.KqueueSys, std.os.EpollSys } {
+    if std.os.linux() {
+        let info = std.os.SignalfdSiginfo { words: [0u32; 32] }
+        let n = std.os.EpollSys.signalfd_read(file, mut info, 128) ?? 0i64
+        return if n == 128 { mac_signal(info.words[0].to_i32()) } else { 0 }
+    }
+    let none = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    let e = none
+    let n = std.os.KqueueSys.kevent64_one(file, none, 0, mut e, 1, 0, .Some(std.os.Timespec { sec: 0, nsec: 0 })) ?? 0i32
+    if n == 1 && e.filter == std.os.EVFILT_SIGNAL { e.ident.to_i32() } else { 0 }
+}

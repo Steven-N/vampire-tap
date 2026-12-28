@@ -1,0 +1,405 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Changing a table: its cells in place, and its rows. The Sheet always has what is seen, also in the middle of a word.
+
+namespace vamptap.table
+
+// ----------------------------------------------------------------------------
+// What can be changed
+// ----------------------------------------------------------------------------
+
+fn Table.is_fixed(_t: Table, s: vamptap.data.Sheet, row: u64) -> bool { row < s.fixed.len() && s.fixed[row] }
+
+pub fn Table.can_change(t: Table, s: vamptap.data.Sheet, row: u64, column: u64) -> bool {
+    let c = s.columns[column].cell
+    !(c is .Note) && !(c is .Heading) && !t.is_fixed(s, row)
+}
+
+/// Whether any column can be changed at all.
+fn Table.has_cells(_t: Table, s: vamptap.data.Sheet) -> bool { for c in s.columns { if !(c.cell is .Note) { return true } }; false }
+
+/// The cell Return would edit: that of the current column, or else the first of the row that can be typed in.
+fn Table.cell_here(t: Table, s: vamptap.data.Sheet) -> Option<u64> {
+    let .Some(at) = t.at else { return .None }
+    let row = t.seen[at].to_u64()
+    if t.column.len() > 0u64 && t.slot_of(s, t.column) is .Some(_) && s.column(t.column) is .Some(c) && t.can_change(s, row, c) { return .Some(c) }
+    if s.column(t.first_cell(s)) is .Some(c) && t.can_change(s, row, c) { return .Some(c) }
+    .None
+}
+
+fn Table.can_edit_here(t: Table, s: vamptap.data.Sheet) -> bool { t.cell_here(s) is .Some(_) }
+
+/// The check mark Space would turn: that of the current column, or the first of the row.
+fn Table.switch_here(t: Table, s: vamptap.data.Sheet) -> Option<u64> {
+    let .Some(at) = t.at else { return .None }
+    let row = t.seen[at].to_u64()
+    let first: Option<u64> = .None
+    for x in t.slots {
+        let c = x.column.to_u64()
+        if !(s.columns[c].cell is .Switch) || !t.can_change(s, row, c) { continue }
+        if s.columns[c].id == t.column { return .Some(c) }
+        if first is .None { first = .Some(c) }
+    }
+    first
+}
+
+// ----------------------------------------------------------------------------
+// Cells
+// ----------------------------------------------------------------------------
+
+/// Whether a check mark is set.
+pub fn is_on(text: [u8]) -> bool { text == b"1" || text == b"TRUE" || text == b"true" || text == b"True" || text == b"yes" }
+
+/// Writes a cell, and says so.
+fn Table.put_cell(mut t: Table, mut s: vamptap.data.Sheet, key: u64, column: str, text: str, mut out: Vec<Wish>) {
+    let .Some(c) = s.column(column) else { return }
+    for r in 0u64..s.len() {
+        if s.keys[r] != key { continue }
+        if std.bytes.of_str(s.words(r, c, true)) == std.bytes.of_str(text) { return }
+        s.set(r, c, text)
+        t.hay = Hay.none()
+        if t.edit is .Some(e) && e.key == key && e.column == column && e.text != text { t.set_edit_text(text) }
+        t.put_chosen(s)
+        out.push(.Changed { how: .Cell { key, column: column.clone(), text: text.clone() } })
+        return
+    }
+}
+
+fn Table.set_edit_text(mut t: Table, text: str) {
+    if std.mem.replace(mut t.edit, Option<Edit>.None) is .Some(e) { e.text = text.clone(); e.field.set(text); t.edit = .Some(move e) }
+}
+
+/// Turns a check mark over, in every selected row to what this one becomes.
+fn Table.turn(mut t: Table, mut s: vamptap.data.Sheet, row: u64, column: u64, mut out: Vec<Wish>) {
+    let on = !is_on(s.bytes(row, column)) && !(s.num(row, column) == 1.0 && s.cells[column].ends.len() == 0u64)
+    // As the sheet writes it: TRUE and FALSE, or 1 and 0.
+    let words = false
+    for r in 0u64..s.len() { let b = s.bytes(r, column); if b == b"TRUE" || b == b"FALSE" { words = true; break } }
+    let text = if words { if on { "TRUE" } else { "FALSE" } } else if on { "1" } else { "0" }
+    let id = s.columns[column].id.clone()
+    let keys: Vec<u64> = [s.keys[row]]
+    if t.picked.contains(s.keys[row]) { for r in t.seen { let k = s.keys[r.to_u64()]; if k != s.keys[row] && t.picked.contains(k) && t.can_change(s, r.to_u64(), column) { keys.push(k) } } }
+    for k in keys { t.put_cell(mut s, k, id, text, mut out) }
+}
+
+/// Opens the current cell: a field, a list, or a question to the window.
+fn Table.start_edit(mut t: Table, mut s: vamptap.data.Sheet, mut out: Vec<Wish>) {
+    let .Some(c) = t.cell_here(s) else { return }
+    let row = t.seen[t.at ?? 0u64].to_u64()
+    let key = s.keys[row]
+    let id = s.columns[c].id.clone()
+    t.column = id.clone()
+    t.reveal()
+    if t.slot_of(s, id) is .Some(k) { t.reveal_slot(k) }
+    let was = s.words(row, c, true)
+    let names: Vec<str> = []
+    let typed = true
+    match s.columns[c].cell {
+        .Switch => { t.turn(mut s, row, c, mut out); return }
+        .Colour => { out.push(.PickColour { key, column: id }); return }
+        .Choice { names: all } => { typed = false; names = all.clone() }
+        _ => {}
+    }
+    if !typed && names.len() == 0u64 { out.push(.Choices { key, column: id.clone() }) }
+    let marked: Option<u64> = .None
+    for k in 0u64..names.len() { if names[k] == was { marked = .Some(k) } }
+    let field = ui.TextField {}
+    field.set(was)
+    field.select_all()
+    t.edit = .Some(Edit { key, column: id, text: was.clone(), field: move field, was, typed, names, about: [], full: [], marked, first: 0u64 })
+    if marked is .Some(k) { t.mark(k) }
+    t.want = .Some(if typed { WANT_FIELD } else { WANT_TABLE })
+}
+
+/// The button of a file cell.
+fn Table.browse(mut t: Table, mut out: Vec<Wish>) { if t.current is .Some(key) { out.push(.Browse { key, column: t.column.clone() }) } }
+
+fn Table.close_edit(mut t: Table) { t.edit = .None }
+
+fn Table.end_edit(mut t: Table, mut s: vamptap.data.Sheet, keep: bool, mut out: Vec<Wish>) {
+    t.want = .Some(WANT_TABLE)
+    let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+    if !keep { t.put_cell(mut s, e.key, e.column, e.was, mut out) }
+}
+
+fn Table.typed(mut t: Table, mut s: vamptap.data.Sheet, text: str, mut out: Vec<Wish>) {
+    let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+    e.text = text.clone()
+    let key = e.key
+    let id = e.column.clone()
+    if s.column(id) is .Some(c) && s.columns[c].cell is .Filter { .. } { complete(mut e) }
+    t.edit = .Some(move e)
+    t.put_cell(mut s, key, id, text, mut out)
+}
+
+/// The names of fields that begin with the word before the caret.
+priv fn complete(mut e: Edit) {
+    e.names = []
+    e.about = []
+    e.full = []
+    e.marked = .None
+    e.first = 0u64
+    for x in vamptap.suggestions(e.text) {
+        // Looking for a word in the packets is for the main window.
+        if x.text { continue }
+        e.names.push(x.show.clone())
+        e.about.push(x.about.clone())
+        e.full.push(x.full.clone())
+    }
+}
+
+/// Where the list below the open cell is: x, y, width and height. Above the cell if there is no room below.
+pub fn Table.list_place(t: Table, s: vamptap.data.Sheet) -> Option<(f32, f32, f32, f32)> {
+    let .Some(e) = t.edit else { return .None }
+    let n = e.names.len()
+    if n == 0u64 { return .None }
+    let .Some((x, y, w)) = t.cell_box(s, e.key, e.column) else { return .None }
+    let names: f32 = 0.0
+    let about: f32 = 0.0
+    for k in 0u64..n {
+        names = fmax(names, list_name(e, k))
+        if k < e.about.len() { about = fmax(about, width_of(std.bytes.of_str(e.about[k]))) }
+    }
+    let wide = fmin(fmax(names + (if about > 0.0 { about + 18.0 } else { 0.0 }) + 32.0, fmin(w, 260.0)), t.w - 12.0)
+    let high = pt(vamptap.min64(n, LIST_ROWS)) * LIST_H + 10.0
+    let below = y + ROW_H + 2.0 + high <= t.h || (if t.list_over { t.home.y + y } else { y }) < high
+    .Some((fmax(fmin(x, t.w - wide - 6.0), 6.0), if below { y + ROW_H + 2.0 } else { y - high - 2.0 }, wide, high))
+}
+
+/// About how wide a name in the list is; those of fields have letters of one width.
+fn list_name(e: Edit, k: u64) -> f32 { if e.about.len() > 0u64 { pt(e.names[k].len()) * 7.5 } else { width_of(std.bytes.of_str(e.names[k])) } }
+
+/// Whether a point is in the list, and on which name.
+fn Table.list_at(t: Table, s: vamptap.data.Sheet, at: (f32, f32)) -> Option<Option<u64>> {
+    let .Some((x, y, w, h)) = t.list_place(s) else { return .None }
+    let (px, py) = at
+    if px < x || py < y || px >= x + w || py >= y + h { return .None }
+    let .Some(e) = t.edit else { return .None }
+    let k = e.first + fmax((py - y - 5.0) / LIST_H, 0.0).to_f64().to_u64()
+    if k < e.names.len() && k < e.first + LIST_ROWS { .Some(.Some(k)) } else { .Some(.None) }
+}
+
+fn Table.scroll_list(mut t: Table, dy: f32) {
+    let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+    let most = vamptap.sat_sub(e.names.len(), LIST_ROWS)
+    if dy > 0.0 { e.first = vamptap.min64(e.first + 1u64, most) } else if dy < 0.0 { e.first = vamptap.sat_sub(e.first, 1u64) }
+    t.edit = .Some(move e)
+}
+
+/// Marks a name in the list and keeps it on show.
+fn Table.mark(mut t: Table, at: u64) {
+    if t.edit is .Some(_) {
+        let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+        e.marked = .Some(at)
+        if at < e.first { e.first = at } else if at >= e.first + LIST_ROWS { e.first = at + 1u64 - LIST_ROWS }
+        t.edit = .Some(move e)
+    }
+}
+
+/// Takes a name from the list. A choice is made by it; a filter goes on.
+fn Table.take(mut t: Table, mut s: vamptap.data.Sheet, at: u64, mut out: Vec<Wish>) {
+    let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+    if at >= e.names.len() { t.edit = .Some(move e); return }
+    let key = e.key
+    let id = e.column.clone()
+    let text = if e.full.len() > at { e.full[at].clone() } else { e.names[at].clone() }
+    if e.typed {
+        e.text = text.clone()
+        e.field.set(text)
+        e.away = false
+        e.names = []
+        e.about = []
+        e.full = []
+        e.marked = .None
+        t.edit = .Some(move e)
+        t.want = .Some(WANT_FIELD)
+    } else { t.want = .Some(WANT_TABLE) }
+    t.put_cell(mut s, key, id, text, mut out)
+}
+
+/// A key while a cell is open. False if it means what it always means.
+fn Table.edit_key(mut t: Table, mut s: vamptap.data.Sheet, key: ui.KeyIn, m: ui.Mods, mut out: Vec<Wish>) -> bool {
+    let .Some(e) = t.edit else { return false }
+    let n = e.names.len()
+    let marked = e.marked
+    let list_only = !e.typed
+    match key {
+        .Escape => { if marked is .Some(_) && !list_only { t.unmark() } else { t.end_edit(mut s, false, mut out) } }
+        .Enter | .Space => { if marked is .Some(k) { t.take(mut s, k, mut out) } else { t.end_edit(mut s, true, mut out) } }
+        .Tab => {
+            if marked is .Some(k) { t.take(mut s, k, mut out); if !list_only { return true } }
+            t.end_edit(mut s, true, mut out)
+            t.next_cell(mut s, m.shift, mut out)
+        }
+        .Down => { if n > 0u64 { t.mark(if marked is .Some(k) { (k + 1u64) % n } else { 0u64 }) } }
+        .Up => { if n > 0u64 { t.mark(if marked is .Some(k) { (k + n - 1u64) % n } else { n - 1u64 }) } }
+        .PageDown => { if n > 0u64 { t.mark(vamptap.min64((marked ?? 0u64) + LIST_ROWS, n - 1u64)) } }
+        .PageUp => { if n > 0u64 { t.mark(vamptap.sat_sub(marked ?? 0u64, LIST_ROWS)) } }
+        .Home => { if n > 0u64 { t.mark(0u64) } }
+        .End => { if n > 0u64 { t.mark(n - 1u64) } }
+        _ => {}
+    }
+    true
+}
+
+fn Table.unmark(mut t: Table) { if std.mem.replace(mut t.edit, Option<Edit>.None) is .Some(e) { e.marked = .None; t.edit = .Some(move e) } }
+
+/// Tab: on to the next cell that can be typed in or chosen, in this row or the next.
+fn Table.next_cell(mut t: Table, mut s: vamptap.data.Sheet, back: bool, mut out: Vec<Wish>) {
+    let .Some(at) = t.at else { return }
+    let n = t.slots.len()
+    let k = t.slot_of(s, t.column) ?? 0u64
+    for _ in 0u64..(2u64 * n) {
+        if back {
+            if k == 0u64 { if at == 0u64 { return }; at -= 1u64; k = n - 1u64 } else { k -= 1u64 }
+        } else {
+            k += 1u64
+            if k >= n { k = 0u64; at += 1u64; if at >= t.seen.len() { return } }
+        }
+        let c = t.slots[k].column.to_u64()
+        let cell = s.columns[c].cell
+        if t.can_change(s, t.seen[at].to_u64(), c) && !(cell is .Switch) && !(cell is .Colour) {
+            t.pick(s, at, false, false, mut out)
+            t.column = s.columns[c].id.clone()
+            t.start_edit(mut s, mut out)
+            return
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rows
+// ----------------------------------------------------------------------------
+
+/// The selected rows if they are neighbours that can be moved: from, and the one after the last.
+fn Table.block_of(t: Table, s: vamptap.data.Sheet) -> Option<(u64, u64)> {
+    if !t.rows_change || t.chosen == 0u64 || t.marks.len() > 0u64 { return .None }
+    let from: Option<u64> = .None
+    let to: u64 = 0u64
+    for r in 0u64..s.len() {
+        if !t.picked.contains(s.keys[r]) { continue }
+        if t.is_fixed(s, r) { return .None }
+        if from is .None { from = .Some(r) } else if r != to { return .None }
+        to = r + 1u64
+    }
+    if from is .Some(a) { .Some((a, to)) } else { .None }
+}
+
+/// Whether the selected rows can go up, and down.
+pub fn Table.can_move(t: Table, s: vamptap.data.Sheet) -> (bool, bool) {
+    if t.block_of(s) is .Some((from, to)) { (from > 0u64, to < free_rows(s)) } else { (false, false) }
+}
+
+/// Whether there is a selected row that can be removed.
+pub fn Table.own_rows(t: Table, s: vamptap.data.Sheet) -> bool {
+    if !t.rows_change { return false }
+    for r in 0u64..s.len() { if t.picked.contains(s.keys[r]) && !t.is_fixed(s, r) { return true } }
+    false
+}
+
+/// After rows were added, removed or moved. The columns keep their widths, so that nothing jumps.
+fn Table.again(mut t: Table, s: vamptap.data.Sheet) {
+    t.rows = s.len()
+    t.hay = Hay.none()
+    t.put_order(s)
+    t.put_rows(s)
+    t.reveal()
+}
+
+fn Table.only(mut t: Table, key: u64) {
+    t.picked.clear()
+    t.picked.insert(key)
+    t.current = .Some(key)
+    t.anchor = .Some(key)
+}
+
+fn Table.add_row(mut t: Table, mut s: vamptap.data.Sheet, mut out: Vec<Wish>) {
+    if !t.rows_change { return }
+    if t.edit is .Some(_) { t.close_edit() }
+    if t.find.len() > 0u64 { t.find = "" }
+    t.limit = .None
+    let to = if t.new_on_top { 0u64 } else if t.at is .Some(k) { vamptap.min64(t.seen[k].to_u64() + 1u64, free_rows(s)) } else { free_rows(s) }
+    let rows: Vec<u32> = []
+    for r in 0u64..s.len() { rows.push(r.to_u32()) }
+    try rows.insert(to, vamptap.data.NEW_ROW)
+    s.arrange(rows)
+    t.only(s.keys[to])
+    t.again(s)
+    out.push(.Changed { how: .Added { key: s.keys[to], at: to.to_u32() } })
+    out.push(.Selected)
+    t.start_on_new(mut s, mut out)
+}
+
+/// A new row is there to be filled in.
+fn Table.start_on_new(mut t: Table, mut s: vamptap.data.Sheet, mut out: Vec<Wish>) {
+    t.column = if t.new_column.len() > 0u64 { t.new_column.clone() } else { t.first_cell(s) }
+    if s.column(t.column) is .Some(c) && !(s.columns[c].cell is .Switch) && !(s.columns[c].cell is .Colour) { t.start_edit(mut s, mut out) }
+}
+
+fn Table.copy_rows(mut t: Table, mut s: vamptap.data.Sheet, mut out: Vec<Wish>) {
+    if !t.rows_change || t.chosen == 0u64 { return }
+    if t.edit is .Some(_) { t.close_edit() }
+    let which: Vec<u32> = []
+    let rows: Vec<u32> = []
+    for r in 0u64..s.len() { rows.push(r.to_u32()); if t.picked.contains(s.keys[r]) { which.push(r.to_u32()) } }
+    if which.len() == 0u64 { return }
+    // Below the last one that is copied; copies of fixed rows go in front of those.
+    let to = if t.new_on_top { 0u64 } else { vamptap.min64(which[which.len() - 1u64].to_u64() + 1u64, free_rows(s)) }
+    let old: Vec<u64> = []
+    for r in which { old.push(s.keys[r.to_u64()]) }
+    for k in 0u64..which.len() { try rows.insert(to + k, which[k]) }
+    // The row that stands first in the list keeps its key, so the copies are told apart afterwards.
+    s.arrange(rows)
+    t.picked.clear()
+    for k in 0u64..which.len() {
+        // On top, or in front of fixed rows, the copy came first and took the old key: they are changed over.
+        let at = to + k
+        if s.keys[at] == old[k] { for r in 0u64..s.len() { if r != at && rows[r] == which[k] { let new = s.keys[r]; s.keys[r] = old[k]; s.keys[at] = new; swap_fixed(mut s, r, at) } } }
+        t.picked.insert(s.keys[at])
+        out.push(.Changed { how: .Copied { key: s.keys[at], of: old[k], at: at.to_u32() } })
+    }
+    t.current = .Some(s.keys[to])
+    t.anchor = t.current
+    t.again(s)
+    out.push(.Selected)
+    if which.len() == 1u64 { t.start_on_new(mut s, mut out) }
+}
+
+priv fn swap_fixed(mut s: vamptap.data.Sheet, a: u64, b: u64) { if s.fixed.len() > 0u64 { let x = s.fixed[a]; s.fixed[a] = s.fixed[b]; s.fixed[b] = x } }
+
+fn Table.remove_rows(mut t: Table, mut s: vamptap.data.Sheet, all: bool, mut out: Vec<Wish>) {
+    if !t.rows_change { return }
+    if t.edit is .Some(_) { t.close_edit() }
+    let rows: Vec<u32> = []
+    let gone: Vec<u64> = []
+    let first: Option<u64> = .None
+    for r in 0u64..s.len() {
+        if !t.is_fixed(s, r) && (all || t.picked.contains(s.keys[r])) { gone.push(s.keys[r]); if first is .None { first = .Some(rows.len()) } } else { rows.push(r.to_u32()) }
+    }
+    if gone.len() == 0u64 { return }
+    s.arrange(rows)
+    t.picked.clear()
+    t.current = .None
+    // The row that comes up from below is the current one now.
+    if s.len() > 0u64 { t.only(s.keys[vamptap.min64(first ?? 0u64, s.len() - 1u64)]) }
+    t.again(s)
+    out.push(.Changed { how: .Removed { keys: gone } })
+    out.push(.Selected)
+}
+
+/// Moves the selected rows to a place between two rows.
+fn Table.move_rows(mut t: Table, mut s: vamptap.data.Sheet, gap: u64, mut out: Vec<Wish>) {
+    let .Some((from, to)) = t.block_of(s) else { return }
+    if gap > free_rows(s) || (gap >= from && gap <= to) { return }
+    let rows: Vec<u32> = []
+    let keys: Vec<u64> = []
+    for r in from..to { keys.push(s.keys[r]) }
+    for r in 0u64..(s.len() + 1u64) {
+        if r == gap { for m in from..to { rows.push(m.to_u32()) } }
+        if r < s.len() && (r < from || r >= to) { rows.push(r.to_u32()) }
+    }
+    s.arrange(rows)
+    t.again(s)
+    out.push(.Changed { how: .Moved { keys, at: (if gap < from { gap } else { gap - (to - from) }).to_u32() } })
+}

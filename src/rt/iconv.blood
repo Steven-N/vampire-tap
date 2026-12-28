@@ -1,0 +1,337 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// iconv.h
+// ============================================================================
+//
+// Knows the Unicode encodings, ASCII, the sets of one byte in charsets.blood, EUC-KR and GB18030.
+// As on macOS, a sequence that can not be read stops the conversion with EILSEQ, one that is not
+// all there with EINVAL, and nothing is replaced.
+
+// A converter: from, to, byte order of what comes in (0 not known yet, 1 little, 2 big), whether
+// the byte order mark has been written; then for either side the characters from 0x80 on, if it is
+// a set of one byte.
+priv const CV_FROM: u32 = 0
+priv const CV_TO: u32 = 4
+priv const CV_ORDER: u32 = 8
+priv const CV_MARKED: u32 = 12
+priv const CV_FROM_SET: u32 = 16
+priv const CV_TO_SET: u32 = 272
+priv const CV_SIZE: u32 = 528
+
+priv const UTF_8: u32 = 1
+priv const UTF_16: u32 = 2
+priv const UTF_16LE: u32 = 3
+priv const UTF_16BE: u32 = 4
+priv const UTF_32: u32 = 5
+priv const UTF_32LE: u32 = 6
+priv const UTF_32BE: u32 = 7
+priv const ASCII: u32 = 8
+priv const KOREAN: u32 = 9
+priv const CHINESE: u32 = 10
+/// And from here on the sets in `ONE_BYTE`.
+priv const SETS: u32 = 16
+
+/// Charts that were unpacked: 94 x 94 characters of EUC-KR, 126 x 190 of GB18030, and the 39418
+/// that GB18030 writes with four bytes.
+priv const KOREAN_CHART: u32 = 0x5f00
+priv const CHINESE_CHART: u32 = 0x5f04
+priv const CHINESE_REST: u32 = 0x5f08
+priv const REST: u32 = 39418
+
+priv const E2BIG: i32 = 7
+/// What `read_char` gives when there is no character.
+priv const ILLEGAL: u32 = 0xffffffff
+priv const CUT_OFF: u32 = 0xfffffffe
+
+priv fn encoding(name: str) -> u32 {
+    let n = std.text.ascii_upper_str(name)
+    // What comes after "//" asks for replacements; there are none.
+    let end: u64 = 0
+    while end < n.len() && n.byte(end) != '/' { end = end + 1 }
+    let s = n[0..end].clone()
+    if s == "" || s == "UTF-8" || s == "UTF8" || s == "CHAR" || s == "UTF-8-MAC" { return UTF_8 }
+    if s == "UTF-16" || s == "UTF16" || s == "UNICODE" { return UTF_16 }
+    if s == "UTF-16LE" || s == "UTF16LE" || s == "UCS-2LE" || s == "UCS-2-INTERNAL" || s == "UTF-16-INTERNAL" { return UTF_16LE }
+    if s == "UTF-16BE" || s == "UTF16BE" || s == "UCS-2BE" || s == "UCS-2" { return UTF_16BE }
+    if s == "UTF-32" || s == "UTF32" { return UTF_32 }
+    if s == "UTF-32LE" || s == "UTF32LE" || s == "UCS-4LE" || s == "UCS-4-INTERNAL" { return UTF_32LE }
+    if s == "UTF-32BE" || s == "UTF32BE" || s == "UCS-4BE" || s == "UCS-4" { return UTF_32BE }
+    if s == "US-ASCII" || s == "ASCII" || s == "646" || s == "ANSI_X3.4-1968" || s == "ISO646-US" { return ASCII }
+    if s == "EUC-KR" || s == "EUCKR" { return KOREAN }
+    if s == "GB18030" { return CHINESE }
+    if s == "LATIN1" || s == "L1" { s = "ISO-8859-1" }
+    if s.starts_with("ISO8859-") { s = "ISO-8859-${s[8..s.len()]}" }
+    if s.starts_with("ISO_8859-") { s = "ISO-8859-${s[9..s.len()]}" }
+    if s.starts_with("CP125") { s = "WINDOWS-${s[2..s.len()]}" }
+    if s.starts_with("IBM") { s = "CP${s[3..s.len()]}" }
+    if s == "WINDOWS-874" { s = "CP874" }
+    for i in 0u64..ONE_BYTE.len() { if ONE_BYTE[i].0 == s { return SETS + i.to_u32() } }
+    0
+}
+
+/// Writes the characters of a text as 16-bit numbers, and returns where the next goes.
+@overflow(wrap) priv fn unpack(mut c: Cx, to: u32, s: str) -> u32 {
+    let at = to
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let v = b
+        let n: u64 = 1
+        if b >= 0xe0 { v = ((b & 15) << 12) | ((s.byte(i + 1).to_u32() & 63) << 6) | (s.byte(i + 2).to_u32() & 63); n = 3 }
+        else if b >= 0xc0 { v = ((b & 31) << 6) | (s.byte(i + 1).to_u32() & 63); n = 2 }
+        c.set_u16(at, v.to_u16())
+        at = at + 2
+        i = i + n
+    }
+    at
+}
+/// Unpacks what an encoding needs, once per machine. False if there is no memory.
+@overflow(wrap) priv fn ready(mut c: Cx, kind: u32, set: u32) -> bool {
+    if kind >= SETS { let _ = unpack(mut c, set, ONE_BYTE[(kind - SETS).to_u64()].1) }
+    if kind == KOREAN && c.u32(KOREAN_CHART) == 0 {
+        let p = c.malloc(94 * 94 * 2)
+        if p == 0 { return false }
+        let at = p
+        for i in 0u64..94 { at = unpack(mut c, at, EUC_KR[i]) }
+        c.set_u32(KOREAN_CHART, p)
+    }
+    if kind == CHINESE && c.u32(CHINESE_CHART) == 0 {
+        let p = c.malloc(126 * 190 * 2)
+        let q = c.malloc(REST * 2)
+        if p == 0 || q == 0 { return false }
+        let at = p
+        for i in 0u64..126 { at = unpack(mut c, at, GB18030[i]) }
+        // Four bytes count through all the characters that two bytes do not have.
+        let had: Vec<bool> = std.Vec.filled(65536, false)
+        for i in 0u32..126 * 190 { had[c.u16(p + i * 2).to_u64()] = true }
+        let k: u32 = 0
+        for v in 0x80u32..0x10000 {
+            if v >= 0xd800 && v < 0xe000 { continue }
+            if !had[v.to_u64()] && k < REST { c.set_u16(q + k * 2, v.to_u16()); k = k + 1 }
+        }
+        while k < REST { c.set_u16(q + k * 2, 0xfffd); k = k + 1 }
+        c.set_u32(CHINESE_CHART, p)
+        c.set_u32(CHINESE_REST, q)
+    }
+    true
+}
+
+@overflow(wrap) pub fn Cx.iconv_open(mut c: Cx, to: u32, from: u32) -> u32 {
+    let a = encoding(str_at(c, from))
+    let b = encoding(str_at(c, to))
+    if a == 0 || b == 0 { c.set_errno(EINVAL); return 0xffffffff }
+    let p = c.calloc(1, CV_SIZE)
+    if p == 0 { return 0xffffffff }
+    c.set_u32(p + CV_FROM, a)
+    c.set_u32(p + CV_TO, b)
+    if !ready(mut c, a, p + CV_FROM_SET) || !ready(mut c, b, p + CV_TO_SET) { c.free(p); return 0xffffffff }
+    p
+}
+pub fn Cx.iconv_close(mut c: Cx, p: u32) -> i32 { if p == 0 || p == 0xffffffff { c.set_errno(EBADF); return -1 }; c.free(p); 0 }
+
+/// The character at `p` and how many bytes it takes, or `ILLEGAL` or `CUT_OFF`.
+@overflow(wrap) priv fn read_char(mut c: Cx, cv: u32, p: u32, left: u32) -> (u32, u32) {
+    let kind = c.u32(cv + CV_FROM)
+    let b = c.u8(p).to_u32()
+    if kind == UTF_8 {
+        if b < 0x80 { return (b, 1) }
+        let n: u32 = if b < 0xc0 { return (ILLEGAL, 1) } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else if b < 0xf8 { 4 } else if b < 0xfc { 5 } else if b < 0xfe { 6 } else { return (ILLEGAL, 1) }
+        let v = b & (0x7fu32 >> n)
+        // It only looks at the rest once all of it is there.
+        if left < n { return (CUT_OFF, 0) }
+        for i in 1u32..n {
+            let x = c.u8(p + i).to_u32()
+            if x & 0xc0 != 0x80 { return (ILLEGAL, 1) }
+            v = (v << 6) | (x & 63)
+        }
+        let least = [0u32, 0, 0x80, 0x800, 0x10000, 0x200000, 0x4000000][n.to_u64()]
+        if v < least || (v >= 0xd800 && v < 0xe000) { return (ILLEGAL, n) }
+        return (v, n)
+    }
+    if kind >= UTF_16 && kind <= UTF_16BE {
+        if left < 2 { return (CUT_OFF, 0) }
+        let u = c.u16(p).to_u32()
+        let order = if kind == UTF_16LE { 1u32 } else if kind == UTF_16BE { 2u32 } else { c.u32(cv + CV_ORDER) }
+        if order == 0 {
+            order = if u == 0xfeff { 1 } else { 2 }
+            c.set_u32(cv + CV_ORDER, order)
+        }
+        if order == 2 { u = u.swap_bytes() >> 16 }
+        if u < 0xd800 || u >= 0xe000 { return (u, 2) }
+        if u >= 0xdc00 { return (ILLEGAL, 2) }
+        if left < 4 { return (CUT_OFF, 0) }
+        let w = c.u16(p + 2).to_u32()
+        if order == 2 { w = w.swap_bytes() >> 16 }
+        if w < 0xdc00 || w >= 0xe000 { return (ILLEGAL, 2) }
+        return (0x10000 + ((u - 0xd800) << 10) + w - 0xdc00, 4)
+    }
+    if kind >= UTF_32 && kind <= UTF_32BE {
+        if left < 4 { return (CUT_OFF, 0) }
+        let u = c.u32(p)
+        let order = if kind == UTF_32LE { 1u32 } else if kind == UTF_32BE { 2u32 } else { c.u32(cv + CV_ORDER) }
+        if order == 0 {
+            order = if u == 0xfeff { 1 } else { 2 }
+            c.set_u32(cv + CV_ORDER, order)
+        }
+        if order == 2 { u = u.swap_bytes() }
+        return (if u >= 0x80000000 || (u >= 0xd800 && u < 0xe000) { ILLEGAL } else { u }, 4)
+    }
+    if b < 0x80 { return (b, 1) }
+    if kind >= SETS {
+        let v = c.u16(cv + CV_FROM_SET + (b - 128) * 2).to_u32()
+        return (if v == 0xfffd { ILLEGAL } else { v }, 1)
+    }
+    if kind == KOREAN {
+        // 0x8f starts three bytes, of which no character comes.
+        if left < 2 || (b == 0x8f && left < 3) { return (CUT_OFF, 0) }
+        // The top bit of the second byte does not matter on macOS.
+        let x = (c.u8(p + 1).to_u32() & 0x7f) - 0x21
+        if b < 0xa1 || b == 0xff || x >= 94 { return (ILLEGAL, 1) }
+        let v = c.u16(c.u32(KOREAN_CHART) + ((b - 0xa1) * 94 + x) * 2).to_u32()
+        return (if v == 0xfffd { ILLEGAL } else { v }, 2)
+    }
+    if kind == CHINESE {
+        if b == 0x80 || b == 0xff { return (ILLEGAL, 1) }
+        if left < 2 { return (CUT_OFF, 0) }
+        let x = c.u8(p + 1).to_u32()
+        if x >= 0x40 && x != 0x7f && x != 0xff {
+            return (c.u16(c.u32(CHINESE_CHART) + ((b - 0x81) * 190 + x - (if x > 0x7f { 0x41 } else { 0x40 })) * 2).to_u32(), 2)
+        }
+        if x < 0x30 || x > 0x39 { return (ILLEGAL, 1) }
+        if left < 3 { return (CUT_OFF, 0) }
+        let y = c.u8(p + 2).to_u32()
+        if y < 0x81 || y == 0xff { return (ILLEGAL, 1) }
+        if left < 4 { return (CUT_OFF, 0) }
+        let z = c.u8(p + 3).to_u32()
+        if z < 0x30 || z > 0x39 { return (ILLEGAL, 1) }
+        let k = (((b - 0x81) * 10 + x - 0x30) * 126 + y - 0x81) * 10 + z - 0x30
+        if k < REST { return (c.u16(c.u32(CHINESE_REST) + k * 2).to_u32(), 4) }
+        // macOS has no characters above U+FFFF here.
+        return (ILLEGAL, 4)
+    }
+    (ILLEGAL, 1)
+}
+
+/// Writes a character. The number of bytes, 0 if there is no room, or `ILLEGAL` if the encoding does
+/// not have it.
+@overflow(wrap) priv fn write_char(mut c: Cx, cv: u32, v: u32, to: u32, room: u32) -> u32 {
+    let kind = c.u32(cv + CV_TO)
+    if kind == UTF_8 {
+        if v < 0x80 { if room < 1 { return 0 }; c.set_u8(to, v.to_u8()); return 1 }
+        if v < 0x800 { if room < 2 { return 0 }; c.set_u8(to, (0xc0 | (v >> 6)).to_u8()); c.set_u8(to + 1, (0x80 | (v & 63)).to_u8()); return 2 }
+        // Numbers above U+10FFFF have a form as well.
+        let n: u32 = if v < 0x10000 { 3 } else if v < 0x200000 { 4 } else if v < 0x4000000 { 5 } else { 6 }
+        if room < n { return 0 }
+        c.set_u8(to, ((0xff00u32 >> n) | (v >> ((n - 1) * 6))).to_u8())
+        for i in 1u32..n { c.set_u8(to + i, (0x80 | ((v >> ((n - 1 - i) * 6)) & 63)).to_u8()) }
+        return n
+    }
+    if kind >= UTF_16 && kind <= UTF_16BE {
+        let mark: u32 = if kind == UTF_16 && c.u32(cv + CV_MARKED) == 0 { 2 } else { 0 }
+        let n: u32 = if v >= 0x10000 { 4 } else { 2 }
+        if v >= 0x110000 { return ILLEGAL }
+        if room < n + mark { return 0 }
+        if mark != 0 { c.set_u16(to, 0xfffe); c.set_u32(cv + CV_MARKED, 1) }
+        let a = if n == 4 { 0xd800 + ((v - 0x10000) >> 10) } else { v }
+        let b = 0xdc00 + ((v - 0x10000) & 0x3ff)
+        let big = kind != UTF_16LE
+        c.set_u16(to + mark, (if big { a.swap_bytes() >> 16 } else { a }).to_u16())
+        if n == 4 { c.set_u16(to + mark + 2, (if big { b.swap_bytes() >> 16 } else { b }).to_u16()) }
+        return n + mark
+    }
+    if kind >= UTF_32 && kind <= UTF_32BE {
+        let mark: u32 = if kind == UTF_32 && c.u32(cv + CV_MARKED) == 0 { 4 } else { 0 }
+        if v >= 0x110000 { return ILLEGAL }
+        if room < 4 + mark { return 0 }
+        if mark != 0 { c.set_u32(to, 0xfffe0000); c.set_u32(cv + CV_MARKED, 1) }
+        c.set_u32(to + mark, if kind == UTF_32LE { v } else { v.swap_bytes() })
+        return 4 + mark
+    }
+    if v < 0x80 { if room < 1 { return 0 }; c.set_u8(to, v.to_u8()); return 1 }
+    if v >= 0x10000 && kind != CHINESE || v == 0xfffd && kind != CHINESE { return ILLEGAL }
+    if kind >= SETS {
+        for i in 0u32..128 {
+            if c.u16(cv + CV_TO_SET + i * 2).to_u32() == v { if room < 1 { return 0 }; c.set_u8(to, (i + 128).to_u8()); return 1 }
+        }
+    }
+    if kind == KOREAN {
+        let i = find_16(c, c.u32(KOREAN_CHART), 94 * 94, v)
+        if i == ILLEGAL { return ILLEGAL }
+        if room < 2 { return 0 }
+        c.set_u8(to, (0xa1 + i / 94).to_u8())
+        c.set_u8(to + 1, (0xa1 + i % 94).to_u8())
+        return 2
+    }
+    if kind == CHINESE {
+        let i = if v < 0x10000 { find_16(c, c.u32(CHINESE_CHART), 126 * 190, v) } else { ILLEGAL }
+        if i != ILLEGAL {
+            if room < 2 { return 0 }
+            let x = i % 190
+            c.set_u8(to, (0x81 + i / 190).to_u8())
+            c.set_u8(to + 1, (if x < 63 { 0x40 + x } else { 0x41 + x }).to_u8())
+            return 2
+        }
+        let k = if v >= 0x10000 { v - 0x10000 + 189000 } else { find_16(c, c.u32(CHINESE_REST), REST, v) }
+        if k == ILLEGAL || v >= 0x110000 { return ILLEGAL }
+        if room < 4 { return 0 }
+        c.set_u8(to, (0x81 + k / 12600).to_u8())
+        c.set_u8(to + 1, (0x30 + k / 1260 % 10).to_u8())
+        c.set_u8(to + 2, (0x81 + k / 10 % 126).to_u8())
+        c.set_u8(to + 3, (0x30 + k % 10).to_u8())
+        return 4
+    }
+    ILLEGAL
+}
+@overflow(wrap) priv fn find_16(c: Cx, p: u32, n: u32, v: u32) -> u32 {
+    for i in 0u32..n { if c.u16(p + i * 2).to_u32() == v { return i } }
+    ILLEGAL
+}
+
+@overflow(wrap) pub fn Cx.iconv(mut c: Cx, cv: u32, from: u32, from_left: u32, to: u32, to_left: u32) -> u32 {
+    if cv == 0 || cv == 0xffffffff { c.set_errno(EBADF); return 0xffffffff }
+    if from == 0 || c.u32(from) == 0 {
+        // Back to the start.
+        c.set_u32(cv + CV_ORDER, 0)
+        c.set_u32(cv + CV_MARKED, 0)
+        return 0
+    }
+    let p = c.u32(from)
+    let left = c.u32(from_left)
+    let q = c.u32(to)
+    let room = c.u32(to_left)
+    let end = c.m.len()
+    let error: i32 = 0
+    // Bytes of marks that go with the next character.
+    let ahead: u32 = 0
+    let marks = c.u32(cv + CV_FROM) == UTF_16 || c.u32(cv + CV_FROM) == UTF_32
+    while left > 0 {
+        if p.to_u64() >= end || q.to_u64() > end { c.fault = true; error = EFAULT; break }
+        let (v, n) = read_char(mut c, cv, p, left)
+        if v == CUT_OFF {
+            error = EINVAL
+            break
+        }
+        if v == ILLEGAL { error = EILSEQ; break }
+        // Byte order marks are for us alone, wherever they are.
+        if v == 0xfeff && marks { p = p + n; left = left - n; ahead = ahead + n; continue }
+        let w = write_char(mut c, cv, v, q, room)
+        if w == ILLEGAL { error = EILSEQ; break }
+        if w == 0 { error = E2BIG; break }
+        p = p + n
+        left = left - n
+        q = q + w
+        room = room - w
+        ahead = 0
+    }
+    if error != 0 { p = p - ahead; left = left + ahead }
+    c.set_u32(from, p)
+    c.set_u32(from_left, left)
+    c.set_u32(to, q)
+    c.set_u32(to_left, room)
+    if error != 0 { c.set_errno(error); return 0xffffffff }
+    0
+}

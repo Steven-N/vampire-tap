@@ -1,0 +1,153 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The three SCTP graphs.
+//
+// From ui/tap-sctp-analysis.c and ui/qt/sctp_graph_dialog.cpp, sctp_graph_byte_dialog.cpp and sctp_graph_arwnd_dialog.cpp,
+//   Copyright 2010-2013 Irene Ruengeler.
+// Screen: src/gui/screen/sctp_graphs.blood. Ledger: D-TEL-160 to 178.
+
+namespace vamptap.desk
+
+// ============================================================================
+// `sctp,graph,KIND,ID,END`
+// ============================================================================
+//
+// KIND is tsn, bytes or arwnd, ID the association as in the filter `sctp.assoc_index`, END 1 or 2: the end that sends the data.
+// The one part is the graph, over the seconds of the capture. Its note is `PORT1 PORT2`, or why there is nothing to see.
+// The keys of the lines are 1 TSN, 2 cumulative acknowledgements, 3 gap blocks, 4 those that are not renegable, 5 duplicates.
+//
+//     relative 0 or 1      TSNs counted from the lowest one
+
+// Kinds of chunks, and where things stand in them. They are as they came, the high byte first.
+const CH_DATA: u8 = 0
+const CH_SACK: u8 = 3
+const CH_NR_SACK: u8 = 16
+const CH_I_DATA: u8 = 64
+const CH_FORWARD_TSN: u8 = 192
+const CH_LENGTH: u32 = 2
+/// The TSN of data, the one that is acknowledged, and the window.
+const CH_TSN: u32 = 4
+const CH_WINDOW: u32 = 8
+const CH_GAPS: u32 = 12
+const CH_DUPS: u32 = 14
+const CH_SACK_GAPS: u32 = 16
+const CH_NR_SACK_GAPS: u32 = 20
+/// What a chunk of data has before its data.
+const HEAD_OF_DATA: u32 = 16
+const HEAD_OF_I_DATA: u32 = 20
+
+fn sctp_graphs_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let w = args.split(",")
+    if w.len() < 4 { return "No association is named." }
+    sctp_watch(mut c, mut r)?
+    ""
+}
+fn sctp_graphs_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { sctp_leave(mut c, mut r)? }
+
+fn sctp_graphs_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let _ = c
+    if verb == "relative" { r.flags = if value == "1" { 1u32 } else { 0u32 }; return .Draw }
+    .Nothing
+}
+
+@overflow(wrap) priv fn net16(c: rt.Cx, at: u32) -> u32 { c.u8(at).to_u32() << 8 | c.u8(at + 1).to_u32() }
+@overflow(wrap) priv fn net32(c: rt.Cx, at: u32) -> u32 { net16(c, at) << 16 | net16(c, at + 2) }
+
+priv fn put_dot(mut s: vamptap.data.Series, x: f64, y: f64, frame: u32) { s.x.push(x); s.y.push(y); s.frame.push(frame) }
+priv fn dots(key: u64, name: str, ink: vamptap.data.Ink) -> vamptap.data.Series { vamptap.data.Series { key, name: name.clone(), mark: .Circle, ink: ink.clone(), x: [], y: [], to: [], frame: [] } }
+
+@overflow(wrap)
+fn sctp_graphs_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let w = r.name.split(",")
+    let kind = if w.len() > 2 { w[2].clone() } else { "" }
+    let id = if w.len() > 3 { (std.num.parse_u64(w[3]) ?? 0u64).to_u32() } else { 0u32 }
+    let first = !(w.len() > 4 && w[4] == "2")
+    let g = vamptap.data.Graph {
+        across: vamptap.data.Axis { title: "Time", unit: .Seconds }
+        up: match kind { "tsn" => vamptap.data.Axis { title: "TSN", unit: .Real { digits: 0 } }, "bytes" => vamptap.data.Axis { title: "Received Bytes", unit: .Bytes }, _ => vamptap.data.Axis { title: "Advertised Receiver Window", unit: .Bytes } }
+        series: [], note: ""
+    }
+    let a = association(c, r, id)
+    if a == 0 { g.note = "Could not find SCTP Association with id: $id"; return [.Graph { of: g }] }
+    let least = c.u32(a + (if first { ws.at_of.sctp_assoc_info_t_min_tsn1 } else { ws.at_of.sctp_assoc_info_t_min_tsn2 }))
+    let from = if r.flags == 1 { least } else { 0u32 }
+    // C puts new ones in front.
+    let sent = list_at(c, c.u32(a + (if first { ws.at_of.sctp_assoc_info_t_tsn1 } else { ws.at_of.sctp_assoc_info_t_tsn2 })))
+    let acks = list_at(c, c.u32(a + (if first { ws.at_of.sctp_assoc_info_t_sack1 } else { ws.at_of.sctp_assoc_info_t_sack2 })))
+    let all: Vec<vamptap.data.Series> = [
+        dots(1, "TSN", .Series { n: 0 }), dots(2, "Cumulative Ack", .Series { n: 1 }), dots(3, "Gap Ack", .Series { n: 2 }), dots(4, "NR Gap Ack", .Series { n: 4 }), dots(5, "Duplicate Ack", .Level { severity: 3 })
+    ]
+    if kind == "arwnd" {
+        all[0].name = "Advertised Window"
+        for t in back(acks) {
+            let (x, frame) = when_of(c, t)
+            let window = 0u32
+            for h in list_at(c, c.u32(t + ws.at_of.tsn_t_tsns)) {
+                let what = c.u8(h)
+                if what == CH_SACK || what == CH_NR_SACK { window = net32(c, h + CH_WINDOW) }
+                put_dot(mut all[0], x, window.to_f64(), frame)
+            }
+        }
+    } else if kind == "bytes" {
+        all[0].name = "Bytes"
+        let sum: u64 = 0
+        for t in back(sent) {
+            let (x, frame) = when_of(c, t)
+            for h in list_at(c, c.u32(t + ws.at_of.tsn_t_tsns)) {
+                let what = c.u8(h)
+                if what != CH_DATA && what != CH_I_DATA { continue }
+                sum = sum + ((net16(c, h + CH_LENGTH) - (if what == CH_DATA { HEAD_OF_DATA } else { HEAD_OF_I_DATA })) & 0xFFFF).to_u64()
+                put_dot(mut all[0], x, sum.to_f64(), frame)
+            }
+        }
+    } else {
+        for t in back(sent) {
+            let (x, frame) = when_of(c, t)
+            for h in list_at(c, c.u32(t + ws.at_of.tsn_t_tsns)) {
+                let what = c.u8(h)
+                if what == CH_DATA || what == CH_I_DATA || what == CH_FORWARD_TSN { put_dot(mut all[0], x, (net32(c, h + CH_TSN) - from).to_f64(), frame) }
+            }
+        }
+        for t in back(acks) {
+            let (x, frame) = when_of(c, t)
+            for h in list_at(c, c.u32(t + ws.at_of.tsn_t_tsns)) {
+                let what = c.u8(h)
+                if what != CH_SACK && what != CH_NR_SACK { continue }
+                let base = net32(c, h + CH_TSN)
+                let end = h + net16(c, h + CH_LENGTH)
+                let (gaps, other) = (net16(c, h + CH_GAPS), net16(c, h + CH_DUPS))
+                let at = h + (if what == CH_SACK { CH_SACK_GAPS } else { CH_NR_SACK_GAPS })
+                let blocks = if what == CH_SACK { gaps } else { gaps + other }
+                // The highest TSN that was acknowledged; Wireshark marks it in place of the cumulative one of an NR-SACK.
+                let high: u32 = 0
+                for i in 0..blocks {
+                    if at + i * 4 + 4 > end { break }
+                    let (low, last) = (net16(c, at + i * 4), net16(c, at + i * 4 + 2))
+                    let to: u64 = if i < gaps { 2 } else { 3 }
+                    for j in low..last + 1 { if all[to].x.len() > 2000000 { break }; put_dot(mut all[to], x, (base + j - from).to_f64(), frame) }
+                    high = if last >= low { last + 1 } else { low }
+                }
+                if base >= least {
+                    if what == CH_SACK { put_dot(mut all[1], x, (base - from).to_f64(), frame) } else if blocks > 0 { put_dot(mut all[1], x, (base + high - from).to_f64(), frame) }
+                }
+                if what == CH_SACK {
+                    for i in 0..other {
+                        let p = at + gaps * 4 + i * 4
+                        if p + 4 > end { break }
+                        let dup = net32(c, p)
+                        if dup >= least { put_dot(mut all[4], x, (dup - from).to_f64(), frame) }
+                    }
+                }
+            }
+        }
+    }
+    for s in all { if !s.x.is_empty() { g.series.push(s.clone()) } }
+    let chunks = c.u32(a + (if first { ws.at_of.sctp_assoc_info_t_n_array_tsn1 } else { ws.at_of.sctp_assoc_info_t_n_array_tsn2 }))
+    g.note = if g.series.is_empty() || (chunks == 0 && kind != "arwnd") { "No Data Chunks sent" } else { "${c.u16(a + ws.at_of.sctp_assoc_info_t_port1)} ${c.u16(a + ws.at_of.sctp_assoc_info_t_port2)}" }
+    if g.note == "No Data Chunks sent" { g.series.clear() }
+    [.Graph { of: g }]
+}
+priv fn back(list: Vec<u32>) -> Vec<u32> { let o: Vec<u32> = Vec.with_capacity(list.len()); for k in 0..list.len() { o.push(list[list.len() - 1 - k]) }; o }
+/// When its packet came, in seconds of the capture, and the packet.
+priv fn when_of(c: rt.Cx, t: u32) -> (f64, u32) { (c.u32(t + ws.at_of.tsn_t_secs).to_f64() + c.u32(t + ws.at_of.tsn_t_usecs).to_f64() / 1000000.0, c.u32(t + ws.at_of.tsn_t_frame_number)) }

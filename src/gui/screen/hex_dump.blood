@@ -1,0 +1,503 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Makes a capture from a hex dump. Ledger: D-FILE-40 to 53. Made of: Form.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// The text stands beside the form, with what the pattern finds in it, and each change is tried at once.
+//
+// Follows Wireshark's ui/qt/import_text_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.hex_dump
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ImportTextDialog"
+
+/// What a group of the pattern found: the letter of the desk, and from where to where.
+struct Mark { kind: str, from: u64, to: u64 }
+
+pub struct State {
+    f: vamptap.data.Form
+    form: vamptap.form.State
+    /// What was chosen, by the names of desk/hex_dump.blood, also in the parts that do not show.
+    kept: Vec<(str, str)> = []
+    links: Vec<str> = []
+    readers: Vec<str> = []
+    /// What the desk says of it.
+    said: Vec<(str, str)> = []
+    text: str = ""
+    marks: Vec<Mark> = []
+    /// The text in rows: from where to where.
+    rows: Vec<(u64, u64)> = []
+    cols: u64 = 0u64
+    top: f32 = 0.0
+    /// The settings came. A look is on its way, and something has changed since.
+    came: bool = false
+    looking: bool = false
+    again: bool = false
+    going: bool = false
+    trouble: str = ""
+}
+
+pub enum Act {
+    Mode { id: str }
+    Form { act: vamptap.form.Act }
+    Foot { id: str }
+    Enter
+    Scroll { by: f32 }
+}
+
+priv const FORM_W: f32 = 470.0
+priv const PAD: f32 = 18.0
+/// A line of the text, and a letter in it: a little more than it is wide.
+priv const STEP: f32 = 17.0
+priv const LETTER: f32 = 7.05
+/// The bar above the text.
+priv const BAR: f32 = 38.0
+priv const LONGEST: u64 = 262144u64
+
+/// Those of the first card have an example: with a click it is taken.
+priv const PATTERNS: [(str, str); 4] = [("plainHex", "(?<data>[0-9a-fA-F:\\s]+)"), ("plainOct", "(?<data>[0-8:\\s]+)"), ("plainBin", "(?<data>[0-1\\s]+)"), ("base64", "(?<data>[0-9a-zA-Z+\\/\\s]+=*)")]
+priv const HEADERS: [(str, str); 8] = [("none", "None"), ("ethernet", "Ethernet"), ("ipv4", "IP"), ("udp", "UDP"), ("tcp", "TCP"), ("sctp", "SCTP"), ("sctpData", "SCTP (Data)"), ("exportPDU", "ExportPDU")]
+
+priv fn modes() -> Vec<vamptap.window.Pill> { [vamptap.window.Pill { id: "hexdump", words: "Hex Dump" }, vamptap.window.Pill { id: "regex", words: "Regular Expression" }] }
+
+pub fn open(_about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let s = State { f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new() }
+    s.fit(here)
+    s.build()
+    let first: Vec<vamptap.windows.Effect> = [.Ask { ask: .Watch { win: here.win, report: "hex-dump", filter: "" } }]
+    vamptap.windows.Opened { state: move s, title: "Import from Hex Dump", w: 1030.0, h: 700.0, first }
+}
+
+priv fn place() -> ui.Id { vamptap.window.inside().child("across").child("left").child("form").child("form") }
+
+/// Below this width there is only the form.
+priv fn form_w(w: f32) -> f32 { if w >= 780.0 { FORM_W } else { w } }
+
+priv fn State.fit(mut s: State, here: vamptap.windows.Here) {
+    let r = vamptap.window.room(here, 1u32)
+    s.form.sized(s.f, form_w(r.w), r.h)
+    let cols = ((r.w - form_w(r.w) - PAD * 2.0) / LETTER).floor().to_u64()
+    if cols != s.cols { s.cols = cols; s.lay() }
+    s.top = vamptap.fclamp(s.top, 0.0, vamptap.fmax(s.rows.len().to_f64().to_f32() * STEP + PAD * 2.0 - (r.h - BAR), 0.0))
+}
+
+/// Breaks the text into rows that fit.
+priv fn State.lay(mut s: State) {
+    s.rows = []
+    if s.cols < 8u64 { return }
+    let from = 0u64
+    let n = 0u64
+    for k in 0u64..s.text.len() {
+        let x = s.text.byte(k)
+        if x == '\n' { s.rows.push((from, k)); from = k + 1u64; n = 0u64; continue }
+        if x >= 128u8 && x < 192u8 { continue }
+        if n == s.cols { s.rows.push((from, k)); from = k; n = 0u64 }
+        n += 1u64
+    }
+    if from < s.text.len() { s.rows.push((from, s.text.len())) }
+}
+
+priv fn at(list: Vec<(str, str)>, id: str) -> str { for p in list { if p.0 == id { return p.1.clone() } }; "" }
+priv fn State.of(s: State, id: str) -> str { at(s.kept, id) }
+priv fn State.on(s: State, id: str) -> bool { vamptap.form.is_on(s.of(id)) }
+priv fn State.regex(s: State) -> bool { s.of("mode") == "regex" }
+priv fn State.has(s: State, group: str) -> bool { " ${at(s.said, "has")} ".contains(" $group ") }
+
+priv fn State.keep(mut s: State, id: str, value: str) {
+    for k in 0u64..s.kept.len() { if s.kept[k].0 == id { s.kept[k].1 = value.clone(); return } }
+    s.kept.push((id.clone(), value.clone()))
+}
+
+/// A number that is too large, or none, in Wireshark's limits. Nothing at all counts as 0.
+priv fn number_fault(text: str, base: u8, most: u64) -> str {
+    let t = text.trim()
+    let bare = if base == 16u8 && t.starts_with("0x") { t[2u64..t.len()] } else { t }
+    if t.len() == 0u64 { return "" }
+    let n = std.num.parse_u64_radix(bare, base) ?? (most + 1u64)
+    if n > most { if base == 16u8 { "From 0 to FFFF, hexadecimal." } else { "From 0 to ${vamptap.commas(most)}." } } else { "" }
+}
+
+/// What is wrong with what was typed, by what can be said here and by what the desk said.
+priv fn State.fault(s: State, id: str) -> str {
+    let t = s.of(id)
+    match id {
+        "ethertype" => number_fault(t, 16u8, 0xFFFFu64)
+        "ipProtocol" => number_fault(t, 10u8, 0xFFu64)
+        "sourcePort" | "destinationPort" => number_fault(t, 10u8, 0xFFFFu64)
+        "sctpTag" | "sctpPPI" => number_fault(t, 10u8, 0xFFFFFFFFu64)
+        "maxFrameLength" => number_fault(t, 10u8, LONGEST)
+        "sourceAddress" | "destinationAddress" => if " ${at(s.said, "wrong")} ".contains(" $id ") { "This is not an address." } else { "" }
+        "timestampFormat" => if at(s.said, "time") == "wrong" { "Wrong date format" } else { "" }
+        "regex.format" => if t.len() > 0u64 { at(s.said, "pattern") } else { "" }
+        "path" => at(s.said, "file")
+        _ => ""
+    }
+}
+
+priv fn State.add(mut s: State, id: str, label: str, move control: vamptap.data.Control, help: str = "", hint: str = "", depth: u8 = 0u8) {
+    s.f.items.push(vamptap.data.Item { id: id.clone(), label: label.clone(), help: help.clone(), control, value: s.of(id), first: s.of(id), fault: s.fault(id), hint: hint.clone(), depth })
+}
+priv fn State.head(mut s: State, label: str) { s.f.items.push(vamptap.data.Item { id: "head.$label", label: label.clone(), help: "", control: .Heading, value: "", first: "", fault: "" }) }
+
+/// The form as it is with these choices. The words are Wireshark's where it has any.
+priv fn State.build(mut s: State) {
+    s.f.items = []
+    s.add("path", "File", .File { save: false }, "The text file with the hex dump.")
+    if s.regex() {
+        s.add("regex.format", "Format", .Lines, "Supported fields are data, dir, time, seqno.", s.pattern())
+        s.add("regex.encoding", "Data encoding", .Choice { names: ["plainHex\tPlain hex", "plainOct\tPlain oct", "plainBin\tPlain bin", "base64\tBase 64"] }, "Recommended: ${s.pattern()}")
+        if s.has("dir") {
+            s.add("regex.inIndication", "Incoming", .Line, "The letters that stand for an incoming packet.", "iI<")
+            s.add("regex.outIndication", "Outgoing", .Line, "The letters that stand for an outgoing packet.", "oO>")
+        }
+    } else {
+        s.add("hexdump.offsets", "Offsets", .Choice { names: ["hex\tHexadecimal", "dec\tDecimal", "oct\tOctal", "none\tNone"] }, if s.of("hexdump.offsets") == "none" { "Only one packet will be created." } else { "What the numbers at the start of a line are." })
+        s.add("hexdump.hasDirection", "Direction indication", .Switch, "Whether the text before each packet starts with I or O.")
+        s.add("hexdump.identifyAscii", "ASCII identification", .Switch, "Leaves out the letters at the end of a line, also if they look like bytes.")
+        s.add("hexdump.littleEndian", "Little-endian", .Switch, "Whether the bytes of each group are the other way round.")
+    }
+    if !s.regex() || s.has("time") {
+        let now = at(s.said, "time")
+        s.add("timestampFormat", "Timestamp format", .Line, if s.of("timestampFormat").len() == 0u64 { "No format will be applied." } else if now.len() > 0u64 && now != "wrong" { "Example: $now" } else { "As in strptime, with %f for fractions of a second. ISO for ISO 8601." }, "%H:%M:%S.%f")
+    }
+    s.head("Encapsulation")
+    s.add("encapsulation", "Encapsulation type", .Choice { names: s.links.clone() })
+    let link = s.of("encapsulation")
+    let names: Vec<str> = []
+    for h in HEADERS { if vamptap.desk.hex_dump_fits(link, h.0) { names.push("${h.0}\t${h.1}") } }
+    let h = "none"
+    if names.len() > 1u64 { h = s.of("dummyHeader"); s.add("dummyHeader", "Dummy header", .Choice { names }, "Put before each packet.") }
+    let ports = h == "udp" || h == "tcp" || h == "sctp" || h == "sctpData"
+    let six = s.of("ipVersion") == "6"
+    if h == "ethernet" { s.add("ethertype", "Ethertype (hex)", .Line, "", "0800", 1u8) }
+    if h == "ipv4" { s.add("ipProtocol", "Protocol (dec)", .Line, "", "17", 1u8) }
+    if h == "ipv4" || ports {
+        // These two link types say it themselves.
+        if link != "129" && link != "130" { s.add("ipVersion", "IP version", .Choice { names: ["4\tIPv4", "6\tIPv6"] }, "", "", 1u8) }
+        s.add("sourceAddress", "Source address", .Line, "", if six { "2001:db8::1" } else { "10.1.1.1" }, 1u8)
+        s.add("destinationAddress", "Destination address", .Line, "", if six { "2001:db8::2" } else { "10.2.2.2" }, 1u8)
+    }
+    if ports {
+        s.add("sourcePort", "Source port", .Line, "", "0", 1u8)
+        s.add("destinationPort", "Destination port", .Line, "", "0", 1u8)
+    }
+    if h == "sctp" { s.add("sctpTag", "Tag", .Line, "The verification tag.", "0", 1u8) }
+    if h == "sctpData" { s.add("sctpPPI", "PPI", .Line, "The payload protocol identifier.", "0", 1u8) }
+    if h == "exportPDU" { s.add("pduPayload", "Dissector", .Choice { names: s.readers.clone() }, "Reads what is in the packets.", "", 1u8) }
+    s.head("Capture")
+    s.add("interfaceName", "Interface name", .Line, "", "Fake IF, Import from Hex Dump")
+    s.add("maxFrameLength", "Maximum frame length", .Line, "Longer packets are cut into several.", "$LONGEST")
+    s.form.show(s.f)
+}
+priv fn State.pattern(s: State) -> str { let e = s.of("regex.encoding"); for p in PATTERNS { if p.0 == e { return p.1.clone() } }; PATTERNS[0u64].1.clone() }
+
+/// Everything, for the desk. What the form does not show is not used.
+priv fn State.words(s: State) -> str {
+    let out = "path: ${s.of("path")}"
+    let link = s.of("encapsulation")
+    for p in s.kept {
+        if p.0 == "path" { continue }
+        let v = p.1.replace("\n", "\\n")
+        if p.0 == "dummyHeader" && !vamptap.desk.hex_dump_fits(link, v) { v = "none" }
+        if p.0 == "ipVersion" && link == "129" { v = "4" }
+        if p.0 == "ipVersion" && link == "130" { v = "6" }
+        out = "$out\n${p.0}: $v"
+    }
+    out
+}
+
+/// Lets the desk try it, one time after the other.
+priv fn State.look(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    if s.looking { s.again = true; return }
+    s.looking = true
+    out.push(.Ask { ask: .Do { win: here.win, verb: "hex-dump.look", keys: [], value: s.words() } })
+}
+
+/// What was made in the trial, or why there is none.
+priv fn State.found(s: State) -> str {
+    let file = at(s.said, "file")
+    if s.of("path").len() == 0u64 { return "" }
+    if file.len() > 0u64 { return file }
+    let n = at(s.said, "packets")
+    if n.len() == 0u64 { return "" }
+    let where = if at(s.said, "more") == "1" { " in the first 64 kB" } else { "" }
+    if n == "0" { "No packets found$where" } else if n == "1" { "1 packet$where" } else { "${vamptap.commas(std.num.parse_u64(n) ?? 0u64)} packets$where" }
+}
+
+/// What has to be filled in, if nothing else is wrong.
+priv fn State.lacks(s: State) -> str {
+    if !s.regex() || s.of("path").len() == 0u64 || at(s.said, "pattern").len() > 0u64 { return "" }
+    if s.of("regex.format").len() == 0u64 { return "Write a pattern with the group (?<data>…)." }
+    if s.has("dir") && (s.of("regex.inIndication").len() == 0u64 || s.of("regex.outIndication").len() == 0u64) { return "Fill in what stands for incoming and for outgoing packets." }
+    ""
+}
+
+priv fn State.can(s: State) -> bool {
+    if s.going || !s.came || s.of("path").len() == 0u64 || at(s.said, "file").len() > 0u64 { return false }
+    for i in s.f.items { if i.fault.len() > 0u64 { return false } }
+    !s.regex() || (at(s.said, "pattern").len() == 0u64 && s.lacks().len() == 0u64)
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let facts: Vec<str> = []
+    let help = s.form.help(s.f)
+    let beside = form_w(here.w) < here.w
+    if s.going { facts.push("Importing…") } else if s.lacks().len() > 0u64 { facts.push(s.lacks()) } else if help.len() > 0u64 { facts.push(help) } else if !beside && s.found().len() > 0u64 { facts.push(s.found()) }
+    let list = modes()
+    let mode = if s.regex() { "regex" } else { "hexdump" }
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions: [vamptap.window.press("cancel", "Cancel"), vamptap.window.main("import", "Import", s.can())] }, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Foot { id: "cancel" })
+        vamptap.window.pills(mut v, "modes", l, here.w, list.view_of(), mode, 0.0, |id, _at| -> Act { .Mode { id: id.clone() } }) { mut _v => }
+        v.row("across", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(form_w(here.w)), h: .Fill }) { mut v =>
+                v.scope("form", |move act: vamptap.form.Act| -> Act { .Form { act } }, |mut v: ui.View<vamptap.form.Act>| -> () { vamptap.form.draw(mut v, "form", s.f, s.form, l) })
+            }
+            if beside { draw_text(mut v, s, l, here.w - form_w(here.w), vamptap.window.room(here, 1u32).h) }
+        }
+    }, |mut _v: ui.View<Act>| -> () {})
+}
+
+priv fn ink_of(kind: str, l: vamptap.Look) -> ui.Color { match kind { "t" => l.dns, "i" => l.udp, "s" => l.icmp, _ => l.accent } }
+
+/// The text as it is in the file, with colours behind what the pattern found.
+priv fn draw_text(mut v: ui.View<Act>, s: State, l: vamptap.Look, w: f32, h: f32) {
+    v.stack("text", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h }, fill: l.line })
+        let plain = vamptap.face(12.0, ui.FACE_REGULAR)
+        let mono = vamptap.face(11.5, ui.FACE_MONO)
+        if s.of("path").len() == 0u64 {
+            let _ = v.paint_text("Choose a text file with a hex dump.", ui.PaintText { at: ui.Rect { x: 0.0, y: h / 2.0 - 9.0, w, h: 18.0 }, color: l.soft, font: ui.Font { align: .Center, ..plain }, pin_y: .Start })
+        } else {
+            let ten = v.measure_text("0000000000", mono) / 10.0
+            for k in 0u64..s.rows.len() {
+                let y = BAR + PAD * 0.5 + k.to_f64().to_f32() * STEP - s.top
+                if y + STEP < BAR || y > h { continue }
+                let (from, to) = s.rows[k]
+                for m in s.marks {
+                    if m.to <= from || m.from >= to { continue }
+                    let a = columns(s.text, from, vamptap.max64(m.from, from))
+                    let b = columns(s.text, from, vamptap.min64(m.to, to))
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: PAD + a * ten, y: y + 0.5, w: (b - a) * ten, h: STEP - 1.0 }, fill: ui.Color.with_alpha(ink_of(m.kind, l), if l.dark { 0.12 } else { 0.18 }), radius: 2.5 })
+                }
+                if to > from { let _ = v.paint_text(s.text[from..to], ui.PaintText { at: ui.Rect { x: PAD, y, w: w - PAD, h: STEP + 2.0 }, color: l.text, font: mono, pin_y: .Start }) }
+            }
+            // The bar lies over the text.
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 1.0, y: 0.0, w: w - 1.0, h: BAR }, fill: l.page })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 1.0, y: BAR - 1.0, w: w - 1.0, h: 1.0 }, fill: l.line })
+            let found = s.found()
+            let none = found.starts_with("No packets") || at(s.said, "file").len() > 0u64
+            let bold = vamptap.face(12.0, ui.FACE_SEMIBOLD)
+            let _ = v.paint_text(found, ui.PaintText { at: ui.Rect { x: PAD, y: 11.0, w: w - PAD * 2.0, h: 18.0 }, color: if none { l.bad } else { l.text }, font: bold, pin_y: .Start })
+            let x = PAD + v.measure_text(found, bold) + 14.0
+            let end = w - PAD
+            if s.regex() {
+                // The groups that the pattern has, each with its colour.
+                for g in ["seqno", "time", "dir", "data"] {
+                    if !s.has(g) { continue }
+                    end -= v.measure_text(g, plain)
+                    let _ = v.paint_text(g, ui.PaintText { at: ui.Rect { x: end, y: 11.0, w: 80.0, h: 18.0 }, color: l.soft, font: plain, pin_y: .Start })
+                    end -= 14.0
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: end, y: 15.0, w: 9.0, h: 9.0 }, fill: ui.Color.with_alpha(ink_of(if g == "dir" { "i" } else { g[0u64..1u64] }, l), 0.75), radius: 2.5 })
+                    end -= 14.0
+                }
+            }
+            let says = at(s.said, "says")
+            if says.len() > 0u64 && end - x > 60.0 { let _ = v.paint_text(vamptap.menu.fit(mut v, says, plain, end - x), ui.PaintText { at: ui.Rect { x, y: 11.0, w: end - x, h: 18.0 }, color: l.soft, font: plain, pin_y: .Start }) }
+        }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } })
+    v.describe(0u8, "Text")
+}
+
+/// How many letters there are between two places in the text.
+priv fn columns(text: str, from: u64, to: u64) -> f32 { let n = 0u32; for k in from..to { let x = text.byte(k); if x < 128u8 || x >= 192u8 { n += 1u32 } }; n.to_f32() }
+
+// ============================================================================
+// What happens
+// ============================================================================
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move act {
+        .Form { act } => { s.form.hear(mut s.f, here.books, move act); s.heed(here, mut out) }
+        .Mode { id } => { s.trouble = ""; s.keep("mode", id); s.top = 0.0; s.build(); s.look(here, mut out) }
+        .Scroll { by } => { s.top += by; s.fit(here) }
+        .Enter => s.import(here, mut out)
+        .Foot { id } => { if id == "import" { s.import(here, mut out) } else { if s.came { out.push(.Ask { ask: .Do { win: here.win, verb: "hex-dump.keep", keys: [], value: s.words() } }) }; out.push(.Close) } }
+    }
+    if s.form.focus(place()) is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+priv fn State.import(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    if !s.can() { return }
+    s.going = true
+    s.trouble = ""
+    out.push(.Ask { ask: .Do { win: here.win, verb: "hex-dump.import", keys: [], value: s.words() } })
+}
+
+/// What the form wants done.
+priv fn State.heed(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    for w in move s.form.wanted() {
+        match move w {
+            .Changed { id } => { if vamptap.form.item_at(s.f, id) is .Some(k) { let v = s.f.items[k].value.clone(); s.keep(id, v) }; s.changed(here, mut out) }
+            .Choose { .. } => out.push(.Choose { verb: "path", save: false, name: "" })
+            .Copy { text } => out.push(.Copy { text })
+            .Paste { id } => out.push(.Paste { verb: "paste $id" })
+            _ => {}
+        }
+    }
+}
+
+priv fn State.changed(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    s.trouble = ""
+    s.build()
+    s.look(here, mut out)
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    match move t {
+        .Body { body, .. } => {
+            if body is .Form { of } && !s.came {
+                for i in of.items {
+                    s.keep(i.id, i.value)
+                    if i.control is .Choice { names } { if i.id == "encapsulation" { s.links = names.clone() } else { s.readers = names.clone() } }
+                }
+                s.came = true
+                s.build()
+                s.look(here, mut out)
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb == "hex-dump.look" { s.looked(text); if s.again { s.again = false; s.look(here, mut out) } }
+            else if verb == "hex-dump.import" { out.push(.Close) }
+            else if verb == "path" { if text.len() > 0u64 { s.keep("path", text); s.top = 0.0; s.changed(here, mut out) } }
+            else if verb.starts_with("paste ") { s.form.pasted(mut s.f, here.books, verb[6u64..verb.len()], text); s.heed(here, mut out) }
+        }
+        .Trouble { title, text, .. } => { s.going = false; s.trouble = if text.len() > 0u64 { text } else { title } }
+        _ => {}
+    }
+    s.fit(here)
+    out
+}
+
+/// Takes in what the desk found: see desk/hex_dump.blood.
+priv fn State.looked(mut s: State, text: str) {
+    s.looking = false
+    s.said = []
+    s.marks = []
+    let end = text.find("\n\n") ?? text.len()
+    let said = text[0u64..end].clone()
+    for line in said.split("\n") {
+        let k = line.find(": ") ?? line.len()
+        if k >= line.len() { continue }
+        let id = line[0u64..k]
+        if id != "marks" { s.said.push((id.clone(), line[k + 2u64..line.len()].clone())); continue }
+        let list = line[k + 2u64..line.len()].clone()
+        for m in list.split(" ") {
+            let dash = m.find("-") ?? 0u64
+            if dash < 2u64 { continue }
+            s.marks.push(Mark { kind: m[0u64..1u64].clone(), from: std.num.parse_u64(m[1u64..dash]) ?? 0u64, to: std.num.parse_u64(m[dash + 1u64..m.len()]) ?? 0u64 })
+        }
+    }
+    s.text = if end + 2u64 <= text.len() { let rest = text[end + 2u64..text.len()].clone(); rest.replace("\t", " ") } else { "" }
+    s.lay()
+    s.build()
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn bench(dark: bool) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(dark) }, .HexDump, "")
+    let items: Vec<vamptap.data.Item> = []
+    for p in [("mode", "hexdump"), ("hexdump.offsets", "hex"), ("hexdump.hasDirection", "FALSE"), ("hexdump.identifyAscii", "TRUE"), ("hexdump.littleEndian", "FALSE"), ("regex.format", ""), ("regex.encoding", "plainHex"), ("regex.inIndication", "<"), ("regex.outIndication", ""), ("timestampFormat", ""), ("dummyHeader", "udp"), ("ipVersion", "4"), ("ethertype", ""), ("ipProtocol", ""), ("sourceAddress", ""), ("destinationAddress", ""), ("sourcePort", ""), ("destinationPort", ""), ("sctpTag", ""), ("sctpPPI", ""), ("interfaceName", ""), ("maxFrameLength", "")] {
+        items.push(vamptap.data.Item { id: p.0.clone(), label: "", help: "", control: .Line, value: p.1.clone(), first: "", fault: "" })
+    }
+    items.push(vamptap.data.Item { id: "encapsulation", label: "", help: "", control: .Choice { names: ["1\tEthernet", "129\tRaw IPv4", "155\tWireshark Upper PDU export", "25\tLinux cooked-mode capture v1"] }, value: "1", first: "", fault: "" })
+    items.push(vamptap.data.Item { id: "pduPayload", label: "", help: "", control: .Choice { names: ["data", "dhcp", "http"] }, value: "data", first: "", fault: "" })
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Form { of: vamptap.data.Form { title: "", items, ok: "Import" } } })
+    b
+}
+
+priv const DUMP: str = "2026-01-01 10:15:11.476001\n0000  ff ff ff ff ff ff 00 0b 82 01 fc 42 08 00 45 00   ...........B..E.\n0010  01 2c a8 36 00 00 fa 11 17 8b 00 00 00 00 ff ff   .,.6............\n0020  ff ff 00 44 00 43 01 18 59 1f 01 01 06 00 00 00   ...D.C..Y.......\n0030  3d 1d 00 00 00 00 00 00 00 00 00 00 00 00 00 00   =...............\n\n2026-01-01 10:15:12.476002\n0000  00 0b 82 01 fc 42 00 08 74 ad f1 9b 08 00 45 00   .....B..t.....E.\n0010  01 48 04 45 00 00 80 11 00 00 c0 a8 00 01 c0 a8   .H.E............\n0020  00 0a 00 43 00 44 01 34 22 33 02 01 06 00 00 00   ...C.D.4\"3......\n"
+priv const LOG: str = "> 0:01:00.265620 #1 a130368b000000080060\n< 0:02:00.295459 #2 a2010800000000000000000800000000\n> 0:03:00.301177 #3 a130368b00000009006041424344\n"
+
+priv fn found(mut b: vamptap.windows.Bench, says: str, text: str) { b.told(.Text { win: b.id, verb: "hex-dump.look", text: "$says\n\n$text" }) }
+
+/// The last question of this kind.
+priv fn sent(b: vamptap.windows.Bench, what: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } && verb == what { out = vamptap.desk.pairs_in(value) } }
+    out
+}
+priv fn counted(b: vamptap.windows.Bench, what: str) -> u64 { let n = 0u64; for e in b.did { if e is .Ask { ask } && ask is .Do { verb, .. } && verb == what { n += 1u64 } }; n }
+
+test "a file is chosen, tried and imported" {
+    let b = bench(true)
+    assert counted(b, "hex-dump.look") == 1u64
+    found(mut b, "time: \npattern: \nhas: \nwrong: ", "")
+    assert b.shows("ASCII identification") && b.shows("Source port") && !b.shows("Tag")
+    let _ = b.act("import")
+    assert counted(b, "hex-dump.import") == 0u64
+    b.told(.Text { win: b.id, verb: "path", text: "/tmp/dump.txt" })
+    assert at(sent(b, "hex-dump.look"), "path") == "/tmp/dump.txt" && at(sent(b, "hex-dump.look"), "dummyHeader") == "udp"
+    found(mut b, "time: \npattern: \nhas: \nwrong: \npackets: 2\nmore: 1\nsays: ", DUMP)
+    let _ = b.act("import")
+    assert at(sent(b, "hex-dump.import"), "hexdump.identifyAscii") == "TRUE"
+    assert b.shows("Importing…")
+    b.told(.Text { win: b.id, verb: "hex-dump.import", text: "2 2" })
+    let shut = false
+    for e in b.did { if e is .Close { shut = true } }
+    assert shut
+}
+
+test "a pattern needs its group and the letters for both ways" {
+    let b = bench(true)
+    b.told(.Text { win: b.id, verb: "path", text: "/tmp/log.txt" })
+    let _ = b.pill("modes", "regex")
+    // One look at a time: the last state is asked for when the answer comes.
+    assert counted(b, "hex-dump.look") == 1u64
+    found(mut b, "time: \npattern: \nhas: ", "")
+    assert counted(b, "hex-dump.look") == 2u64 && at(sent(b, "hex-dump.look"), "mode") == "regex"
+    let s = State { f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new(), came: true, cols: 60u64 }
+    s.keep("mode", "regex")
+    s.keep("path", "/tmp/log.txt")
+    s.keep("regex.format", "^(?<dir>[<>])\n(?<data>.*)$")
+    assert s.words().contains("regex.format: ^(?<dir>[<>])\\n(?<data>.*)$")
+    s.looked("time: \npattern: \nhas: data dir\nwrong: \nmarks: i0-1 d20-40\npackets: 3\nmore: 0\nsays: \n\n$LOG")
+    assert !s.can() && s.marks.len() == 2u64 && s.rows.len() == 3u64 && s.found() == "3 packets"
+    s.keep("regex.inIndication", ">")
+    s.keep("regex.outIndication", "<")
+    assert s.can()
+    s.looked("time: \npattern: Missing capturing group data (use (?<data>(…)) )\nhas: dir\nwrong: \n\n")
+    assert !s.can() && s.fault("regex.format").starts_with("Missing")
+}
+
+test "a link type has only the headers that fit, and numbers have limits" {
+    let s = State { f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new(), came: true }
+    for p in [("path", "/x"), ("encapsulation", "129"), ("dummyHeader", "ethernet"), ("ipVersion", "6")] { s.keep(p.0, p.1) }
+    assert at(vamptap.desk.pairs_in(s.words()), "dummyHeader") == "none" && at(vamptap.desk.pairs_in(s.words()), "ipVersion") == "4"
+    s.keep("dummyHeader", "sctp")
+    s.keep("sourcePort", "65536")
+    s.build()
+    assert vamptap.form.item_at(s.f, "sctpTag") is .Some(_) && vamptap.form.item_at(s.f, "ipVersion") is .None && !s.can()
+    s.keep("sourcePort", "80")
+    s.build()
+    assert s.can()
+    assert number_fault("0x806", 16u8, 0xFFFFu64) == "" && number_fault("10000", 16u8, 0xFFFFu64) != "" && number_fault("", 10u8, 5u64) == "" && number_fault("x", 10u8, 5u64) != ""
+}

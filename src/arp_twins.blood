@@ -1,0 +1,98 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The rules follow Wireshark's epan/dissectors/packet-arp.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Two computers that use the same IP address, as ARP packets give it away
+// ============================================================================
+
+/// An ARP packet that ties `ip` to `mac` although an earlier frame tied it to another address.
+@derive(Copy)
+pub struct Twin { pkt: u32, frame: u32, ip: u64, mac: u64, other: u64, ago: u64 }
+
+@derive(Copy)
+priv struct Owner { mac: u64, frame: u32, secs: u64 }
+
+/// Whether the ARP packet at `at` gives Ethernet addresses for IPv4 ones.
+priv fn is_plain(b: [u8], at: u64) -> bool {
+    if at + 28u64 > b.len() { return false }
+    let hrd = r16(b, at)
+    (hrd == 1u64 || hrd == 2u64) && r16(b, at + 2u64) == 0x0800u64 && r16(b, at + 4u64) == 0x0604u64 && (r16(b, at + 6u64) == 1u64 || r16(b, at + 6u64) == 2u64)
+}
+
+/// Finds the address clashes. The result is sorted by packet.
+pub fn match_twins(d: [u8], pages: Vec<Page>) -> Vec<Twin> {
+    let out: Vec<Twin> = Vec.new()
+    let ips = Keys.empty()
+    let owners: Vec<Owner> = Vec.new()
+    for pi in 0u64..pages.len() {
+        for k in pages[pi].arps {
+            let p: Pkt = pages[pi].pkts[k.to_u64()]
+            let b = bytes_of(d, p)
+            let at = p.l3.to_u64()
+            if !is_plain(b, at) { continue }
+            let no = pi * PAGE + k.to_u64() + 1u64
+            let secs = p.ts / 1000000000u64
+            let told: u64 = 0u64
+            for side in 0u64..2u64 {
+                if side == 1u64 && r16(b, at + 6u64) == 1u64 { break }
+                let v = at + 8u64 + side * 10u64
+                let mac = (r32(b, v) << 16u64) | r16(b, v + 4u64)
+                let ip = r32(b, v + 6u64)
+                if mac == 0u64 || ((mac >> 40u64) & 1u64) != 0u64 || ip == 0u64 || ip == told { continue }
+                let id = ips.add(Key { a0: ip, a1: 0u64, b0: 0u64, b1: 0u64, ports: 0u64 })
+                if id == owners.len() { owners.push(Owner { mac, frame: no.to_u32(), secs }); continue }
+                let was = owners[id]
+                if was.frame.to_u64() == no { continue }
+                if was.mac == mac { owners[id] = Owner { mac, frame: no.to_u32(), secs }; continue }
+                told = ip
+                out.push(Twin { pkt: (no - 1u64).to_u32(), frame: was.frame, ip, mac, other: was.mac, ago: sat_sub(secs, was.secs) & 0xffffffffu64 })
+            }
+        }
+    }
+    out
+}
+
+/// Where the clashes packet `i` gives away start in `twins`, and how many there are.
+pub fn Capture.twins_of(c: Capture, i: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = c.twins.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c.twins[mid].pkt.to_u64() < i { lo = mid + 1u64 } else { hi = mid }
+    }
+    let n: u64 = 0u64
+    while lo + n < c.twins.len() && c.twins[lo + n].pkt.to_u64() == i { n += 1u64 }
+    (lo, n)
+}
+
+priv fn mac_of(v: u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(20u64)
+    for k in 0u64..6u64 {
+        if k > 0u64 { o.push_byte(58u8) }
+        hex(mut o, (v >> (40u64 - k * 8u64)) & 255u64, 2u64)
+    }
+    done(move o)
+}
+
+/// The lines about addresses in use twice.
+pub fn twin_rows(mut t: Tree, cap: Capture, i: u64) {
+    let (from, n) = cap.twins_of(i)
+    for k in from..(from + n) {
+        let w = cap.twins[k]
+        let ip = ip4_str(w.ip)
+        t.line("", 0u64, 0u64, "Duplicate IP address detected for $ip (${mac_of(w.mac)}) - also in use by ${mac_of(w.other)} (frame ${w.frame})")
+        t.gen()
+        t.down()
+        t.num("arp.duplicate-address-frame", 0u64, 0u64, "Frame showing earlier use of IP address", w.frame.to_u64())
+        t.gen()
+        t.expert("arp.duplicate-address-detected", SEV_WARN, "Sequence", "Duplicate IP address configured ($ip)")
+        t.num("arp.seconds-since-duplicate-address-frame", 0u64, 0u64, "Seconds since earlier frame seen", w.ago)
+        t.gen()
+        t.up()
+    }
+}

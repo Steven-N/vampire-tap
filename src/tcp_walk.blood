@@ -1,0 +1,608 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The sequence analysis follows Wireshark's epan/dissectors/packet-tcp.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+// Its order of tests and its quirks are kept, so both programs label a packet the same way.
+
+namespace vamptap
+
+// ============================================================================
+// TCP state, replayed packet by packet through one conversation
+// ============================================================================
+
+pub const F_FIN: u64 = 1u64
+pub const F_SYN: u64 = 2u64
+pub const F_RST: u64 = 4u64
+pub const F_PSH: u64 = 8u64
+pub const F_ACK: u64 = 16u64
+pub const F_URG: u64 = 32u64
+pub const F_ECE: u64 = 64u64
+pub const F_CWR: u64 = 128u64
+pub const F_AE: u64 = 256u64
+
+pub const A_RETRANS: u16 = 1u16
+pub const A_LOST: u16 = 2u16
+pub const A_ACK_LOST: u16 = 4u16
+pub const A_KEEPALIVE: u16 = 8u16
+pub const A_DUPACK: u16 = 16u16
+pub const A_ZEROWIN: u16 = 32u16
+pub const A_ZWPROBE: u16 = 64u16
+pub const A_ZWPROBE_ACK: u16 = 128u16
+pub const A_KEEPALIVE_ACK: u16 = 256u16
+pub const A_OOO: u16 = 512u16
+pub const A_FAST: u16 = 1024u16
+pub const A_WINUPD: u16 = 2048u16
+pub const A_WINFULL: u16 = 4096u16
+pub const A_REUSED: u16 = 8192u16
+pub const A_SPURIOUS: u16 = 16384u16
+
+pub const C_SYN: u8 = 1u8
+pub const C_SYNACK: u8 = 2u8
+pub const C_ACK: u8 = 4u8
+pub const C_DATA: u8 = 8u8
+pub const C_FIN: u8 = 16u8
+pub const C_RST: u8 = 32u8
+
+priv const MAX_UNACKED: u64 = 10000u64
+priv const MAX_RANGES: u64 = 100u64
+
+/// The parts of one TCP header the walk needs.
+@derive(Copy)
+pub struct Seg {
+    num: u32
+    ts: u64
+    seq: u32
+    ack: u32
+    /// Payload bytes, known only when `has_len`.
+    len: u32
+    has_len: bool
+    flags: u64
+    win: u32
+    /// Header length in bytes, and how much of the segment was captured.
+    hlen: u64
+    cap: u64
+    /// Offset of the header in the file.
+    at: u64
+    /// 1 when the source is the greater endpoint.
+    dir: u64
+    /// Quoted inside an ICMP error.
+    err: bool
+    v6: bool
+}
+
+/// What one side of a conversation has said so far.
+@derive(Copy)
+pub struct Side {
+    base: u32 = 0u32
+    base_set: bool = false
+    saw_syn: bool = false
+    /// Window shift; -1 unknown, -2 not in use.
+    scale: i32 = -1i32
+    mss: i32 = -1i32
+    window: u32 = 4294967295u32
+    before_ack: bool = false
+    last_flags: u16 = 0u16
+    next: u32 = 0u32
+    next_ts: u64 = 0u64
+    next_num: u32 = 0u32
+    max_ack: u32 = 0u32
+    last_ack: u32 = 0u32
+    last_ack_ts: u64 = 0u64
+    nondup: u32 = 0u32
+    dups: u32 = 0u32
+    last_len: u32 = 0u32
+    bif_ok: bool = false
+    push_last: bool = false
+    pushed: u32 = 0u32
+    sacks: u64 = 0u64
+    left: [u32; 4] = [0u32; 4]
+    right: [u32; 4] = [0u32; 4]
+    packets: u64 = 0u64
+    bytes: u64 = 0u64
+    /// End of the data handed to dissectors so far.
+    top: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct Unacked { num: u32, seq: u32, next: u32, ts: u64, karn: bool }
+
+@derive(Copy)
+priv struct Range { lo: u32, hi: u32 }
+
+/// The analysis of one packet.
+@derive(Copy)
+pub struct Ta {
+    /// Whether Wireshark would show a `SEQ/ACK analysis` section.
+    made: bool = false
+    flags: u16 = 0u16
+    dup_num: u32 = 0u32
+    dup_of: u32 = 0u32
+    acks: u32 = 0u32
+    partial: bool = false
+    karn: bool = false
+    rtt: i64 = 0
+    bif: u32 = 0u32
+    pushed: u32 = 0u32
+    rto: i64 = 0
+    rto_of: u32 = 0u32
+    /// Position in the conversation, counted from 1, and time since the packet before.
+    pnum: u32 = 0u32
+    delta: i64 = 0
+    /// Its data was already seen, so no dissector gets it again.
+    old: bool = false
+}
+
+pub struct TcpWalk {
+    side: [Side; 2]
+    lists: Vec<Vec<Unacked>>
+    ranges: Vec<Vec<Range>>
+    first_ts: u64
+    prev_ts: u64
+    syn_ts: u64
+    rtt: u64
+    complete: u8
+    pnum: u32
+    /// The side that closed first, plus one; and the same for a reset with no close before it.
+    closer: u8
+    resetter: u8
+    ace_syn: bool
+    ace_synack: bool
+    ace_opt: bool
+    tfo_data: bool
+    /// Also work out the values only the packet details show.
+    full: bool
+}
+
+pub fn TcpWalk.start(ts: u64, full: bool) -> TcpWalk {
+    let lists: Vec<Vec<Unacked>> = Vec.new()
+    let ranges: Vec<Vec<Range>> = Vec.new()
+    for _ in 0u64..2u64 { lists.push(Vec.new()); ranges.push(Vec.new()) }
+    TcpWalk {
+        side: [Side {}, Side {}], lists, ranges, first_ts: ts, prev_ts: ts, syn_ts: 0u64, rtt: 0u64
+        complete: 0u8, pnum: 0u32, closer: 0u8, resetter: 0u8
+        ace_syn: false, ace_synack: false, ace_opt: false, tfo_data: false, full
+    }
+}
+
+// Comparisons in 32-bit sequence space, which wraps.
+@overflow(wrap) @inline priv fn lt(a: u32, b: u32) -> bool { a - b >= 2147483648u32 }
+@overflow(wrap) @inline priv fn gt(a: u32, b: u32) -> bool { b - a >= 2147483648u32 }
+@inline priv fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
+@inline priv fn ge(a: u32, b: u32) -> bool { a == b || gt(a, b) }
+
+@inline priv fn Ta.set(mut t: Ta, bit: u16) { t.made = true; t.flags = t.flags | bit }
+@inline priv fn Ta.has(t: Ta, bit: u16) -> bool { (t.flags & bit) != 0u16 }
+
+/// Whether `s` opens a new conversation although one with these endpoints exists.
+pub fn TcpWalk.restarts(w: TcpWalk, s: Seg) -> bool {
+    if (s.flags & F_SYN) == 0u64 { return false }
+    let me: Side = w.side[s.dir]
+    me.base_set && (s.seq != me.base || (w.complete & (C_RST | C_FIN)) != 0u8)
+}
+
+/// Plays one packet. `fresh` is set on the first packet of the conversation and `reused` when an
+/// earlier conversation had the same endpoints.
+@overflow(wrap)
+pub fn TcpWalk.step(mut w: TcpWalk, d: [u8], s: Seg, fresh: bool, reused: bool) -> Ta {
+    let t = Ta {}
+    let f = s.dir
+    let r = 1u64 - f
+    let syn = (s.flags & F_SYN) != 0u64
+    let ackf = (s.flags & F_ACK) != 0u64
+    let fin = (s.flags & F_FIN) != 0u64
+    let rst = (s.flags & F_RST) != 0u64
+    let opens = fresh
+    if reused { t.set(A_REUSED) }
+    if syn && !ackf {
+        if w.side[f].base_set {
+            w.side[f].next = w.side[f].max_ack
+            t.made = true
+        } else { opens = true }
+        w.ace_syn = (s.flags & (F_AE | F_CWR | F_ECE)) == (F_AE | F_CWR | F_ECE)
+    }
+    if syn && ackf {
+        w.ace_synack = (s.flags & (F_AE | F_CWR)) == F_CWR || (s.flags & (F_AE | F_ECE)) == F_AE
+    }
+    w.pnum += 1u32
+    t.pnum = w.pnum
+    t.delta = s.ts.to_i64() - w.prev_ts.to_i64()
+    w.prev_ts = s.ts
+    if !s.err {
+        if !w.side[f].base_set {
+            w.side[f].base_set = true
+            w.side[f].base = if syn { s.seq } else { s.seq - 1u32 }
+            w.side[f].saw_syn = syn && !ackf
+        }
+        if !w.side[r].base_set && ackf {
+            w.side[r].base_set = true
+            w.side[r].base = s.ack - 1u32
+        }
+        w.side[f].packets += 1u64
+        w.side[f].bytes += s.len.to_u64()
+        if s.has_len && s.cap >= 16u64 { w.analyze(s, mut t) }
+    }
+    if s.hlen < 20u64 { return t }
+    w.track_open(s, opens)
+    if syn {
+        if !ackf { w.syn_ts = s.ts }
+        w.side[f].before_ack = true
+    }
+    if fin && w.closer != (r + 1u64).to_u8() { w.closer = (f + 1u64).to_u8() }
+    if rst && w.closer == 0u8 && w.resetter == 0u8 && (w.side[0u64].saw_syn || w.side[1u64].saw_syn) {
+        w.resetter = (f + 1u64).to_u8()
+    }
+    if ackf && !syn {
+        if w.syn_ts != 0u64 && w.rtt == 0u64 { w.rtt = s.ts - w.syn_ts }
+        w.side[f].before_ack = false
+    }
+    if s.cap < 20u64 { return t }
+    if s.hlen > 20u64 && !w.options(d, s, mut t) { return t }
+    if opens && w.side[f].mss == -1i32 {
+        let mss: i32 = if s.v6 { 1220i32 } else { 536i32 }
+        w.side[f].mss = mss
+        w.side[r].mss = mss
+    }
+    if syn {
+        if w.side[f].scale == -1i32 {
+            w.side[f].scale = -2i32
+            w.side[r].scale = -2i32
+        } else if ackf && w.side[r].scale == -2i32 {
+            w.side[f].scale = -2i32
+        }
+    }
+    if s.len > 0u32 && !rst && !s.err && s.cap >= s.hlen + s.len.to_u64() {
+        let lo = s.seq - w.side[f].base + (if syn { 1u32 } else { 0u32 })
+        let hi = lo + s.len
+        let top = w.side[f].top
+        if top != 0u32 && le(lo, top) && t.has(A_RETRANS | A_FAST | A_SPURIOUS) { t.old = true }
+        else if top == 0u32 || lt(top, hi) { w.side[f].top = hi }
+    }
+    t
+}
+
+/// Records how much of the conversation's life was captured.
+@overflow(wrap)
+priv fn TcpWalk.track_open(mut w: TcpWalk, s: Seg, opens: bool) {
+    let c: u8 = if opens { 0u8 } else { w.complete }
+    let kind = s.flags & (F_SYN | F_ACK)
+    if opens && kind == F_SYN {
+        c = c | C_SYN
+        if s.len > 0u32 { c = c | C_DATA }
+    }
+    if kind == (F_SYN | F_ACK) { c = c | C_SYNACK }
+    if (s.flags & (F_SYN | F_ACK | F_RST)) == F_ACK {
+        if s.len > 0u32 { c = c | C_DATA } else if (s.flags & F_FIN) == 0u64 {
+            let seen = c & (C_SYN | C_SYNACK | C_DATA)
+            let seq_ok = s.seq == w.side[s.dir].base + 1u32
+            let ack_ok = s.ack == w.side[1u64 - s.dir].base + 1u32
+            if (seen == C_SYN && seq_ok) || (seen == C_SYNACK && ack_ok) || (seen == (C_SYN | C_SYNACK) && seq_ok && ack_ok) {
+                c = c | C_ACK
+            }
+        }
+    }
+    if (s.flags & (F_FIN | F_ACK)) == (F_FIN | F_ACK) { c = c | C_FIN }
+    if (s.flags & F_RST) != 0u64 { c = c | C_RST }
+    w.complete = c
+}
+
+@overflow(wrap)
+priv fn TcpWalk.analyze(mut w: TcpWalk, s: Seg, mut t: Ta) {
+    let f = s.dir
+    let r = 1u64 - f
+    let a: Side = w.side[f]
+    let b: Side = w.side[r]
+    let seq = s.seq
+    let ack = s.ack
+    let len = s.len
+    let win = s.win
+    let ackf = (s.flags & F_ACK) != 0u64
+    let plain = (s.flags & (F_SYN | F_FIN | F_RST)) == 0u64
+    let edge = (s.flags & (F_SYN | F_FIN)) != 0u64
+    let virt: u32 = if edge { 1u32 } else { 0u32 }
+    if ackf { b.bif_ok = true }
+
+    if len == 1u32 && seq == a.next && b.window == 0u32 {
+        t.set(A_ZWPROBE)
+    } else {
+        if win == 0u32 && plain { t.set(A_ZEROWIN) }
+        if a.next != 0u32 && gt(seq, a.next) && (s.flags & F_RST) == 0u64 {
+            t.set(A_LOST)
+            a.bif_ok = false
+        }
+        if len <= 1u32 && seq == a.next - 1u32 && plain { t.set(A_KEEPALIVE) }
+        if len == 0u32 && win != 0u32 && win != a.window && seq == a.next && ack == a.last_ack && plain { t.set(A_WINUPD) }
+        if len > 0u32 && plain && b.scale != -1i32 {
+            let shift: u64 = if b.before_ack || b.scale == -2i32 { 0u64 } else { b.scale.to_u64() }
+            let room = ((b.window.to_u64() << shift) & 4294967295u64).to_u32()
+            if seq + len == b.last_ack + room { t.set(A_WINFULL) }
+        }
+        let repeats = len == 0u32 && win == a.window && seq == a.next && plain
+        if repeats && win != 0u32 && ack == a.last_ack && (b.last_flags & A_KEEPALIVE) != 0u16 {
+            t.set(A_KEEPALIVE_ACK)
+        } else if repeats && win == 0u32 && (ack == a.last_ack || ack == a.last_ack + 1u32) && (b.last_flags & A_ZWPROBE) != 0u16 {
+            t.set(A_ZWPROBE_ACK)
+            if ack == a.last_ack + 1u32 { b.next = ack; b.max_ack = ack }
+        } else if repeats && win != 0u32 && ack == a.last_ack {
+            a.dups += 1u32
+            t.set(A_DUPACK)
+            t.dup_num = a.dups
+            t.dup_of = a.nondup
+        } else if len == 0u32 && win != 0u32 && ack >= a.last_ack && plain {
+            t.made = true
+        }
+    }
+
+    if ack != a.last_ack { a.nondup = s.num; a.dups = 0u32 }
+    if b.max_ack != 0u32 && ackf && gt(ack, b.max_ack) {
+        if ack == a.last_ack + 1u32 && seq == a.next && (b.last_flags & A_ZWPROBE) != 0u16 {
+            b.next = ack
+            b.max_ack = ack
+            t.set(A_WINUPD)
+        } else {
+            // A run of segments already seen above this ACK moves the mark past all of them.
+            let lo: u32 = 0u32
+            let hi: u32 = 0u32
+            let i = w.lists[r].len()
+            while i > 0u64 {
+                i -= 1u64
+                let u: Unacked = w.lists[r][i]
+                if lo == hi { lo = u.seq; hi = u.next }
+                if ge(u.seq, ack) {
+                    if u.next == lo { lo = u.seq } else { lo = u.seq; hi = u.next }
+                }
+            }
+            b.max_ack = if ack == lo && gt(hi, ack) { hi } else { ack }
+            t.set(A_ACK_LOST)
+        }
+    }
+
+    if (len > 0u32 || edge) && !t.has(A_KEEPALIVE) {
+        let behind = a.next != 0u32 && lt(seq, a.next)
+        if len > 1u32 && a.next - 1u32 == seq { behind = false }
+        if len > 0u32 && b.last_ack != 0u32 && le(seq + len, b.last_ack) {
+            t.set(A_SPURIOUS)
+        } else if behind {
+            w.classify(s, a, b, virt, mut t)
+        }
+    }
+
+    let next = seq + len
+    if (len > 0u32 || edge) && w.lists[f].len() < MAX_UNACKED {
+        next = next + virt
+        w.lists[f].push(Unacked { num: s.num, seq, next, ts: s.ts, karn: t.has(A_RETRANS | A_FAST | A_SPURIOUS) })
+    }
+    if a.next == 0u32 || gt(next, a.next + virt) { a.last_len = len }
+    if !t.has(A_ZWPROBE) {
+        if a.next == 0u32 || gt(next, a.next) { a.next = next; a.next_num = s.num; a.next_ts = s.ts }
+        if a.max_ack == 0u32 || seq == a.max_ack { a.max_ack = a.next }
+    }
+    a.window = win
+    a.last_ack = ack
+    a.last_ack_ts = s.ts
+    a.last_flags = t.flags
+
+    let n = w.lists[r].len()
+    let gone = false
+    while n > 0u64 {
+        n -= 1u64
+        let u: Unacked = w.lists[r][n]
+        if ack == u.next {
+            t.made = true
+            t.acks = u.num
+            t.rtt = s.ts.to_i64() - u.ts.to_i64()
+            t.partial = false
+            t.karn = u.karn
+            w.lists[r][n].num = 0u32
+            gone = true
+        } else if gt(ack, u.seq) && le(ack, u.next) {
+            t.made = true
+            t.acks = u.num
+            t.rtt = s.ts.to_i64() - u.ts.to_i64()
+            t.partial = true
+            t.karn = u.karn
+            w.lists[r][n].seq = ack
+        } else if !gt(u.next, ack) {
+            w.lists[r][n].num = 0u32
+            gone = true
+        }
+    }
+    if gone { drop_gone(mut w.lists[r]) }
+
+    if len != 0u32 && a.bif_ok && w.lists[f].len() > 0u64 {
+        t.made = true
+        if w.full {
+            let k = w.lists[f].len() - 1u64
+            let lo = w.lists[f][k].seq - a.base
+            let hi = w.lists[f][k].next - a.base
+            for u in w.lists[f] {
+                if u.next - a.base > hi { hi = u.next - a.base }
+                if u.seq - a.base < lo { lo = u.seq - a.base }
+            }
+            let flight = hi - lo
+            for i in 0u64..b.sacks { flight = flight - (b.right[i] - b.left[i]) }
+            if flight > 0u32 && flight < 2000000000u32 { t.bif = flight - virt }
+        }
+        let push = (s.flags & F_PSH) != 0u64
+        a.pushed = if a.push_last { len } else { a.pushed + len }
+        a.push_last = push
+        t.pushed = a.pushed
+    }
+    w.side[f] = a
+    w.side[r] = b
+    if w.full { track_ranges(mut w.ranges[f], seq, next) }
+}
+
+priv fn drop_gone(mut v: Vec<Unacked>) { v.retain(|u: Unacked| -> bool { u.num != 0u32 }) }
+
+/// Decides between a fast retransmission, an out-of-order segment and a retransmission.
+@overflow(wrap)
+priv fn TcpWalk.classify(mut w: TcpWalk, s: Seg, a: Side, b: Side, virt: u32, mut t: Ta) {
+    let f = s.dir
+    let seq = s.seq
+    let next = seq + s.len
+    let since: u64 = if s.ts > b.last_ack_ts { s.ts - b.last_ack_ts } else { 0u64 }
+    if since < 20000000u64 {
+        if b.dups >= 2u32 && b.last_ack == seq { t.set(A_FAST); return }
+        if b.sacks > 0u64 {
+            // Wireshark compares the raw sequence number with relative edges here.
+            let total: u32 = 0u32
+            let all = true
+            let any = false
+            for i in 0u64..b.sacks {
+                total = total + (b.right[i] - b.left[i])
+                let inside = seq >= b.left[i] && next <= b.right[i]
+                all = all && inside
+                any = any || inside
+            }
+            let signed: i64 = if total >= 2147483648u32 { total.to_i64() - 4294967296 } else { total.to_i64() }
+            if b.last_ack == seq && !all && signed > b.mss.to_i64() * 2 { t.set(A_FAST); return }
+            if b.dups >= 2u32 && !any { t.set(A_FAST); return }
+        }
+    }
+    let seen = false
+    let i = w.lists[f].len()
+    while i > 0u64 {
+        i -= 1u64
+        let u: Unacked = w.lists[f][i]
+        if ge(seq, u.seq) && le(next, u.next) {
+            seen = true
+            t.made = true
+            w.lists[f][i].karn = true
+            break
+        }
+    }
+    let limit: u64 = if w.rtt == 0u64 { 3000000u64 } else { w.rtt }
+    if since < limit && !seen && (a.next != next + virt || a.last_len == 0u32) { t.set(A_OOO); return }
+    t.set(A_RETRANS)
+    if !w.full { return }
+    t.rto = s.ts.to_i64() - a.next_ts.to_i64()
+    t.rto_of = a.next_num
+    let k = w.lists[f].len()
+    while k > 0u64 {
+        k -= 1u64
+        let u: Unacked = w.lists[f][k]
+        if ge(u.seq, seq) { t.rto = s.ts.to_i64() - u.ts.to_i64(); t.rto_of = u.num }
+    }
+}
+
+/// Reads the options that change state. Returns false when the header was cut off inside them.
+@overflow(wrap)
+priv fn TcpWalk.options(mut w: TcpWalk, d: [u8], s: Seg, mut t: Ta) -> bool {
+    let f = s.dir
+    let end = s.at + s.hlen
+    let seen = s.at + min64(s.cap, s.hlen)
+    let i = s.at + 20u64
+    while i < end {
+        if i >= seen { return false }
+        let kind = r8(d, i)
+        if kind == 0u64 {
+            // Only more end markers may follow.
+            i += 1u64
+            while i < end && i < seen && r8(d, i) == 0u64 { i += 1u64 }
+            return i >= end || i < seen
+        }
+        if kind == 1u64 { i += 1u64; continue }
+        if i + 1u64 >= end { return true }
+        if i + 1u64 >= seen { return false }
+        let n = r8(d, i + 1u64)
+        if n < 2u64 || i + n > end { return true }
+        if i + n > seen { return false }
+        if kind == 2u64 && n == 4u64 {
+            if (s.flags & F_SYN) != 0u64 {
+                let v = r16(d, i + 2u64)
+                // Kept in a signed 16-bit field.
+                w.side[f].mss = if v >= 32768u64 { v.to_i32() - 65536i32 } else { v.to_i32() }
+            }
+        } else if kind == 3u64 && n == 3u64 {
+            w.side[f].scale = min64(r8(d, i + 2u64), 14u64).to_i32()
+        } else if kind == 5u64 {
+            w.sack(d, s, i + 2u64, n - 2u64, mut t)
+        } else if kind == 172u64 || kind == 174u64 {
+            if n == 2u64 || n == 5u64 || n == 8u64 || n == 11u64 { w.ace_opt = true }
+        } else if (kind == 253u64 || kind == 254u64) && (n == 4u64 || n == 7u64 || n == 10u64 || n == 13u64) {
+            if (r16(d, i + 2u64) & 65534u64) == 0xacc0u64 { w.ace_opt = true }
+        }
+        i += n
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn TcpWalk.sack(mut w: TcpWalk, d: [u8], s: Seg, at: u64, size: u64, mut t: Ta) {
+    let f = s.dir
+    let a: Side = w.side[f]
+    let old: Side = a
+    let base = w.side[1u64 - f].base
+    a.sacks = 0u64
+    if t.has(A_WINUPD) {
+        // Same numbers, new window, but SACK data: a duplicate ACK after all.
+        t.flags = (t.flags & (65535u16 ^ A_WINUPD)) | A_DUPACK
+        a.dups += 1u32
+        t.dup_num = a.dups
+        t.dup_of = a.nondup
+    }
+    let i: u64 = 0u64
+    while i + 8u64 <= size {
+        if a.sacks < 4u64 {
+            a.left[a.sacks] = r32(d, at + i).to_u32() - base
+            a.right[a.sacks] = r32(d, at + i + 4u64).to_u32() - base
+            a.sacks += 1u64
+        }
+        i += 8u64
+    }
+    let ack = if (s.flags & F_ACK) != 0u64 { s.ack - base } else { s.ack }
+    let repeat = le(a.right[0u64], ack) || (a.sacks > 1u64 && lt(a.left[1u64], a.right[0u64]) && ge(a.right[1u64], a.right[0u64]))
+    if !repeat && a.sacks < 4u64 {
+        let fresh = false
+        for x in 0u64..a.sacks {
+            let known = false
+            for y in 0u64..old.sacks {
+                if a.left[x] == old.left[y] && a.right[x] == old.right[y] { known = true; break }
+            }
+            if !known { fresh = true; break }
+        }
+        if fresh && t.made && t.flags == 0u16 {
+            t.flags = A_DUPACK
+            t.dup_num = 1u32
+            t.dup_of = a.nondup
+            a.dups = 1u32
+        }
+    }
+    w.side[f] = a
+}
+
+/// Adds `lo..hi` to the separate stretches of data seen from one side.
+@overflow(wrap)
+priv fn track_ranges(mut v: Vec<Range>, lo: u32, hi: u32) {
+    if hi == lo { return }
+    let i: u64 = 0u64
+    let extended = false
+    while i < v.len() && ge(lo, v[i].lo) {
+        if le(lo, v[i].hi) {
+            if !gt(hi, v[i].hi) { return }
+            v[i].hi = hi
+            extended = true
+            break
+        }
+        i += 1u64
+    }
+    if !extended {
+        if v.len() >= MAX_RANGES { return }
+        v.push(Range { lo, hi })
+        let j = v.len() - 1u64
+        while j > i { v[j] = v[j - 1u64]; j -= 1u64 }
+        v[i] = Range { lo, hi }
+    }
+    let n = i + 1u64
+    while n < v.len() && ge(hi, v[n].lo) {
+        if gt(v[n].hi, hi) { v[i].hi = v[n].hi }
+        n += 1u64
+    }
+    let drop = n - i - 1u64
+    if drop == 0u64 { return }
+    for k in (i + 1u64)..(v.len() - drop) { v[k] = v[k + drop] }
+    v.truncate(v.len() - drop)
+}
+
+pub fn TcpWalk.streams(w: TcpWalk, side: u64) -> u64 { w.ranges[side].len() }

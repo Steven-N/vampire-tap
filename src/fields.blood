@@ -1,0 +1,339 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Fields by name, and their values in a packet
+// ============================================================================
+
+pub const TY_PROTO: u8 = 1u8
+/// Says only that it is there.
+pub const TY_NONE: u8 = 2u8
+pub const TY_BOOL: u8 = 3u8
+pub const TY_UINT: u8 = 4u8
+pub const TY_INT: u8 = 5u8
+pub const TY_BYTES: u8 = 6u8
+pub const TY_ETHER: u8 = 7u8
+pub const TY_IP4: u8 = 8u8
+pub const TY_IP6: u8 = 9u8
+pub const TY_STR: u8 = 10u8
+/// Nanoseconds since 1970.
+pub const TY_ABS: u8 = 11u8
+/// A length of time in nanoseconds.
+pub const TY_REL: u8 = 12u8
+pub const TY_REAL: u8 = 13u8
+
+pub struct Field {
+    name: str
+    /// What the details call it.
+    label: str
+    ty: u8
+    /// Numbers are written in hexadecimal, and bytes with colons.
+    hexed: bool
+    /// Hexadecimal digits.
+    digits: u8
+}
+
+/// Finds a field in [[FIELDS]].
+pub fn field_named(name: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = FIELDS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if FIELDS[mid].name < name { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < FIELDS.len() && FIELDS[lo].name == name { .Some(lo) } else { .None }
+}
+
+/// Where the values of a field are found: the lines of the details with one of two names.
+pub struct Source {
+    /// Index into [[FIELDS]].
+    field: u64
+    a: str
+    b: str
+    /// `HOW_*`
+    how: u8
+}
+
+pub const HOW_LINE: u8 = 0u8
+/// The address on the line, as text.
+pub const HOW_HOST: u8 = 1u8
+pub const HOW_PROTOCOL: u8 = 2u8
+pub const HOW_INFO: u8 = 3u8
+
+/// Fields that stand for a pair of others, as `ip.addr` does for the source and the destination.
+pub fn source_of(field: u64) -> Source {
+    let name: str = FIELDS[field].name
+    match name {
+        "eth.addr" => line(field, "eth.dst", "eth.src")
+        "eth.lg" => line(field, "eth.dst.lg", "eth.src.lg")
+        "eth.ig" => line(field, "eth.dst.ig", "eth.src.ig")
+        "ip.addr" => line(field, "ip.src", "ip.dst")
+        "tcp.port" => line(field, "tcp.srcport", "tcp.dstport")
+        "udp.port" => line(field, "udp.srcport", "udp.dstport")
+        "ip.version" => line(field, "ip.version", "ipv6.version")
+        "ipv6.addr" => line(field, "ipv6.src", "ipv6.dst")
+        "ip.host" => Source { field, a: "ip.src", b: "ip.dst", how: HOW_HOST }
+        "ipv6.host" => Source { field, a: "ipv6.src", b: "ipv6.dst", how: HOW_HOST }
+        "_ws.col.protocol" => Source { field, a: "", b: "", how: HOW_PROTOCOL }
+        "_ws.col.info" => Source { field, a: "", b: "", how: HOW_INFO }
+        _ => {
+            if name.starts_with("ipv6.addr_special") { return line(field, "ipv6.src_${name[10u64..name.len()]}", "ipv6.dst_${name[10u64..name.len()]}") }
+            if name.ends_with("_host") { return Source { field, a: name[0u64..(name.len() - 5u64)].clone(), b: "", how: HOW_HOST } }
+            if field_named("ipv6.src_${name[min64(5u64, name.len())..name.len()]}") is .Some(_) && name.starts_with("ipv6.") {
+                let rest: view str = name[5u64..name.len()]
+                return line(field, "ipv6.src_$rest", "ipv6.dst_$rest")
+            }
+            line(field, name, "")
+        }
+    }
+}
+
+priv fn line(field: u64, a: str, b: str) -> Source { Source { field, a: a.clone(), b: b.clone(), how: HOW_LINE } }
+
+/// One value.
+@derive(Copy)
+pub struct Got {
+    /// Numbers, IPv4 addresses and times. Negative numbers are kept as [[bits_of]] makes them.
+    v: u64
+    /// Bytes and text, either in the packet or in [[Vals.text]].
+    at: u32
+    len: u32
+    own: bool
+    /// The line it came from.
+    node: u32
+    /// How many bits of an address count, for networks such as `10.0.0.0/8`.
+    bits: u8 = 255u8
+}
+
+pub struct Vals { list: Vec<Got>, text: std.bytes.Bytes }
+
+pub fn Vals.new() -> Vals { Vals { list: Vec.new(), text: std.bytes.Bytes.with_capacity(256u64) } }
+
+pub fn Vals.clear(mut s: Vals) { s.list.clear(); s.text.clear() }
+
+/// The bytes of a value.
+pub fn Vals.bytes(s: Vals, b: [u8], g: Got) -> [u8] from { s, b } {
+    let from = g.at.to_u64()
+    let to = from + g.len.to_u64()
+    if g.own { s.text.view_of()[from..to] } else { b[min64(from, b.len())..min64(to, b.len())] }
+}
+
+pub fn bits_of(v: i64) -> u64 { if v >= 0 { v.to_u64() } else { 18446744073709551615u64 - (0 - (v + 1)).to_u64() } }
+pub fn signed_of(v: u64) -> i64 { if v < 9223372036854775808u64 { v.to_i64() } else { 0 - (18446744073709551615u64 - v).to_i64() - 1 } }
+
+/// Collects every value the details hold for `src`.
+pub fn Vals.pull(mut s: Vals, t: Tree, b: [u8], src: Source) {
+    let names = t.names.view_of()
+    let a = std.bytes.of_str(src.a)
+    let c = std.bytes.of_str(src.b)
+    let k: u64 = 0u64
+    for n in t.nodes {
+        let len = n.field_len.to_u64()
+        if len > 0u64 && (len == a.len() || len == c.len()) {
+            let from = n.field.to_u64()
+            let name = names[from..(from + len)]
+            if std.bytes.eq(name, a) || std.bytes.eq(name, c) { s.take(t, b, k, src) }
+        }
+        k += 1u64
+    }
+}
+
+/// The text of a line after its label.
+priv fn after_label(t: Tree, n: Node) -> [u8] from { t } {
+    let line = t.o.view_of()[n.from.to_u64()..n.to.to_u64()]
+    if n.name == 0u32 { return line }
+    line[min64(line.len(), n.name.to_u64() + 2u64)..line.len()]
+}
+
+/// The first number in `s`.
+priv fn number_in(s: [u8]) -> u64 {
+    let v: u64 = 0u64
+    let on = false
+    for c in s {
+        if c >= 48u8 && c <= 57u8 { v = (v & 0xffffffffffffffu64) * 10u64 + (c - 48u8).to_u64(); on = true } else if on { break }
+    }
+    v
+}
+
+priv fn Vals.take(mut s: Vals, t: Tree, b: [u8], k: u64, src: Source) {
+    let n: Node = t.nodes[k]
+    let ty = FIELDS[src.field].ty
+    let at = n.at.to_u64()
+    let len = n.len.to_u64()
+    let node = k.to_u32()
+    if ty == TY_STR {
+        let from = s.text.len()
+        if src.how == HOW_HOST {
+            if src.a.starts_with("ipv6") { put_ip6(mut s.text, b, at) } else { put_ip4(mut s.text, n.val) }
+        } else { s.text.push_bytes(after_label(t, n)) }
+        s.list.push(Got { v: 0u64, at: from.to_u32(), len: (s.text.len() - from).to_u32(), own: true, node })
+        return
+    }
+    if ty == TY_REAL {
+        let from = s.text.len()
+        s.text.push_bytes(after_label(t, n))
+        s.list.push(Got { v: 0u64, at: from.to_u32(), len: (s.text.len() - from).to_u32(), own: true, node })
+        return
+    }
+    if ty == TY_ETHER && n.known {
+        let from = s.text.len()
+        for i in 0u64..6u64 { s.text.push_byte(((n.val >> (40u64 - i * 8u64)) & 255u64).to_u8()) }
+        s.list.push(Got { v: 0u64, at: from.to_u32(), len: 6u32, own: true, node })
+        return
+    }
+    if ty == TY_IP6 && len != 16u64 {
+        // The packet holds only a part of the address.
+        if parse_ip6(after_label(t, n)) is .Some((hi, lo)) {
+            let from = s.text.len()
+            for i in 0u64..8u64 { s.text.push_byte(((hi >> (56u64 - i * 8u64)) & 255u64).to_u8()) }
+            for i in 0u64..8u64 { s.text.push_byte(((lo >> (56u64 - i * 8u64)) & 255u64).to_u8()) }
+            s.list.push(Got { v: 0u64, at: from.to_u32(), len: 16u32, own: true, node })
+        }
+        return
+    }
+    if ty == TY_IP4 && !n.known && len != 4u64 {
+        if parse_ip4(after_label(t, n)) is .Some(v) { s.list.push(Got { v, at: n.at, len: n.len, own: false, node }) }
+        return
+    }
+    if ty == TY_PROTO || ty == TY_NONE || ty == TY_BYTES || ty == TY_ETHER || ty == TY_IP6 {
+        s.list.push(Got { v: 0u64, at: n.at, len: n.len, own: false, node })
+        return
+    }
+    let v: u64 = if n.known { n.val }
+        else if len > 0u64 && len <= 8u64 && at + len <= b.len() {
+            let x: u64 = 0u64
+            for i in at..(at + len) { x = (x << 8u64) | r8(b, i) }
+            x
+        } else { number_in(after_label(t, n)) }
+    if ty == TY_BOOL && v != 0u64 { v = 1u64 }
+    s.list.push(Got { v, at: n.at, len: n.len, own: false, node })
+}
+
+/// Writes a value the way `tshark -T fields` does.
+pub fn put_value(mut o: std.bytes.Bytes, s: Vals, t: Tree, b: [u8], field: u64, g: Got) {
+    let hexed = FIELDS[field].hexed
+    let digits = FIELDS[field].digits.to_u64()
+    match FIELDS[field].ty {
+        1u8 => {
+            // Wireshark gives the title of a protocol only when it says more than the name.
+            let n: Node = t.nodes[g.node.to_u64()]
+            let title = t.o.view_of()[n.from.to_u64()..n.to.to_u64()]
+            let plain = (FIELDS[field].name == "eth" && n.len == 14u32) || std.bytes.eq(title, std.bytes.of_str(FIELDS[field].label))
+            if plain { o.push_str(FIELDS[field].name) } else { o.push_bytes(title) }
+        }
+        2u8 => { o.push_byte(49u8) }
+        3u8 => { o.push_str(if g.v != 0u64 { "True" } else { "False" }) }
+        4u8 => { if hexed { o.push_str("0x"); hex(mut o, g.v, digits) } else { o.push_u64(g.v) } }
+        5u8 => { put_int(mut o, signed_of(g.v)) }
+        7u8 => { put_joined(mut o, s.bytes(b, g), true) }
+        6u8 => { put_joined(mut o, s.bytes(b, g), hexed) }
+        8u8 => { put_ip4(mut o, g.v) }
+        9u8 => { let x = s.bytes(b, g); if x.len() == 16u64 { put_ip6(mut o, x, 0u64) } }
+        11u8 => { if digits == 1u64 { put_secs(mut o, g.v, 9u64) } else { put_iso(mut o, g.v); if digits == 2u64 { o.truncate(o.len() - 5u64); o.push_byte(90u8) } } }
+        12u8 => { put_signed(mut o, signed_of(g.v), 9u64) }
+        13u8 => { put_real(mut o, s.bytes(b, g)) }
+        _ => { o.push_bytes(s.bytes(b, g)) }
+    }
+}
+
+priv fn put_int(mut o: std.bytes.Bytes, v: i64) {
+    if v < 0 { o.push_byte(45u8); o.push_u64((0 - v).to_u64()) } else { o.push_u64(v.to_u64()) }
+}
+
+/// `114.741 ms` without the unit, and without zeros at the end.
+priv fn put_real(mut o: std.bytes.Bytes, x: [u8]) {
+    let end: u64 = 0u64
+    let point = false
+    while end < x.len() && ((x[end] >= 48u8 && x[end] <= 57u8) || x[end] == 46u8) { if x[end] == 46u8 { point = true }; end += 1u64 }
+    while point && end > 0u64 && x[end - 1u64] == 48u8 { end -= 1u64 }
+    if point && end > 0u64 && x[end - 1u64] == 46u8 { end -= 1u64 }
+    o.push_bytes(x[0u64..end])
+}
+
+priv fn put_joined(mut o: std.bytes.Bytes, x: [u8], colons: bool) {
+    if x.len() == 0u64 { o.push_str("<MISSING>"); return }
+    for i in 0u64..x.len() {
+        if colons && i > 0u64 { o.push_byte(58u8) }
+        hex(mut o, r8(x, i), 2u64)
+    }
+}
+
+/// `2023-11-14T22:13:20.000000000+0000`
+priv fn put_iso(mut o: std.bytes.Bytes, ns: u64) {
+    let (y, m, d) = civil(ns / 86400000000000u64)
+    let secs = (ns / 1000000000u64) % 86400u64
+    put_pad(mut o, y, 4u64)
+    o.push_byte(45u8)
+    put_pad(mut o, m, 2u64)
+    o.push_byte(45u8)
+    put_pad(mut o, d, 2u64)
+    o.push_byte(84u8)
+    put_pad(mut o, secs / 3600u64, 2u64)
+    o.push_byte(58u8)
+    put_pad(mut o, (secs / 60u64) % 60u64, 2u64)
+    o.push_byte(58u8)
+    put_pad(mut o, secs % 60u64, 2u64)
+    o.push_byte(46u8)
+    put_pad(mut o, ns % 1000000000u64, 9u64)
+    o.push_str("+0000")
+}
+
+/// How `-T fields` writes: what stands between fields and between values, and which values are given.
+pub struct Layout { between: str, join: str, header: bool, quote: str, first: bool, last: bool }
+
+/// Prints the values of `fields` in the packets of `picks`, a line for each packet.
+pub fn write_fields(d: [u8], c: Capture, deep: Deep, picks: Vec<u32>, fields: Vec<Source>, how: Layout) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    if how.header {
+        let o = std.bytes.Bytes.with_capacity(256u64)
+        let k: u64 = 0u64
+        for f in fields { if k > 0u64 { o.push_str(how.between) }; o.push_str(FIELDS[f.field].name); k += 1u64 }
+        o.push_byte(10u8)
+        std.sys.Stdio.write_out(o.view_of())?
+    }
+    let quick: Vec<u8> = Vec.new()
+    let groups: Vec<u8> = Vec.new()
+    for f in fields {
+        let ty = FIELDS[f.field].ty
+        quick.push(if ty == TY_PROTO || ty == TY_NONE { 0u8 } else { quick_code(FIELDS[f.field].name) })
+        groups.push(group_of(FIELDS[f.field].name))
+    }
+    let n = picks.len()
+    let from: u64 = 0u64
+    while from < n {
+        let tiles: Vec<u64> = Vec.new()
+        let at = from
+        while at < n && tiles.len() < 128u64 { tiles.push(at); at += 1024u64 }
+        let texts: Vec<Vec<u8>> = std.tasks.par_map_dynamic(tiles.view_of(), 1u64, |lo: u64| -> Vec<u8> {
+            let o = std.bytes.Bytes.with_capacity(1024u64 * 64u64)
+            let w = Finder.new()
+            let s = Vals.new()
+            for j in lo..min64(lo + 1024u64, n) {
+                let i = picks[j].to_u64()
+                w.start(i, if j > 0u64 { .Some(picks[j - 1u64].to_u64()) } else { .None })
+                let p = c.pkt(i)
+                let b = bytes_of(d, p)
+                for x in 0u64..fields.len() {
+                    if x > 0u64 { o.push_str(how.between) }
+                    w.find(mut s, fields[x], quick[x], groups[x], d, b, p, c, deep)
+                    if s.list.len() == 0u64 { continue }
+                    o.push_str(how.quote)
+                    let k: u64 = if how.last { s.list.len() - 1u64 } else { 0u64 }
+                    let end = if how.first { 1u64 } else { s.list.len() }
+                    let from = k
+                    while k < end {
+                        if k > from { o.push_str(how.join) }
+                        put_value(mut o, s, w.tree, b, fields[x].field, s.list[k])
+                        k += 1u64
+                    }
+                    o.push_str(how.quote)
+                }
+                o.push_byte(10u8)
+            }
+            o.into_vec()
+        })
+        for x in texts { std.sys.Stdio.write_out(x.view_of())? }
+        from = at
+    }
+}

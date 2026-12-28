@@ -1,0 +1,367 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The colours of a theme as a tree, and the editor for the one that is chosen. A colour that the file does not name is worked
+// out from others; the tree says so, and marks what follows the chosen colour.
+// Ported from ui/qt/widgets/theme_color_editor.cpp in Wireshark, Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.theme_designer
+
+@derive(Copy, Eq, Show) pub enum LineKind { Group, Colour, Graph, NoGraphs, Derived }
+@derive(Copy, Eq, Show) pub enum Mark { None, Edited, Changed, Required }
+
+pub struct Line {
+    kind: LineKind
+    /// `packets.marked`, `graphs[2]`, or Wireshark's own name for what no file can name.
+    key: str
+    label: str
+    mark: Mark = .None
+    /// The file has it.
+    set: bool = false
+    day: Option<u32> = .None
+    night: Option<u32> = .None
+}
+
+pub const ROW: f32 = 24.0
+pub const FIND: f32 = 42.0
+pub const COLS: f32 = 24.0
+pub const DETAIL: f32 = 228.0
+
+/// 2 of `graphs[2]`.
+pub fn graph_of(key: str) -> Option<u64> {
+    if !key.starts_with("graphs[") || !key.ends_with("]") || key.len() <= 8 { return .None }
+    try { .Some(std.num.parse_u64(key[7..key.len() - 1])?) } catch { _ => .None }
+}
+
+pub fn paint(c: u32) -> ui.Color { ui.Color.with_alpha(ui.Color.from_rgb(c & 0xFFFFFF, 1.0), (c >> 24).to_f32() / 255.0) }
+
+// ============================================================================
+// What a colour is
+// ============================================================================
+
+/// The colour as it shows, for a light or a dark window.
+pub fn State.colour(s: State, key: str, dark: bool) -> Option<u32> {
+    if graph_of(key) is .Some(n) {
+        let list = s.themes[s.on].now.graphs
+        if n >= list.len() { return .None }
+        let (a, b) = list[n]
+        return .Some(if dark { b } else { a })
+    }
+    if s.themes[s.on].now.colours.lookup(key) is .Some((a, b)) { return .Some(if dark { b } else { a }) }
+    s.full[if dark { 1u64 } else { 0u64 }].get(key)
+}
+
+/// The file does not name it: it follows others.
+pub fn State.is_auto(s: State, key: str) -> bool { graph_of(key) is .None && key != "graphs" && !s.themes[s.on].now.colours.contains(key) }
+
+/// The colours it is made of.
+pub fn State.sources(s: State, key: str) -> Vec<str> {
+    if !s.is_auto(key) { return [] }
+    [x.clone() for x in vamptap.theme.tokens.named_in(s.rule(key)) if x != key]
+}
+/// How it is made, in words.
+pub fn State.rule(s: State, key: str) -> str { s.full[0].from.lookup(key).unwrap_or("") }
+
+/// This side is not as in the file.
+pub fn State.side_changed(s: State, key: str, dark: bool) -> bool {
+    let now = s.themes[s.on].now
+    let was = s.themes[s.on].saved
+    let (a, b): (Option<(u32, u32)>, Option<(u32, u32)>) = if graph_of(key) is .Some(n) { (if n < now.graphs.len() { Option<(u32, u32)>.Some(now.graphs[n]) } else { Option<(u32, u32)>.None }, if n < was.graphs.len() { Option<(u32, u32)>.Some(was.graphs[n]) } else { Option<(u32, u32)>.None }) } else { (now.colours.lookup(key), was.colours.lookup(key)) }
+    match (a, b) {
+        (.Some((x, y)), .Some((p, q))) => if dark { y != q } else { x != p }
+        (.None, .None) => false
+        _ => true
+    }
+}
+pub fn State.line_changed(s: State, key: str) -> bool { s.side_changed(key, false) || s.side_changed(key, true) || s.typed.contains(State.typed_at(key, false)) || s.typed.contains(State.typed_at(key, true)) }
+
+/// It looks different, though nobody touched it.
+priv fn State.moved(s: State, key: str) -> bool { s.full[0].get(key) != s.was[0].get(key) || s.full[1].get(key) != s.was[1].get(key) }
+
+fn State.mark_of(s: State, key: str) -> Mark {
+    if s.side_changed(key, false) || s.side_changed(key, true) { .Edited }
+    else if graph_of(key) is .Some(_) { .None }
+    else if s.is_auto(key) && s.moved(key) { .Changed }
+    else if vamptap.theme.tokens.is_needed(key) { .Required }
+    else { .None }
+}
+
+/// How many colours were changed by hand, and how many of the others with them.
+pub fn State.counts(s: State) -> (u64, u64) {
+    let (edited, changed) = (0u64, 0u64)
+    for (key, _) in vamptap.theme.tokens.SETTABLE { match s.mark_of(key) { .Edited => { edited += 1 }, .Changed => { changed += 1 }, _ => {} } }
+    for n in 0u64..s.themes[s.on].now.graphs.len() { if s.mark_of("graphs[$n]") == .Edited { edited += 1 } }
+    for name in vamptap.theme.tokens.EVERY { let key = vamptap.theme.tokens.key_of(name); if !vamptap.theme.tokens.settable(key) && s.mark_of(key) == .Changed { changed += 1 } }
+    (edited, changed)
+}
+
+/// All that moves when this colour does: it is tried in black and in white.
+priv fn State.affected(s: State, key: str) -> Vec<str> {
+    if !vamptap.theme.tokens.settable(key) { return [] }
+    let hit: Map<str, bool> = Map.new()
+    for c in [0xFF000000u32, 0xFFFFFFFFu32] {
+        let t = s.themes[s.on].now.clone()
+        t.colours.insert(key.clone(), (c, c))
+        for side in 0u64..2 {
+            let f = vamptap.theme.tokens.all(t, side == 1, s.high)
+            for name in vamptap.theme.tokens.EVERY { let k = vamptap.theme.tokens.key_of(name); if k != key && f.get(k) != s.full[side].get(k) { hit.insert(k, true) } }
+        }
+    }
+    let out: Vec<str> = []
+    for name in vamptap.theme.tokens.EVERY { let k = vamptap.theme.tokens.key_of(name); if hit.contains(k) { out.push(k) } }
+    out
+}
+
+// ============================================================================
+// The tree
+// ============================================================================
+
+priv fn State.line(s: State, kind: LineKind, key: str, label: str) -> Line { Line { kind, key: key.clone(), label: label.clone(), mark: s.mark_of(key), set: !s.is_auto(key), day: s.colour(key, false), night: s.colour(key, true) } }
+
+/// All lines that the filter lets through; a group only shows with something in it.
+fn State.list_lines(mut s: State) {
+    let text = vamptap.lower_case(s.find.value.trim())
+    let out: Vec<Line> = []
+    let group = ""
+    for (key, about) in vamptap.theme.tokens.SETTABLE {
+        let section = vamptap.theme.tokens.section_of(key)
+        let x = s.line(.Colour, key, key[section.len() + 1..key.len()].clone())
+        if !passes(text, "$key $about") || (s.changed_only && x.mark != .Edited && x.mark != .Changed) { continue }
+        if section != group { group = section.clone(); out.push(heading(section)) }
+        out.push(move x)
+    }
+    let graphs = s.themes[s.on].now.graphs.len()
+    let some = false
+    for n in 0u64..graphs {
+        let x = s.line(.Graph, "graphs[$n]", "color ${n + 1}")
+        if !passes(text, "graphs ${x.label} $GRAPHS") || (s.changed_only && x.mark != .Edited) { continue }
+        if !some { some = true; out.push(heading("graphs")) }
+        out.push(move x)
+    }
+    if graphs == 0 && passes(text, "graphs no graph colors $GRAPHS") && !s.changed_only { out.push(heading("graphs")); out.push(Line { kind: .NoGraphs, key: "graphs", label: "No graph colors" }) }
+    some = false
+    for name in vamptap.theme.tokens.EVERY {
+        let key = vamptap.theme.tokens.key_of(name)
+        if vamptap.theme.tokens.settable(key) { continue }
+        let x = s.line(.Derived, key, name)
+        if !passes(text, "$name derived ${s.rule(key)}") || (s.changed_only && x.mark != .Changed) { continue }
+        if !some { some = true; out.push(Line { kind: .Group, key: "", label: "Derived (read-only)" }) }
+        out.push(move x)
+    }
+    s.lines = move out
+}
+priv const GRAPHS: str = "Graph color cycle. No backfill from the default theme."
+priv fn passes(text: str, words: str) -> bool { text.is_empty() || vamptap.lower_case(words).contains(text) }
+priv fn heading(section: str) -> Line { Line { kind: .Group, key: "", label: "${section[0..1].upper()}${section[1..section.len()]}" } }
+
+fn State.at_line(s: State) -> Option<u64> { for k in 0u64..s.lines.len() { if s.lines[k].key == s.at && s.lines[k].kind != LineKind.Group { return .Some(k) } }; .None }
+
+/// Chooses a colour, and puts its values into the fields.
+fn State.look_at(mut s: State, key: str) {
+    if s.at != key { s.pick = .None }
+    s.at = key.clone()
+    if graph_of(key) is .Some(n) && n >= s.themes[s.on].now.graphs.len() { s.at = if s.themes[s.on].now.graphs.is_empty() { "graphs" } else { "graphs[0]" } }
+    for side in 0u64..2 {
+        let dark = side == 1
+        let text = s.typed.lookup(State.typed_at(s.at, dark)).unwrap_or(if s.is_auto(s.at) { "" } else if s.colour(s.at, dark) is .Some(c) { vamptap.theme.tokens.words(c) } else { "" })
+        if s.hex[side].value != text { s.hex[side].set(text) }
+    }
+    s.affects = s.affected(s.at)
+}
+
+/// Goes to a colour from elsewhere, though the filter may hide it.
+fn State.show_colour(mut s: State, key: str, h: f32) {
+    s.tab = .Colors
+    s.look_at(key)
+    if s.at_line() is .None && (s.changed_only || !s.find.value.is_empty()) {
+        s.changed_only = false
+        s.find.set("")
+        s.list_lines()
+        s.word = "Cleared the color filter to show ${s.at}"
+    }
+    s.reveal(h)
+}
+fn State.keep_in(mut s: State, h: f32) { s.top = vamptap.fclamp(s.top, 0.0, vamptap.fmax(s.lines.len().to_f64().to_f32() * ROW + 6.0 - h, 0.0)) }
+fn State.reveal(mut s: State, h: f32) {
+    if s.at_line() is .Some(k) {
+        let y = k.to_f64().to_f32() * ROW
+        if y < s.top + ROW { s.top = y - ROW } else if y + ROW > s.top + h { s.top = y + ROW * 2.0 - h }
+    }
+    s.keep_in(h)
+}
+fn State.step(mut s: State, by: i64, h: f32) {
+    if s.lines.is_empty() { return }
+    let last = s.lines.len().to_i64() - 1
+    let k = std.num.max(std.num.min((s.at_line() ?? 0).to_i64() + by, last), 0)
+    // Over the headings, the way one goes; at the ends back.
+    let way: i64 = if by < 0 { -1 } else { 1 }
+    while k >= 0 && k <= last && s.lines[k.to_u64()].kind == LineKind.Group { k += way }
+    if k < 0 { k = 0; while k <= last && s.lines[k.to_u64()].kind == LineKind.Group { k += 1 } }
+    if k > last { return }
+    s.look_at(s.lines[k.to_u64()].key.clone())
+    s.reveal(h)
+}
+
+/// A field with a colour; what lies below shows where it can be seen through.
+pub fn swatch<M>(mut v: ui.View<M>, x: f32, y: f32, w: f32, h: f32, c: Option<u32>, l: vamptap.Look, round: f32 = 3.5) {
+    match c {
+        .Some(c) => {
+            if (c >> 24) < 255 { vamptap.parts.fill(mut v, x, y, w, h, l.page, round); vamptap.parts.fill(mut v, x + w / 2.0, y + 1.0, w / 2.0 - 1.0, h - 2.0, l.soft, 0.0) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: paint(c), radius: round, border_w: 1.0, border_color: ui.Color.with_alpha(l.text, 0.22) })
+        }
+        .None => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: ui.Color.clear(), radius: round, border_w: 1.0, border_color: ui.Color.with_alpha(l.text, 0.22) }) }
+    }
+}
+
+/// `x`, `y`: where it stands in the window.
+fn State.draw_tree(s: State, mut v: ui.View<Act>, w: f32, h: f32, x: f32, y: f32, l: vamptap.Look) {
+    let font = vamptap.face(12.0, ui.FACE_REGULAR)
+    let bold = vamptap.face(12.0, ui.FACE_SEMIBOLD)
+    let mono = vamptap.face(11.5, ui.FACE_MONO)
+    let small = vamptap.face(11.5, ui.FACE_MEDIUM)
+    let (day, night, state) = if w < 400.0 { (w - 242.0, w - 150.0, w - 58.0) } else { (w - 262.0, w - 166.0, w - 70.0) }
+    let hex_dx: f32 = if w < 400.0 { 18.0 } else { 20.0 }
+    v.row("find-line", ui.Box { w: .Fixed(w), h: .Fixed(FIND), align: .Center, gap: 12.0, pad: ui.Insets { left: 12.0, right: 14.0 } }) { mut v =>
+        vamptap.window.field(mut v, "find", "Filter colors", s.find, 0.0, l, |move change| -> Act { .Find { change } })
+        v.on_key(.Down, vamptap.parts.PLAIN, .Step { by: 1 })
+        vamptap.window.tick(mut v, "changed", "Changed only", s.changed_only, l, Act.ChangedOnly)
+    }
+    v.stack("cols", ui.Box { w: .Fixed(w), h: .Fixed(COLS), style: v.style(ui.Style { bg: .Some(l.head) }) }) { mut v =>
+        vamptap.parts.fill(mut v, 0.0, 0.0, w, 1.0, l.line, 0.0)
+        for (words, at) in [("Color", 14.0f32), ("Light", day), ("Dark", night), ("State", state)] { vamptap.parts.write(mut v, words, at, 90.0, COLS, small, l.soft) }
+    }
+    v.stack("tree", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        let first = (s.top / ROW).to_f64().to_u64()
+        let last = std.num.min(first + (h / ROW).to_f64().to_u64() + 2, s.lines.len())
+        for k in first..last {
+            let n = s.lines[k]
+            let top = k.to_f64().to_f32() * ROW - s.top + 3.0
+            if n.kind == LineKind.Group { let _ = v.paint_text(n.label, ui.PaintText { at: ui.Rect { x: 14.0, y: top + 5.0, w: w - 28.0, h: 17.0 }, color: l.text, font: bold }); continue }
+            let on = n.key == s.at
+            if on { vamptap.parts.fill(mut v, 6.0, top, w - 12.0, ROW, if s.live { l.red } else { l.red_soft }, 5.0) }
+            else if s.over == .Some(k) { vamptap.parts.fill(mut v, 6.0, top, w - 12.0, ROW, l.hover, 5.0) }
+            let ink = if on { if s.live { l.on_red } else { l.on_soft } } else if n.kind == LineKind.Derived || n.kind == LineKind.NoGraphs { l.soft } else { l.text }
+            let quiet = if on { ink } else { l.faint }
+            // What follows the chosen colour.
+            if !on && s.affects.contains(n.key) { vamptap.parts.fill(mut v, 13.0, top + ROW / 2.0 - 2.5, 5.0, 5.0, l.accent, 2.5) }
+            put(mut v, vamptap.menu.fit(mut v, n.label, font, day - 30.0), 24.0, top, day - 26.0, font, ink)
+            if n.kind == LineKind.NoGraphs { continue }
+            for (at, c) in [(day, n.day), (night, n.night)] {
+                swatch(mut v, at, top + 5.0, 14.0, 14.0, c, l)
+                put(mut v, if c is .Some(c) { vamptap.theme.tokens.words(c) } else { "row" }, at + hex_dx, top, 74.0, mono, if n.set { ink } else { quiet })
+            }
+            let (words, face, tone) = match n.mark { .Edited => ("edited", bold, l.note), .Changed => ("changed", font, l.warn), .Required => ("required", font, quiet), .None => (if n.set || n.kind == LineKind.Derived { "" } else { "auto" }, font, quiet) }
+            put(mut v, words, state, top, 64.0, face, if on { ink } else { tone })
+        }
+        let all = s.lines.len().to_f64().to_f32() * ROW + 6.0
+        if all > h { let long = vamptap.fmax(h * h / all, 26.0); vamptap.parts.fill(mut v, w - 7.0, (h - long) * s.top / (all - h), 4.0, long, ui.Color.with_alpha(l.text, 0.22), 2.0) }
+        if s.lines.is_empty() { vamptap.window.empty(mut v, "none", l, if s.changed_only && s.find.value.trim().is_empty() { "No color was changed" } else { "No color fits the filter" }) }
+    }
+    v.describe(0u8, "Colors, ${s.at}")
+    let top = s.top
+    let count = s.lines.len()
+    let page = vamptap.max64((h / ROW).to_f64().to_u64(), 2).to_i64() - 1
+    v.on_input(|move e| -> ui.Reply<Act> {
+        let k = vamptap.fmax((e.y - 3.0 + top) / ROW, 0.0).to_f64().to_u64()
+        match e.kind {
+            .Down { button, .. } => if k >= count { .Pass } else if button == ui.Button.Right { .Send(.LineMenu { k, x: x + e.x, y: y + FIND + COLS + e.y }) } else { .Send(.Line { k }) }
+            .Move => .Send(.Over { k: if k < count { .Some(k) } else { .None } })
+            .Leave => .Send(.Over { k: .None })
+            .Wheel { dy, .. } => .Send(.Roll { by: dy })
+            .Focus => .Send(.Live { on: true })
+            .Blur => .Send(.Live { on: false })
+            .Key { key, .. } => {
+                if e.mods != vamptap.parts.PLAIN { return .Pass }
+                match key { .Up => .Send(.Step { by: -1 }), .Down => .Send(.Step { by: 1 }), .PageUp => .Send(.Step { by: -page }), .PageDown => .Send(.Step { by: page }), .Home => .Send(.Step { by: -100000 }), .End => .Send(.Step { by: 100000 }), _ => .Pass }
+            }
+            _ => .Pass
+        }
+    })
+}
+/// One line of text, in the middle of a row.
+pub fn put<M>(mut v: ui.View<M>, text: str, x: f32, y: f32, w: f32, font: ui.Font, ink: ui.Color) { if !text.is_empty() { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: y + 4.0, w, h: ROW - 6.0 }, color: ink, font }) } }
+
+// ============================================================================
+// The editor below it
+// ============================================================================
+
+/// What the colour is for, and what follows it.
+pub fn State.says(s: State) -> str {
+    if graph_of(s.at) is .Some(_) || s.at == "graphs" { return GRAPHS }
+    if !vamptap.theme.tokens.settable(s.at) { return "Derived, read-only. Source: ${s.rule(s.at)}. Not stored in theme files." }
+    let out = ""
+    for (key, about) in vamptap.theme.tokens.SETTABLE { if key == s.at { out = about.clone() } }
+    let n = s.affects.len()
+    if n > 0 {
+        // The dots in the tree show them all.
+        let few = [s.affects[k].clone() for k in 0u64..vamptap.min64(n, 3)]
+        out = "$out Affects: ${std.text.join(few, ", ")}${if n > 3 { " and ${n - 3} more" } else { "" }}."
+    }
+    out
+}
+
+fn State.draw_detail(s: State, mut v: ui.View<Act>, w: f32, x: f32, y: f32, l: vamptap.Look) {
+    let soft = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })
+    let room = w - 28.0
+    v.stack("detail", ui.Box { w: .Fixed(w), h: .Fixed(DETAIL), style: v.style(ui.Style { bg: .Some(l.bar), clip_children: true }) }) { mut v =>
+        vamptap.parts.fill(mut v, 0.0, 0.0, w, 1.0, l.line, 0.0)
+        v.col("in", ui.Box { w: .Fixed(w), h: .Fill, gap: 8.0, pad: ui.Insets { left: 14.0, right: 14.0, top: 10.0 } }) { mut v =>
+            let mark = s.mark_of(s.at)
+            v.row("name-line", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text("name", s.at, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(13.0, ui.FACE_SEMIBOLD) }))
+                v.describe_heading()
+                if mark == .Edited { v.text("mark", "edited", v.style(ui.Style { color: .Some(l.note), font: vamptap.face(12.0, ui.FACE_SEMIBOLD) })) }
+                if mark == .Changed { v.text("mark", "changed by another color", v.style(ui.Style { color: .Some(l.warn), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+            }
+            v.stack("about", ui.Box { w: .Fixed(room), h: .Fixed(64.0), style: v.style(ui.Style { clip_children: true }) }) { mut v => v.col("lines", ui.Box { w: .Fixed(room), h: .Hug }) { mut v => v.text("words", s.says(), soft) } }
+            let fixed = s.at == "graphs" || (graph_of(s.at) is .None && !vamptap.theme.tokens.settable(s.at))
+            let fault = ""
+            v.row("sides", ui.Box { w: .Fixed(room), h: .Fixed(46.0), gap: 14.0 }) { mut v =>
+                if s.at != "graphs" { for side in 0u64..2 {
+                    let dark = side == 1
+                    let c = s.colour(s.at, dark)
+                    let one = (room - 14.0) / 2.0
+                    let wrong = s.typed.lookup(State.typed_at(s.at, dark))
+                    if wrong is .Some(t) { fault = "“$t” is not a color. Use #rrggbb." }
+                    let back = !fixed && (wrong is .Some(_) || s.side_changed(s.at, dark))
+                    v.col(if dark { "dark" } else { "light" }, ui.Box { w: .Fixed(one), h: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("side", if dark { "Dark" } else { "Light" }, v.style(ui.Style { color: .Some(if dark == s.dark { l.text } else { l.soft }), font: vamptap.face(12.0, if dark == s.dark { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }))
+                        v.row("value", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.stack("choose", ui.Box { w: .Fixed(38.0), h: .Fixed(28.0), style: v.style(ui.Style { border_w: 1.5, border: .Some(ui.Color.clear()), pressed_border: .Some(vamptap.parts.ring(l)), radius: 7.0 }) }) { mut v =>
+                                if !fixed { v.on_click(.Choose { dark, x: x + 14.0 + side.to_f32() * (one + 14.0), y: y + 96.0 }) }
+                                swatch(mut v, 0.0, 0.0, 35.0, 25.0, if wrong is .Some(_) { .None } else { c }, l, 5.5)
+                            }
+                            v.describe(if fixed { ui.DISABLED } else { 0u8 }, "Choose ${s.at} (${if dark { "Dark" } else { "Light" }})")
+                            if fixed { v.text("fixed", if c is .Some(c) { vamptap.theme.tokens.words(c) } else { "row background" }, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.5, ui.FACE_MONO) })) }
+                            else {
+                                let hint = if !s.is_auto(s.at) { "#rrggbb" } else if c is .Some(c) { "auto ${vamptap.theme.tokens.words(c)}" } else { "auto row background" }
+                                vamptap.window.field(mut v, "hex", hint, s.hex[side], 0.0, l, |move change| -> Act { .Hex { dark, change } }, wrong is .Some(_), true)
+                                if back { vamptap.parts.sign_button(mut v, "back", if s.is_auto(s.at) || s.themes[s.on].saved.colours.contains(s.at) || graph_of(s.at) is .Some(_) { "Revert to the saved value" } else { "Remove this color; the saved theme does not set it" }, .Back, true, l, Act.Back { dark }, 24.0) }
+                            }
+                        }
+                    }
+                } }
+            }
+            v.row("more", ui.Box { w: .Fixed(room), h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                if !fault.is_empty() { v.text("fault", fault, v.style(ui.Style { color: .Some(l.bad), font: vamptap.face(12.0, ui.FACE_REGULAR) })); v.describe_live_polite() }
+                else if graph_of(s.at) is .Some(_) || s.at == "graphs" {
+                    vamptap.parts.button(mut v, "add", "Add Color", .Quiet, true, l, Act.More)
+                    if s.at != "graphs" { vamptap.parts.button(mut v, "remove", "Remove Color", .Quiet, s.themes[s.on].now.graphs.len() > 1, l, Act.Fewer) }
+                }
+                else if s.is_auto(s.at) {
+                    let from = s.sources(s.at)
+                    if from.len() > 0 { v.text("from", if fixed { "Made of" } else { "Follows" }, soft) }
+                    for k in 0u64..vamptap.min64(from.len(), if room > 380.0 { 3u64 } else { 2u64 }) {
+                        v.row_at("source", k, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(l.head), hover_bg: .Some(l.line), radius: 5.0, border_w: 1.0, border: .Some(l.line), pressed_border: .Some(vamptap.parts.ring(l)), pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v =>
+                            v.on_click(.Follow { key: from[k].clone() })
+                            v.stack("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0) }) { mut v => swatch(mut v, 0.0, 0.0, 12.0, 12.0, s.colour(from[k], s.dark), l, 3.0) }
+                            v.text("name", from[k], v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+                        }
+                        v.describe(0u8, "Go to ${from[k]}")
+                    }
+                }
+                else if !vamptap.theme.tokens.is_needed(s.at) { vamptap.parts.button(mut v, "auto", "Use Auto", .Quiet, true, l, Act.Auto) }
+            }
+        }
+    }
+}

@@ -1,0 +1,346 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's ringbuffer.c by port/. Do not edit.
+//   ringbuffer.c
+//   Routines for packet capture windows
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.ringbuffer
+
+const S: u32 = ws.at.ringbuffer_ro
+const D: u32 = ws.at.ringbuffer_rw
+const F: u32 = ws.at.ringbuffer_fn
+
+const RINGBUFFER_MAX_NUM_FILES: u32 = 100000
+const RINGBUFFER_UNLIMITED_FILES: u32 = 0
+const EOF: i32 = -1
+const ENOMEM: i32 = 12
+const rb_data: u32 = D + 0
+
+@inline(always) @overflow(wrap)
+fn g_strdup_inline(mut c: rt.Cx, str_: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    return c.g_strdup(str_)?
+}
+
+/// Initialize the ringbuffer data structures
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_init(mut c: rt.Cx, capfile_name: u32, num_files: u32, group_read_access: bool, compress_type: u32, has_nametimenum: bool) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let i: u32 = 0
+    let pfx: u32 = 0
+    let dir_name: u32 = 0
+    let base_name: u32 = 0
+    c.set_u32(rb_data, 0)
+    c.set_u32(rb_data + 8, 0)
+    c.set_u32(rb_data + 12, 0)
+    c.set_u32(rb_data + 16, 0)
+    c.set_bool(rb_data + 20, has_nametimenum)
+    c.set_bool(rb_data + 21, false)
+    c.set_i32(rb_data + 24, -1)
+    c.set_u32(rb_data + 28, 0)
+    c.set_bool(rb_data + 32, group_read_access)
+    c.set_u32(rb_data + 36, 0)
+    c.set_u32(rb_data + 40, compress_type)
+    // just to be sure ...
+    if num_files <= RINGBUFFER_MAX_NUM_FILES {
+        c.set_u32(rb_data + 4, num_files)
+    } else {
+        c.set_u32(rb_data + 4, RINGBUFFER_MAX_NUM_FILES)
+    }
+    // Check file name
+    if capfile_name == 0 {
+        // ringbuffer does not work with temporary files!
+        return -1
+    }
+    // set file name prefix/suffix
+    base_name = c.g_path_get_basename(capfile_name)?
+    dir_name = c.g_path_get_dirname(capfile_name)?
+    pfx = c.strrchr(base_name, 46)
+    if pfx != 0 {
+        // The basename has a "." in it.
+        //
+        // Treat it as a separator between the rest of the file name and
+        // the file name suffix, and arrange that the names given to the
+        // ring buffer files have the specified suffix, i.e. put the
+        // changing part of the name *before* the suffix.
+        c.set_i8(pfx, 0)
+        // Is the suffix a compression type extension? (XXX - Should
+        // we only check this if compressing, and only for the compression
+        // type used?)
+        let compression_type_extensions: u32 = c.ws_get_all_compression_type_extensions_list()?
+        let compression_type_extension: u32 = compression_type_extensions
+        while compression_type_extension != 0 {
+            if c.g_ascii_strcasecmp(pfx + 1, c.u32(compression_type_extension))? == 0 {
+                // It's a compression type extension. Is there a previous extension?
+                let sfx: u32 = c.strrchr(base_name, 46)
+                if sfx != 0 {
+                    // Yes. Use both extensions as the suffix.
+                    c.set_i8(pfx, 46)
+                    // restore last suffix
+                    c.set_i8(sfx, 0)
+                    pfx = sfx
+                }
+                break
+            }
+            compression_type_extension = if compression_type_extension != 0 { c.u32(compression_type_extension + 4) } else { 0 }
+        }
+        c.g_slist_free(compression_type_extensions)?
+        c.set_u32(rb_data + 12, c.g_build_filename(dir_name, c.va([base_name.to_u64(), 0u64]))?)
+        c.set_i8(pfx, 46)
+        // restore capfile_name
+        c.set_u32(rb_data + 16, g_strdup_inline(mut c, pfx)?)
+    } else {
+        // The last component has no suffix.
+        c.set_u32(rb_data + 12, g_strdup_inline(mut c, capfile_name)?)
+        c.set_u32(rb_data + 16, 0)
+    }
+    c.g_free(dir_name)?
+    c.g_free(base_name)?
+    // allocate rb_file structures (only one if unlimited since there is no
+    // need to save all file names in that case)
+    if num_files == RINGBUFFER_UNLIMITED_FILES {
+        c.set_bool(rb_data + 21, true)
+        c.set_u32(rb_data + 4, 1)
+    }
+    c.set_u32(rb_data, c.g_malloc_n(c.u32(rb_data + 4), 4)?)
+    if c.u32(rb_data) == 0 {
+        return -1
+    }
+    i = 0
+    while i < c.u32(rb_data + 4) {
+        c.set_u32(c.u32(rb_data) + i * 4, 0)
+        i += 1
+    }
+    // create the first file
+    if ringbuf_open_file(mut c, c.u32(rb_data), 0)? == -1 {
+        c.ringbuf_error_cleanup()?
+        return -1
+    }
+    return c.i32(rb_data + 24)
+}
+
+/// Whether the ringbuf filenames are ready.
+/// (Whether ringbuf_init is called and ringbuf_free is not called.)
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_is_initialized(mut c: rt.Cx) -> bool needs { rt.World } {
+    return c.u32(rb_data) != 0
+}
+
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_current_filename(mut c: rt.Cx) -> u32 needs { rt.World } {
+    return c.u32(c.u32(rb_data) + rt.rem_u32(c.u32(rb_data + 8), c.u32(rb_data + 4)) * 4)
+}
+
+/// Calls ws_fdopen() for the current ringbuffer file
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_init_fdopen(mut c: rt.Cx, err: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(rb_data + 28, c.ws_cwstream_fdopen(c.i32(rb_data + 24), c.ws_name_to_compression_type(c.u32(rb_data + 40))?, err)?)
+    return c.u32(rb_data + 28)
+}
+
+/// Switches to the next ringbuffer file
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_switch_file(mut c: rt.Cx, pdh: u32, save_file: u32, save_file_fd: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let next_file_index: i32 = 0
+    let next_rfile: u32 = 0
+    // close current file
+    if !c.ws_cwstream_close(c.u32(rb_data + 28), err)? {
+        c.close(c.i32(rb_data + 24))
+        // XXX - the above should have closed this already
+        c.set_u32(rb_data + 28, 0)
+        // it's still closed, we just got an error while closing
+        c.set_i32(rb_data + 24, -1)
+        return false
+    }
+    c.set_u32(rb_data + 28, 0)
+    c.set_i32(rb_data + 24, -1)
+    if c.u32(rb_data + 36) != 0 {
+        c.fprintf(c.u32(rb_data + 36), S, c.va([c.ringbuf_current_filename().to_u64()]))  // "%s\n"
+        let _ = c.fflush(c.u32(rb_data + 36))
+    }
+    // get the next file number and open it
+    c.set_u32(rb_data + 8, c.u32(rb_data + 8) + 1)
+    // = next_file_num
+    next_file_index = rt.rem_u32(c.u32(rb_data + 8), c.u32(rb_data + 4)).to_i32()
+    next_rfile = c.u32(rb_data) + next_file_index.to_u32() * 4
+    if ringbuf_open_file(mut c, next_rfile, err)? == -1 {
+        return false
+    }
+    if c.ringbuf_init_fdopen(err)? == 0 {
+        return false
+    }
+    // switch to the new file
+    c.set_u32(save_file, c.u32(next_rfile))
+    c.set_i32(save_file_fd, c.i32(rb_data + 24))
+    c.set_u32(pdh, c.u32(rb_data + 28))
+    return true
+}
+
+/// Calls fclose() for the current ringbuffer file
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_dump_close(mut c: rt.Cx, save_file: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let ret_val: bool = true
+    // close current file, if it's open
+    if c.u32(rb_data + 28) != 0 {
+        if !c.ws_cwstream_close(c.u32(rb_data + 28), err)? {
+            c.close(c.i32(rb_data + 24))
+            ret_val = false
+        }
+        c.set_u32(rb_data + 28, 0)
+        c.set_i32(rb_data + 24, -1)
+    }
+    if c.u32(rb_data + 36) != 0 {
+        c.fprintf(c.u32(rb_data + 36), S, c.va([c.ringbuf_current_filename().to_u64()]))  // "%s\n"
+        c.fflush(c.u32(rb_data + 36))
+        let _ = EOF == c.fclose(c.u32(rb_data + 36))
+    }
+    // Can't really do much about this, can we?
+    // set the save file name to the current file
+    c.set_u32(save_file, c.u32(c.u32(rb_data) + rt.rem_u32(c.u32(rb_data + 8), c.u32(rb_data + 4)) * 4))
+    return ret_val
+}
+
+/// Frees all memory allocated by the ringbuffer
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_free(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let i: u32 = 0
+    if c.u32(rb_data) != 0 {
+        i = 0
+        while i < c.u32(rb_data + 4) {
+            if c.u32(c.u32(rb_data) + i * 4) != 0 {
+                c.g_free(c.u32(c.u32(rb_data) + i * 4))?
+                c.set_u32(c.u32(rb_data) + i * 4, 0)
+            }
+            i += 1
+        }
+        c.g_free(c.u32(rb_data))?
+        c.set_u32(rb_data, 0)
+    }
+    if c.u32(rb_data + 12) != 0 {
+        c.g_free(c.u32(rb_data + 12))?
+        c.set_u32(rb_data + 12, 0)
+    }
+    if c.u32(rb_data + 16) != 0 {
+        c.g_free(c.u32(rb_data + 16))?
+        c.set_u32(rb_data + 16, 0)
+    }
+}
+
+/// Frees all memory allocated by the ringbuffer
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_error_cleanup(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let i: u32 = 0
+    // close output stream if it's still open
+    if c.u32(rb_data + 28) != 0 {
+        c.ws_cwstream_close_after_error(c.u32(rb_data + 28))?
+        c.set_i32(rb_data + 24, -1)
+        // the above closes the associated fd
+        c.set_u32(rb_data + 28, 0)
+    }
+    // close directly if still open
+    if c.i32(rb_data + 24) != -1 {
+        c.close(c.i32(rb_data + 24))
+        c.set_i32(rb_data + 24, -1)
+    }
+    if c.u32(rb_data) != 0 {
+        i = 0
+        while i < c.u32(rb_data + 4) {
+            if c.u32(c.u32(rb_data) + i * 4) != 0 {
+                let _ = c.unlink(c.u32(c.u32(rb_data) + i * 4))
+            }
+            i += 1
+        }
+    }
+    if c.u32(rb_data + 36) != 0 {
+        let _ = EOF == c.fclose(c.u32(rb_data + 36))
+    }
+    // Can't really do much about this, can we?
+    // free the memory
+    c.ringbuf_free()?
+}
+
+/// Set name of file to which to print ringbuffer file names.
+@overflow(wrap)
+pub fn rt.Cx.ringbuf_set_print_name(mut c: rt.Cx, name: u32, err: u32) -> bool needs { rt.World } {
+    if c.u32(rb_data + 36) != 0 {
+        if EOF == c.fclose(c.u32(rb_data + 36)) {
+            if err != 0 {
+                c.set_i32(err, c.i32(c.__error()))
+            }
+            return false
+        }
+    }
+    if c.strcmp(name, S + 4) == 0 || c.strcmp(name, S + 6) == 0 {
+        c.set_u32(rb_data + 36, c.u32(ws.g.stdout))  // "-", "stdout"
+    } else {
+        if c.strcmp(name, S + 13) == 0 {
+            c.set_u32(rb_data + 36, c.u32(ws.g.stderr))  // "stderr"
+        } else {
+            if (0 == { let _1: u32 = c.fopen(name, S + 20); c.set_u32(rb_data + 36, _1); _1 }) {
+                if err != 0 {
+                    c.set_i32(err, c.i32(c.__error()))  // "wt"
+                }
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// create the next filename and open a new binary file with that name
+@overflow(wrap)
+fn ringbuf_open_file(mut c: rt.Cx, rfile: u32, err: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(32)?
+    let filenum = fp
+    let timestr = fp + 8
+    let current_time = fp + 24
+    let tm: u32 = 0
+    if c.u32(rfile) != 0 {
+        if rt.int(c.bool(rb_data + 21)) == 0 {
+            // remove old file (if any, so ignore error)
+            let _ = c.unlink(c.u32(rfile))
+        }
+        c.g_free(c.u32(rfile))?
+    }
+    c.set_i64(current_time, c.time(0))
+    c.snprintf(filenum, 6, S + 23, c.va([((c.u32(rb_data + 8) + 1) % RINGBUFFER_MAX_NUM_FILES).to_u64()]))  // "%05u"
+    tm = c.localtime(current_time)
+    if tm != 0 {
+        let _ = c.strftime(timestr, 15, S + 28, tm)  // "%Y%m%d%H%M%S"
+    } else {
+        let _ = c.g_strlcpy(timestr, S + 41, 15)?  // "196912312359"
+    }
+    // second before the Epoch
+    if c.bool(rb_data + 20) {
+        c.set_u32(rfile, c.g_strconcat(c.u32(rb_data + 12), c.va([(S + 54).to_u64(), timestr.to_u64(), (S + 54).to_u64(), filenum.to_u64(), c.u32(rb_data + 16).to_u64(), 0u64]))?)  // "_"
+    } else {
+        c.set_u32(rfile, c.g_strconcat(c.u32(rb_data + 12), c.va([(S + 54).to_u64(), filenum.to_u64(), (S + 54).to_u64(), timestr.to_u64(), c.u32(rb_data + 16).to_u64(), 0u64]))?)  // "_"
+    }
+    if c.u32(rfile) == 0 {
+        if err != 0 {
+            c.set_i32(err, ENOMEM)
+        }
+        c.leave(fp)
+        return -1
+    }
+    c.set_i32(rb_data + 24, c.open(c.u32(rfile), 1538, c.va([(if c.bool(rb_data + 32) { 416i32 } else { 384 }).to_u64()])))
+    if c.i32(rb_data + 24) == -1 && err != 0 {
+        c.set_i32(err, c.i32(c.__error()))
+    }
+    let _r: i32 = c.i32(rb_data + 24)
+    c.leave(fp)
+    return _r
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

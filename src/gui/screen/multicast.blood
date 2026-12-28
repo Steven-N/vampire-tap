@@ -1,0 +1,316 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// UDP multicast streams, and the TCP duplication table. Ledger: D-STAT-190 to 193. Made of: Table.
+// The desk's side is src/gui/desk/multicast.blood. What can be done is from Wireshark's ui/qt/multicast_statistics_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// and ui/qt/tcp_dedup_dialog.cpp, Copyright 2026, Mark Stout <mark.stout@markstout.com>
+
+namespace vamptap.screen.multicast
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "MulticastStatisticsDialog"
+
+/// The levels of the alarms: what is said before the field and behind it, the lowest and the highest, what is wrong otherwise.
+priv const LEVELS: [(str, str, u32, u32, str); 5] = [
+    ("Burst measured in", "ms", 1u32, 1000u32, "The burst interval must be between 1 and 1000.")
+    ("Burst alarm at", "packets", 1u32, 2147483647u32, "The burst alarm threshold isn't valid.")
+    ("Buffer alarm at", "bytes", 1u32, 2147483647u32, "The buffer alarm threshold isn't valid.")
+    ("A stream empties at", "kb/s", 1u32, 10000000u32, "The stream empty speed should be between 1 and 10000000.")
+    ("All of them at", "kb/s", 1u32, 10000000u32, "The total empty speed should be between 1 and 10000000.")
+]
+
+pub struct State {
+    /// The TCP duplication table, instead of the multicast streams.
+    copies: bool
+    report: str
+    pane: vamptap.pane.Pane
+    sieve: vamptap.pane.Sieve
+    menu: vamptap.menu.State
+    /// The five levels as they are typed, and as they were sent.
+    levels: Vec<ui.TextField>
+    sent: str
+    /// All streams together, for the foot.
+    whole: vamptap.data.Sheet
+    /// The number of the TCP stream.
+    stream: ui.TextField
+    trouble: str
+    /// The library was not asked to look for copies: nothing to show until it is.
+    off: bool
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Level { k: u64, change: ui.FieldChange }
+    Stream { change: ui.FieldChange }
+}
+
+priv fn filled(text: str) -> ui.TextField { let f = ui.TextField {}; f.set(text); f }
+
+/// `about`: empty, or `duplication` for the stream of the selected packet.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let copies = about.starts_with("duplication")
+    let p = vamptap.pane.Pane.new("rows", vamptap.window.inside())
+    p.table.copies = .Report
+    let report: str = "multicast"
+    let title: str = "UDP Multicast Streams"
+    if copies {
+        title = "TCP Duplication Table"
+        report = "tcp,dedup,frame:${here.frame}"
+        p.table.wide = "info"
+        p.table.sort = [vamptap.table.Sort { column: "time", down: false }]
+    } else {
+        p.table.offers = vamptap.table.Offers { filter: true, find: true }
+        p.table.bars = ["packets", "average", "most"]
+    }
+    p.table.title = title.clone()
+    let levels: Vec<ui.TextField> = []
+    for n in ["100", "50", "10000", "5000", "100000"] { levels.push(filled(n)) }
+    vamptap.windows.Opened {
+        state: State { copies, report: report.clone(), pane: move p, sieve: vamptap.pane.Sieve.new(""), menu: vamptap.menu.State.new(), levels: move levels, sent: "100 50 10000 5000 100000", whole: vamptap.data.Sheet.new([]), stream: ui.TextField {}, trouble: "", off: false }
+        title, about: here.file.clone(), w: if copies { 860.0 } else { 1180.0 }, h: 560.0, report
+    }
+}
+
+/// The levels as the desk takes them, or what is wrong with one.
+priv fn levels_of(s: State) -> (str, str) {
+    let out: str = ""
+    for k in 0u64..5u64 {
+        let n = std.num.parse_u32(s.levels[k].value.trim()) ?? 0u32
+        if n < LEVELS[k].2 || n > LEVELS[k].3 { return ("", LEVELS[k].4.clone()) }
+        out = if k == 0u64 { "$n" } else { "$out $n" }
+    }
+    (out, "")
+}
+
+priv fn facts(s: State) -> Vec<str> {
+    let n = s.pane.sheet.len()
+    if n == 0u64 { return [] }
+    if s.copies {
+        let again: f64 = 0.0
+        for r in 0u64..n { again += s.pane.sheet.num(r, 3u64) - 1.0 }
+        return [vamptap.pane.counted(n, "segment", "segments"), vamptap.pane.counted(again.to_u64(), "copy", "copies")]
+    }
+    let out = [vamptap.pane.counted(n, "stream", "streams")]
+    if s.whole.len() > 0u64 {
+        out.push("average ${s.whole.words(0u64, 6u64)}")
+        out.push("at most ${s.whole.words(0u64, 7u64)}")
+        out.push("max burst ${s.whole.words(0u64, 8u64)}")
+        out.push("max buffer ${s.whole.words(0u64, 10u64)}")
+    }
+    out
+}
+
+/// Two lines of levels stand below the filter; in a wide window one is enough.
+priv fn lines(s: State, w: f32) -> u32 { if s.copies { 1u32 } else { 1u32 + rows_of(w) } }
+priv fn rows_of(w: f32) -> u32 { if w >= 1160.0 { 1u32 } else if w >= 700.0 { 2u32 } else { 3u32 } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.pane.table.rows > 0u64
+    let (_, wrong) = if s.copies { ("", "") } else { levels_of(s) }
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: facts(s), trouble: if wrong.is_empty() { s.trouble.clone() } else { wrong.clone() }
+        actions: [if s.copies { vamptap.window.press("go", "Go to Packet", any && s.pane.table.current is .Some(_)) } else { vamptap.window.press("levels", "Back to Usual Levels", s.sent != "100 50 10000 5000 100000" || !wrong.is_empty()) }, vamptap.window.menu("copy", "Copy", any)]
+    }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if s.copies { draw_stream(mut v, s, here) } else {
+            s.sieve.draw(mut v, here, |move act| -> Act { .Filter { act } })
+            let rows = rows_of(here.w).to_u64()
+            let each: u64 = match rows { 1u64 => 5u64, 2u64 => 3u64, _ => 2u64 }
+            for r in 0u64..rows { draw_levels(mut v, s, here, r * each, vamptap.min64((r + 1u64) * each, 5u64)) }
+        }
+        if !any {
+            if s.off { vamptap.window.empty(mut v, "none", l, "Wireshark's TCP dissector was not asked to look for copies.", "Turn on “Detect duplication (capture-level) packets” in Preferences, Protocols, TCP."); return }
+            let what: str = if s.copies { "TCP packets" } else { "UDP multicast packets" }
+            vamptap.window.empty(mut v, "none", l, if s.pane.filled || here.file.is_empty() { vamptap.pane.none(here, what, s.sieve.used) } else { "Counting …" })
+            return
+        }
+        let box = vamptap.window.room(here, lines(s, here.w))
+        s.pane.draw(mut v, l, box.w, box.h, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.pane.draw_menu(mut v, l, |move act| -> Act { .Table { act } })
+        v.scope("copy-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", s.pane.copy_menu(), s.menu, l) })
+    })
+}
+
+priv fn draw_levels(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here, from: u64, to: u64) {
+    let l = here.look
+    vamptap.window.filter_line(mut v, "levels-$from", l, here.w, "", |mut v: ui.View<Act>, _w: f32| -> () {
+        for k in from..to {
+            let n = std.num.parse_u32(s.levels[k].value.trim()) ?? 0u32
+            let words = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })
+            v.row("level-$k", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("before", LEVELS[k].0, words)
+                vamptap.window.field(mut v, "field", "", s.levels[k], 68.0, l, |move change| -> Act { .Level { k, change } }, n < LEVELS[k].2 || n > LEVELS[k].3)
+                v.text("behind", LEVELS[k].1, words)
+            }
+        }
+    })
+}
+
+priv fn draw_stream(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    vamptap.window.filter_line(mut v, "stream-line", l, here.w, "TCP stream", |mut v: ui.View<Act>, _w: f32| -> () {
+        vamptap.window.field(mut v, "stream", "", s.stream, 80.0, l, |move change| -> Act { .Stream { change } }, !s.stream.value.is_empty() && !is_number(s.stream.value))
+    })
+}
+priv fn is_number(text: str) -> bool { try { let _ = std.num.parse_u32(text.trim())?; true } catch { _ => false } }
+
+/// The levels go to the desk as soon as all of them are good: it has the packets, so this takes no new run.
+priv fn send_levels(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let (now, _) = levels_of(s)
+    if now.is_empty() || now == s.sent { return [] }
+    s.sent = now.clone()
+    [.Ask { ask: .Do { win: here.win, verb: "levels", keys: [], value: now } }]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here, lines(s, here.w))
+    match move act {
+        .Table { act } => s.pane.hear(here, box, move act)
+        .Filter { act } => {
+            s.trouble = ""
+            let out = s.sieve.hear(here, s.report, move act)
+            with_levels(s, here, move out)
+        }
+        .Level { k, change } => { s.levels[k].apply_change(change); send_levels(mut s, here) }
+        .Stream { change } => {
+            s.stream.apply_change(change)
+            if !is_number(s.stream.value) { return [] }
+            [.Ask { ask: .Do { win: here.win, verb: "stream", keys: [], value: s.stream.value.trim().clone() } }]
+        }
+        .Foot { id, at } => match id {
+            "copy" => { s.menu.open_under(at); [] }
+            "levels" => {
+                let k: u64 = 0u64
+                for n in ["100", "50", "10000", "5000", "100000"] { s.levels[k] = filled(n); k += 1u64 }
+                send_levels(mut s, here)
+            }
+            _ => s.pane.hear(here, box, .Do { verb: id })
+        }
+        .Menu { act } => s.pane.copied(here, box, mut s.menu, act, if s.copies { "tcp-duplication" } else { "multicast-streams" })
+    }
+}
+
+/// A new count begins with the usual levels: the others are said again behind it.
+priv fn with_levels(s: State, here: vamptap.windows.Here, move out: Vec<vamptap.windows.Effect>) -> Vec<vamptap.windows.Effect> {
+    let again = false
+    for e in out { if e is .Ask { ask } && ask is .Watch { .. } { again = true } }
+    if again && s.sent != "100 50 10000 5000 100000" { out.push(.Ask { ask: .Do { win: here.win, verb: "levels", keys: [], value: s.sent.clone() } }) }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    if !s.copies && s.sieve.told(here, s.report, t) is .Some(out) { return with_levels(s, here, move out) }
+    match move t {
+        .Body { part, body, .. } => {
+            if move body is .Sheet { of } {
+                if part == 1u16 {
+                    if !s.copies { s.whole = move of; return [] }
+                    // The number of the stream, unless another one is being typed.
+                    if of.len() > 0u64 && s.stream.value.is_empty() && !std.f64.is_nan(of.num(0u64, 0u64)) { s.stream = filled(of.words(0u64, 0u64)) }
+                    return []
+                }
+                if part > 1u16 { return [] }
+                let first = !s.pane.filled
+                s.trouble = ""
+                s.off = false
+                s.pane.take(here, vamptap.window.room(here, lines(s, here.w)), move of)
+                if first { return [s.pane.wants_focus()] }
+            }
+        }
+        .Text { verb, text, .. } => { return vamptap.pane.filtered(here, verb, text) }
+        .Trouble { title, text, .. } => {
+            if s.copies && "$title$text".contains("Detect duplication") { s.off = true; return [] }
+            s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" }
+        }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+/// Three streams: a loud one, a quiet one, and one of IP version 6.
+fn made_up() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "source", title: "Source Address" }, vamptap.data.Column { id: "sport", title: "Source Port", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "target", title: "Destination Address" }
+        vamptap.data.Column { id: "dport", title: "Destination Port", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "packets", title: "Packets", unit: .Count }, vamptap.data.Column { id: "rate", title: "Packets/s", unit: .Real { digits: 2u8 } }
+        vamptap.data.Column { id: "average", title: "Avg BW (bps)", unit: .BitsPerSecond }, vamptap.data.Column { id: "most", title: "Max BW (bps)", unit: .BitsPerSecond }, vamptap.data.Column { id: "burst", title: "Max Burst" }
+        vamptap.data.Column { id: "bursts", title: "Burst Alarms", unit: .Count }, vamptap.data.Column { id: "used", title: "Max Buffers (B)", unit: .Bytes }, vamptap.data.Column { id: "alarms", title: "Buffer Alarms", unit: .Count }
+    ])
+    let rows: [(str, f64, str, f64, [f64; 4], str, [f64; 3]); 3] = [
+        ("10.1.4.20", 49152.0, "239.10.0.7", 5004.0, [18420.0, 307.0, 3340000.0, 5210000.0], "61 / 100ms", [14.0, 28112.0, 3.0])
+        ("10.1.4.31", 5353.0, "224.0.0.251", 5353.0, [42.0, 0.7, 610.0, 24800.0], "3 / 100ms", [0.0, 1012.0, 0.0])
+        ("fe80::1c2a:9ff:fe11:7", 546.0, "ff02::1:2", 547.0, [6.0, 0.1, 82.0, 0.0], "1 / 100ms", [0.0, 224.0, 0.0])
+    ]
+    for k in 0u64..3u64 {
+        let x = rows[k]
+        s.add(k + 1u64)
+        s.push_text(0u64, x.0)
+        s.push_num(1u64, x.1)
+        s.push_text(2u64, x.2)
+        s.push_num(3u64, x.3)
+        for c in 0u64..4u64 { s.push_num(c + 4u64, x.4[c]) }
+        s.push_text(8u64, x.5)
+        for c in 0u64..3u64 { s.push_num(c + 9u64, x.6[c]) }
+    }
+    s
+}
+
+priv fn asked_do(b: vamptap.windows.Bench, verb: str) -> str {
+    let got: str = "nothing"
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb: v, value, .. } && v == verb { got = value.clone() } }
+    got
+}
+
+test "levels are checked, and count at once" {
+    let b = vamptap.windows.Bench.open(.Multicast, "")
+    assert b.asked("multicast")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up() } })
+    assert b.shows("3 streams") && b.shows("239.10.0.7") && b.shows("61 / 100ms")
+    assert b.hit(vamptap.window.inside().child("levels-0").child("level-0").child("field"))
+    b.type("0")
+    // 1000 is as long as a burst can be.
+    assert asked_do(b, "levels") == "1000 50 10000 5000 100000"
+    b.type("0")
+    assert b.shows("The burst interval must be between 1 and 1000.") && asked_do(b, "levels") == "1000 50 10000 5000 100000"
+    assert b.act("levels")
+    assert asked_do(b, "levels") == "100 50 10000 5000 100000" && !b.shows("The burst interval must")
+    b.told(.Text { win: b.id, verb: "apply.is", text: "(ip.src==10.1.4.20)" })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "(ip.src==10.1.4.20)"
+}
+
+test "the copies of a TCP segment, or how to have them found" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, frame: 77u32 }, .Multicast, "duplication")
+    assert b.asked("tcp,dedup,frame:77")
+    b.told(.Trouble { win: b.id, title: "", text: "The “Detect duplication (capture-level) packets” preference must be enabled in Preferences → Protocols → TCP to use this table." })
+    assert b.shows("was not asked to look for copies")
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "time", title: "Time" }, vamptap.data.Column { id: "delta", title: "Delta", unit: .Real { digits: 6u8 } }, vamptap.data.Column { id: "frame", title: "Frame Number", unit: .Real { digits: 0u8 } }
+        vamptap.data.Column { id: "count", title: "Duplication Total", unit: .Count }, vamptap.data.Column { id: "frames", title: "Frame List" }, vamptap.data.Column { id: "info", title: "Info" }
+    ])
+    s.add(77u64)
+    s.frame.push(77u32)
+    s.push_text(0u64, "10:04:31.007")
+    s.push_num(1u64, 0.000214)
+    s.push_num(2u64, 77.0)
+    s.push_num(3u64, 3.0)
+    s.push_text(4u64, "#77, #78, #80")
+    s.push_text(5u64, "443 → 51012 [ACK] Seq=1 Ack=518")
+    let n = vamptap.data.Sheet.new([vamptap.data.Column { id: "stream", title: "", unit: .Real { digits: 0u8 } }])
+    n.add(1u64)
+    n.push_num(0u64, 4.0)
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: s } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: n } })
+    assert b.shows("1 segment") && b.shows("2 copies") && b.shows("#77, #78, #80")
+    b.press(.Enter)
+    assert b.hit(vamptap.window.inside().child("stream-line").child("stream"))
+    b.type("2")
+    assert asked_do(b, "stream") == "42"
+}

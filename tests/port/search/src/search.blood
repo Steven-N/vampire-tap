@@ -1,0 +1,480 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Looks for packets that go deep into a dissector: it changes payloads, runs the real tshark on many
+// at once, and keeps those that show a field not seen before. See tests/port/deep.sh.
+
+namespace search
+
+// ============================================================================
+// The search for one target
+// ============================================================================
+
+pub struct State {
+    d: Dict,
+    path: str,
+    r: std.rand.Rng,
+    crashes: u64,
+    slow: u64,
+    tries: u64,
+    rounds: u64,
+    texts: u64,
+    /// Shorter payloads than this end the file, and how many times that was seen in this batch
+    least: u64,
+    cuts: u64,
+}
+
+/// Runs a batch. `each` gets what a packet showed. A batch that kills tshark is cut in halves until
+/// the packet that does it is alone, and that one is left out.
+priv fn State.batch(mut s: State, t: Target, tries: [Try], mut found: Vec<Kept>, mut seen: Set<u64>, first: u64) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if tries.len() == 0u64 { return }
+    let o = open_capture(t)
+    let bases: Vec<u64> = Vec.new()
+    for i in 0u64..tries.len() { bases.push(put_packet(mut o, t, tries[i].data, tries[i].form, first + i)) }
+    std.sys.Fs.write(s.path, o.into_vec())?
+    let run = run_tshark(s.path, "pdml ${t.options}", 12u64)
+    s.rounds += 1u64
+    if !run.good {
+        if tries.len() == 1u64 {
+            if run.killed || run.big { s.slow += 1u64 } else { s.crashes += 1u64 }
+            return
+        }
+        // Looking for a slow packet takes 12 seconds each time, so not for ever.
+        if run.killed && s.slow + s.crashes > 3u64 { s.slow += 1u64; return }
+        if !run.big && s.crashes > 12u64 && tries.len() <= 64u64 { s.crashes += 1u64; return }
+        let half = tries.len() / 2u64
+        s.batch(t, tries[0u64..half], mut found, mut seen, first)?
+        s.batch(t, tries[half..tries.len()], mut found, mut seen, first + half)?
+        return
+    }
+    s.tries += tries.len()
+    let sc = scan(s.d, t, run.out)
+    let leads = t.leads.len()
+    for i in 0u64..tries.len() {
+        if i + leads >= sc.packets.len() { break }
+        let p = sc.packets[i + leads]
+        let new = false
+        for k in p.lo..p.hi {
+            let m = sc.marks[k]
+            if !seen.contains(m) && ((m >> 40u64) != 3u64 || s.texts < 300u64) {
+                if (m >> 40u64) == 3u64 { s.texts += 1u64 }
+                seen.insert(m)
+                new = true
+            }
+        }
+        if !new { continue }
+        let marks: Vec<u64> = Vec.new()
+        let once: Set<u64> = Set.new<u64>()
+        for k in p.lo..p.hi { if once.insert(sc.marks[k]) { marks.push(sc.marks[k]) } }
+        let sp = spots(s.d, run.out, p.from, p.to, bases[i], tries[i].data)
+        found.push(Kept { data: copy_of(tries[i].data), form: tries[i].form, marks: move marks, spots: move sp, uses: 0u64 })
+    }
+    // A packet that cannot be read ends the file: go on with the one after it.
+    let read = sc.packets.len()
+    if !run.whole && read >= leads && read < leads + tries.len() && s.cuts < 30u64 {
+        let at = read - leads
+        s.cuts += 1u64
+        if t.way == .Link && tries[at].data.len() < 48u64 { s.least = std.num.max(s.least, tries[at].data.len() + 1u64) }
+        s.batch(t, tries[at + 1u64..tries.len()], mut found, mut seen, first + at + 1u64)?
+    }
+}
+
+priv fn weight(m: u64) -> u64 {
+    match m >> 40u64 { 1u64 => 10u64, 2u64 => 3u64, _ => 1u64 }
+}
+
+/// The fewest payloads that show the most: each time the one that adds most, the shorter one of two.
+priv fn best_of(pool: Vec<Kept>, most: u64, limit_all: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let have: Set<u64> = Set.new<u64>()
+    // What each one adds only gets less, so an old count is a limit.
+    let limit: Vec<u64> = Vec.new()
+    for k in pool {
+        let n: u64 = 0u64
+        for m in k.marks { n += weight(m) }
+        limit.push(n)
+    }
+    while out.len() < limit_all {
+        let top: u64 = 0u64
+        let who: u64 = pool.len()
+        for i in 0u64..pool.len() {
+            if limit[i] < top || limit[i] == 0u64 { continue }
+            let n: u64 = 0u64
+            for m in pool[i].marks { if !have.contains(m) { n += weight(m) } }
+            limit[i] = n
+            if n > top || (n == top && n > 0u64 && who < pool.len() && pool[i].data.len() < pool[who].data.len()) { top = n; who = i }
+        }
+        // After the first ones only a new field is worth another packet.
+        if top == 0u64 || (out.len() >= most && top < 10u64) { break }
+        for m in pool[who].marks { have.insert(m) }
+        limit[who] = 0u64
+        out.push(who)
+    }
+    out.sort()
+    out
+}
+
+/// Payloads kept from real captures: length (4 bytes), then that many bytes, again and again
+priv fn read_seeds(path: str, forms: u8, mut out: Vec<Try>) needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) ?? Vec.new()
+    let at: u64 = 0u64
+    while at + 4u64 <= b.len() {
+        let n = read_as(b, at, 4u64, 0u64, true)
+        at += 4u64
+        if at + n > b.len() { return }
+        for form in 0u8..forms { out.push(Try { data: copy_of(b[at..at + std.num.min(n, 4000u64)]), form }) }
+        at += n
+    }
+}
+
+priv fn is_field(m: u64) -> bool { (m >> 40u64) == 1u64 }
+
+pub fn deepen(mut s: State, t: Target, out: str, seconds: u64, most: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let began = std.sys.Clock.now()
+    let name: [u8] = t.id
+    let seed = hash(name)
+    s.r = std.rand.seeded(seed)
+    s.crashes = 0u64
+    s.slow = 0u64
+    s.tries = 0u64
+    s.rounds = 0u64
+    s.texts = 0u64
+    s.least = 0u64
+    let w = words_of(s.d, t)
+    let seen: Set<u64> = Set.new<u64>()
+    let pool: Vec<Kept> = Vec.new()
+    let turned: Map<u32, u32> = Map.new<u32, u32>()
+    let queue: Vec<Try> = Vec.new()
+    let forms = std.num.max(2u64, t.fronts.len()).to_u8()
+    for p in t.seeds { read_seeds(p, forms, mut queue) }
+    // The ones made from nothing go first, so that queue.pop() gives the seeds first.
+    let start = first_ones(w, mut s.r)
+    for q in move queue { start.push(move q) }
+    queue = move start
+    let size: u64 = 500u64
+    let quiet: u64 = 0u64
+    while true {
+        let now = std.sys.Clock.now()
+        let spent = (now - began) / 1000000000u64
+        if spent >= seconds { break }
+        // Nothing new for a while. Those that gave much get more patience.
+        // Those that gave nothing at all may need a number at the start that nobody guessed yet.
+        let patience = if pool.len() == 0u64 { 24u64 } else { 6u64 + std.num.min(10u64, pool.len() / 8u64) }
+        if queue.len() == 0u64 && quiet >= patience { break }
+        let tries: Vec<Try> = Vec.new()
+        let fixed = if quiet == 0u64 && pool.len() > 0u64 { size * 2u64 / 3u64 } else { size }
+        while tries.len() < fixed && queue.len() > 0u64 { if (try queue.pop()) is .Ok(q) { tries.push(move q) } }
+        while tries.len() < size && pool.len() > 0u64 { tries.push(changed(s.d, w, pool, mut s.r)) }
+        if pool.len() == 0u64 { while tries.len() < size { tries.push(guess(w, mut s.r)) } }
+        if tries.len() == 0u64 { break }
+        let found: Vec<Kept> = Vec.new()
+        let t0 = std.sys.Clock.now()
+        s.cuts = 0u64
+        if s.least > 0u64 { tries.retain { x => x.data.len() >= s.least } }
+        s.batch(t, tries, mut found, mut seen, 0u64)?
+        let ms = (std.sys.Clock.now() - t0) / 1000000u64
+        if ms > 1500u64 && size > 60u64 { size = size / 2u64 } else if ms < 350u64 && size < 1500u64 { size = size + size / 4u64 }
+        if found.len() == 0u64 { quiet += 1u64 } else { quiet = 0u64 }
+        let more: Vec<Try> = Vec.new()
+        for k in found { turn_through(s.d, k, mut turned, mut more) }
+        for q in move more { queue.push(move q) }
+        for k in move found { pool.push(move k) }
+        if s.slow > 6u64 { break }
+    }
+
+    // The capture: the plain payloads, then the best ones
+    let chosen: Vec<Try> = Vec.new()
+    let plain = plain_ones(w, seed)
+    for p in move plain {
+        // Link types with a header of their own end the file where that header is not whole.
+        if t.way == .Link {
+            let o = open_capture(t)
+            let _ = put_packet(mut o, t, p.data, p.form, 0u64)
+            std.sys.Fs.write(s.path, o.into_vec())?
+            if !run_tshark(s.path, "pdml ${t.options}", 12u64).whole { continue }
+        }
+        chosen.push(move p)
+    }
+    let extra = pool.len()
+    let best = best_of(pool, most, most * 5u64)
+    for i in best { chosen.push(Try { data: copy_of(pool[i].data), form: pool[i].form }) }
+    // What a later search can start with
+    let keep = std.bytes.Bytes.new()
+    for i in best_of(pool, 600u64, 1500u64) {
+        keep.push_u32_be(pool[i].data.len().to_u32())
+        keep.push_bytes(pool[i].data)
+    }
+    std.sys.Fs.write("$out/${t.id}.seeds", keep.into_vec())?
+    let sure: Vec<Kept> = Vec.new()
+    let shown: Set<u64> = Set.new<u64>()
+    let crashes = s.crashes
+    let slow = s.slow
+    s.crashes = 100u64
+    s.slow = 100u64
+    let o = open_capture(t)
+    s.batch(t, chosen, mut sure, mut shown, 0u64)?
+    // Some fields are shown only by a packet that comes first in its conversation. These packets come again,
+    // each twice, so that both belong to a new one.
+    let again: Vec<Try> = Vec.new()
+    let missed: Set<u64> = Set.new<u64>()
+    for i in best {
+        let n: u64 = 0u64
+        for m in pool[i].marks { if is_field(m) && !shown.contains(m) && !missed.contains(m) { missed.insert(m); n += 1u64 } }
+        if n > 0u64 { for _k in 0u64..2u64 { again.push(Try { data: copy_of(pool[i].data), form: pool[i].form }) } }
+    }
+    if again.len() > 0u64 {
+        if chosen.len() % 2u64 == 1u64 { chosen.push(Try { data: copy_of(chosen[0].data), form: chosen[0].form }) }
+        for x in move again { chosen.push(move x) }
+        shown = Set.new<u64>()
+        s.batch(t, chosen, mut sure, mut shown, 0u64)?
+    }
+    let bad = s.crashes > 100u64 || s.slow > 100u64
+    for i in 0u64..chosen.len() { let _ = put_packet(mut o, t, chosen[i].data, chosen[i].form, i) }
+    std.sys.Fs.write("$out/${t.id}.pcap", o.into_vec())?
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    for m in seen.items_view() { if is_field(m) { a += 1u64 } }
+    for m in shown.items_view() { if is_field(m) { b += 1u64 } }
+    let took = (std.sys.Clock.now() - began) / 1000000u64
+    // name, packets, fields found, fields that the capture shows, payloads tried, runs, milliseconds, crashes, slow ones
+    std.sys.Stdio.write_out("${t.id}\t${chosen.len()}\t$a\t$b\t${s.tries}\t${s.rounds}\t$took\t$crashes\t$slow\t${if bad { "bad" } else { "-" }}\t$extra\n")?
+}
+
+// ============================================================================
+// Payloads out of real captures
+// ============================================================================
+
+@derive(Copy)
+priv struct Open { proto: u32, indent: u64, bytes: Range, new: bool }
+
+@overflow(wrap)
+priv fn unhex(b: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity<u8>(b.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < b.len() {
+        let x = b[i]
+        let y = b[i + 1u64]
+        o.push(((if x > 57u8 { x - 87u8 } else { x - 48u8 }) << 4u8) | (if y > 57u8 { y - 87u8 } else { y - 48u8 }))
+        i += 2u64
+    }
+    o
+}
+
+priv struct Harvest { seen: Set<u64>, seeds: Map<u32, Vec<u8>>, counts: Map<u32, u32> }
+
+priv fn Harvest.close(mut h: Harvest, b: [u8], o: Open) {
+    if !o.new || o.bytes.hi - o.bytes.lo < 2u32 || o.bytes.hi - o.bytes.lo > 12000u32 { return }
+    let n = h.counts.lookup(o.proto) ?? 0u32
+    if n >= 150u32 { return }
+    let v = unhex(part(b, o.bytes))
+    let whole: Vec<u8> = Vec.new()
+    let len = v.len()
+    for k in 0u64..4u64 { whole.push(((len >> (24u64 - 8u64 * k)) & 255u64).to_u8()) }
+    more(mut whole, v)
+    let old = h.seeds.lookup(o.proto) ?? Vec.new()
+    more(mut old, whole)
+    h.seeds.insert(o.proto, move old)
+    h.counts.insert(o.proto, n + 1u32)
+}
+
+/// Reads -T jsonraw. "x_raw" has the bytes of x, and what is in x follows with more indent.
+priv fn Harvest.read(mut h: Harvest, d: Dict, b: [u8]) {
+    let open: Vec<Open> = Vec.new()
+    let at: u64 = 0u64
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let i = at
+        while i < end && b[i] == ' ' { i += 1u64 }
+        if i + 8u64 < end && b[i] == '"' && b[end - 1u64] == '[' {
+            let e = std.bytes.find_byte(b, i + 1u64, end, '"')
+            if e > i + 5u64 && e < end && std.bytes.eq(b[e - 4u64..e], "_raw") {
+                let indent = i - at
+                while open.len() > 0u64 && open[open.len() - 1u64].indent >= indent { if (try open.pop()) is .Ok(o) { h.close(b, o) } }
+                let x = hash(b[i + 1u64..e - 4u64])
+                let p = d.protos.find(x)
+                if p != NONE {
+                    // The next line has the bytes: "00ff",
+                    let q = end + 1u64
+                    while q < b.len() && b[q] == ' ' { q += 1u64 }
+                    let z = std.bytes.find_byte(b, std.num.min(q + 1u64, b.len()), b.len(), '"')
+                    open.push(Open { proto: p, indent, bytes: Range { lo: (q + 1u64).to_u32(), hi: z.to_u32() }, new: h.seen.insert(REACHED | p.to_u64()) })
+                } else {
+                    let f = d.fields.find(x)
+                    if f != NONE && open.len() > 0u64 {
+                        let last = open.len() - 1u64
+                        if h.seen.insert((open[last].proto.to_u64() << 32u64) | f.to_u64()) { open[last].new = true }
+                    }
+                }
+            }
+        }
+        at = end + 1u64
+    }
+    while open.len() > 0u64 { if (try open.pop()) is .Ok(o) { h.close(b, o) } }
+}
+
+priv fn harvest(d: Dict, out: str, tag: str, files: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = Harvest { seen: Set.new<u64>(), seeds: Map.new<u32, Vec<u8>>(), counts: Map.new<u32, u32>() }
+    for f in files {
+        let r = run_tshark(f, "jsonraw -c 1200", 30u64)
+        h.read(d, r.out)
+    }
+    for p in h.seeds.keys_view() {
+        let name = std.text.from_utf8_lossy(d.proto_names[p.to_u64()])
+        std.sys.Fs.make_dir_all("$out/$name")?
+        std.sys.Fs.write("$out/$name/$tag", h.seeds.lookup(p) ?? Vec.new())?
+    }
+    std.sys.Stdio.write_out("${files.len()} captures, ${h.seeds.len()} protocols\n")?
+}
+
+// ============================================================================
+// Which fields and protocols a capture shows
+// ============================================================================
+
+/// The options for tshark that belong to a capture: options.tsv has the capture without cap/, and them.
+priv fn options_of(all: [u8], capture: str) -> str {
+    let name: [u8] = if capture.starts_with("cap/") { capture[4u64..capture.len()] } else { capture }
+    let at: u64 = 0u64
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 10u8)
+        let w = cut(all, at, end, 2u64)
+        if w.len() == 2u64 && std.bytes.eq(part(all, w[0]), name) { return text_of(all, w[1]) }
+        at = end + 1u64
+    }
+    ""
+}
+
+/// Writes OUT/<capture without cap/>/fields: "F" or "P", the name, in how many packets it is
+priv fn count_fields(d: Dict, out: str, most: str, files: [str]) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let settings = std.sys.Fs.read("options.tsv") ?? Vec.new()
+    for f in files {
+        let r = run_tshark(f, "pdml ${options_of(settings, f)} -c $most", 60u64)
+        let in_packets: Map<u64, u64> = Map.new<u64, u64>()
+        let names: Map<u64, str> = Map.new<u64, str>()
+        let packet: Set<u64> = Set.new<u64>()
+        let b: [u8] = r.out
+        let at: u64 = 0u64
+        while at < b.len() {
+            let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+            let i = at
+            while i < end && b[i] == ' ' { i += 1u64 }
+            if i + 13u64 < end && b[i] == '<' && ((b[i + 1u64] == 'f' && b[i + 2u64] == 'i') || (b[i + 1u64] == 'p' && b[i + 2u64] == 'r')) {
+                let q = i + 13u64
+                let e = std.bytes.find_byte(b, q, end, '"')
+                if e > q {
+                    let kind = if b[i + 1u64] == 'f' { "F" } else { "P" }
+                    let h = hash(b[q..e]) ^ (if b[i + 1u64] == 'f' { 0u64 } else { 1u64 })
+                    if packet.insert(h) {
+                        let n = in_packets.lookup(h) ?? 0u64
+                        if n == 0u64 { names.insert(h, "$kind\t${std.text.from_utf8_lossy(b[q..e])}") }
+                        in_packets.insert(h, n + 1u64)
+                    }
+                }
+            } else if i == at && end - at == 9u64 && b[at] == '<' && b[at + 1u64] == '/' { packet = Set.new<u64>() }
+            at = end + 1u64
+        }
+        let o = std.bytes.Bytes.new()
+        for h in names.keys_view() { o.push_str("${names.lookup(h) ?? ""}\t${in_packets.lookup(h) ?? 0u64}\n") }
+        let name = if f.starts_with("cap/") { f[4u64..f.len()].clone() } else { f.clone() }
+        std.sys.Fs.make_dir_all("$out/$name")?
+        std.sys.Fs.write("$out/$name/fields", o.into_vec())?
+    }
+}
+
+// ============================================================================
+// Command line
+// ============================================================================
+
+priv fn text_of(b: [u8], r: Range) -> str { std.text.from_utf8_lossy(part(b, r)) }
+
+/// A target is a line: name, way, dissector or table, number, own protocols and files (spaces
+/// between), port, kind of port, seeds (spaces between).
+priv fn target_of(d: Dict, line: [u8]) -> Option<Target> {
+    let w = cut(line, 0u64, line.len(), 8u64)
+    if w.len() < 8u64 { return .None }
+    // "frame -o a.b:TRUE" is a way and options for tshark.
+    let words = text_of(line, w[1])
+    let space = std.bytes.find_byte(words, 0u64, words.len(), 32u8)
+    let options = words[space..words.len()].clone()
+    let way = match words[0u64..space] {
+        "name" => Way.Name, "heur" => Way.Heuristic, "table" => Way.Table, "link" => Way.Link, "ethertype" => Way.Ethertype,
+        "ip" => Way.IpProto, "udp" => Way.Udp, "tcp" => Way.Tcp, "ppid" => Way.SctpPpid, "sctp" => Way.SctpPort, "frame" => Way.Frame, _ => return .None,
+    }
+    let own: Vec<bool> = Vec.new()
+    let files: Vec<u32> = Vec.new()
+    for x in text_of(line, w[4]).split(" ") {
+        if x.is_empty() { continue }
+        let name: [u8] = x
+        let h = hash(name)
+        let f = d.files.find(h)
+        if f != NONE { files.push(f) }
+        if own.len() == 0u64 { own = Vec.filled<bool>(d.proto_names.len(), false) }
+        let p = d.protos.find(h)
+        if p != NONE { own[p.to_u64()] = true }
+        if f != NONE {
+            for i in 0u64..d.proto_names.len() { if d.file_named(d.proto_names[i]) == f { own[i] = true } }
+        }
+    }
+    let seeds: Vec<str> = Vec.new()
+    for x in text_of(line, w[7]).split(" ") { if !x.is_empty() { seeds.push(x.clone()) } }
+    let n = number(line, w[3].lo.to_u64(), w[3].hi.to_u64()) ?? 0u64
+    // LEAD,LEAD...;FRONT;FRONT...
+    let leads: Vec<str> = Vec.new()
+    let fronts: Vec<str> = Vec.new()
+    if way == .Frame {
+        let part: u64 = 0u64
+        for x in text_of(line, w[2]).split(";") {
+            if part > 0u64 { fronts.push(x.clone()) } else { for y in x.split(",") { if !y.is_empty() { leads.push(y.clone()) } } }
+            part += 1u64
+        }
+        if fronts.len() == 0u64 { return .None }
+    }
+    .Some(Target { id: text_of(line, w[0]), way, options, a: text_of(line, w[2]), b: n, own: move own, files: move files,
+        port: number(line, w[5].lo.to_u64(), w[5].hi.to_u64()) ?? 0u64, port_kind: number(line, w[6].lo.to_u64(), w[6].hi.to_u64()) ?? 0u64, leads: move leads, fronts: move fronts, seeds: move seeds })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        // search harvest DICT OUT TAG CAPTURE...
+        if a.len() > 4u64 && a[0] == "harvest" {
+            let d = Dict.open(a[1])?
+            harvest(d, a[2], a[3], a[4u64..a.len()])?
+            return 0u8
+        }
+        // search fields DICT OUT PACKETS CAPTURE...
+        if a.len() > 4u64 && a[0] == "fields" {
+            let d = Dict.open(a[1])?
+            count_fields(d, a[2], a[3], a[4u64..a.len()])?
+            return 0u8
+        }
+        // search deep DICT OUT WORKFILE SECONDS PACKETS TARGET...
+        if a.len() > 6u64 && a[0] == "deep" {
+            let s = State { d: Dict.open(a[1])?, path: a[3].clone(), r: std.rand.seeded(1u64), crashes: 0u64, slow: 0u64, tries: 0u64, rounds: 0u64, texts: 0u64, least: 0u64, cuts: 0u64 }
+            for i in 6u64..a.len() {
+                if target_of(s.d, a[i]) is .Some(t) {
+                    try { deepen(mut s, t, a[2], std.num.parse_u64(a[4]) ?? 10u64, std.num.parse_u64(a[5]) ?? 60u64)? }
+                    catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("${t.id}: $path: $kind") }
+                }
+                else { std.sys.Stdio.eprintln("not a target: ${a[i]}") }
+            }
+            return 0u8
+        }
+        // search bare FILE
+        if a.len() == 2u64 && a[0] == "bare" {
+            std.sys.Stdio.write_out(bare(std.sys.Fs.read(a[1])?))?
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("Usage: search deep DICT OUT WORKFILE SECONDS PACKETS TARGET...\n       search harvest DICT OUT TAG CAPTURE...\n       search fields DICT OUT PACKETS CAPTURE...")
+        2u8
+    }
+}
+
+/// A capture without what names the computer and the program that wrote it: options 2 to 4 of the
+/// first block of a pcapng file. Other files as they are.
+priv fn bare(b: [u8]) -> [u8] {
+    if b.len() < 28u64 || read_as(b, 0u64, 4u64, 0u64, true) != 0x0a0d0d0au64 { return b }
+    let big = read_as(b, 8u64, 4u64, 0u64, true) == 0x1a2b3c4du64
+    let n = read_as(b, 4u64, 4u64, 0u64, big)
+    if n > b.len() || n < 28u64 { return b }
+    b[n..b.len()]
+}

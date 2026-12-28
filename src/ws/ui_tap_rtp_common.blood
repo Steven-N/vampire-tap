@@ -1,0 +1,637 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's ui/tap-rtp-common.c by port/. Do not edit.
+//   tap-rtp-common.c
+//   RTP stream handler functions used by tshark and wireshark
+//
+//   Copyright 2008, Ericsson AB
+//   By Balint Reczey <balint.reczey@ericsson.com>
+//
+//   most functions are copied from ui/gtk/rtp_stream.c and ui/gtk/rtp_analysis.c
+//   Copyright 2003, Alcatel Business Systems
+//   By Lars Ruoff <lars.ruoff@gmx.net>
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.ui_tap_rtp_common
+
+const S: u32 = ws.at.ui_tap_rtp_common_ro
+const D: u32 = ws.at.ui_tap_rtp_common_rw
+const F: u32 = ws.at.ui_tap_rtp_common_fn
+
+const RTPSTREAM_ID_EQUAL_SSRC: u32 = 1
+const TAP_ANALYSE: u32 = 0
+const TAP_PACKET_REDRAW: u32 = 1
+const TAP_SAVE: u32 = 1
+const TAP_MARK: u32 = 2
+const TAP_PACKET_DONT_REDRAW: u32 = 0
+const PT_UNDEFINED: i32 = -1
+const RTP_CONVERSATION_PROTO_DATA: u32 = 0
+const STAT_FLAG_WRONG_TIMESTAMP: u32 = 128
+const STAT_FLAG_WRONG_SEQ: u32 = 4
+const WS_MSECS_PER_SEC: i32 = 1000
+const WS_NSECS_PER_MSEC: i32 = 1000000
+const AT_NONE: i32 = 0
+const PAYLOAD_UNKNOWN_STR: u32 = D + 0
+const fn_rtpstream_draw_cb: u32 = F + 0
+
+@inline(always) @overflow(wrap)
+fn g_strdup_inline(mut c: rt.Cx, str_: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    return c.g_strdup(str_)?
+}
+
+@inline(always) @overflow(wrap)
+fn g_string_append_len_inline(mut c: rt.Cx, gstring: u32, val: u32, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let len_unsigned: u32 = 0
+    if gstring == 0 {
+        return c.g_string_append_len(gstring, val, len)?
+    }
+    if val == 0 {
+        return if len != 0 { c.g_string_append_len(gstring, val, len)? } else { gstring }
+    }
+    if len < 0 {
+        len_unsigned = c.strlen(val)
+    } else {
+        len_unsigned = len.to_u32()
+    }
+    if len_unsigned < c.u32(gstring + 8) - c.u32(gstring + 4) {
+        let end: u32 = c.u32(gstring) + c.u32(gstring + 4)
+        if val + len_unsigned <= end || val >= end + len_unsigned {
+            let _ = c.memcpy(end, val, len_unsigned)
+        } else {
+            let _ = c.memmove(end, val, len_unsigned)
+        }
+        c.set_u32(gstring + 4, c.u32(gstring + 4) + len_unsigned)
+        c.set_i8(c.u32(gstring) + c.u32(gstring + 4), 0)
+        return gstring
+    } else {
+        return c.g_string_insert_len(gstring, -1, val, len)?
+    }
+    0
+}
+
+@inline(always) @overflow(wrap)
+fn nstime_to_msec(mut c: rt.Cx, nstime: u32) -> f64 needs { rt.World } {
+    return c.i64(nstime).to_f64() * WS_MSECS_PER_SEC.to_f64() + c.i32(nstime + 8).to_f64() / WS_NSECS_PER_MSEC.to_f64()
+}
+
+@inline(always) @overflow(wrap)
+fn clear_address(mut c: rt.Cx, addr: u32) needs { rt.World } {
+    c.set_i32(addr, AT_NONE)
+    c.set_i32(addr + 4, 0)
+    c.set_u32(addr + 8, 0)
+    c.set_u32(addr + 12, 0)
+}
+
+@inline @overflow(wrap)
+fn alloc_address_wmem(mut c: rt.Cx, scope: u32, addr: u32, addr_type: i32, addr_len: i32, addr_data: u32) needs { rt.World } fails { rt.Thrown } {
+    clear_address(mut c, addr)
+    c.set_i32(addr, addr_type)
+    if addr_len == 0 {
+        return
+    }
+    c.set_u32(addr + 8, { let _1: u32 = c.wmem_memdup(scope, addr_data, addr_len.to_u32())?; c.set_u32(addr + 12, _1); _1 })
+    c.set_i32(addr + 4, addr_len)
+}
+
+@inline(always) @overflow(wrap)
+fn addresses_equal(mut c: rt.Cx, addr1: u32, addr2: u32) -> bool needs { rt.World } {
+    if c.i32(addr1) == c.i32(addr2) && c.i32(addr1 + 4) == c.i32(addr2 + 4) && (c.i32(addr1 + 4) == 0 || c.memcmp(c.u32(addr1 + 8), c.u32(addr2 + 8), c.i32(addr1 + 4).to_u32()) == 0) {
+        return true
+    }
+    return false
+}
+
+@inline(always) @overflow(wrap)
+fn copy_address_wmem(mut c: rt.Cx, scope: u32, to: u32, from: u32) needs { rt.World } fails { rt.Thrown } {
+    alloc_address_wmem(mut c, scope, to, c.i32(from), c.i32(from + 4), c.u32(from + 8))?
+}
+
+@inline(always) @overflow(wrap)
+fn copy_address(mut c: rt.Cx, to: u32, from: u32) needs { rt.World } fails { rt.Thrown } {
+    copy_address_wmem(mut c, 0, to, from)?
+}
+
+/// init rtpstream_info_t structure
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_init(mut c: rt.Cx, info: u32) needs { rt.World } {
+    let _ = c.memset(info, 0, 6224)
+}
+
+/// malloc and init rtpstream_info_t structure
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_malloc_and_init(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let dest: u32 = c.g_malloc_n(1, 6224)?
+    c.rtpstream_info_init(dest)
+    return dest
+}
+
+/// deep copy of rtpstream_info_t
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_copy_deep(mut c: rt.Cx, dest: u32, src: u32) needs { rt.World } fails { rt.Thrown } {
+    // Deep clone of contents
+    c.copy_to(dest, src, 6224)
+    // memberwise copy of struct
+    copy_address(mut c, dest, src)?
+    copy_address(mut c, dest + 20, src + 20)?
+    c.set_u32(dest + 1076, g_strdup_inline(mut c, c.u32(src + 1076))?)
+}
+
+/// malloc and deep copy rtpstream_info_t structure
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_malloc_and_copy_deep(mut c: rt.Cx, src: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let dest: u32 = c.g_malloc_n(1, 6224)?
+    c.rtpstream_info_copy_deep(dest, src)?
+    return dest
+}
+
+/// free rtpstream_info_t referenced values
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_free_data(mut c: rt.Cx, info: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(info + 1076) != 0 {
+        c.g_free(c.u32(info + 1076))?
+    }
+    c.rtpstream_id_free(info)?
+}
+
+/// free rtpstream_info_t referenced values and whole structure
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_free_all(mut c: rt.Cx, info: u32) needs { rt.World } fails { rt.Thrown } {
+    c.rtpstream_info_free_data(info)?
+    c.g_free(info)?
+}
+
+/// GCompareFunc style comparison function for rtpstream_info_t
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_cmp(mut c: rt.Cx, aa: u32, bb: u32) -> i32 needs { rt.World } {
+    let a: u32 = aa
+    let b: u32 = bb
+    if a == b {
+        return 0
+    }
+    if a == 0 || b == 0 {
+        return 1
+    }
+    if c.rtpstream_id_equal(a, b, RTPSTREAM_ID_EQUAL_SSRC) {
+        return 0
+    } else {
+        return 1
+    }
+    0
+}
+
+/// compare the endpoints of two RTP streams
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_is_reverse(mut c: rt.Cx, stream_a: u32, stream_b: u32) -> bool needs { rt.World } {
+    if stream_a == 0 || stream_b == 0 {
+        return false
+    }
+    if addresses_equal(mut c, stream_a, stream_b + 20) && c.u16(stream_a + 16).to_i32() == c.u16(stream_b + 36).to_i32() && addresses_equal(mut c, stream_a + 20, stream_b) && c.u16(stream_a + 36).to_i32() == c.u16(stream_b + 16).to_i32() {
+        return true
+    } else {
+        return false
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_is_payload_used(mut c: rt.Cx, stream_info: u32, payload_type: u8) -> bool needs { rt.World } {
+    return c.u32(stream_info + payload_type.to_u32() * 4 + 52) != 0
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_tap_listener_rtpstream(mut c: rt.Cx, tapinfo: u32, fstring: u32, tap_error: u32) needs { rt.World } fails { rt.Thrown } {
+    let error_string: u32 = 0
+    if tapinfo == 0 {
+        return
+    }
+    if !c.bool(tapinfo + 48) {
+        error_string = c.register_tap_listener(S, tapinfo, fstring, 0, ws.f.rtpstream_reset_cb, ws.f.rtpstream_packet_cb, fn_rtpstream_draw_cb, 0)?  // "rtp"
+        if error_string != 0 {
+            if tap_error != 0 {
+                let _ = c.call(tap_error, [error_string.to_u64()])?
+            }
+            c.g_string_free(error_string, 1)?
+            return
+        }
+        c.set_bool(tapinfo + 48, true)
+    }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.remove_tap_listener_rtpstream(mut c: rt.Cx, tapinfo: u32) needs { rt.World } fails { rt.Thrown } {
+    if tapinfo != 0 && c.bool(tapinfo + 48) {
+        c.remove_tap_listener(tapinfo)?
+        c.set_bool(tapinfo + 48, false)
+    }
+}
+
+/// when there is a [re]reading of packet's
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_reset(mut c: rt.Cx, tapinfo: u32) needs { rt.World } fails { rt.Thrown } {
+    let list: u32 = 0
+    let stream_info: u32 = 0
+    if c.u32(tapinfo + 32) == TAP_ANALYSE {
+        // free the data items first
+        if c.u32(tapinfo + 24) != 0 {
+            c.g_hash_table_foreach(c.u32(tapinfo + 24), ws.f.rtpstream_info_multihash_destroy_value, 0)?
+            c.g_hash_table_destroy(c.u32(tapinfo + 24))?
+        }
+        list = c.g_list_first(c.u32(tapinfo + 20))
+        while list != 0 {
+            stream_info = c.u32(list)
+            c.rtpstream_info_free_data(stream_info)?
+            c.g_free(c.u32(list))?
+            list = if list != 0 { c.u32(list + 4) } else { 0 }
+        }
+        c.g_list_free(c.u32(tapinfo + 20))?
+        c.set_u32(tapinfo + 20, 0)
+        c.set_u32(tapinfo + 24, 0)
+        c.set_i32(tapinfo + 16, 0)
+        c.set_i32(tapinfo + 28, 0)
+    }
+    return
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_reset_cb(mut c: rt.Cx, arg_: u32) needs { rt.World } fails { rt.Thrown } {
+    let ti: u32 = arg_
+    if c.u32(ti) != 0 {
+        // Give listeners a chance to cleanup references.
+        let _ = c.call(c.u32(ti), [ti.to_u64()])?
+    }
+    c.rtpstream_reset(ti)?
+}
+
+/// Write a header to the current output file.
+/// The header consists of an identifying string, followed
+/// by a binary structure.
+@overflow(wrap)
+pub fn rt.Cx.rtp_write_header(mut c: rt.Cx, strinfo: u32, file: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    let start_sec = fp
+    let start_usec = fp + 4
+    let source = fp + 8
+    let port = fp + 12
+    let padding = fp + 14
+    // start of recording (GMT) (seconds)
+    // start of recording (GMT) (microseconds)
+    // network source (multicast address)
+    let sourcelen: u32 = 0
+    // UDP port
+    // 2 padding bytes
+    let addr_str: u32 = c.address_to_display(0, strinfo + 20)?
+    c.fprintf(file, S + 4, c.va([(S + 23).to_u64(), addr_str.to_u64(), c.u16(strinfo + 36).to_i32().to_u64()]))  // "#!rtpplay%s %s/%u\n", "1.0"
+    c.wmem_free(0, addr_str)?
+    c.set_u32(start_sec, ((c.i64(c.u32(strinfo + 1104) + 56).to_u32() & 255) << 24) | ((c.i64(c.u32(strinfo + 1104) + 56).to_u32() & 65280) << 8) | ((c.i64(c.u32(strinfo + 1104) + 56).to_u32() & 16711680) >> 8) | ((c.i64(c.u32(strinfo + 1104) + 56).to_u32() & 4278190080) >> 24))
+    c.set_u32(start_usec, (((c.i32(c.u32(strinfo + 1104) + 64) / 1000).to_u32() & 255) << 24) | (((c.i32(c.u32(strinfo + 1104) + 64) / 1000).to_u32() & 65280) << 8) | (((c.i32(c.u32(strinfo + 1104) + 64) / 1000).to_u32() & 16711680) >> 8) | (((c.i32(c.u32(strinfo + 1104) + 64) / 1000).to_u32() & 4278190080) >> 24))
+    // rtpdump only accepts uint32_t as source, will be fake for IPv6
+    c.memset(source, 0, 4)
+    sourcelen = c.i32(strinfo + 4).to_u32()
+    if sourcelen > 4 {
+        sourcelen = 4
+    }
+    c.memcpy(source, c.u32(strinfo + 8), sourcelen)
+    c.set_u16(port, ((c.u16(strinfo + 16).to_i32() >> 8).to_u16().to_i32() | (c.u16(strinfo + 16).to_i32() << 8).to_u16().to_i32()).to_u16())
+    c.set_u16(padding, 0)
+    if c.fwrite(start_sec, 4, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(start_usec, 4, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(source, 4, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(port, 2, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(padding, 2, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    c.leave(fp)
+}
+
+/// whenever a RTP packet is seen by the tap listener
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_packet_cb(mut c: rt.Cx, arg_: u32, pinfo: u32, edt: u32, arg2: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(64)?
+    let new_stream_id = fp
+    let rtpdump_info = fp + 48
+    let tapinfo: u32 = arg_
+    let rtpinfo: u32 = arg2
+    let stream_info: u32 = 0
+    // gather infos on the stream this packet is part of.
+    // Shallow copy addresses as this is just for examination.
+    c.rtpstream_id_copy_pinfo_shallow(pinfo, new_stream_id, false)?
+    c.set_u32(new_stream_id + 40, c.u32(rtpinfo + 40))
+    if c.u32(tapinfo + 32) == TAP_ANALYSE {
+        // check whether we already have a stream with these parameters in the list
+        if c.u32(tapinfo + 24) != 0 {
+            stream_info = c.rtpstream_info_multihash_lookup(c.u32(tapinfo + 24), new_stream_id)?
+        }
+        // not in the list? then create a new entry
+        if stream_info == 0 {
+            // init info and collect id
+            stream_info = c.rtpstream_info_malloc_and_init()?
+            // Deep copy addresses for the new entry.
+            c.rtpstream_id_copy_pinfo(pinfo, stream_info, false)?
+            c.set_u32(stream_info + 40, c.u32(rtpinfo + 40))
+            // init counters for first packet
+            c.rtpstream_info_analyse_init(stream_info, pinfo, rtpinfo)?
+            // add it to hash
+            c.set_u32(tapinfo + 20, c.g_list_prepend(c.u32(tapinfo + 20), stream_info)?)
+            if c.u32(tapinfo + 24) == 0 {
+                c.set_u32(tapinfo + 24, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+            }
+            c.rtpstream_info_multihash_insert(c.u32(tapinfo + 24), stream_info)?
+        }
+        // update analysis counters
+        c.rtpstream_info_analyse_process(stream_info, pinfo, rtpinfo)?
+        // increment the packets counter of all streams
+        c.set_i32(tapinfo + 28, c.i32(tapinfo + 28) + 1)
+        c.leave(fp)
+        return TAP_PACKET_REDRAW
+    } else {
+        // refresh output
+        if c.u32(tapinfo + 32) == TAP_SAVE {
+            if c.rtpstream_id_equal(new_stream_id, c.u32(tapinfo + 36), RTPSTREAM_ID_EQUAL_SSRC) {
+                // XXX - what if rtpinfo->info_all_data_present is
+                // false, so that we don't *have* all the data?
+                c.set_f64(rtpdump_info, nstime_to_msec(mut c, pinfo + 16) - nstime_to_msec(mut c, c.u32(c.u32(tapinfo + 36) + 1104) + 56))
+                c.set_u16(rtpdump_info + 8, c.u32(rtpinfo + 44).to_u16())
+                c.set_u32(rtpdump_info + 12, c.u32(rtpinfo + 68))
+                rtp_write_sample(mut c, rtpdump_info, c.u32(tapinfo + 44))?
+            }
+        } else {
+            if c.u32(tapinfo + 32) == TAP_MARK && c.u32(tapinfo + 8) != 0 {
+                if c.rtpstream_id_equal(new_stream_id, c.u32(tapinfo + 36), RTPSTREAM_ID_EQUAL_SSRC) || c.rtpstream_id_equal(new_stream_id, c.u32(tapinfo + 40), RTPSTREAM_ID_EQUAL_SSRC) {
+                    let _ = c.call(c.u32(tapinfo + 8), [tapinfo.to_u64(), c.u32(pinfo + 68).to_u64()])?
+                }
+            }
+        }
+    }
+    c.leave(fp)
+    return TAP_PACKET_DONT_REDRAW
+}
+
+/// - code is gathered from existing GTK/Qt/tui sources related to RTP statistics calculation
+/// - one place for calculations ensures that all wireshark tools shows same output for same input and avoids code duplication
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_calculate(mut c: rt.Cx, strinfo: u32, calc: u32) needs { rt.World } fails { rt.Thrown } {
+    let sumt: f64 = 0.0
+    let sumTS: f64 = 0.0
+    let sumt2: f64 = 0.0
+    let sumtTS: f64 = 0.0
+    let clock_drift_x: f64 = 0.0
+    let clock_rate_x: u32 = 0
+    let duration_x: f64 = 0.0
+    c.set_u32(calc, c.address_to_display(0, strinfo)?)
+    c.set_u16(calc + 4, c.u16(strinfo + 16))
+    c.set_u32(calc + 8, c.address_to_display(0, strinfo + 20)?)
+    c.set_u16(calc + 12, c.u16(strinfo + 36))
+    c.set_u32(calc + 16, c.u32(strinfo + 40))
+    c.set_u32(calc + 20, c.wmem_strdup(0, c.u32(strinfo + 1076))?)
+    c.set_u32(calc + 24, c.u32(strinfo + 1084))
+    // packet count, lost packets
+    c.set_u32(calc + 32, c.u32(strinfo + 6184) - c.u32(strinfo + 6180) + 1)
+    c.set_u32(calc + 28, c.u32(strinfo + 6188))
+    c.set_i32(calc + 36, (c.u32(calc + 32) - c.u32(strinfo + 6188)).to_i32())
+    if c.u32(calc + 32) != 0 {
+        c.set_f64(calc + 40, (c.i32(calc + 36) * 100).to_f64() / c.u32(calc + 32).to_f64())
+    } else {
+        c.set_f64(calc + 40, 0.0)
+    }
+    c.set_f64(calc + 48, c.f64(strinfo + 6128))
+    c.set_f64(calc + 56, c.f64(strinfo + 6120))
+    c.set_f64(calc + 64, c.f64(strinfo + 6136))
+    c.set_f64(calc + 72, c.f64(strinfo + 6144))
+    c.set_f64(calc + 80, c.f64(strinfo + 6152))
+    c.set_f64(calc + 88, c.f64(strinfo + 6168))
+    c.set_f64(calc + 96, c.f64(strinfo + 6160))
+    c.set_bool(calc + 104, c.bool(strinfo + 6216))
+    sumt = c.f64(strinfo + 6056)
+    sumTS = c.f64(strinfo + 6064)
+    sumt2 = c.f64(strinfo + 6072)
+    sumtTS = c.f64(strinfo + 6080)
+    duration_x = c.f64(strinfo + 6088) - c.f64(strinfo + 6096)
+    if c.u32(calc + 24) > 0 && sumt2 > 0.0 {
+        clock_drift_x = (c.u32(calc + 24).to_f64() * sumtTS - sumt * sumTS) / (c.u32(calc + 24).to_f64() * sumt2 - sumt * sumt)
+        c.set_f64(calc + 112, duration_x * (clock_drift_x - 1.0))
+        clock_rate_x = (c.u32(strinfo + 6016).to_f64() * clock_drift_x).to_u32()
+        c.set_f64(calc + 120, clock_drift_x * clock_rate_x.to_f64())
+        c.set_f64(calc + 128, 100.0 * (clock_drift_x - 1.0))
+    } else {
+        c.set_f64(calc + 112, 0.0)
+        c.set_f64(calc + 120, 0.0)
+        c.set_f64(calc + 128, 0.0)
+    }
+    c.set_f64(calc + 136, duration_x / 1000.0)
+    c.set_u32(calc + 144, c.u32(strinfo + 6192))
+    c.set_f64(calc + 152, c.f64(strinfo + 6096) / 1000.0)
+    c.set_u32(calc + 160, c.u32(strinfo + 6204))
+    c.set_u32(calc + 164, c.u32(strinfo + 6176))
+}
+
+/// free rtpstream_info_calc_t structure (internal items)
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_calc_free(mut c: rt.Cx, calc: u32) needs { rt.World } fails { rt.Thrown } {
+    c.wmem_free(0, c.u32(calc))?
+    c.wmem_free(0, c.u32(calc + 8))?
+    c.wmem_free(0, c.u32(calc + 20))?
+}
+
+/// Init analyse counters in rtpstream_info_t from pinfo
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_analyse_init(mut c: rt.Cx, stream_info: u32, pinfo: u32, rtpinfo: u32) needs { rt.World } fails { rt.Thrown } {
+    let p_packet_data: u32 = 0
+    // reset stream stats
+    c.set_u8(stream_info + 44, c.u32(rtpinfo + 12).to_u8())
+    c.set_u32(stream_info + 48, c.u32(rtpinfo + 72))
+    c.set_u32(stream_info + 1104, c.u32(pinfo + 68))
+    c.copy_to(stream_info + 1112, pinfo + 32, 16)
+    c.copy_to(stream_info + 1144, pinfo + 16, 16)
+    // reset RTP stats
+    c.set_bool(stream_info + 1168, true)
+    c.set_i32(stream_info + 6200, PT_UNDEFINED)
+    // Get the Setup frame number who set this RTP stream
+    p_packet_data = c.p_get_proto_data(c.wmem_file_scope()?, pinfo, c.proto_get_id_by_filter_name(S)?, RTP_CONVERSATION_PROTO_DATA)?  // "rtp"
+    if p_packet_data != 0 {
+        c.set_u32(stream_info + 1100, c.u32(p_packet_data + 12))
+    } else {
+        c.set_u32(stream_info + 1100, 4294967295)
+    }
+}
+
+/// Update analyse counters in rtpstream_info_t from pinfo
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_analyse_process(mut c: rt.Cx, stream_info: u32, pinfo: u32, rtpinfo: u32) needs { rt.World } fails { rt.Thrown } {
+    // get RTP stats for the packet
+    c.rtppacket_analyse(stream_info + 1168, pinfo, rtpinfo)?
+    if c.u32(stream_info + c.u32(rtpinfo + 12) * 4 + 52) == 0 {
+        update_payload_names(mut c, stream_info, rtpinfo)?
+    }
+    if c.u32(stream_info + 1172) & STAT_FLAG_WRONG_TIMESTAMP != 0 || c.u32(stream_info + 1172) & STAT_FLAG_WRONG_SEQ != 0 {
+        c.set_bool(stream_info + 6216, true)
+    }
+    // increment the packets counter for this stream
+    c.set_u32(stream_info + 1084, c.u32(stream_info + 1084) + 1)
+    c.copy_to(stream_info + 1128, pinfo + 32, 16)
+}
+
+/// Get hash for rtpstream_info_t
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_to_hash(mut c: rt.Cx, key: u32) -> u32 needs { rt.World } {
+    if key != 0 {
+        return c.rtpstream_id_to_hash(key)
+    } else {
+        return 0
+    }
+    0
+}
+
+/// Inserts new_stream_info to multihash if its not there
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_multihash_insert(mut c: rt.Cx, multihash: u32, new_stream_info: u32) needs { rt.World } fails { rt.Thrown } {
+    let hlist: u32 = c.g_hash_table_lookup(multihash, c.rtpstream_to_hash(new_stream_info).to_i32().to_u32())?
+    let found: bool = false
+    if hlist != 0 {
+        // Key exists in hash
+        let list: u32 = c.g_list_first(hlist)
+        while list != 0 {
+            if c.rtpstream_id_equal(new_stream_info, c.u32(list), RTPSTREAM_ID_EQUAL_SSRC) {
+                found = true
+                break
+            }
+            list = if list != 0 { c.u32(list + 4) } else { 0 }
+        }
+        if !found {
+            // stream_info is not in list yet, add it
+            hlist = c.g_list_prepend(hlist, new_stream_info)?
+        }
+    } else {
+        // No key in hash, init new list
+        hlist = c.g_list_prepend(hlist, new_stream_info)?
+    }
+    let _ = c.g_hash_table_insert(multihash, c.rtpstream_to_hash(new_stream_info).to_i32().to_u32(), hlist)?
+}
+
+/// Lookup stream_info in multihash
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_multihash_lookup(mut c: rt.Cx, multihash: u32, stream_id: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let hlist: u32 = c.g_hash_table_lookup(multihash, c.rtpstream_to_hash(stream_id).to_i32().to_u32())?
+    if hlist != 0 {
+        // Key exists in hash
+        let list: u32 = c.g_list_first(hlist)
+        while list != 0 {
+            if c.rtpstream_id_equal(stream_id, c.u32(list), RTPSTREAM_ID_EQUAL_SSRC) {
+                return c.u32(list)
+            }
+            list = if list != 0 { c.u32(list + 4) } else { 0 }
+        }
+    }
+    // No stream_info in hash or was not found in existing list
+    return 0
+}
+
+/// Destroys GList used in multihash
+@overflow(wrap)
+pub fn rt.Cx.rtpstream_info_multihash_destroy_value(mut c: rt.Cx, key: u32, value: u32, user_data: u32) needs { rt.World } fails { rt.Thrown } {
+    c.g_list_free(value)?
+}
+
+/// redraw the output
+@overflow(wrap)
+fn rtpstream_draw_cb(mut c: rt.Cx, ti_ptr: u32) needs { rt.World } fails { rt.Thrown } {
+    let tapinfo: u32 = ti_ptr
+    // XXX: see rtpstream_on_update in rtp_streams_dlg.c for comments
+    // g_signal_emit_by_name(top_level, "signal_rtpstream_update");
+    if tapinfo != 0 && c.u32(tapinfo + 4) != 0 {
+        // RTP_STREAM_DEBUG("streams: %d packets: %d", tapinfo->nstreams, tapinfo->npackets);
+        let _ = c.call(c.u32(tapinfo + 4), [tapinfo.to_u64()])?
+    }
+    return
+}
+
+@overflow(wrap)
+fn update_payload_names(mut c: rt.Cx, stream_info: u32, rtpinfo: u32) needs { rt.World } fails { rt.Thrown } {
+    let payload_type_names: u32 = 0
+    let new_payload_type_str: u32 = 0
+    // Ensure that we have non empty payload_type_str
+    if c.u32(rtpinfo + 72) != 0 {
+        new_payload_type_str = c.u32(rtpinfo + 72)
+    } else {
+        // String is created from const strings only
+        new_payload_type_str = c.val_to_str_ext_const(c.u32(rtpinfo + 12), c.get_external_value_string_ext(S + 27)?, c.u32(PAYLOAD_UNKNOWN_STR))?  // "rtp_payload_type_short_vals_ext"
+    }
+    c.set_u32(stream_info + c.u32(rtpinfo + 12) * 4 + 52, new_payload_type_str)
+    // Join all existing payload names to one string
+    payload_type_names = c.g_string_sized_new(40)?
+    // Preallocate memory
+    let i: i32 = 0
+    while i < 256 {
+        if c.u32(stream_info + i.to_u32() * 4 + 52) != 0 {
+            if c.u32(payload_type_names + 4) > 0 {
+                let _ = g_string_append_len_inline(mut c, payload_type_names, S + 67, -1)?  // ", "
+            }
+            let _ = g_string_append_len_inline(mut c, payload_type_names, c.u32(stream_info + i.to_u32() * 4 + 52), -1)?
+        }
+        i += 1
+    }
+    if c.u32(stream_info + 1076) != 0 {
+        c.g_free(c.u32(stream_info + 1076))?
+    }
+    c.set_u32(stream_info + 1076, c.g_string_free(payload_type_names, 0)?)
+}
+
+/// utility function for writing a sample to file in rtpdump -F dump format (.rtp)
+@overflow(wrap)
+fn rtp_write_sample(mut c: rt.Cx, rtpdump_info: u32, file: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let length = fp
+    let plen = fp + 2
+    let offset = fp + 4
+    // length of packet, including this header (may
+    // be smaller than plen if not whole packet recorded)
+    // actual header+payload length for RTP, 0 for RTCP
+    // milliseconds since the start of recording
+    c.set_u16(length, (((c.u16(rtpdump_info + 8).to_i32() + 8).to_u16().to_i32() >> 8).to_u16().to_i32() | ((c.u16(rtpdump_info + 8).to_i32() + 8).to_u16().to_i32() << 8).to_u16().to_i32()).to_u16())
+    c.set_u16(plen, ((c.u16(rtpdump_info + 8).to_i32() >> 8).to_u16().to_i32() | (c.u16(rtpdump_info + 8).to_i32() << 8).to_u16().to_i32()).to_u16())
+    c.set_u32(offset, ((c.f64(rtpdump_info).to_u32() & 255) << 24) | ((c.f64(rtpdump_info).to_u32() & 65280) << 8) | ((c.f64(rtpdump_info).to_u32() & 16711680) >> 8) | ((c.f64(rtpdump_info).to_u32() & 4278190080) >> 24))
+    if c.fwrite(length, 2, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(plen, 2, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(offset, 4, 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    if c.fwrite(c.u32(rtpdump_info + 12), c.u16(rtpdump_info + 8).to_u32(), 1, file) == 0 {
+        c.leave(fp)
+        return
+    }
+    c.leave(fp)
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => { rtpstream_draw_cb(mut c, rt.arg(a, 0).to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}

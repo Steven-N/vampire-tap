@@ -1,0 +1,371 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Real programs, pipes and signals: the machine starts them through `HostOs`.
+
+fn list(mut c: rt.Cx, all: Vec<str>) -> u32 { c.load_args(all) }
+/// Everything that comes out of a file until its end, which this waits for.
+fn drain(mut c: rt.Cx, fd: i32) -> str needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<u8> = []
+    let b = c.malloc(1000)
+    while true {
+        let n = c.read(fd, b, 1000)?
+        if n <= 0 { break }
+        v.push_bytes(c.m[b.to_u64()..b.to_u64() + n.to_u64()])
+    }
+    c.free(b)
+    std.text.from_utf8_lossy(v)
+}
+fn new_pipe(mut c: rt.Cx) -> (i32, i32) needs { rt.World } {
+    let p = c.malloc(8)
+    assert c.pipe(p) == 0
+    (c.i32(p), c.i32(p + 4))
+}
+/// Runs `sh -c text` with the files, closes the ends that were for it, and waits.
+fn shell(mut c: rt.Cx, text: str, files: Vec<(i32, i32)>, close: Vec<i32>) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let args = list(mut c, ["sh", "-c", text.clone()])
+    let sh = put(mut c, "/bin/sh")
+    let pid = c.spawn_program(sh, false, args, 0, 0, files)
+    for fd in close { assert c.close(fd) == 0 }
+    assert pid > 0
+    let s = c.malloc(4)
+    assert c.waitpid(pid, s, 0)? == pid
+    c.i32(s)
+}
+
+test "a program gets its files, and only those" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        // Its output, its messages, its answer.
+        let (r, w) = new_pipe(mut c)
+        let (r2, w2) = new_pipe(mut c)
+        assert shell(mut c, "echo out; echo err >&2; exit 3", [(w, 1), (w2, 2)], [w, w2])? == 0x300
+        assert drain(mut c, r)? == "out\n"
+        assert drain(mut c, r2)? == "err\n"
+        assert c.close(r) == 0 && c.close(r2) == 0
+        // The same number in both, as capture_sync.c wants it.
+        let (r, w) = new_pipe(mut c)
+        assert shell(mut c, "echo hi >&$w", [(w, w)], [w])? == 0
+        assert drain(mut c, r)? == "hi\n"
+        let _ = c.close(r)
+        // Two files that change places.
+        let (r, w) = new_pipe(mut c)
+        let (r2, w2) = new_pipe(mut c)
+        assert shell(mut c, "echo one >&$w; echo two >&$w2", [(w, w2), (w2, w)], [w, w2])? == 0
+        assert drain(mut c, r)? == "two\n"
+        assert drain(mut c, r2)? == "one\n"
+        let _ = c.close(r)
+        let _ = c.close(r2)
+        // What is not named is not there, and /dev/null is empty.
+        let (r, w) = new_pipe(mut c)
+        assert shell(mut c, "(: >&$r) 2>/dev/null && echo leak; (: >&$w) 2>/dev/null && echo leak; cat; echo end", [(w, 1), (-1, 0)], [w])? == 0
+        assert drain(mut c, r)? == "end\n"
+        let _ = c.close(r)
+        // Unless C asks for it.
+        let (r, w) = new_pipe(mut c)
+        let zero = c.malloc(4)
+        assert c.fcntl(w, 1, 0) == 1
+        assert c.fcntl(w, 2, zero) == 0 && c.fcntl(w, 1, 0) == 0
+        assert shell(mut c, "echo kept >&$w", [], [w])? == 0
+        assert drain(mut c, r)? == "kept\n"
+        assert c.close(r) == 0
+        assert !c.fault
+    }
+}
+
+test "how a program starts and ends" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        // Environment and directory are the machine's.
+        let name = put(mut c, "FOO")
+        let value = put(mut c, "new \"value\"")
+        assert c.setenv(name, value, 1) == 0
+        let root = put(mut c, "/usr/lib")
+        assert c.chdir(root) == 0
+        let (r, w) = new_pipe(mut c)
+        assert shell(mut c, "echo $$FOO; pwd; echo $$HOME", [(w, 1)], [w])? == 0
+        assert drain(mut c, r)? == "new \"value\"\n/usr/lib\n/nowhere\n"
+        let _ = c.close(r)
+        // A name is looked for in PATH.
+        let (r, w) = new_pipe(mut c)
+        let echo = put(mut c, "echo")
+        let args = list(mut c, ["echo", "a b", "", "ü"])
+        let dir = put(mut c, "/")
+        let pid = c.spawn_program(echo, true, args, 0, dir, [(w, 1)])
+        assert pid > 0
+        let _ = c.close(w)
+        assert drain(mut c, r)? == "a b  ü\n"
+        let s = c.malloc(4)
+        assert c.waitpid(pid, s, 0)? == pid && c.i32(s) == 0
+        // Nobody is left to wait for.
+        assert c.waitpid(pid, s, 0)? == -1 && c.errno() == rt.ECHILD
+        // Without the search it is a file of this directory.
+        assert c.spawn_program(echo, false, args, 0, 0, []) == -1 && c.errno() == rt.ENOENT
+        let none = put(mut c, "no-such-program")
+        assert c.spawn_program(none, true, args, 0, 0, []) == -1 && c.errno() == rt.ENOENT
+        let passwd = put(mut c, "/etc/passwd")
+        assert c.spawn_program(passwd, false, args, 0, 0, []) == -1 && c.errno() == rt.EACCES
+        assert c.spawn_program(passwd, false, args, 0, none, []) == -1
+        // One that runs until it is told to stop.
+        let sleep = put(mut c, "/bin/sleep")
+        let args = list(mut c, ["sleep", "100"])
+        let pid = c.spawn_program(sleep, false, args, 0, 0, [])
+        assert c.waitpid(pid, s, 1)? == 0
+        assert c.kill(pid, 0) == 0
+        assert c.kill(pid, 2) == 0
+        assert c.waitpid(pid, s, 0)? == pid && c.i32(s) == 2
+        assert c.kill(pid, 2) == -1 && c.errno() == rt.ESRCH
+        assert c.kill(-1, 15) == -1 && c.kill(0, 15) == -1
+        assert shell(mut c, "kill -PIPE $$$$", [], [])? == 13
+        assert !c.fault
+    }
+}
+
+test "system, popen and pclose" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        assert c.system(0) == 1
+        for (text, want) in [("exit 0", 0i32), ("exit 5", 0x500), ("test \"$$FOO\" = bar", 0), ("no-such-program 2>/dev/null", 127 << 8), ("kill -9 $$$$", 9)] {
+            let p = put(mut c, text)
+            assert c.system(p) == want
+        }
+        let read = put(mut c, "r")
+        let write = put(mut c, "w")
+        let both = put(mut c, "r+")
+        let text = put(mut c, "printf 'first\\nsecond'; exit 7")
+        let f = c.popen(text, read)
+        let b = c.malloc(100)
+        assert c.fgets(b, 100, f) == b && get(c, b) == "first\n"
+        assert c.fgets(b, 100, f) == b && get(c, b) == "second"
+        assert c.fgets(b, 100, f) == 0
+        assert c.pclose(f) == 0x700
+        // What waits in the stream reaches the program before it sees the end.
+        let text = put(mut c, "read a; test \"$$a\" = hello && exit 4")
+        let f = c.popen(text, write)
+        let hello = put(mut c, "hello\n")
+        assert c.fputs(hello, f) >= 0
+        assert c.pclose(f) == 0x400
+        assert c.popen(text, both) == 0
+        let f = c.fopen(put(mut c, "/dev/null"), read)
+        assert c.pclose(f) == -1
+        assert !c.fault
+    }
+}
+
+test "poll and select wait for a pipe" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let (r, w) = new_pipe(mut c)
+        let p = c.malloc(8 * 40)
+        c.set_i32(p, r)
+        c.set_u16(p + 4, 1)
+        c.set_u16(p + 6, 0xffff)
+        c.set_i32(p + 8, w)
+        c.set_u16(p + 12, 4)
+        c.set_i32(p + 16, -1)
+        c.set_u16(p + 20, 7)
+        // The empty pipe can be written to and not read.
+        assert c.poll(p, 3, 0)? == 1
+        assert c.u16(p + 6) == 0 && c.u16(p + 14) == 4 && c.u16(p + 22) == 0
+        let t = rt.Os.ticks()
+        assert c.poll(p, 1, 30)? == 0
+        assert rt.Os.ticks() - t >= 29000000
+        let set = c.calloc(1, 128)
+        let time = c.calloc(1, 16)
+        c.set_u32(set + r.to_u32() / 32 * 4, 1u32 << (r.to_u32() % 32))
+        c.set_i32(time + 8, 20000)
+        let t = rt.Os.ticks()
+        assert c.select(r + 1, set, 0, 0, time)? == 0
+        assert rt.Os.ticks() - t >= 19000000
+        assert c.u32(set + r.to_u32() / 32 * 4) == 0
+        let one = put(mut c, "x")
+        assert c.write(w, one, 1) == 1
+        assert c.poll(p, 1, -1)? == 1 && c.u16(p + 6) == 1
+        c.set_u32(set + r.to_u32() / 32 * 4, 1u32 << (r.to_u32() % 32))
+        assert c.select(r + 1, set, 0, 0, 0)? == 1
+        assert c.u32(set + r.to_u32() / 32 * 4) == 1u32 << (r.to_u32() % 32)
+        // More files than go into one question.
+        for i in 0u32..40 { c.set_i32(p + i * 8, -1); c.set_u32(p + i * 8 + 4, 1) }
+        c.set_i32(p + 39 * 8, r)
+        assert c.poll(p, 40, -1)? == 1 && c.u16(p + 39 * 8 + 6) == 1
+        let b = c.malloc(10)
+        assert c.read(r, b, 10)? == 1
+        let t = rt.Os.ticks()
+        assert c.poll(p, 40, 20)? == 0
+        assert rt.Os.ticks() - t >= 19000000
+        // A pipe that does not wait.
+        let four = c.malloc(4)
+        c.set_i32(four, 4)
+        assert c.fcntl(r, 4, four) == 0 && (c.fcntl(r, 3, 0) & 4) == 4
+        assert c.read(r, b, 10)? == -1 && c.errno() == rt.EAGAIN
+        // The writer has gone: that is an end, and a closed file is a mistake.
+        assert c.close(w) == 0
+        assert c.poll(p + 39 * 8, 1, -1)? == 1 && (c.u16(p + 39 * 8 + 6) & 0x10) != 0
+        assert c.read(r, b, 10)? == 0
+        assert c.close(r) == 0
+        assert c.poll(p + 39 * 8, 1, -1)? == 1 && c.u16(p + 39 * 8 + 6) == 0x20
+        c.set_u32(set + r.to_u32() / 32 * 4, 1u32 << (r.to_u32() % 32))
+        assert c.select(r + 1, set, 0, 0, 0)? == -1 && c.errno() == rt.EBADF
+        assert !c.fault
+    }
+}
+
+test "a machine on its own thread" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let vars = rt.host_environ()
+        let answer = scope {
+            let t = fork { on_worker(vars) ?? "threw" }
+            std.tasks.Task.join_ok(move t)
+        }
+        assert answer == "worker\n"
+    }
+}
+fn on_worker(vars: Vec<u8>) -> str needs { rt.World } fails { rt.Thrown } {
+    let c = rt.Cx.new_machine([])
+    c.load_environ(vars)
+    let home = put(mut c, "HOME")
+    assert c.getenv(home) != 0
+    let (r, w) = new_pipe(mut c)
+    assert shell(mut c, "echo worker", [(w, 1)], [w])? == 0
+    let s = drain(mut c, r)?
+    let _ = c.close(r)
+    s
+}
+
+test "the end of a named pipe is something to read for select" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let args = c.calloc(1, 16)
+        // Two programs: one writes at once and ends, the other waits for it.
+        let path = put(mut c, "/tmp/vt_fifo_${c.getpid()}")
+        assert c.mkfifo(path, 0o600) == 0
+        assert c.mkfifo(path, 0o600) == -1 && c.errno() == rt.EEXIST
+        for (i, s) in [(0u32, "/bin/sh"), (1u32, "-c"), (2u32, "printf ab > ${get(c, path)}")] { let q = put(mut c, s); c.set_u32(args + i * 4, q) }
+        let pid = c.spawn_program(c.u32(args), false, args, 0, 0, [])
+        let fd = c.open(path, 0, 0)
+        assert fd >= 0
+        let set = c.calloc(1, 128)
+        let b = c.malloc(8)
+        let word = set + fd.to_u32() / 32 * 4
+        let bit = 1u32 << (fd.to_u32() % 32)
+        for n in [2i32, 0] {
+            c.set_u32(word, bit)
+            assert c.select(fd + 1, set, 0, 0, 0)? == 1 && c.u32(word) == bit
+            assert c.read(fd, b, 8)? == n
+        }
+        assert c.waitpid(pid, 0, 0)? == pid
+        assert c.close(fd) == 0 && c.unlink(path) == 0
+        assert !c.fault
+    }
+}
+
+test "what macOS tells about this program" {
+    if std.os.linux() { return }
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let me = c.getpid()
+        let n = c.proc_listallpids(0, 0)
+        assert n > 10
+        let pids = c.malloc((n.to_u32() + 100) * 4)
+        n = c.proc_listallpids(pids, (n + 100) * 4)
+        let there = false
+        for i in 0u32..n.to_u32() { if c.i32(pids + i * 4) == me { there = true } }
+        assert there
+        // A socket of ours, bound to a port, is among our files.
+        let fd = c.socket(2, 1, 0)
+        let a = c.calloc(1, 16)
+        c.set_u8(a + 1, 2)
+        c.set_u32(a + 4, 0x0100007f)
+        assert c.bind(fd, a, 16) == 0
+        let len = c.malloc(4)
+        c.set_u32(len, 16)
+        assert c.getsockname(fd, a, len) == 0
+        let size = c.proc_pidinfo(me, 1, 0, 0, 0)
+        assert size >= 8
+        let files = c.malloc(size.to_u32() + 256)
+        size = c.proc_pidinfo(me, 1, 0, files, size + 256)
+        let kind: u32 = 0
+        for i in 0u32..size.to_u32() / 8 { if c.i32(files + i * 8) == fd { kind = c.u32(files + i * 8 + 4) } }
+        assert kind == 2
+        let so = c.malloc(792)
+        assert c.proc_pidfdinfo(me, fd, 3, so, 792) == 792
+        // Family, kind, then the port in the order of the network.
+        assert (c.i32(so + 184), c.i32(so + 256)) == (2, 2)
+        assert c.u16(so + 268) == c.u16(a + 2) && c.u16(a + 2) != 0
+        // sysctl: kern.proc.pid of our own.
+        let mib = c.malloc(16)
+        for (i, v) in [(0u32, 1i32), (1, 14), (2, 1), (3, me)] { c.set_i32(mib + i * 4, v) }
+        let kp = c.malloc(48)
+        c.set_u32(len, 48)
+        assert c.sysctl(mib, 4, kp, len, 0, 0) == 0 && c.u32(len) == 48
+        assert c.i64(kp) > 1700000000 && c.i64(kp) <= rt.Os.now() / 1000000000
+        assert c.u32(kp + 40) == c.getuid() && c.i32(kp + 44) == c.getppid()
+        c.set_i32(mib + 12, 99999999)
+        assert c.sysctl(mib, 4, kp, len, 0, 0) == 0 && c.u32(len) == 0
+        let name = c.malloc(4096)
+        assert c.proc_name(me, name, 33) > 0 && c.u8(name) != 0
+        c.set_u32(len, 4096)
+        let own = c.malloc(4096)
+        assert c.proc_pidpath(me, name, 4096) > 0 && c._NSGetExecutablePath(own, len) == 0
+        assert c.u8(name) == 47
+        // The words it was started with: their number first.
+        c.set_i32(mib + 4, 49)
+        c.set_i32(mib + 8, me)
+        assert c.sysctl(mib, 3, 0, len, 0, 0) == 0 && c.u32(len) > 100
+        let words = c.malloc(c.u32(len))
+        assert c.sysctl(mib, 3, words, len, 0, 0) == 0 && c.i32(words) >= 1
+        assert c.proc_pidinfo(99999999, 1, 0, files, 100) == 0
+        assert c.close(fd) == 0
+    }
+}
+
+test "the end of a named pipe is an end for a program with signal handlers too" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        handle(mut c, 30, NOTE_TWO, 0)
+        let args = c.calloc(1, 16)
+        let path = put(mut c, "/tmp/vt_end_${c.getpid()}")
+        assert c.mkfifo(path, 0o600) == 0
+        // It is still open when the first bytes are read, and closed while the next are waited for.
+        for (i, s) in [(0u32, "/bin/sh"), (1u32, "-c"), (2u32, "{ printf ab; sleep 0.2; } > ${get(c, path)}")] { let q = put(mut c, s); c.set_u32(args + i * 4, q) }
+        let pid = c.spawn_program(c.u32(args), false, args, 0, 0, [])
+        let fd = c.open(path, 0, 0)
+        assert fd >= 0
+        assert drain(mut c, fd)? == "ab"
+        assert c.waitpid(pid, 0, 0)? == pid
+        assert c.close(fd) == 0 && c.unlink(path) == 0
+        assert c.signal(30, 0) == NOTE_TWO
+        assert !c.fault
+    }
+}
+
+test "getrlimit and setrlimit call the host OS and enforce limits" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let rl = c.malloc(16)
+        // RLIMIT_NOFILE (8) and RLIMIT_STACK (3) return real OS limits.
+        assert c.getrlimit(8, rl) == 0
+        let cur_nofile = c.u64(rl)
+        let max_nofile = c.u64(rl + 8)
+        assert cur_nofile > 0u64 && cur_nofile <= max_nofile
+        assert c.getrlimit(3, rl) == 0
+        assert c.u64(rl) > 0u64 && c.u64(rl) <= c.u64(rl + 8)
+        // Invalid resource fails with EINVAL; null pointer fails with EFAULT.
+        assert c.getrlimit(99, rl) == -1 && c.errno() == rt.EINVAL
+        assert c.setrlimit(-1, rl) == -1 && c.errno() == rt.EINVAL
+        assert c.getrlimit(8, 0) == -1 && c.errno() == rt.EFAULT
+        assert c.setrlimit(8, 0) == -1 && c.errno() == rt.EFAULT
+        // On macOS, setrlimit(RLIMIT_AS=5, 8GB) fails with EINVAL matching Wireshark rawshark -m (X-RAW-04).
+        if !std.os.linux() {
+            c.set_u64(rl, 8000000000u64)
+            c.set_u64(rl + 8, 8000000000u64)
+            assert c.setrlimit(5, rl) == -1 && c.errno() == rt.EINVAL
+        }
+        // Stratoshark flavor version string matches Wireshark 5.0.1 dumpcap (X-DUMP-36).
+        let ver = c.dumpcap_stratoshark_vcs_version()
+        assert get(c, ver) == "1.0.1 (ssv1.0.1-0-ga9589dc5ca5d)"
+        assert !c.fault
+    }
+}

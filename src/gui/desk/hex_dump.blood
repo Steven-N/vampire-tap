@@ -1,0 +1,501 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's ui/qt/import_text_dialog.cpp and calls ui/text_import.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Screen: src/gui/screen/hex_dump.blood. Ledger: D-FILE-40 to 53.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Import from Hex Dump
+// ============================================================================
+//
+//     hex-dump      a Form: `encapsulation` and `pduPayload` have what there is to choose, and each item the value it had last
+//
+// The names of the items are those of `import_hexdump.json`, where Wireshark keeps them too. What a verb needs stands in the
+// value, `id: value` a line, with `path` for the text file:
+//
+//     hex-dump.look      says what is wrong, and tries it with the beginning of the file. Changes nothing
+//     hex-dump.import    makes a capture and opens it. Answers with the packets read and written: `12 12`
+//     hex-dump.keep      only keeps the settings
+//
+// `hex-dump.look` answers with lines `id: value`, then an empty line and the beginning of the text, a byte for each byte:
+//
+//     time       an example of the time format; `wrong` if it is none
+//     pattern    what is wrong with the pattern
+//     has        the groups it has: data dir time seqno
+//     wrong      which addresses are none
+//     packets    how many packets were made in the trial, and `more: 1` if the file is longer than what was tried
+//     says       what the trial complained of first
+//     marks      what the pattern found in the text: `d12-40` for data, and `i`, `t`, `s` for dir, time and seqno
+
+/// Wireshark's file for the last choices, in the profile.
+priv const HEX_DUMP_FILE: str = "import_hexdump.json"
+/// Texts, but for these. In the order in which Qt writes them.
+priv const HEX_DUMP_KEYS: [str; 24] = ["destinationAddress", "destinationPort", "dummyHeader", "encapsulation", "ethertype", "hexdump.hasDirection", "hexdump.identifyAscii", "hexdump.littleEndian", "hexdump.offsets", "interfaceName", "ipProtocol", "ipVersion", "maxFrameLength", "mode", "pduPayload", "regex.encoding", "regex.format", "regex.inIndication", "regex.outIndication", "sctpPPI", "sctpTag", "sourceAddress", "sourcePort", "timestampFormat"]
+priv const HEX_DUMP_SWITCHES: [str; 3] = ["hexdump.hasDirection", "hexdump.identifyAscii", "hexdump.littleEndian"]
+priv const HEX_DUMP_NUMBERS: [str; 2] = ["encapsulation", "ipVersion"]
+/// So much of the file is tried, and so much is shown.
+priv const HEX_DUMP_TRY: u64 = 65536
+priv const HEX_DUMP_SHOW: u64 = 8192
+/// `WTAP_TSPREC_NSEC` and `WTAP_MAX_PACKET_SIZE_STANDARD`.
+priv const HEX_DUMP_NANO: u32 = 9
+priv const HEX_DUMP_LONGEST: u32 = 262144
+/// `G_REGEX_MULTILINE`, `G_REGEX_OPTIMIZE`, `G_REGEX_DUPNAMES`; and `G_REGEX_MATCH_NOTEMPTY`.
+priv const HEX_DUMP_PATTERN: u32 = 0x82002
+priv const HEX_DUMP_FILLED: u32 = 0x400
+
+priv fn hex_dump_in(list: [str], x: str) -> bool { for k in list { if k == x { return true } }; false }
+
+fn hex_dump_start(mut c: rt.Cx, mut _r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { "" }
+fn hex_dump_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+fn hex_dump_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+@overflow(wrap)
+fn hex_dump_body(mut c: rt.Cx, mut _r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let kept = hex_dump_kept(mut c)?
+    // Every link type that a pcapng file can have and that needs nothing beside the bytes.
+    let links: Vec<(str, str)> = []
+    let ft = c.wtap_pcapng_file_type_subtype()?
+    for e in 1i32..c.wtap_get_num_encap_types()? {
+        if !c.wtap_dump_can_write_encap(ft, e)? || c.wtap_encap_requires_phdr(e)? { continue }
+        let name = text_at(c, c.wtap_encap_description(e)?)
+        if !name.is_empty() { links.push((name.clone(), "$e\t$name")) }
+    }
+    links.sort_by({ a, b => a.0.cmp(b.0) })
+    let list = c.get_dissector_names()?
+    let readers: Vec<str> = []
+    for p in list_at(c, list) { readers.push(text_at(c, p)) }
+    c.g_list_free(list)?
+    readers.sort_by({ a, b => a.cmp(b) })
+    let items: Vec<vamptap.data.Item> = []
+    for k in HEX_DUMP_KEYS {
+        let v = value_in(kept, k)
+        let control: vamptap.data.Control = if k == "encapsulation" { .Choice { names: [x.1.clone() for x in links] } } else if k == "pduPayload" { .Choice { names: readers.clone() } } else if hex_dump_in(HEX_DUMP_SWITCHES, k) { .Switch } else { .Line }
+        items.push(vamptap.data.Item { id: k.clone(), label: "", help: "", control, value: v.clone(), first: v, fault: "" })
+    }
+    [.Form { of: vamptap.data.Form { title: "Import from Hex Dump", items, ok: "Import" } }]
+}
+
+// ---------------------------------------------------------------------------
+// The settings
+// ---------------------------------------------------------------------------
+
+priv fn hex_dump_first(k: str) -> str {
+    match k {
+        "mode" => "hexdump", "hexdump.offsets" => "hex", "regex.encoding" => "plainHex", "encapsulation" => "1", "dummyHeader" => "none", "ipVersion" => "4", "pduPayload" => "data"
+        _ => if hex_dump_in(HEX_DUMP_SWITCHES, k) { "FALSE" } else { "" }
+    }
+}
+
+@overflow(wrap)
+priv fn hex_dump_path(mut c: rt.Cx) -> str needs { rt.World } fails { rt.Thrown } {
+    let n = give_text(mut c, HEX_DUMP_FILE)
+    let p = c.get_persconffile_path(n, true, c.application_configuration_environment_prefix()?)?
+    c.free(n)
+    let t = text_at(c, p)
+    c.g_free(p)?
+    t
+}
+
+/// What was chosen last, all of it; what the file does not have is as in a new window.
+priv fn hex_dump_kept(mut c: rt.Cx) -> Vec<(str, str)> needs { rt.World } fails { rt.Thrown } {
+    let raw = bytes_of_file(hex_dump_path(mut c)?)
+    let out: Vec<(str, str)> = []
+    for k in HEX_DUMP_KEYS { out.push((k.clone(), try { hex_dump_setting(raw.view_of(), k)? } catch { std.json.Bad => hex_dump_first(k) })) }
+    out
+}
+priv fn hex_dump_setting(raw: [u8], k: str) -> str fails { std.json.Bad } {
+    let .Some(v) = std.json.Cursor.new(raw).opt_field(k)? else { return hex_dump_first(k) }
+    if hex_dump_in(HEX_DUMP_SWITCHES, k) || hex_dump_in(HEX_DUMP_NUMBERS, k) {
+        let t = std.text.from_utf8_lossy(v.raw()?).trim().clone()
+        if t == "true" { "TRUE" } else if t == "false" { "FALSE" } else { t }
+    } else { v.as_str()? }
+}
+
+/// The file as Qt writes it, so that both programs find the same.
+priv fn hex_dump_json(v: Vec<(str, str)>) -> str {
+    let s = "{\n"
+    let k = 0u64
+    for id in HEX_DUMP_KEYS {
+        let t = value_in(v, id)
+        let word = if hex_dump_in(HEX_DUMP_SWITCHES, id) { if t == "1" || t.lower() == "true" { "true" } else { "false" } } else if hex_dump_in(HEX_DUMP_NUMBERS, id) { "${std.num.parse_u64(t) ?? 0u64}" } else { std.json.encode(t) }
+        k = k + 1
+        s = "$s    \"$id\": $word${if k < HEX_DUMP_KEYS.len() { "," } else { "" }}\n"
+    }
+    "$s}\n"
+}
+
+@overflow(wrap)
+priv fn hex_dump_keep(mut c: rt.Cx, v: Vec<(str, str)>) needs { rt.World } fails { rt.Thrown } {
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let made = c.create_persconffile_dir(c.application_configuration_environment_prefix()?, e)?
+    if made == -1 { c.g_free(c.u32(e))? }
+    c.leave(e)
+    let path = hex_dump_path(mut c)?
+    let text = hex_dump_json(v)
+    let _ = write_whole(mut c, path, std.bytes.of_str(text))?
+}
+
+// ---------------------------------------------------------------------------
+// The import
+// ---------------------------------------------------------------------------
+
+struct HexDump { path: str, read: u32 = 0, written: u32 = 0, good: bool = false }
+
+priv fn hex_dump_number(v: Vec<(str, str)>, id: str, base: u8) -> u32 {
+    let t = value_in(v, id).trim().lower()
+    let bare = if base == 16u8 && t.starts_with("0x") { t[2u64..t.len()].clone() } else { t }
+    std.num.min(std.num.parse_u64_radix(bare, base) ?? 0u64, 0xFFFFFFFFu64).to_u32()
+}
+
+/// What cannot be used, in a few words. The window says it at the field, too.
+priv fn hex_dump_fault(mut c: rt.Cx, v: Vec<(str, str)>) -> str needs { rt.World } fails { rt.Thrown } {
+    if value_in(v, "mode") == "regex" {
+        let (why, has) = hex_dump_pattern(mut c, value_in(v, "regex.format"))?
+        if !why.is_empty() { return why }
+        if has.contains("dir") && (value_in(v, "regex.inIndication").is_empty() || value_in(v, "regex.outIndication").is_empty()) { return "Say how incoming and outgoing packets are marked." }
+    }
+    if hex_dump_example(mut c, value_in(v, "timestampFormat"))? == "wrong" { return "“${value_in(v, "timestampFormat")}” is not a time format." }
+    if hex_dump_number(v, "maxFrameLength", 10) > HEX_DUMP_LONGEST { return "A packet cannot be longer than $HEX_DUMP_LONGEST bytes." }
+    if value_in(v, "dummyHeader") != "none" { for id in ["sourceAddress", "destinationAddress"] { if !hex_dump_address(mut c, value_in(v, id), value_in(v, "ipVersion") == "6")? { return "“${value_in(v, id)}” is not an address." } } }
+    if !hex_dump_fits(value_in(v, "encapsulation"), value_in(v, "dummyHeader")) { return "This encapsulation cannot have this header." }
+    ""
+}
+
+/// Whether this is an address, or nothing.
+priv fn hex_dump_address(mut c: rt.Cx, text: str, six: bool) -> bool needs { rt.World } fails { rt.Thrown } {
+    if text.trim().is_empty() { return true }
+    let e = c.enter(16)?
+    let t = give_text(mut c, text.trim())
+    let good = if six { c.ws_inet_pton6(t, e)? } else { c.ws_inet_pton4(t, e)? }
+    c.free(t)
+    c.leave(e)
+    good
+}
+
+/// A text for C, noted to be freed.
+priv fn hex_dump_text(mut c: rt.Cx, mut texts: Vec<u32>, t: str) -> u32 { let p = give_text(mut c, t); texts.push(p); p }
+
+/// Makes a capture of the text file `from`. What goes wrong is told as the library tells it.
+@overflow(wrap)
+priv fn hex_dump_make(mut c: rt.Cx, v: Vec<(str, str)>, from: str) -> HexDump needs { rt.World } fails { rt.Thrown } {
+    let made = HexDump { path: "" }
+    let i = c.malloc(ws.at_of.size_text_import_info_t)
+    c.memset(i, 0, ws.at_of.size_text_import_info_t)
+    // All texts for C, freed at the end.
+    let texts: Vec<u32> = []
+    let name = hex_dump_text(mut c, mut texts, from)
+    let file = 0u32
+    let map = 0u32
+    let pattern = 0u32
+    c.set_u32(i + ws.at_of.text_import_info_t_import_text_filename, name)
+    if value_in(v, "mode") == "regex" {
+        c.set_u32(i + ws.at_of.text_import_info_t_mode, ws.at_of.TEXT_IMPORT_REGEX)
+        let e = c.enter(16)?
+        c.set_u32(e, 0)
+        map = c.g_mapped_file_new(name, 1, e)?
+        if c.u32(e) != 0 { c.report_open_failure(name, c.i32(c.u32(e) + 4), false)?; c.g_error_free(c.u32(e))? }
+        else { pattern = c.g_regex_new(hex_dump_text(mut c, mut texts, value_in(v, "regex.format")), HEX_DUMP_PATTERN, HEX_DUMP_FILLED, 0)? }
+        c.leave(e)
+        c.set_u32(i + ws.at_of.text_import_info_t_regex, map)
+        c.set_u32(i + ws.at_of.text_import_info_t_regex_format, pattern)
+        c.set_u32(i + ws.at_of.text_import_info_t_regex_encoding, match value_in(v, "regex.encoding") { "plainOct" => ws.at_of.ENCODING_PLAIN_OCT, "plainBin" => ws.at_of.ENCODING_PLAIN_BIN, "base64" => ws.at_of.ENCODING_BASE64, _ => ws.at_of.ENCODING_PLAIN_HEX })
+        if pattern != 0 {
+            let group = hex_dump_text(mut c, mut texts, "dir")
+            if c.g_regex_get_string_number(pattern, group)? >= 0 {
+                c.set_u32(i + ws.at_of.text_import_info_t_regex_in_indication, hex_dump_text(mut c, mut texts, value_in(v, "regex.inIndication")))
+                c.set_u32(i + ws.at_of.text_import_info_t_regex_out_indication, hex_dump_text(mut c, mut texts, value_in(v, "regex.outIndication")))
+            }
+        }
+    } else {
+        c.set_u32(i + ws.at_of.text_import_info_t_mode, ws.at_of.TEXT_IMPORT_HEXDUMP)
+        file = c.fopen(name, hex_dump_text(mut c, mut texts, "rb"))
+        if file == 0 { c.report_open_failure(name, c.errno(), false)? }
+        c.set_u32(i + ws.at_of.text_import_info_t_hexdump, file)
+        c.set_u32(i + ws.at_of.text_import_info_t_hexdump_offset_type, match value_in(v, "hexdump.offsets") { "dec" => ws.at_of.OFFSET_DEC, "oct" => ws.at_of.OFFSET_OCT, "none" => ws.at_of.OFFSET_NONE, _ => ws.at_of.OFFSET_HEX })
+        c.set_bool(i + ws.at_of.text_import_info_t_hexdump_has_direction, is_on(v, "hexdump.hasDirection"))
+        c.set_bool(i + ws.at_of.text_import_info_t_hexdump_identify_ascii, is_on(v, "hexdump.identifyAscii"))
+        c.set_bool(i + ws.at_of.text_import_info_t_hexdump_little_endian, is_on(v, "hexdump.littleEndian"))
+    }
+    if file != 0 || pattern != 0 { made = hex_dump_write(mut c, v, i, name)? }
+    if file != 0 { let _ = c.fclose(file) }
+    if map != 0 { c.g_mapped_file_unref(map)? }
+    if pattern != 0 { c.g_regex_unref(pattern)? }
+    for p in texts { c.free(p) }
+    c.free(i)
+    made
+}
+
+/// The part that is the same for both ways: what stands before the packets, and the new file.
+@overflow(wrap)
+priv fn hex_dump_write(mut c: rt.Cx, v: Vec<(str, str)>, i: u32, name: u32) -> HexDump needs { rt.World } fails { rt.Thrown } {
+    let made = HexDump { path: "" }
+    let time = value_in(v, "timestampFormat")
+    let time_p = if time.is_empty() { 0u32 } else { give_text(mut c, time) }
+    let payload = give_text(mut c, value_in(v, "pduPayload"))
+    let link = hex_dump_number(v, "encapsulation", 10)
+    let longest = hex_dump_number(v, "maxFrameLength", 10)
+    if longest == 0 { longest = HEX_DUMP_LONGEST }
+    c.set_u32(i + ws.at_of.text_import_info_t_timestamp_format, time_p)
+    c.set_u32(i + ws.at_of.text_import_info_t_payload, payload)
+    c.set_u32(i + ws.at_of.text_import_info_t_encapsulation, link)
+    c.set_u32(i + ws.at_of.text_import_info_t_max_frame_length, longest)
+    c.set_u32(i + ws.at_of.text_import_info_t_dummy_header_type, match value_in(v, "dummyHeader") {
+        "ethernet" => ws.at_of.HEADER_ETH, "ipv4" => ws.at_of.HEADER_IPV4, "udp" => ws.at_of.HEADER_UDP, "tcp" => ws.at_of.HEADER_TCP
+        "sctp" => ws.at_of.HEADER_SCTP, "sctpData" => ws.at_of.HEADER_SCTP_DATA, "exportPDU" => ws.at_of.HEADER_EXPORT_PDU, _ => ws.at_of.HEADER_NONE
+    })
+    c.set_u32(i + ws.at_of.text_import_info_t_pid, hex_dump_number(v, "ethertype", 16))
+    c.set_u32(i + ws.at_of.text_import_info_t_protocol, hex_dump_number(v, "ipProtocol", 10))
+    c.set_u32(i + ws.at_of.text_import_info_t_src_port, hex_dump_number(v, "sourcePort", 10))
+    c.set_u32(i + ws.at_of.text_import_info_t_dst_port, hex_dump_number(v, "destinationPort", 10))
+    c.set_u32(i + ws.at_of.text_import_info_t_tag, hex_dump_number(v, "sctpTag", 10))
+    c.set_u32(i + ws.at_of.text_import_info_t_ppi, hex_dump_number(v, "sctpPPI", 10))
+    let six = value_in(v, "ipVersion") == "6"
+    c.set_bool(i + ws.at_of.text_import_info_t_ipv6, six)
+    for (id, at) in [("sourceAddress", ws.at_of.text_import_info_t_ip_src_addr), ("destinationAddress", ws.at_of.text_import_info_t_ip_dest_addr)] {
+        let t = give_text(mut c, value_in(v, id).trim())
+        let good = if six { c.ws_inet_pton6(t, i + at)? } else { c.ws_inet_pton4(t, i + at)? }
+        if !good { c.memset(i + at, 0, 16) }
+        c.free(t)
+    }
+    let e = c.enter(ws.at_of.size_wtap_dump_params + 16)?
+    let (err, info, tmp, params) = (e, e + 4, e + 8, e + 16)
+    c.memset(e, 0, ws.at_of.size_wtap_dump_params + 16)
+    c.wtap_dump_params_init(params, 0)?
+    c.set_u32(params + ws.at_of.wtap_dump_params_encap, link)
+    c.set_u32(params + ws.at_of.wtap_dump_params_snaplen, longest)
+    c.set_u32(params + ws.at_of.wtap_dump_params_tsprec, HEX_DUMP_NANO)
+    let ft = c.wtap_pcapng_file_type_subtype()?
+    let card = value_in(v, "interfaceName")
+    let card_p = give_text(mut c, if card.is_empty() { "Fake IF, Import from Hex Dump" } else { card })
+    let _ = c.text_import_pre_open(params, ft, name, card_p)?
+    let start = give_text(mut c, "import")
+    let to = c.wtap_dump_open_tempfile(c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_temp_dir), tmp, start, ft, ws.at_of.WS_FILE_UNCOMPRESSED, params, err, info)?
+    c.set_u32(i + ws.at_of.text_import_info_t_wdh, to)
+    c.set_u32(i + ws.at_of.text_import_info_t_output_filename, c.u32(tmp))
+    if to == 0 { c.report_cfile_dump_open_failure(if c.u32(tmp) != 0 { c.u32(tmp) } else { start }, c.i32(err), c.u32(info), ft)? }
+    else {
+        made.good = c.text_import(i)? == 0
+        if !c.wtap_dump_close(to, 0, err, info)? { c.report_cfile_close_failure(c.u32(tmp), c.i32(err), c.u32(info))?; made.good = false }
+        made.path = text_at(c, c.u32(tmp))
+        made.read = c.u32(i + ws.at_of.text_import_info_t_num_packets_read)
+        made.written = c.u32(i + ws.at_of.text_import_info_t_num_packets_written)
+    }
+    c.wtap_free_idb_info(c.u32(params + ws.at_of.wtap_dump_params_idb_inf))?
+    // It frees them only without this.
+    c.set_u32(params + ws.at_of.wtap_dump_params_idb_inf, 0)
+    c.wtap_dump_params_cleanup(params)?
+    c.g_free(c.u32(tmp))?
+    c.leave(e)
+    for p in [time_p, payload, card_p, start] { c.free(p) }
+    made
+}
+
+// ---------------------------------------------------------------------------
+// What can be said before
+// ---------------------------------------------------------------------------
+
+/// The time of now in this format, `wrong` if it is none, "" without a format.
+@overflow(wrap)
+priv fn hex_dump_example(mut c: rt.Cx, form: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if form.is_empty() { return "" }
+    let e = c.enter(128)?
+    c.ws_clock_get_realtime(e)?
+    // `f` for the fraction and `s` for the seconds are not known to all of C's libraries.
+    let now = c.u64(e)
+    let part = "${1000000u64 + c.u32(e + 8).to_u64() / 1000u64}"
+    let text = if form == "ISO" { "%Y-%m-%dT%H:%M:%S.%f" } else { form.clone() }
+    let out = ""
+    let k = 0
+    let good = form == "ISO"
+    while k < text.len() {
+        if text.byte(k) != '%' { let from = k; while k < text.len() && text.byte(k) != '%' { k = k + 1 }; out = "$out${text[from..k]}"; continue }
+        if k + 1 >= text.len() || !"aAbBcdDFfHIjmMpsSTUwWxXyYzZ%".contains(text[k + 1..k + 2]) { c.leave(e); return "wrong" }
+        good = true
+        out = match text.byte(k + 1) { 'f' => "$out${part[1..part.len()]}", 's' => "$out$now", _ => "$out${text[k..k + 2]}" }
+        k = k + 2
+    }
+    if !good { c.leave(e); return "wrong" }
+    let p = give_text(mut c, out)
+    let n = c.strftime(e + 16, 100, p, c.localtime(e))
+    c.free(p)
+    let t = if n == 0 { out } else { text_at(c, e + 16) }
+    c.leave(e)
+    t.replace("\n", " ")
+}
+
+/// What is wrong with a pattern, and the groups it has.
+@overflow(wrap)
+priv fn hex_dump_pattern(mut c: rt.Cx, pattern: str) -> (str, str) needs { rt.World } fails { rt.Thrown } {
+    if pattern.is_empty() { return ("Write a pattern with the group (?<data>…).", "") }
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let p = give_text(mut c, pattern)
+    let r = c.g_regex_new(p, HEX_DUMP_PATTERN, HEX_DUMP_FILLED, e)?
+    c.free(p)
+    let why = ""
+    let has = ""
+    if r == 0 {
+        why = if c.u32(e) != 0 { text_at(c, c.u32(c.u32(e) + 8)).replace("\n", " ") } else { "This is not a pattern." }
+        if c.u32(e) != 0 { c.g_error_free(c.u32(e))? }
+    } else {
+        for g in ["data", "dir", "time", "seqno"] {
+            let n = give_text(mut c, g)
+            if c.g_regex_get_string_number(r, n)? >= 0 { has = if has.is_empty() { g.clone() } else { "$has $g" } }
+            c.free(n)
+        }
+        if !has.starts_with("data") { why = "Missing capturing group data (use (?<data>(…)) )" }
+        c.g_regex_unref(r)?
+    }
+    c.leave(e)
+    (why, has)
+}
+
+/// Where the groups of the pattern are in this text.
+@overflow(wrap)
+priv fn hex_dump_marks(mut c: rt.Cx, pattern: str, text: [u8]) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, pattern)
+    let r = c.g_regex_new(p, HEX_DUMP_PATTERN, HEX_DUMP_FILLED, 0)?
+    c.free(p)
+    if r == 0 { return "" }
+    let t = give_bytes(mut c, text)
+    let names: Vec<(str, u32)> = []
+    for g in ["data", "dir", "time", "seqno"] { let n = give_text(mut c, g); if c.g_regex_get_string_number(r, n)? >= 0 { names.push((if g == "dir" { "i" } else { g[0..1].clone() }, n)) } else { c.free(n) } }
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let _ = c.g_regex_match(r, t, 0, e)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    let n = 0u32
+    while c.u32(e) != 0 && c.g_match_info_matches(c.u32(e))? != 0 && n < 400 {
+        for g in names {
+            if c.g_match_info_fetch_named_pos(c.u32(e), g.1, e + 4, e + 8)? != 0 && c.i32(e + 4) >= 0 { out.push_str("${if out.len() > 0 { " " } else { "" }}${g.0}${c.i32(e + 4)}-${c.i32(e + 8)}") }
+        }
+        n = n + 1
+        let _ = c.g_match_info_next(c.u32(e), 0)?
+    }
+    if c.u32(e) != 0 { c.g_match_info_free(c.u32(e))? }
+    c.leave(e)
+    for g in names { c.free(g.1) }
+    c.free(t)
+    c.g_regex_unref(r)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The beginning of a file, and whether there is more of it. `none` if it cannot be read.
+priv fn hex_dump_head(path: str, most: u64) -> Option<(Vec<u8>, bool)> needs { rt.Os } {
+    let fd = rt.Os.open(std.bytes.of_str(path), 0, 0)
+    if fd < 0 { return .None }
+    let b = Vec.zeroed_u8(most + 1u64)
+    let at = 0u64
+    while at < b.len() { let n = rt.Os.read(fd, mut b[at..b.len()]); if n <= 0 { if n < 0 && at == 0u64 { let _ = rt.Os.close(fd); return .None }; break }; at += n.to_u64() }
+    let _ = rt.Os.close(fd)
+    let more = at > most
+    if more { at = most }
+    .Some((b[0u64..at].to_vec(), more))
+}
+
+@overflow(wrap)
+priv fn hex_dump_look(mut c: rt.Cx, v: Vec<(str, str)>) -> str needs { rt.World } fails { rt.Thrown } {
+    let regex = value_in(v, "mode") == "regex"
+    let out = "time: ${hex_dump_example(mut c, value_in(v, "timestampFormat"))?}"
+    let pattern = value_in(v, "regex.format")
+    let has = ""
+    let why = ""
+    if regex { let (a, b) = hex_dump_pattern(mut c, pattern)?; why = a; has = b }
+    let bad = ""
+    for id in ["sourceAddress", "destinationAddress"] { if !hex_dump_address(mut c, value_in(v, id), value_in(v, "ipVersion") == "6")? { bad = "$bad $id" } }
+    out = "$out\npattern: $why\nhas: $has\nwrong: $bad"
+    let path = value_in(v, "path")
+    if path.is_empty() { return "$out\n\n" }
+    let .Some((head, more)) = hex_dump_head(path, HEX_DUMP_TRY) else { return "$out\nfile: ${text_at(c, c.strerror(c.errno()))}\n\n" }
+    // What shows has a letter for each byte, so that the marks stand right.
+    let show: Vec<u8> = []
+    let plain = try { let _ = std.text.from_utf8(head[0u64..std.num.min(head.len(), HEX_DUMP_SHOW)].to_vec())?; true } catch { std.Malformed { .. } => false }
+    for k in 0u64..std.num.min(head.len(), HEX_DUMP_SHOW) { let x = head[k]; show.push(if x == '\n' || x == '\t' || (x >= 32u8 && x != 127u8 && (x < 128u8 || plain)) { x } else if x == '\r' { ' ' } else { '?' }) }
+    if regex && why.is_empty() { out = "$out\nmarks: ${hex_dump_marks(mut c, pattern, show.view_of())?}" }
+    if hex_dump_fault(mut c, v)?.is_empty() && !head.is_empty() {
+        let from = path.clone()
+        if more {
+            // Only whole lines, in a file of its own.
+            let end = head.len()
+            while end > 1 && head[end - 1] != '\n' { end = end - 1 }
+            let form = give_text(mut c, "${text_at(c, c.g_get_tmp_dir()?)}/vamptap_import_XXXXXX")
+            let fd = c.mkstemp(form)
+            if fd >= 0 { let _ = c.close(fd) }
+            from = if fd >= 0 { text_at(c, form) } else { "" }
+            c.free(form)
+            if !from.is_empty() && !write_whole(mut c, from, head[0u64..end])? { from = "" }
+        }
+        if !from.is_empty() {
+            // What the trial says goes into a file, not into the window.
+            let bell = c.u32(vamptap.over.BELL)
+            let stderr = c.u32(rt.var_stderr)
+            let paper = c.tmpfile()
+            if paper != 0 { c.set_u32(vamptap.over.BELL, 0); c.set_u32(rt.var_stderr, paper) }
+            // Without a header: the numbers of TCP and SCTP go on from one import to the next.
+            let bare: Vec<(str, str)> = [("dummyHeader", "none")]
+            for p in v { bare.push((p.0.clone(), p.1.clone())) }
+            let made = try { hex_dump_make(mut c, bare, from)? } catch { rt.Thrown => HexDump { path: "" } }
+            c.set_u32(vamptap.over.BELL, bell)
+            c.set_u32(rt.var_stderr, stderr)
+            let said = ""
+            if paper != 0 {
+                c.rewind(paper)
+                let e = c.malloc(400)
+                if c.fgets(e, 400, paper) != 0 { said = text_at(c, e).trim().clone() }
+                c.free(e)
+                let _ = c.fclose(paper)
+            }
+            hex_dump_away(mut c, made.path)
+            if more { hex_dump_away(mut c, from) }
+            out = "$out\npackets: ${made.written}\nmore: ${if more { "1" } else { "0" }}\nsays: $said"
+        }
+    }
+    "$out\n\n${std.text.from_utf8_lossy(show.view_of())}"
+}
+
+/// Removes a file that we made.
+priv fn hex_dump_away(mut c: rt.Cx, path: str) needs { rt.Os } { if path.is_empty() { return }; let p = give_text(mut c, path); let _ = c.unlink(p); c.free(p) }
+
+fn hex_dump_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let v = pairs_in(value)
+    match verb {
+        "hex-dump.look" => { let t = hex_dump_look(mut c, v)?; tell(mut c, out, .Text { win, verb: verb.clone(), text: t }) }
+        "hex-dump.keep" => hex_dump_keep(mut c, v)?
+        "hex-dump.import" => {
+            hex_dump_keep(mut c, v)?
+            let why = hex_dump_fault(mut c, v)?
+            if !why.is_empty() { refuse(mut c, out, win, "", why); return }
+            let made = hex_dump_make(mut c, v, value_in(v, "path"))?
+            if !made.good || made.written == 0 {
+                hex_dump_away(mut c, made.path)
+                refuse(mut c, out, win, "", if made.good { "There are no packets in this file." } else { "Import failed" })
+                return
+            }
+            note_folder(mut c, value_in(v, "path"))?
+            if open_path(mut c, mut s, out, made.path, 0, "", true)? { tell(mut c, out, .Text { win, verb: verb.clone(), text: "${made.read} ${made.written}" }) }
+            else { refuse(mut c, out, win, "", "The new capture could not be opened.") }
+        }
+        _ => {}
+    }
+}
+
+test "the settings are written as Qt writes them and read again" {
+    let v: Vec<(str, str)> = [("mode", "regex"), ("regex.format", "(?<data>[0-9a-f\\s]+)\"x\""), ("hexdump.hasDirection", "TRUE"), ("encapsulation", "7"), ("sourcePort", "80")]
+    let t = hex_dump_json(v)
+    assert t.starts_with("{\n    \"destinationAddress\": \"\",\n    \"destinationPort\": \"\",\n") && t.ends_with("    \"timestampFormat\": \"\"\n}\n")
+    assert t.contains("\n    \"encapsulation\": 7,\n") && t.contains("\n    \"hexdump.hasDirection\": true,\n") && t.contains("\n    \"hexdump.littleEndian\": false,\n")
+    let raw = std.bytes.of_str(t)
+    assert (hex_dump_setting(raw, "regex.format")?) == "(?<data>[0-9a-f\\s]+)\"x\""
+    assert (hex_dump_setting(raw, "hexdump.hasDirection")?) == "TRUE" && (hex_dump_setting(raw, "encapsulation")?) == "7"
+    assert (hex_dump_setting(b"{}", "pduPayload")?) == "data"
+}
+
+test "which headers go with which link types" {
+    assert hex_dump_fits("1", "sctpData") && hex_dump_fits("1", "ethernet") && !hex_dump_fits("1", "exportPDU")
+    assert hex_dump_fits("129", "udp") && !hex_dump_fits("7", "ethernet") && hex_dump_fits("155", "exportPDU") && !hex_dump_fits("113", "ipv4") && hex_dump_fits("113", "none")
+}

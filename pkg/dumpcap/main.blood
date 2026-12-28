@@ -1,0 +1,139 @@
+// Vampire Tap - standalone dumpcap executable
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Dedicated zero-UI entry point for `dumpcap` (separate inode for Linux `setcap` isolation).
+// Links only `libvamptap_engine.a` via `vt_engine_run_program`; zero AppKit/UI/audio dependencies.
+
+namespace vamptap_dumpcap
+
+pub shareable extern service EngineSys {
+    fn run_program(image_path: [u8], files_dir: [u8], name: [u8], argv0: [u8], args_packed: [u8]) -> u8 = "vt_engine_run_program"
+}
+
+/// Environment variable and maximum nesting depth guarding against runaway self-spawning (matches `src/programs.blood`).
+pub const DEPTH_VAR: str = "VAMPTAP_DEPTH"
+pub const MAX_DEPTH: u64 = 6u64
+
+/// Startup wire framing constants matching `src/gui/desk/wire.blood`.
+pub const WIRE_MAGIC: [u8; 6] = b"VTWIRE"
+pub const WIRE_VERSION: u16 = 1u16
+pub const WIRE_HELLO_LEN: u64 = 8u64
+
+/// Resolved paths for the engine static-data image (`image.bin`) and Wireshark share directory.
+pub struct Home {
+    pub image: str
+    pub share: str
+}
+
+/// Parses `VAMPTAP_DEPTH` (invalid or missing values default to 0).
+pub fn parse_depth(raw: Option<str>) -> u64 {
+    if raw is .Some(n) { std.num.parse_u64(n) ?? 0u64 } else { 0u64 }
+}
+
+/// Returns true when nesting depth exceeds `MAX_DEPTH`.
+pub fn is_too_deep(d: u64) -> bool { d > MAX_DEPTH }
+
+pub fn too_deep() -> bool needs { std.sys.Env } { is_too_deep(parse_depth(std.sys.Env.var(DEPTH_VAR))) }
+
+/// The part of a path after the last slash.
+pub fn last_part(path: str) -> str {
+    let at: u64 = 0u64
+    for i in 0u64..path.len() { if path.byte(i) == '/' { at = i + 1u64 } }
+    path[at..path.len()].clone()
+}
+
+/// Removes `name/..` segments for clean display paths.
+pub fn without_steps_back(path: str) -> str {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        let n = parts.len()
+        if p == ".." && n > 0u64 && parts[n - 1u64] != ".." && parts[n - 1u64] != "" { parts.truncate(n - 1u64) } else { parts.push("$p") }
+    }
+    std.text.join(parts, "/")
+}
+
+/// Follows up to 16 symlinks so `dumpcap -> vamptap-dumpcap` resolves data relative to the real binary.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let p = path.clone()
+    for _ in 0u64..16u64 {
+        let to = try { std.sys.Fs.read_link(p)? } catch { _ => return p }
+        p = if to.starts_with("/") { to } else { "${p[0..p.len() - last_part(p).len()]}$to" }
+    }
+    p
+}
+
+priv fn home_at(dir: str) -> Option<Home> needs { std.sys.Fs } {
+    try { if std.sys.Fs.exists("$dir/image.bin")? { return .Some(Home { image: "$dir/image.bin", share: dir.clone() }) } } catch { _ => {} }
+    .None
+}
+
+/// Locates `image.bin` from `VAMPTAP_SHARE` or standard sibling layouts relative to `exe_path`.
+pub fn find_home_for(share_env: Option<str>, exe_path: str) -> Option<Home> needs { std.sys.Fs } {
+    if share_env is .Some(d) { return home_at(d) }
+    if exe_path == "" { return .None }
+    let me = real_path(exe_path)
+    let dir = me[0..me.len() - last_part(me).len()].clone()
+    for way in ["../share/vamptap", "../Resources/share/vamptap", "share/vamptap", "../../share/vamptap", "../../Resources/share/vamptap", "../image"] {
+        if home_at("$dir$way") is .Some(h) { return .Some(home_at(without_steps_back("$dir$way")) ?? h) }
+    }
+    .None
+}
+
+/// Locates `image.bin` using `VAMPTAP_SHARE` and this executable's path (matching `src/programs.blood:find_home`).
+pub fn find_home() -> Option<Home> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let share_env = std.sys.Env.var("VAMPTAP_SHARE")
+    if share_env is .Some(_) { return find_home_for(share_env, "") }
+    let me = try { std.sys.Process.self_path()? } catch { _ => return .None }
+    find_home_for(.None, me)
+}
+
+/// Builds the 8-byte `VTWIRE` v1 header (matching `src/gui/desk/wire.blood:wire_hello`).
+pub fn wire_hello() -> [u8; 8] {
+    let b = [0u8; 8]
+    for i in 0u64..6u64 { b[i] = WIRE_MAGIC[i] }
+    std.bytes.store_u16_le_slice(mut b[0..8], 6u64, WIRE_VERSION)
+    b
+}
+
+/// Packs CLI arguments with the `VTWIRE` v1 header + `bind.Pack` of `Vec<str>` (matching `src/gui/desk/wire.blood:pack_str_list`).
+pub fn pack_str_list(items: Vec<str>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let b = v.into_buf()
+    items.pack(mut b)
+    let hello = wire_hello()
+    let out: Vec<u8> = []
+    out.push_bytes(hello[0..8])
+    out.push_bytes(std.buf.view_of(b))
+    out
+}
+
+priv fn started_as() -> str needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of())
+        .None => "dumpcap"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, EngineSys } {
+        if too_deep() {
+            std.sys.Stdio.eprintln("vamptap-dumpcap: this program keeps starting itself. Check VAMPTAP_DEPTH or wrapper scripts in PATH.")
+            return 2u8
+        }
+        let home = match find_home() {
+            .Some(h) => h
+            .None => {
+                std.sys.Stdio.eprintln("vamptap-dumpcap: cannot find image.bin, which belongs to this program. Set VAMPTAP_SHARE to the folder it is in.")
+                return 2u8
+            }
+        }
+        let packed = pack_str_list(std.os.args())
+        EngineSys.run_program(
+            std.bytes.of_str(home.image),
+            std.bytes.of_str(home.share),
+            b"dumpcap",
+            std.bytes.of_str(started_as()),
+            packed.view_of()
+        )
+    }
+}

@@ -1,0 +1,102 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The packet list as text, laid out the way tshark prints it
+// ============================================================================
+
+/// Characters in UTF-8 text.
+priv fn width_of(s: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for c in s { if (c & 0xc0u8) != 0x80u8 { n += 1u64 } }
+    n
+}
+
+priv fn spaces(mut o: std.bytes.Bytes, n: u64) { for _ in 0u64..n { o.push_byte(32u8) } }
+
+/// Digits after the point that the file's timestamps carry.
+pub fn time_digits(c: Capture) -> u64 {
+    let n: u64 = 0u64
+    for f in c.ifaces { n = max64(n, f.digits) }
+    if n == 0u64 { 6u64 } else { n }
+}
+
+/// Signed seconds with `digits` digits after the point.
+pub fn put_signed(mut o: std.bytes.Bytes, ns: i64, digits: u64) {
+    if ns < 0 { o.push_byte(45u8) }
+    put_secs(mut o, if ns < 0 { (0 - ns).to_u64() } else { ns.to_u64() }, digits)
+}
+
+/// One line of the list. `prev` is the packet shown above it.
+pub fn put_row(mut o: std.bytes.Bytes, d: [u8], c: Capture, i: u64, prev: Option<u64>, digits: u64) {
+    let p = c.pkt(i)
+    let link = c.ifaces[p.iface.to_u64()].link
+    let b = bytes_of(d, p)
+    let t = std.bytes.Bytes.with_capacity(48u64)
+    t.push_u64(i + 1u64)
+    spaces(mut o, sat_sub(5u64, t.len()))
+    o.push_bytes(t.view_of())
+    o.push_byte(32u8)
+    t.clear()
+    put_signed(mut t, p.ts.to_i64() - c.pkt(0u64).ts.to_i64(), digits)
+    spaces(mut o, sat_sub(10u64, t.len()))
+    o.push_bytes(t.view_of())
+    o.push_byte(32u8)
+    if prev is .Some(k) { put_signed(mut o, p.ts.to_i64() - c.pkt(k).ts.to_i64(), digits) }
+    o.push_byte(32u8)
+    t.clear()
+    put_addr(mut t, b, p, link, false)
+    spaces(mut o, sat_sub(12u64, t.len()))
+    o.push_bytes(t.view_of())
+    o.push_str(" → ")
+    t.clear()
+    put_addr(mut t, b, p, link, true)
+    o.push_bytes(t.view_of())
+    spaces(mut o, sat_sub(12u64, t.len()))
+    o.push_byte(32u8)
+    put_proto(mut o, b, p, link)
+    o.push_byte(32u8)
+    o.push_u64(p.len.to_u64())
+    o.push_byte(32u8)
+    put_info(mut o, d, c, i, p)
+    o.push_byte(10u8)
+}
+
+/// What to print for each packet.
+@derive(Copy)
+pub struct Shape { row: bool, details: bool, dump: bool }
+
+/// Prints the packets in `picks`, in order, as `tshark` does.
+pub fn write_packets(d: [u8], c: Capture, deep: Deep, picks: Vec<u32>, shape: Shape) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let digits = time_digits(c)
+    let n = picks.len()
+    // How many packets a thread takes at once, and how many pass before their text is written.
+    let size: u64 = if shape.details { 256u64 } else if shape.dump { 512u64 } else { 2048u64 }
+    let room: u64 = if shape.details { 6500u64 } else if shape.dump { 1500u64 } else { 140u64 }
+    let from: u64 = 0u64
+    while from < n {
+        let tiles: Vec<u64> = Vec.new()
+        let at = from
+        while at < n && tiles.len() < 128u64 { tiles.push(at); at += size }
+        let texts: Vec<Vec<u8>> = std.tasks.par_map_dynamic(tiles.view_of(), 1u64, |lo: u64| -> Vec<u8> {
+            let o = std.bytes.Bytes.with_capacity(size * room)
+            let t = Tree.new()
+            for k in lo..min64(lo + size, n) {
+                let i = picks[k].to_u64()
+                let prev: Option<u64> = if k > 0u64 { .Some(picks[k - 1u64].to_u64()) } else { .None }
+                if shape.row { put_row(mut o, d, c, i, prev, digits) }
+                if shape.details {
+                    dissect(mut t, d, c, deep, i, prev)
+                    t.print(mut o, bytes_of(d, c.pkt(i)), shape.dump)
+                }
+                if shape.details || (shape.row && shape.dump) { o.push_byte(10u8) }
+                if shape.dump { put_dump(mut o, bytes_of(d, c.pkt(i))); o.push_byte(10u8) }
+            }
+            o.into_vec()
+        })
+        for x in texts { std.sys.Stdio.write_out(x.view_of())? }
+        from = at
+    }
+}

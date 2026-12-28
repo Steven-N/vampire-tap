@@ -1,0 +1,186 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark's ui/qt/show_packet_bytes_dialog.cpp. What Qt does for it, base64 and hex digits, is done here as Qt does it.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// The bytes of a field, decoded
+// ============================================================================
+//
+//     bytes,FRAME,SOURCE,FROM,LENGTH    SOURCE is the place in `Parts.sources`
+//
+// The answer is a Talk with one turn: `note` says how it was decoded ("base64", "compressed zlib"), `subs` how many bytes the field
+// has, and the first and the last that were used. The field is copied once, so the window stays right when the file is closed.
+//
+// The report has one verb, `decode`. Its value is `HOW FIRST LAST`, HOW being Wireshark's word for it: NONE, BASE64, COMPRESSED,
+// HEX_DIGITS, PERCENT_ENCODING, QUOTED_PRINTABLE, ROT13. The showing is done in the window: src/gui/block/talk.blood.
+
+priv const BYTES_HOW: [str; 7] = ["NONE", "BASE64", "COMPRESSED", "HEX_DIGITS", "PERCENT_ENCODING", "QUOTED_PRINTABLE", "ROT13"]
+
+/// `data` is the field, `more` its length, `flags` the place in BYTES_HOW, `others` the first and the last byte used.
+@overflow(wrap)
+fn show_bytes_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let p: Vec<u32> = [(std.num.parse_u64(x.trim()) ?? 0u64).to_u32() for x in args.split(",")]
+    if p.len() < 4u64 { return "bytes,FRAME,SOURCE,FROM,LENGTH" }
+    let fd = frame_at(mut c, p[0u64])?
+    if fd == 0 { return "There is no packet ${p[0u64]}." }
+    let rec = c.enter(ws.at_of.size_wtap_rec)?
+    c.wtap_rec_init(rec, 2048)?
+    if c.cf_read_record(CF, fd, rec)? {
+        let edt = c.epan_dissect_new(c.u32(CF + ws.at_of.capture_file_epan), true, true)?
+        c.epan_dissect_run(edt, c.u16(CF + ws.at_of.capture_file_cd_t).to_i32(), rec, fd, 0)?
+        let k: u32 = 0
+        for src in list_at(c, c.u32(edt + ws.at_of.epan_dissect_pi + ws.at_of.packet_info_data_src)) {
+            if k == p[1u64] {
+                let tvb = c.get_data_source_tvb(src)?
+                let all = c.tvb_captured_length(tvb)?
+                let from = std.num.min(p[2u64], all)
+                let n = std.num.min(p[3u64], all - from)
+                r.data = c.malloc(n + 1)
+                r.more = n
+                if n > 0 { let at = c.tvb_get_ptr(tvb, from, n)?; let b = bytes_at(c, at, n).to_vec(); c.m.copy_from_slice(r.data.to_u64(), b.view_of(), 0u64, b.len()) }
+            }
+            k = k + 1
+        }
+        c.epan_dissect_free(edt)?
+    }
+    c.wtap_rec_cleanup(rec)?
+    c.leave(rec)
+    if r.data == 0 { return "The packet has no such bytes." }
+    r.others = [0u32, r.more.saturating_sub(1)]
+    ""
+}
+
+fn show_bytes_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { c.free(r.data); r.data = 0 }
+
+@overflow(wrap)
+fn show_bytes_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let (first, last) = (r.others[0u64], r.others[1u64])
+    let n = if r.more == 0 { 0u32 } else { last - first + 1 }
+    let raw = bytes_at(c, r.data + first, n).to_vec()
+    let (bytes, note) = bytes_decoded(mut c, BYTES_HOW[r.flags.to_u64()], raw)?
+    let turns = [vamptap.data.Turn { at: 0u64, len: bytes.len(), side: 0u8, frame: 0u32, time: 0.0 }]
+    [.Talk { of: vamptap.data.Talk { bytes: move bytes, turns: turns.to_vec(), sides: [], note, subs: [r.more, first, last] } }]
+}
+
+fn show_bytes_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if verb != "decode" { return .Nothing }
+    let w = value.split(" ")
+    if w.len() < 3u64 { return .Nothing }
+    for k in 0u64..BYTES_HOW.len() { if BYTES_HOW[k] == w[0u64] { r.flags = k.to_u32() } }
+    let end = r.more.saturating_sub(1)
+    let last = std.num.min((std.num.parse_u64(w[2u64]) ?? 0u64).to_u32(), end)
+    r.others = [std.num.min((std.num.parse_u64(w[1u64]) ?? 0u64).to_u32(), last), last]
+    .Draw
+}
+
+/// The bytes, and what the decoding is called.
+@overflow(wrap)
+priv fn bytes_decoded(mut c: rt.Cx, how: str, raw: Vec<u8>) -> (Vec<u8>, str) needs { rt.World } fails { rt.Thrown } {
+    if raw.len() == 0u64 { return ([], "") }
+    match how {
+        "BASE64" => { let url = raw.contains('-') || raw.contains('_'); (bytes_from_base64(raw, url), if url { "base64url" } else { "base64" }) }
+        "HEX_DIGITS" => (bytes_from_hex(raw), "")
+        "QUOTED_PRINTABLE" => (bytes_from_quoted(raw), "")
+        "ROT13" => ([if (b >= 'A' && b <= 'M') || (b >= 'a' && b <= 'm') { b + 13 } else if (b >= 'N' && b <= 'Z') || (b >= 'n' && b <= 'z') { b - 13 } else { b } for b in raw], "")
+        "PERCENT_ENCODING" => {
+            let p = give_bytes(mut c, raw.view_of())
+            let of = c.g_uri_unescape_bytes(p, raw.len().to_i32(), 0, 0)?
+            c.free(p)
+            // Wireshark goes on showing what was there before.
+            if of == 0 { return (raw.clone(), "not percent-encoded") }
+            let at = c.enter(8)?
+            let data = c.g_bytes_unref_to_data(of, at)?
+            let out = bytes_at(c, data, c.u32(at)).to_vec()
+            c.leave(at)
+            c.g_free(data)?
+            (move out, "")
+        }
+        "COMPRESSED" => {
+            let p = give_bytes(mut c, raw.view_of())
+            let n = raw.len().to_u32()
+            let tvb = c.tvb_new_real_data(p, n, n)?
+            let out: Vec<u8> = []
+            let name = ""
+            // In Wireshark's order. It has no brotli here, although it could: that comes last, since nothing marks it.
+            for k in 0u64..BYTES_PACKED.len() {
+                let got = match k {
+                    0u64 => c.tvb_uncompress_lz77(tvb, 0, n)?
+                    1u64 => c.tvb_uncompress_lz77huff(tvb, 0, n)?
+                    2u64 => c.tvb_uncompress_lznt1(tvb, 0, n)?
+                    3u64 => c.tvb_uncompress_snappy(tvb, 0, n)?
+                    4u64 => c.tvb_uncompress_zlib(tvb, 0, n)?
+                    5u64 => c.tvb_uncompress_zstd(tvb, 0, n)?
+                    _ => c.tvb_uncompress_brotli(tvb, 0, n)?
+                }
+                if got == 0 { continue }
+                let long = c.tvb_captured_length(got)?
+                if long > 0 { let at = c.tvb_get_ptr(got, 0, long)?; out = bytes_at(c, at, long).to_vec(); name = "compressed ${BYTES_PACKED[k]}" }
+                c.tvb_free(got)?
+                if long > 0 { break }
+            }
+            c.tvb_free(tvb)?
+            c.free(p)
+            (move out, name)
+        }
+        _ => (raw.clone(), "")
+    }
+}
+
+priv const BYTES_PACKED: [str; 7] = ["lz77", "lz77huff", "lznt1", "snappy", "zlib", "zstd", "brotli"]
+
+/// As `QByteArray::fromBase64`: what is not one of the 64 letters is passed over.
+@overflow(wrap)
+priv fn bytes_from_base64(b: Vec<u8>, url: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let have: u32 = 0
+    let bits: u32 = 0
+    for x in b {
+        let v: u32 = if x >= 'A' && x <= 'Z' { (x - 'A').to_u32() } else if x >= 'a' && x <= 'z' { (x - 'a').to_u32() + 26 } else if x >= '0' && x <= '9' { (x - '0').to_u32() + 52 }
+            else if (x == '+' && !url) || (x == '-' && url) { 62 } else if (x == '/' && !url) || (x == '_' && url) { 63 } else { continue }
+        have = (have << 6) | v
+        bits = bits + 6
+        if bits >= 8 { bits = bits - 8; out.push((have >> bits).to_u8()); have = have & ((1 << bits) - 1) }
+    }
+    out
+}
+
+priv fn bytes_digit(x: u8) -> Option<u8> { if x >= '0' && x <= '9' { .Some(x - '0') } else if x >= 'a' && x <= 'f' { .Some(x - 'a' + 10u8) } else if x >= 'A' && x <= 'F' { .Some(x - 'A' + 10u8) } else { .None } }
+
+/// As `QByteArray::fromHex`: from the end, so with an odd number of digits the first one stands alone. Other signs are passed over.
+priv fn bytes_from_hex(b: Vec<u8>) -> Vec<u8> {
+    let digits: Vec<u8> = []
+    for x in b { if bytes_digit(x) is .Some(d) { digits.push(d) } }
+    let out: Vec<u8> = []
+    let at = digits.len() % 2u64
+    if at == 1u64 { out.push(digits[0u64]) }
+    while at + 1u64 < digits.len() { out.push(digits[at] * 16u8 + digits[at + 1u64]); at = at + 2u64 }
+    out
+}
+
+/// Wireshark's own reading of it. What is no code stays as it is.
+priv fn bytes_from_quoted(b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        if b[i] == '=' && i + 1u64 < n {
+            if b[i + 1u64] == '\n' { i = i + 2u64; continue }
+            if b[i + 1u64] == '\r' && i + 2u64 < n && b[i + 2u64] == '\n' { i = i + 3u64; continue }
+            if i + 2u64 < n && bytes_digit(b[i + 1u64]) is .Some(x) && bytes_digit(b[i + 2u64]) is .Some(y) { out.push(x * 16u8 + y); i = i + 3u64; continue }
+        }
+        out.push(b[i])
+        i = i + 1u64
+    }
+    out
+}
+
+test "base64, hex digits and quoted-printable are read as Qt and Wireshark read them" {
+    assert bytes_from_base64([x for x in b"SGVs\r\nbG8="], false) == [x for x in b"Hello"]
+    assert bytes_from_base64([x for x in b"_-8"], true) == [0xFFu8, 0xEFu8]
+    assert bytes_from_hex([x for x in b"4a:4B 4"]) == [0x04u8, 0xA4u8, 0xB4u8]
+    assert bytes_from_quoted([x for x in b"a=3D=\r\nb=\nc=Z="]) == [x for x in b"a=bc=Z="]
+}

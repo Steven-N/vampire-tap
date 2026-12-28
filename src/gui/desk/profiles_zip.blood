@@ -1,0 +1,136 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Zip files, as profiles travel in them
+// ============================================================================
+//
+// Only what `ui/qt/utils/wireshark_zip_helper.cpp` needs: files that are stored or deflated, one disk, less than 4 GB.
+
+/// A file in a zip file. A folder has a name that ends with `/` and no bytes. `stamp` is its time, the date in the upper half.
+pub struct Zipped { name: str, bytes: Vec<u8>, stamp: u32 = 0 }
+
+/// Files larger than this are no settings: `ProfileModel::acceptFile`.
+pub const ZIPPED_MOST: u32 = 268435456
+
+@overflow(wrap) priv fn half(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 }
+@overflow(wrap) priv fn whole(d: [u8], at: u64) -> u32 { half(d, at) | half(d, at + 2) << 16 }
+
+/// What is in a zip file. A file that is damaged, locked with a password or packed in another way is left out. None if it is no
+/// zip file.
+@overflow(wrap)
+pub fn unzipped(d: [u8]) -> Option<Vec<Zipped>> {
+    if d.len() < 22 { return .None }
+    // The list of files is found from the end, before which there may be a comment.
+    let end = d.len() - 22
+    let last = if end > 65535 { end - 65535 } else { 0u64 }
+    while whole(d, end) != 0x06054b50u32 { if end == last { return .None }; end = end - 1 }
+    let count = half(d, end + 10)
+    let at = whole(d, end + 16).to_u64()
+    let out: Vec<Zipped> = []
+    for _ in 0..count {
+        if at + 46 > d.len() || whole(d, at) != 0x02014b50u32 { break }
+        let flags = half(d, at + 8)
+        let how = half(d, at + 10)
+        let packed = whole(d, at + 20).to_u64()
+        let size = whole(d, at + 24)
+        let n = half(d, at + 28).to_u64()
+        let next = at + 46 + n + half(d, at + 30).to_u64() + half(d, at + 32).to_u64()
+        let from = whole(d, at + 42).to_u64()
+        if next > d.len() { break }
+        let name = std.text.from_utf8_lossy(d[at + 46..at + 46 + n])
+        let stamp = whole(d, at + 12)
+        let crc = whole(d, at + 16)
+        at = next
+        if name.ends_with("/") { out.push(Zipped { name: move name, bytes: [], stamp }); continue }
+        if flags & 1 != 0 || size > ZIPPED_MOST || from + 30 > d.len() || whole(d, from) != 0x04034b50u32 { continue }
+        let body = from + 30 + half(d, from + 26).to_u64() + half(d, from + 28).to_u64()
+        if body + packed > d.len() { continue }
+        let bytes: Vec<u8> = match how {
+            0 => d[body..body + packed].to_vec()
+            8 => try { std.compress.deflate.inflate_raw(d[body..body + packed], size.to_u64())? } catch { _ => { continue } }
+            _ => { continue }
+        }
+        if bytes.len() != size.to_u64() || std.hash.crc32(bytes.view_of()) != crc { continue }
+        out.push(Zipped { name: move name, bytes: move bytes, stamp })
+    }
+    .Some(out)
+}
+
+/// A zip file with these files in it.
+@overflow(wrap)
+pub fn zipped(files: Vec<Zipped>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let list: Vec<u8> = []
+    for f in files {
+        let from = out.len().to_u32()
+        let small = std.compress.deflate.deflate(f.bytes.view_of())
+        let deflated = small.len() < f.bytes.len()
+        // From the version that is needed to the length of what is added to the name: the same in both places.
+        let head: Vec<u8> = []
+        put_half(mut head, 20)
+        // The name is UTF-8.
+        put_half(mut head, 0x0800)
+        put_half(mut head, if deflated { 8u32 } else { 0u32 })
+        put_whole(mut head, f.stamp)
+        put_whole(mut head, std.hash.crc32(f.bytes.view_of()))
+        put_whole(mut head, if deflated { small.len().to_u32() } else { f.bytes.len().to_u32() })
+        put_whole(mut head, f.bytes.len().to_u32())
+        put_half(mut head, f.name.len().to_u32())
+        put_half(mut head, 0)
+        put_whole(mut out, 0x04034b50u32)
+        out.push_bytes(head.view_of())
+        out.push_str(f.name)
+        out.push_bytes(if deflated { small.view_of() } else { f.bytes.view_of() })
+        put_whole(mut list, 0x02014b50u32)
+        // Made on Unix: the rights of the file are in the upper half of its attributes.
+        put_half(mut list, 0x0314)
+        list.push_bytes(head.view_of())
+        // No comment, first disk, no inner attributes.
+        put_whole(mut list, 0)
+        put_half(mut list, 0)
+        put_whole(mut list, if f.name.ends_with("/") { 0x41ed0010u32 } else { 0x81a40000u32 })
+        put_whole(mut list, from)
+        list.push_str(f.name)
+    }
+    let at = out.len().to_u32()
+    out.push_bytes(list.view_of())
+    put_whole(mut out, 0x06054b50u32)
+    put_whole(mut out, 0)
+    put_half(mut out, files.len().to_u32())
+    put_half(mut out, files.len().to_u32())
+    put_whole(mut out, list.len().to_u32())
+    put_whole(mut out, at)
+    put_half(mut out, 0)
+    out
+}
+@overflow(wrap) priv fn put_half(mut o: Vec<u8>, v: u32) { o.push((v & 255).to_u8()); o.push((v >> 8 & 255).to_u8()) }
+priv fn put_whole(mut o: Vec<u8>, v: u32) { put_half(mut o, v & 0xffff); put_half(mut o, v >> 16) }
+
+test "files come out of a zip file as they went in" {
+    let long = std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..300u64 { long.push_str("gui.column.format: No., %m, $i\n") }
+    let files: Vec<Zipped> = [
+        Zipped { name: "Office/preferences", bytes: long.view_of().to_vec(), stamp: 0x5b9b6000u32 }, Zipped { name: "Office/hosts", bytes: [49u8, 32u8, 97u8] }
+        Zipped { name: "Office/Leer/", bytes: [] }, Zipped { name: "Office/Straße/dfilters", bytes: [] }
+    ]
+    let d = zipped(files)
+    assert d.len() < 1400
+    assert unzipped(d.view_of()) is .Some(_)
+    let .Some(back) = unzipped(d.view_of()) else { return }
+    assert back.len() == 4
+    for i in 0u64..4u64 { assert back[i].name == files[i].name; assert back[i].bytes == files[i].bytes; assert back[i].stamp == files[i].stamp }
+}
+
+test "a damaged file is left out, and what is no zip file is none" {
+    let d = zipped([Zipped { name: "A/hosts", bytes: [49u8, 50u8, 51u8] }, Zipped { name: "B/hosts", bytes: [52u8] }])
+    // The first byte of the first file.
+    d[37] = 0u8
+    assert unzipped(d.view_of()) is .Some(_)
+    let .Some(back) = unzipped(d.view_of()) else { return }
+    assert back.len() == 1 && back[0].name == "B/hosts"
+    assert unzipped(d.view_of()[0u64..d.len() - 30u64]) is .None
+    assert unzipped(std.bytes.of_str("PK")) is .None
+}

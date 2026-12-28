@@ -1,0 +1,237 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.talk
+
+// ============================================================================
+// Drawing the rows on the screen
+// ============================================================================
+
+priv fn font() -> ui.Font { vamptap.face(12.0, ui.FACE_MONO) }
+
+/// The colour of a side, the ground behind its text, and its text.
+priv struct Tint { bar: ui.Color, ground: ui.Color, text: ui.Color }
+
+/// Plain text has one side and no tint: it is no conversation.
+priv fn tint(l: vamptap.Look, kind: Kind, side: u8) -> Tint {
+    if kind != .Follow { return Tint { bar: l.line, ground: l.page, text: l.text } }
+    let (bar, ground) = if side == 0u8 { (l.on_client, l.client) } else { (l.on_server, l.server) }
+    Tint { bar, ground, text: l.text }
+}
+
+/// A run of letters of one tone, written with one call.
+priv struct Run { text: std.bytes.Bytes, from: u64, to: u64, tone: u8, side: u8 }
+
+/// How the letters of the hit that is shown are drawn.
+priv const T_HIT: u8 = 9u8
+
+/// Whether a letter has the width of the others in our font, so that it can be written together with them.
+priv fn plain_width(ch: u32) -> bool { (ch >= 32u32 && ch < 0x250u32 && ch != 127u32 && ch != 0xADu32) || (ch >= 0x391u32 && ch < 0x3CAu32) || (ch >= 0x410u32 && ch < 0x450u32) }
+
+pub fn draw(mut v: ui.View<Act>, key: str, d: vamptap.data.Talk, s: State, l: vamptap.Look) {
+    let mono = font()
+    let step = v.measure_text("00000000000000000000", mono) / 20.0
+    v.stack(key, ui.Box { w: .Fixed(s.w), h: .Fixed(s.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v => paint(mut v, d, s, l, mono, step) }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        // Only here the width of a letter is known. It is told once, before anything else.
+        if std.f32.abs(step - s.step) > 0.005 && (e.kind is .Move || e.kind is .Focus || e.kind is .Wheel { .. }) { return .Send(.Step { step }) }
+        match e.kind {
+            .Down { button, clicks } => {
+                if button == .Right || (button == .Left && e.mods.ctrl) { return .Send(.Menu { x: e.x, y: e.y }) }
+                if button != .Left { return .Pass }
+                .Send(.Down { x: e.x, y: e.y, clicks, shift: e.mods.shift })
+            }
+            .Move => if s.grab != .None { .Send(.Drag { x: e.x, y: e.y }) } else if s.frame_at(d, e.x, e.y) != s.over { .Send(.Over { x: e.x, y: e.y }) } else { .Pass }
+            .Up { .. } | .Cancel => if s.grab != .None { .Send(.Up) } else { .Pass }
+            .Leave => if s.over != 0u32 { .Send(.Out) } else { .Pass }
+            .Wheel { dx, dy, precise } => {
+                let k: f32 = if precise { 1.0 } else { ROW * 2.0 }
+                if e.mods.shift && dx == 0.0 { .Send(.Wheel { dx: dy * k, dy: 0.0 }) } else { .Send(.Wheel { dx: dx * k, dy: dy * k }) }
+            }
+            .Key { key, .. } => match key {
+                .Tab | .Enter | .F { .. } | .Hotkey { .. } | .Backspace | .Delete | .Insert => .Pass
+                .Escape => if s.picked { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+                .Char { ch } => if (e.mods.cmd || e.mods.ctrl) && (ch == 97u32 || ch == 99u32 || ch == 102u32 || ch == 103u32 || ch == 71u32) { .Send(.Key { key: .Char { ch: if ch == 103u32 && e.mods.shift { 71u32 } else { ch } }, mods: e.mods }) } else { .Pass }
+                _ => .Send(.Key { key, mods: e.mods })
+            }
+            .Text { text } => if text == "/" { .Send(.Key { key: .Char { ch: 47u32 }, mods: e.mods }) } else { .Pass }
+            .Focus => .Send(.Focus { on: true })
+            .Blur => .Send(.Focus { on: false })
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, "Text")
+}
+
+priv fn paint(mut v: ui.View<Act>, d: vamptap.data.Talk, s: State, l: vamptap.Look, mono: ui.Font, step: f32) {
+    if s.book.form == .Image { paint_picture(mut v, s, l); return }
+    let left = s.left()
+    let rows: Vec<(Row, f32)> = Vec.new()
+    s.each_row(d) { r, y => rows.push((r, y)) }
+    let cells: Vec<Vec<Cell>> = Vec.new()
+    for (r, _) in rows { let c: Vec<Cell> = Vec.new(); s.book.cells(d, r, mut c); cells.push(move c) }
+    let flows = s.book.form.flows()
+
+    // The ground of each side: one piece for all rows that belong together.
+    let k: u64 = 0u64
+    while k < rows.len() {
+        let (r, y) = rows[k]
+        if s.is_gap(r) { k += 1u64; continue }
+        let side = side_of(s, r, cells[k])
+        let m = k + 1u64
+        while m < rows.len() { let (b, _) = rows[m]; if s.is_gap(b) || side_of(s, b, cells[m]) != side { break }; m += 1u64 }
+        let t = tint(l, s.book.kind, side)
+        let h = (m - k).to_f64().to_f32() * ROW
+        // The piece goes a little beyond its rows where it ends, so that the letters do not touch the edge.
+        let over: f32 = if k > 0u64 && s.is_gap(rows[k - 1u64].0) { 3.0 } else if k == 0u64 && y >= PAD - 0.5 && s.held is .None { 4.0 } else { 0.0 }
+        let under: f32 = if m == rows.len() || s.is_gap(rows[m].0) { 3.0 } else { 0.0 }
+        let x = left - 12.0
+        if s.book.kind == .Follow {
+            fill(mut v, x, y - over, s.w - x - BAR - 2.0, h + over + under, t.ground, 4.0)
+            // The bar is square where it meets the ground.
+            fill(mut v, x, y - over, 3.0, h + over + under, t.bar, 1.5)
+        }
+        k = m
+    }
+
+    for k in 0u64..rows.len() {
+        let (r, y) = rows[k]
+        let c = cells[k].view_of()
+        // What is said by the other side inside this line.
+        if s.book.kind == .Follow && r.zone == DATA && flows && s.book.parts[r.part.to_u64()].mixed {
+            let side = side_of(s, r, c)
+            let i: u64 = 0u64
+            while i < c.len() {
+                if c[i].side == side { i += 1u64; continue }
+                let j = i
+                while j < c.len() && c[j].side != side { j += 1u64 }
+                let x = left + c[i].x.to_f64().to_f32() * step - s.across
+                fill(mut v, x - 1.0, y + 1.0, (c[j - 1u64].x + c[j - 1u64].wide - c[i].x).to_f64().to_f32() * step + 2.0, ROW - 2.0, tint(l, s.book.kind, c[i].side).ground, 3.0)
+                i = j
+            }
+        }
+        // What was found, and what is selected.
+        let marks: Vec<(u64, u64)> = Vec.new()
+        let shown: Option<(u64, u64)> = .None
+        if s.hunt.hits.len() > 0u64 {
+            let end = s.book.end_of(r, c)
+            let i = s.hunt.after(r.spot())
+            if flows && i > 0u64 { let b: Hit = s.hunt.hits[i - 1u64]; if b.part == r.part && b.zone == r.zone && b.end > r.at { i -= 1u64 } }
+            while i < s.hunt.hits.len() {
+                let h: Hit = s.hunt.hits[i]
+                if !h.from().before(end) || h.part != r.part { break }
+                let a = column_of(c, if h.from().before(r.spot()) { r.spot() } else { h.from() })
+                let to = h.to(s.book)
+                let z = if end.before(to) { column_of(c, end) } else { column_of(c, to) }
+                if z > a { if i + 1u64 == s.hunt.now { shown = .Some((a, z)) } else { marks.push((a, z)) } }
+                i += 1u64
+            }
+        }
+        for (a, z) in marks {
+            let at = ui.Rect { x: left + pt(a) * step - s.across, y: y + 1.0, w: pt(z - a) * step, h: ROW - 2.0 }
+            let _ = v.paint_rect(ui.PaintRect { at, fill: l.red_soft, radius: 3.0, border_w: 1.0, border_color: ui.Color.with_alpha(l.red, 0.55) })
+        }
+        let chosen: Option<(u64, u64)> = .None
+        if s.picked_from_to() is .Some((a, z)) {
+            let next = s.book.next(d, r)
+            let from = r.spot()
+            let end = s.book.end_of(r, c)
+            if a.before(end) || a == end || !from.before(a) {
+                if from.before(z) {
+                    let x0: f32 = if a.before(from) { 0.0 } else { pt(column_of(c, a)) }
+                    // Where the end of the line is selected too, half a letter more shows it.
+                    let past = next is .Some(b) && !z.before(b.spot()) && b.fresh || next is .None && z.zone == END
+                    let x1: f32 = if end.before(z) { pt(column_of(c, end)) + (if past { 0.6 } else { 0.0 }) } else { pt(column_of(c, z)) }
+                    if x1 > x0 && (shown is .None) { fill(mut v, left + x0 * step - s.across, y, (x1 - x0) * step, ROW, ground_of_choice(l, s.focused), 0.0); chosen = .Some((x0.to_f64().to_u64(), x1.to_f64().to_u64())) }
+                }
+            }
+        }
+        if shown is .Some((a, z)) { fill(mut v, left + pt(a) * step - s.across - 1.0, y + 1.0, pt(z - a) * step + 2.0, ROW - 2.0, l.red, 3.0) }
+        write_row(mut v, s, l, c, left - s.across, y, mono, step, shown, chosen)
+        if s.focused && s.picked && s.fixed == s.head && s.grab == .None && s.book.find(d, s.head) is .Some((_, b)) && b.spot() == r.spot() {
+            fill(mut v, left + pt(column_of(c, s.head)) * step - s.across - 0.75, y + 2.0, 1.5, ROW - 4.0, l.soft, 0.75)
+        }
+    }
+
+    if s.numbers { write_numbers(mut v, d, s, l, rows, left) }
+    draw_bar(mut v, s, l)
+    if rows.len() == 0u64 {
+        let middle = vamptap.face(12.5, ui.FACE_REGULAR)
+        middle.align = .Center
+        let _ = v.paint_text(if s.book.done { "There is no data." } else { "Reading …" }, ui.PaintText { at: ui.Rect { x: 0.0, y: s.h / 2.0 - 20.0, w: s.w, h: 20.0 }, color: l.soft, font: middle })
+    }
+}
+
+fn State.is_gap(s: State, r: Row) -> bool { r.zone == LEAD && r.at == 0u64 && s.book.parts[r.part.to_u64()].gap }
+
+priv fn side_of(s: State, r: Row, c: [Cell]) -> u8 { if c.len() > 0u64 { c[0u64].side } else { s.book.parts[r.part.to_u64()].side } }
+
+priv fn write_row(mut v: ui.View<Act>, s: State, l: vamptap.Look, c: [Cell], x: f32, y: f32, mono: ui.Font, step: f32, shown: Option<(u64, u64)>, chosen: Option<(u64, u64)>) {
+    let text = std.bytes.Bytes.with_capacity(128u64)
+    let i: u64 = 0u64
+    // Only what is between the edges is written: a line may be long.
+    let from = std.num.max((s.across / step).to_f64() - 2.0, 0.0).to_u64()
+    let to = ((s.across + s.w - s.left()) / step).to_f64().to_u64() + 2u64
+    while i < c.len() && (c[i].x + c[i].wide).to_u64() < from { i += 1u64 }
+    while i < c.len() && c[i].x.to_u64() <= to {
+        let a: Cell = c[i]
+        let tone = tone_of(a, shown, chosen)
+        if a.ch == 32u32 || a.ch == 9u32 { i += 1u64; continue }
+        text.truncate(0u64)
+        let j = i
+        if plain_width(a.ch) {
+            while j < c.len() && c[j].x.to_u64() <= to && plain_width(c[j].ch) && tone_of(c[j], shown, chosen) == tone { text.push_scalar(c[j].ch); j += 1u64 }
+        } else { text.push_scalar(if a.ch < 32u32 { 0x2400u32 + a.ch } else if a.ch == 127u32 { 0x2421u32 } else { a.ch }); j += 1u64 }
+        let ink = match tone { 1u8 => l.soft, 2u8 => l.faint, 9u8 => l.on_red, _ => tint(l, s.book.kind, a.side).text }
+        let w = (c[j - 1u64].x + c[j - 1u64].wide - a.x).to_f64().to_f32() * step
+        let _ = v.paint_text(std.text.from_utf8_lossy(text.view_of()), ui.PaintText { at: ui.Rect { x: x + a.x.to_f64().to_f32() * step, y, w: w + 8.0, h: ROW }, color: ink, font: mono })
+        i = j
+    }
+}
+
+priv fn tone_of(c: Cell, shown: Option<(u64, u64)>, chosen: Option<(u64, u64)>) -> u8 {
+    if shown is .Some((a, z)) && c.x.to_u64() >= a && c.x.to_u64() < z { return T_HIT }
+    // What is dimmed would hardly be seen on the colour of a selection.
+    if c.tone == T_FAINT && chosen is .Some((a, z)) && c.x.to_u64() >= a && c.x.to_u64() < z { T_SOFT } else { c.tone }
+}
+
+/// Behind selected text. In the light a pure pink is needed: the red itself, let through, makes the two sides look dirty.
+priv fn ground_of_choice(l: vamptap.Look, focused: bool) -> ui.Color {
+    if l.dark { return ui.Color.with_alpha(l.red, if focused { 0.28 } else { 0.16 }) }
+    let c: [f64; 3] = [ui.linear_to_srgb_u8(l.red.r).to_f64(), ui.linear_to_srgb_u8(l.red.g).to_f64(), ui.linear_to_srgb_u8(l.red.b).to_f64()]
+    let most = std.num.max(std.num.max(c[0u64], c[1u64]), std.num.max(c[2u64], 1.0))
+    let k: f64 = if focused { 0.32 } else { 0.18 }
+    let rgb: u32 = 0u32
+    for x in c { rgb = (rgb << 8u32) | (255.0 * (1.0 - k) + x / most * 255.0 * k + 0.5).to_u64().to_u32() }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn write_numbers(mut v: ui.View<Act>, d: vamptap.data.Talk, s: State, l: vamptap.Look, rows: [(Row, f32)], left: f32) {
+    // The text may be scrolled sideways under the numbers.
+    if s.across > 0.0 { fill(mut v, 0.0, 0.0, left - 13.0, s.h, l.page, 0.0) }
+    if rows.len() == 0u64 || s.held is .Some(_) { return }
+    let numbers = vamptap.face(10.5, ui.FACE_MONO)
+    numbers.align = .Right
+    let n = s.book.line(d, (std.num.max(s.top - PAD.to_f64(), 0.0) / ROW.to_f64()).to_u64())
+    for k in 0u64..rows.len() {
+        let (r, y) = rows[k]
+        if k > 0u64 && r.fresh { n += 1u64 }
+        if !r.fresh { continue }
+        let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect { x: 4.0, y, w: left - 24.0, h: ROW }, color: l.faint, font: numbers })
+    }
+}
+
+/// The scroll bar, with a mark wherever something was found.
+priv fn draw_bar(mut v: ui.View<Act>, s: State, l: vamptap.Look) {
+    let (top, tall) = s.thumb()
+    if tall > 0.0 { fill(mut v, s.w - 10.0, top, 6.0, tall, ui.Color.with_alpha(l.text, if s.grab == .Bar { 0.4 } else { 0.2 }), 3.0) }
+    // Where all of it can be seen, the marks would say nothing new.
+    if tall <= 0.0 { return }
+    for k in 0u64..s.hunt.ticks.len() {
+        if s.hunt.ticks[k] { fill(mut v, s.w - 12.0, 2.0 + pt(k) / pt(TICKS) * (s.h - 6.0), 10.0, 2.0, l.red, 1.0) }
+    }
+}
+
+priv fn fill<M>(mut v: ui.View<M>, x: f32, y: f32, w: f32, h: f32, color: ui.Color, radius: f32) { if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: color, radius }) } }
+
+priv fn pt(v: u64) -> f32 { v.to_f64().to_f32() }

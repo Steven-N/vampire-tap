@@ -1,0 +1,271 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// How the bytes are drawn: a tab for each source, and lines of digits and letters.
+
+namespace vamptap
+
+priv fn hex_font(l: Look) -> ui.Font { l.body(12.0, ui.FACE_MONO) }
+
+// What a byte is part of. The later ones win. Remarks are numbered from TONE_NOTE.
+priv const TONE_PLAIN: u8 = 0u8
+priv const TONE_PROTO: u8 = 1u8
+priv const TONE_PARENT: u8 = 2u8
+priv const TONE_FIELD: u8 = 3u8
+priv const TONE_OVER: u8 = 4u8
+priv const TONE_HELD: u8 = 5u8
+priv const TONE_START: u8 = 6u8
+priv const TONE_END: u8 = 7u8
+priv const TONE_NOTE: u8 = 8u8
+
+@inline priv fn within(r: (u64, u64), at: u64) -> bool { at >= r.0 && at < r.1 }
+
+priv fn App.tone(s: App, lit: Lit, at: u64) -> u8 {
+    if s.ends[1u64] is .Some((k, x)) && k == s.source && x == at { return TONE_END }
+    if s.ends[0u64] is .Some((k, x)) && k == s.source && x == at { return TONE_START }
+    if s.notes.len() > 0u64 && s.note_at(at) is .Some(k) { return TONE_NOTE + min64(k, 200u64).to_u8() }
+    if within(lit.held, at) { TONE_HELD } else if within(lit.over, at) { TONE_OVER } else if within(lit.field, at) || within(lit.more, at) { TONE_FIELD }
+    else if within(lit.parent, at) { TONE_PARENT } else if within(lit.proto, at) { TONE_PROTO } else { TONE_PLAIN }
+}
+
+priv fn App.ground(s: App, l: Look, tone: u8) -> ui.Color {
+    match tone {
+        TONE_PROTO => l.tint
+        TONE_PARENT => ui.Color.mix_srgb(l.tint, l.accent, 0.2)
+        TONE_FIELD => l.accent
+        TONE_OVER => ui.Color.mix_srgb(l.tint, l.accent, 0.42)
+        TONE_HELD => ui.Color.mix_srgb(l.page, l.accent, 0.5)
+        TONE_START => l.note
+        TONE_END => l.warn
+        _ => if tone >= TONE_NOTE { ui.Color.from_rgb(s.notes[(tone - TONE_NOTE).to_u64()].colour, 1.0) } else { l.page }
+    }
+}
+
+/// Black or white, whichever is easier to read on `c`.
+pub fn ink_on(c: ui.Color) -> ui.Color { if vamptap.theme.brightness(vamptap.theme.code_of(c)) > 0.3 { ui.Color.from_rgb(0x15101Au32, 1.0) } else { ui.Color.from_rgb(0xFFFFFFu32, 1.0) } }
+
+priv const MID_DOT: u32 = 0xB7u32
+priv const HOLLOW: u32 = 0x25CCu32
+
+/// What stands for a byte at the right side, and whether it is only a stand-in.
+pub fn App.letter(s: App, b: [u8], at: u64) -> (u32, bool) {
+    let code = if s.view.code == .Frame && s.frame_ebcdic { vamptap.commands.Code.Ebcdic } else { s.view.code }
+    match code {
+        .Ebcdic => {
+            let x = vamptap.talk.Read.Ebcdic.sign([], b, at, at + 1u64)
+            if x.dim || x.ch < 32u32 { (MID_DOT, true) } else { (x.ch, false) }
+        }
+        .Utf8 => {
+            // Goes back to the byte the character starts with.
+            let from = at
+            while from > 0u64 && at - from < 3u64 && (b[from] & 0xC0u8) == 0x80u8 { from -= 1u64 }
+            let x = vamptap.talk.utf8_at(b, from, b.len())
+            if x.dim || from + x.len <= at || x.ch < 32u32 || (x.ch >= 127u32 && x.ch < 0xA0u32) { return (MID_DOT, true) }
+            if at == from { (x.ch, false) } else if at + 1u64 == from + x.len { (0x5Du32, true) } else { (32u32, true) }
+        }
+        _ => { let c = b[at]; if c >= 32u8 && c < 127u8 { (c.to_u32(), false) } else { (MID_DOT, true) } }
+    }
+}
+
+/// A byte in digits: `2f`, ` 47`, `057` or `00101111`.
+priv fn put_digits(mut o: std.bytes.Bytes, base: vamptap.commands.Base, v: u8) {
+    match base {
+        .Hexadecimal => hex(mut o, v.to_u64(), 2u64)
+        .Decimal => { if v < 100u8 { o.push_byte(32u8) }; if v < 10u8 { o.push_byte(32u8) }; o.push_u64(v.to_u64()) }
+        .Octal => { o.push_byte(48u8 + (v >> 6u8)); o.push_byte(48u8 + ((v >> 3u8) & 7u8)); o.push_byte(48u8 + (v & 7u8)) }
+        .Bits => { for k in 0u8..8u8 { o.push_byte(if (v >> (7u8 - k)) & 1u8 == 1u8 { 49u8 } else { 48u8 }) } }
+    }
+}
+
+priv fn draw_hex(s: App, l: Look, d: [u8], p: Panes, mut v: ui.View<Act>) {
+    draw_dump_head(s, l, p, mut v)
+    if s.is_json_source() { draw_json(s, l, d, p, mut v); return }
+    let g = s.grid()
+    let size = s.size()
+    let n = (size + g.per - 1u64) / g.per
+    let first = min64((s.hex_top / s.look.hex_h).to_u64(), n)
+    let end = min64(first + (p.hex.h / s.look.hex_h).to_u64() + 2u64, n)
+    let lit = s.lit()
+    let step = v.measure_text("0000000000", hex_font(l)) / 10.0
+    v.col("bytes", ui.Box { h: .Fixed(p.hex.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        let b = s.raw(d)
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: pt(first) * s.look.hex_h - s.hex_top + DUMP_Y, sticky: .None, count: n }) { mut v =>
+            for k in first..end { draw_hex_row(s, l, b, k, g, step, lit, mut v) }
+        }
+        thumb(l, p.hex.w, p.hex.h, pt(n) * s.look.hex_h + 2.0 * DUMP_Y, s.hex_top, mut v)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { s.hex_input(l, step, move e) })
+    v.describe(0u8, "Bytes")
+}
+
+/// Renders a JSON data source (`DS_MEDIA_TYPE_APPLICATION_JSON`, `M-BYT-03`) as formatted text with field highlighting.
+priv fn draw_json(s: App, l: Look, d: [u8], p: Panes, mut v: ui.View<Act>) {
+    let lines = json_source_lines(s.raw(d))
+    let n = lines.len()
+    let first = min64((s.hex_top / s.look.hex_h).to_u64(), n)
+    let end = min64(first + (p.hex.h / s.look.hex_h).to_u64() + 2u64, n)
+    let lit = s.lit()
+    let font = hex_font(l)
+    let high = l.hex_h - 4.0
+    v.col("bytes", ui.Box { h: .Fixed(p.hex.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: pt(first) * s.look.hex_h - s.hex_top + DUMP_Y, sticky: .None, count: n }) { mut v =>
+            for k in first..end {
+                let ln = lines[k]
+                let over = lit.over.1 > lit.over.0 && ln.from < lit.over.1 && ln.to > lit.over.0
+                let sel = lit.field.1 > lit.field.0 && ln.from < lit.field.1 && ln.to > lit.field.0
+                let back = if sel { l.accent } else if over { ui.Color.mix_srgb(l.tint, l.accent, 0.42) } else { l.page }
+                let ink = if sel { l.on_accent } else { l.text }
+                v.row_ix(k, ui.Box { h: .Fixed(l.hex_h), style: v.style(ui.Style { bg: .Some(back) }) }) { mut v =>
+                    write(mut v, ln.text, DUMP_X, fmax(p.hex.w - 2.0 * DUMP_X, 40.0), high, font, ink)
+                }
+            }
+        }
+        thumb(l, p.hex.w, p.hex.h, pt(n) * s.look.hex_h + 2.0 * DUMP_Y, s.hex_top, mut v)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { s.json_input(l, lines, move e) })
+    v.describe(0u8, "Event JSON")
+}
+
+/// A tab for each source, or how many bytes there are if there is only one. At the right, how they are shown if it is not the usual way.
+priv fn draw_dump_head(s: App, l: Look, p: Panes, mut v: ui.View<Act>) {
+    let how: str = match s.view.base { .Hexadecimal => "", .Decimal => "Decimal", .Octal => "Octal", .Bits => "Bits" }
+    let code: str = match s.view.code { .Ebcdic => "EBCDIC", .Utf8 => "UTF-8", _ => "" }
+    let right = if how.len() > 0u64 && code.len() > 0u64 { "$how · $code" } else { "$how$code" }
+    let plain = face(11.0, ui.FACE_REGULAR)
+    let bold = face(11.0, ui.FACE_SEMIBOLD)
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        fill(mut v, 0.0, HEAD_H - 1.0, p.hex.w, 1.0, l.line, 0.0)
+        let side = if right.len() > 0u64 { v.measure_text(right, plain) + 22.0 } else { 0.0 }
+        if side > 0.0 && p.hex.w > side + 120.0 { write(mut v, right, p.hex.w - side + 10.0, side, HEAD_H - 4.0, plain, l.faint) } else { side = 0.0 }
+        if s.sources.len() < 2u64 {
+            let more: str = if s.shown_pkt() is .Some((_, x)) && x.cap < x.len { " captured of ${commas(x.len.to_u64())}" } else { "" }
+            if s.size() > 0u64 { write(mut v, "${commas(s.size())} byte${plural(s.size())}$more", DUMP_X, p.hex.w - side - DUMP_X, HEAD_H - 4.0, bold, l.soft) }
+            return
+        }
+        // Names with sizes, if there is room. Otherwise only the open tab has one, and the row moves so that it is seen.
+        let room = p.hex.w - side
+        let wide = [tab_w(s.sources[k].name, true, mut v) for k in 0u64..s.sources.len()]
+        let all: f32 = 0.0
+        for w in wide { all += w }
+        let brief = all > room
+        let at: f32 = 0.0
+        let seen: f32 = 0.0
+        for k in 0u64..s.sources.len() {
+            if brief && k != s.source { wide[k] = tab_w(s.sources[k].name, false, mut v) }
+            at += wide[k]
+            if k == s.source { seen = at }
+        }
+        // Tabs at the left go out of sight one by one.
+        let from: u64 = 0u64
+        while seen > room && from < s.source { seen -= wide[from]; from += 1u64 }
+        v.row("tabs", ui.Box { w: .Fixed(room), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for k in from..s.sources.len() { draw_tab(s, l, k, wide[k], !brief || k == s.source, mut v) }
+        }
+    }
+}
+
+priv fn tab_w(name: str, whole: bool, mut v: ui.View<Act>) -> f32 {
+    let cut = size_starts(name)
+    v.measure_text(name[0u64..cut], face(11.0, ui.FACE_SEMIBOLD)) + 22.0 + (if whole { v.measure_text(name[cut..name.len()], face(11.0, ui.FACE_REGULAR)) } else { 0.0 })
+}
+
+/// Wireshark's names end with the size: "Reassembled TCP (1460 bytes)".
+priv fn size_starts(name: str) -> u64 {
+    let k = name.len()
+    if k < 7u64 || !name.ends_with(")") { return name.len() }
+    while k > 1u64 { k -= 1u64; if name.byte(k) == 40u8 { return k } }
+    name.len()
+}
+
+priv fn draw_tab(s: App, l: Look, k: u64, w: f32, whole: bool, mut v: ui.View<Act>) {
+    let name = s.sources[k].name.clone()
+    let on = k == s.source
+    v.row_ix(k, ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { hover_bg: .Some(if on { l.head } else { l.hover }) }) }) { mut v =>
+        let cut = size_starts(name)
+        let bold = face(11.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        write(mut v, name[0u64..cut], 11.0, w - 11.0, HEAD_H - 4.0, bold, if on { l.text } else { l.soft })
+        if whole { write(mut v, name[cut..name.len()], 11.0 + v.measure_text(name[0u64..cut], bold), w, HEAD_H - 4.0, face(11.0, ui.FACE_REGULAR), l.faint) }
+        if on { fill(mut v, 8.0, HEAD_H - 3.0, w - 16.0, 2.0, l.accent, 1.0) }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { if e.kind is .Down { .. } { .Send(.Source { k }) } else { .Pass } })
+    v.describe(if on { ui.SELECTED } else { 0u8 }, name)
+}
+
+priv fn draw_hex_row(s: App, l: Look, b: [u8], row: u64, g: Grid, step: f32, lit: Lit, mut v: ui.View<Act>) {
+    let from = row * g.per
+    let to = min64(from + g.per, b.len())
+    let font = hex_font(l)
+    let high = l.hex_h - 4.0
+    let tones = [s.tone(lit, k) for k in from..to]
+    let n = tones.len()
+    v.row_ix(row, ui.Box { h: .Fixed(l.hex_h) }) { mut v =>
+        // What is lit, behind the text.
+        let k: u64 = 0u64
+        while k < n {
+            let m = k + 1u64
+            while m < n && tones[m] == tones[k] { m += 1u64 }
+            if tones[k] != TONE_PLAIN {
+                let back = s.ground(l, tones[k])
+                let x = DUMP_X + pt(g.digit_at(k)) * step
+                fill(mut v, x - step * 0.45, 0.0, pt(g.digit_at(m - 1u64) + g.digits - g.digit_at(k)) * step + step * 0.9, l.hex_h, back, 0.0)
+                let y = DUMP_X + pt(g.char_at(k)) * step
+                fill(mut v, y - 0.5, 0.0, pt(g.char_at(m - 1u64) + 1u64 - g.char_at(k)) * step + 1.0, l.hex_h, back, 0.0)
+            }
+            k = m
+        }
+        let here = lit.cursor is .Some(at) && at >= from && at < to
+        write(mut v, hx(from, g.off), DUMP_X, 90.0, high, font, if here { l.soft } else { l.faint })
+        // Bytes of one colour are written together.
+        k = 0u64
+        while k < n {
+            let zero = b[from + k] == 0u8
+            let m = k
+            let o = std.bytes.Bytes.with_capacity(80u64)
+            while m < n && tones[m] == tones[k] && (b[from + m] == 0u8) == zero && (m == k || m != 8u64) {
+                put_digits(mut o, s.view.base, b[from + m])
+                o.push_byte(32u8)
+                m += 1u64
+            }
+            write(mut v, done(move o), DUMP_X + pt(g.digit_at(k)) * step, 900.0, high, font, s.byte_ink(l, tones[k], zero))
+            k = m
+        }
+        k = 0u64
+        while k < n {
+            let (ch, dim) = s.letter(b, from + k)
+            let o = std.bytes.Bytes.with_capacity(40u64)
+            // A mark that belongs above another letter gets a hollow one.
+            if ch >= 0x300u32 && ch < 0x370u32 { let _ = o.push_scalar(HOLLOW) }
+            let _ = o.push_scalar(ch)
+            let m = k + 1u64
+            // Letters that may be wider than a place stand alone.
+            while m < n && tones[m] == tones[k] && m != 8u64 && (ch < 128u32 || ch == MID_DOT) {
+                let (next, faint) = s.letter(b, from + m)
+                if faint != dim || (next >= 128u32 && next != MID_DOT) { break }
+                let _ = o.push_scalar(next)
+                m += 1u64
+            }
+            let x = DUMP_X + pt(g.char_at(k)) * step
+            let ink = s.byte_ink(l, tones[k], dim)
+            write(mut v, done(move o), x, 400.0, high, font, if tones[k] == TONE_PLAIN && !dim { l.soft } else { ink })
+            k = m
+        }
+        if lit.cursor is .Some(at) && at >= from && at < to && s.pane == PANE_HEX {
+            // The byte the keys start from.
+            let k = at - from
+            let ink = s.byte_ink(l, tones[k], false)
+            fill(mut v, DUMP_X + pt(g.digit_at(k)) * step, l.hex_h - 2.5, pt(g.digits) * step, 1.5, ink, 0.0)
+            fill(mut v, DUMP_X + pt(g.char_at(k)) * step, l.hex_h - 2.5, step, 1.5, ink, 0.0)
+        }
+    }
+}
+
+/// `dim`: a zero, or something that has no letter.
+priv fn App.byte_ink(s: App, l: Look, tone: u8, dim: bool) -> ui.Color {
+    match tone {
+        TONE_PLAIN => if dim { l.faint } else { l.text }
+        TONE_PROTO | TONE_PARENT => if dim { l.soft } else { l.text }
+        TONE_FIELD => if dim { ui.Color.with_alpha(l.on_accent, 0.72) } else { l.on_accent }
+        TONE_OVER | TONE_HELD => l.text
+        _ => ink_on(s.ground(l, tone))
+    }
+}

@@ -1,0 +1,675 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The wording follows Wireshark's epan/dissectors/packet-{tcp,udp,ip,ipv6,icmp,icmpv6,arp}.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// The columns of the packet list
+// ============================================================================
+
+/// Links that say "IP" and leave the version to the packet.
+pub fn any_ip(link: u64) -> bool { link == LINK_NULL || link == LINK_LOOP }
+
+/// Links without an EtherType.
+priv fn no_type(link: u64) -> bool { any_ip(link) || is_raw(link) }
+
+/// The protocol column.
+pub fn put_proto(mut o: std.bytes.Bytes, b: [u8], p: Pkt, link: u64) {
+    if p.net == NET_ARP { o.push_str(arp_label(b, p.l3.to_u64())); return }
+    if p.net == 0u8 {
+        let (et, at) = find_l3(b, link)
+        if link == LINK_ETHER && b.len() >= 14u64 && et < 1536u64 { o.push_str("Ethernet"); return }
+        if et == 0u64 {
+            o.push_str(if is_cooked(link) { "SLL" } else if is_raw(link) || link == LINK_NULL || link == LINK_LOOP { "N/A" } else { "Unknown" })
+            return
+        }
+        if et == 0x0800u64 { o.push_str(if any_ip(link) && at < b.len() && (r8(b, at) >> 4u64) != 4u64 { "IP" } else { "IPv4" }); return }
+        if et == 0x86ddu64 && (at >= b.len() || no_type(link) || (r8(b, at) >> 4u64) == 6u64) { o.push_str("IPv6"); return }
+        o.push_str("0x")
+        hex(mut o, et, 4u64)
+        return
+    }
+    let name = match p.tp {
+        1u8 => "TCP",
+        2u8 => match app_of(b, p) { 1u8 => "DNS", 2u8 => "MDNS", 3u8 => "LLMNR", _ => "UDP" },
+        3u8 => "ICMP",
+        4u8 => "ICMPv6",
+        7u8 => if p.l4.to_u64() + 4u64 > ip_end(b, p.l3.to_u64(), p.net) { if p.net == 4u8 { "IPv4" } else { "IPv6" } }
+            else if proto_at(b, p) == 6u64 { "TCP" } else { "UDP" },
+        5u8 => if p.net == 4u8 { "IPv4" } else { "IPv6" },
+        _ => {
+            let next = proto_at(b, p)
+            if next == 41u64 || (p.net == 6u8 && next != 4u64) { "IPv6" } else { "IPv4" }
+        },
+    }
+    o.push_str(name)
+}
+
+/// The transport protocol number after the packet's IP header.
+pub fn proto_at(b: [u8], p: Pkt) -> u64 {
+    if p.net == 4u8 { r8(b, p.l3.to_u64() + 9u64) } else {
+        let (next, _, _) = skip_ip6_ext(b, p.l3.to_u64())
+        next
+    }
+}
+
+/// The UDP payload that was captured, and its length on the wire.
+pub fn udp_payload(b: [u8], p: Pkt) -> ([u8], u64) {
+    let l4 = p.l4.to_u64()
+    let said = r16(b, l4 + 4u64)
+    let room = l4_len(b, p)
+    let size = if said == 0u64 { room } else { min64(said, room) }
+    if size < 8u64 { return (b[0u64..0u64], 0u64) }
+    let from = l4 + 8u64
+    (b[from..min64(b.len(), l4 + size)], size - 8u64)
+}
+
+/// What the packet's UDP payload carries (`APP_*`).
+pub fn app_of(b: [u8], p: Pkt) -> u8 {
+    if p.tp != TP_UDP || p.conv == NO_CONV { return APP_NONE }
+    let (m, size) = udp_payload(b, p)
+    let l4 = p.l4.to_u64()
+    udp_app(m, size, r16(b, l4), r16(b, l4 + 2u64))
+}
+
+/// The source address, or the destination when `dst` is set.
+pub fn put_addr(mut o: std.bytes.Bytes, b: [u8], p: Pkt, link: u64, dst: bool) {
+    let l3 = p.l3.to_u64()
+    if p.net == 4u8 {
+        if dst { put_ip4(mut o, ip4_dst(b, l3, (r8(b, l3) & 15u64) * 4u64)) } else { put_ip4(mut o, r32(b, l3 + 12u64)) }
+    } else if p.net == 6u8 {
+        put_ip6(mut o, b, if dst { ip6_dst_at(b, l3) } else { l3 + 8u64 })
+    } else {
+        // An IP header that was cut short may still hold the source.
+        let (et, at) = find_l3(b, link)
+        if !dst && et == 0x0800u64 && at + 16u64 <= b.len() && r8(b, at) >= 0x45u64 && r8(b, at) < 0x50u64 {
+            let said = r16(b, at + 2u64)
+            if said == 0u64 || said >= (r8(b, at) & 15u64) * 4u64 { put_ip4(mut o, r32(b, at + 12u64)); return }
+        }
+        if !dst && et == 0x86ddu64 && at + 24u64 <= b.len() && (r8(b, at) >> 4u64) == 6u64 { put_ip6(mut o, b, at + 8u64); return }
+        if link == LINK_ETHER { if b.len() >= 14u64 { put_mac(mut o, b, if dst { 0u64 } else { 6u64 }) } }
+        else if is_cooked(link) && !dst && b.len() >= cooked(link).addr {
+            let c = cooked(link)
+            let n = r8(b, c.addr - 1u64)
+            if c.addr + n > b.len() { return }
+            if n == 4u64 { put_ip4(mut o, r32(b, c.addr)) } else if n == 6u64 { put_mac(mut o, b, c.addr) }
+        } else if any_ip(link) { o.push_str("N/A") }
+    }
+}
+
+/// The summary column of packet `i`.
+pub fn put_info(mut o: std.bytes.Bytes, d: [u8], cap: Capture, i: u64, p: Pkt) {
+    let b = bytes_of(d, p)
+    let all = b.len()
+    if p.net == 4u8 || p.net == 6u8 { b = b[0u64..min64(all, max64(ip_end(b, p.l3.to_u64(), p.net), p.l4.to_u64()))] }
+    let link = cap.ifaces[p.iface.to_u64()].link
+    let failed = false
+    try {
+        if p.net == NET_ARP {
+            put_arp_info(mut o, b, p.l3.to_u64())?
+            let (at, n) = cap.twins_of(i)
+            if n > 0u64 { o.push_str(" (duplicate use of ${ip4_str(cap.twins[at + n - 1u64].ip)} detected!)") }
+        } else { match p.tp {
+            1u8 => { put_tcp_info(mut o, b, cap, i, p)? }
+            2u8 => { put_udp_info(mut o, b, p)? }
+            3u8 => { put_icmp_info(mut o, b, cap, i, p)? }
+            4u8 => { put_icmp6_info(mut o, b, cap, i, p)? }
+            5u8 => { put_frag_info(mut o, b, p) }
+            7u8 => { put_cut_info(mut o, b, p)? }
+            _ => { put_other_info(mut o, b, link, p) }
+        } }
+    } catch { Short { .. } => { failed = true } }
+    // Only reading everything tells whether something further on is missing. That is slow, so it is
+    // left out where nothing can be.
+    let whole = p.cap >= p.len
+    if !failed && (p.tp == TP_TCP || p.tp == TP_FRAG || (p.tp == TP_UDP && app_of(b, p) == APP_NONE)) { return }
+    if !failed && whole && (p.net != 0u8 || !is_ip(b, link)) && !(is_cooked(link) && b.len() < cooked(link).size) { return }
+    let how = if p.tp == TP_TCP { if !whole && b.len() == all { 1u8 } else { 2u8 } } else { verdict(d, cap, i) }
+    match how {
+        1u8 => { o.push_str("[Packet size limited during capture]") }
+        2u8 => { o.push_str("[Malformed Packet]") }
+        _ => {}
+    }
+}
+
+priv fn is_ip(b: [u8], link: u64) -> bool {
+    let (et, _) = find_l3(b, link)
+    et == 0x0800u64 || et == 0x86ddu64
+}
+
+priv fn put_ports(mut o: std.bytes.Bytes, b: [u8], l4: u64) fails { Short } {
+    let s = c16(b, l4)?
+    let d = c16(b, l4 + 2u64)?
+    o.push_u64(s)
+    o.push_str(" → ")
+    o.push_u64(d)
+}
+
+priv fn put_cut_info(mut o: std.bytes.Bytes, b: [u8], p: Pkt) fails { Short } {
+    put_ports(mut o, b, p.l4.to_u64())?
+    if proto_at(b, p) == 17u64 {
+        let len = c16(b, p.l4.to_u64() + 4u64)?
+        put_udp_len(mut o, b, p, len)
+        if len < 8u64 { return }
+    }
+    fail Short {}
+}
+
+priv fn put_other_info(mut o: std.bytes.Bytes, b: [u8], link: u64, p: Pkt) {
+    if p.net == 0u8 {
+        let (et, at) = find_l3(b, link)
+        if et == 0x0800u64 && at < b.len() { put_bogus4(mut o, b[at..b.len()], any_ip(link)); return }
+        if et == 0x86ddu64 {
+            if at >= b.len() { return }
+            if (r8(b, at) >> 4u64) != 6u64 { o.push_str(if no_type(link) { "Bogus IPv6 version (${r8(b, at) >> 4u64}, must be 6)" } else { "IPv6" }) }
+            else if p.len.to_u64() < at + 40u64 { o.push_str("Invalid IPv6 header (${p.len.to_u64() - at} bytes, need exactly 40)") }
+            return
+        }
+        if et == 0x0800u64 { return }
+        if link == LINK_ETHER && et < 1536u64 && b.len() >= 14u64 {
+            o.push_str(if et <= 1500u64 { "IEEE 802.3 Ethernet " } else { "Ethernet Unknown: Invalid length/type: 0x${hx(et, 4u64)} ($et)" })
+            return
+        }
+        let name = etype_name(et)
+        if name.len() > 0u64 { o.push_str(name); return }
+        if is_cooked(link) && b.len() >= cooked(link).kind + 2u64 {
+            let c = cooked(link)
+            let kind = if c.kind_len == 1u64 { r8(b, c.kind) } else { r16(b, c.kind) }
+            o.push_str(if kind > 4u64 { "Unknown ($kind)" } else { cooked_name(kind) })
+        } else if is_raw(link) { o.push_str("Raw packet data") }
+        else if link == LINK_NULL || link == LINK_LOOP { o.push_str("Null/Loopback") }
+        else if link == LINK_ETHER { o.push_str("Ethernet II") }
+        return
+    }
+    let proto = proto_at(b, p)
+    if (proto == 4u64 || proto == 41u64) { return }
+    if p.net == 6u8 {
+        match proto {
+            0u64 => { o.push_str("IPv6 hop-by-hop options"); return }
+            43u64 => { o.push_str("IPv6 routing"); return }
+            44u64 => { return }
+            60u64 => { o.push_str("IPv6 destination options"); return }
+            _ => {}
+        }
+        if proto == 59u64 { o.push_str("IPv6 no next header"); return }
+        o.push_str("Unknown IP Protocol: ")
+    }
+    o.push_str(proto_name(proto))
+    o.push_str(" (")
+    o.push_u64(proto)
+    o.push_byte(41u8)
+}
+
+/// What is wrong with an IPv4 header that could not be read.
+priv fn put_bogus4(mut o: std.bytes.Bytes, h: [u8], any: bool) {
+    let hlen = (r8(h, 0u64) & 15u64) * 4u64
+    if any && (r8(h, 0u64) >> 4u64) != 4u64 { o.push_str("Bogus IP version (${r8(h, 0u64) >> 4u64})"); return }
+    if (r8(h, 0u64) >> 4u64) != 4u64 { o.push_str("Bogus IPv4 version (${r8(h, 0u64) >> 4u64}, must be 4)"); return }
+    if hlen < 20u64 { o.push_str("Bogus IP header length ($hlen, must be at least 20)"); return }
+    if h.len() >= 4u64 && r16(h, 2u64) != 0u64 && r16(h, 2u64) < hlen { o.push_str("Bogus IP length (${r16(h, 2u64)}, less than header length $hlen)") }
+}
+
+pub fn proto_name(v: u64) -> str {
+    let s = ip_proto_name(v)
+    if s.len() > 0u64 { s } else { "Unknown" }
+}
+
+priv fn put_frag_info(mut o: std.bytes.Bytes, b: [u8], p: Pkt) {
+    let l3 = p.l3.to_u64()
+    if p.net == 4u8 {
+        let proto = r8(b, l3 + 9u64)
+        o.push_str("Fragmented IP protocol (proto=")
+        o.push_str(proto_name(proto))
+        o.push_byte(32u8)
+        o.push_u64(proto)
+        o.push_str(", off=")
+        o.push_u64((r16(b, l3 + 6u64) & 0x1fffu64) * 8u64)
+        o.push_str(", ID=")
+        hex(mut o, r16(b, l3 + 4u64), 4u64)
+        o.push_byte(41u8)
+        return
+    }
+    let at = p.l4.to_u64() - 8u64
+    let bits = r16(b, at + 2u64)
+    o.push_str("IPv6 fragment (off=")
+    o.push_u64(bits & 0xfff8u64)
+    o.push_str(if (bits & 1u64) != 0u64 { " more=y ident=0x" } else { " more=n ident=0x" })
+    hex(mut o, r32(b, at + 4u64), 8u64)
+    o.push_str(" nxt=")
+    o.push_u64(r8(b, at))
+    o.push_byte(41u8)
+}
+
+// ---------------------------------------------------------------------------
+// ARP
+// ---------------------------------------------------------------------------
+
+priv fn arp_label(b: [u8], at: u64) -> str {
+    if at + 8u64 > b.len() { return "ARP" }
+    match r16(b, at + 6u64) { 3u64 | 4u64 => "RARP", 5u64 | 6u64 | 7u64 => "DRARP", 8u64 | 9u64 => "Inverse ARP", _ => "ARP" }
+}
+
+/// A hardware address of `n` bytes.
+pub fn put_hw(mut o: std.bytes.Bytes, b: [u8], at: u64, n: u64) {
+    for i in 0u64..n {
+        if i > 0u64 { o.push_byte(58u8) }
+        hex(mut o, r8(b, at + i), 2u64)
+    }
+}
+
+priv fn put_arp_info(mut o: std.bytes.Bytes, b: [u8], at: u64) fails { Short } {
+    want(b, at, 8u64)?
+    let hln = r8(b, at + 4u64)
+    let pln = r8(b, at + 5u64)
+    let op = r16(b, at + 6u64)
+    let sha = at + 8u64
+    let spa = sha + hln
+    let tha = spa + pln
+    let tpa = tha + hln
+    want(b, sha, 2u64 * (hln + pln))?
+    let ip = r16(b, at + 2u64) == 0x0800u64 && pln == 4u64
+    if op == 1u64 || op == 2u64 {
+        let same = std.bytes.eq(b[spa..(spa + pln)], b[tpa..(tpa + pln)])
+        if op == 1u64 {
+            if same {
+                let zero = true
+                for k in 0u64..hln { if b[tha + k] != 0u8 { zero = false } }
+                o.push_str(if zero { "ARP Announcement for " } else { "Gratuitous ARP for " })
+                put_proto_addr(mut o, b, tpa, pln, ip)
+                if !zero { o.push_str(" (Request)") }
+                return
+            }
+            o.push_str("Who has ")
+            put_proto_addr(mut o, b, tpa, pln, ip)
+            if ip && r32(b, spa) == 0u64 { o.push_str("? (ARP Probe)"); return }
+            o.push_str("? Tell ")
+            put_proto_addr(mut o, b, spa, pln, ip)
+            return
+        }
+        if same {
+            o.push_str("Gratuitous ARP for ")
+            put_proto_addr(mut o, b, spa, pln, ip)
+            o.push_str(" (Reply)")
+            return
+        }
+        put_proto_addr(mut o, b, spa, pln, ip)
+        o.push_str(" is at ")
+        put_hw(mut o, b, sha, hln)
+        return
+    }
+    if op == 3u64 || op == 5u64 || op == 8u64 {
+        o.push_str("Who is ")
+        put_hw(mut o, b, tha, hln)
+        o.push_str("? Tell ")
+        put_hw(mut o, b, sha, hln)
+    } else if op == 4u64 || op == 6u64 {
+        put_hw(mut o, b, tha, hln)
+        o.push_str(" is at ")
+        put_proto_addr(mut o, b, tpa, pln, ip)
+    } else if op == 9u64 {
+        put_hw(mut o, b, sha, hln)
+        o.push_str(" is at ")
+        put_proto_addr(mut o, b, spa, pln, ip)
+    } else {
+        if op == 0u64 || op == 65535u64 { o.push_str("Reserved opcode $op"); return }
+        o.push_str("Unknown ARP opcode 0x")
+        hex(mut o, op, 4u64)
+    }
+}
+
+pub fn put_proto_addr(mut o: std.bytes.Bytes, b: [u8], at: u64, n: u64, ip: bool) {
+    if n == 0u64 { o.push_str("<No address>"); return }
+    if ip { put_ip4(mut o, r32(b, at)); return }
+    for i in 0u64..n { hex(mut o, r8(b, at + i), 2u64) }
+}
+
+// ---------------------------------------------------------------------------
+// UDP
+// ---------------------------------------------------------------------------
+
+priv fn put_udp_len(mut o: std.bytes.Bytes, b: [u8], p: Pkt, said: u64) {
+    let room = l4_len(b, p)
+    let jumbo = said == 0u64 && p.net == 6u8
+    let len = if jumbo { room } else { said }
+    if len < 8u64 {
+        o.push_str(" [BAD UDP LENGTH ")
+        o.push_u64(len)
+        o.push_str(" < 8]")
+        return
+    }
+    if len > room {
+        o.push_str(" [BAD UDP LENGTH ")
+        o.push_u64(len)
+        o.push_str(" > IP PAYLOAD LENGTH]")
+    }
+    o.push_str(" Len=")
+    o.push_u64(len - 8u64)
+    if jumbo { o.push_str(" [Jumbogram]") }
+}
+
+priv fn put_udp_info(mut o: std.bytes.Bytes, b: [u8], p: Pkt) fails { Short } {
+    let l4 = p.l4.to_u64()
+    let app = app_of(b, p)
+    if app != APP_NONE {
+        let (m, _) = udp_payload(b, p)
+        put_dns_info(mut o, m, app == APP_MDNS)?
+        return
+    }
+    put_ports(mut o, b, l4)?
+    put_udp_len(mut o, b, p, r16(b, l4 + 4u64))
+}
+
+// ---------------------------------------------------------------------------
+// ICMP
+// ---------------------------------------------------------------------------
+
+/// The text for an ICMP code, or an empty string when the type has no codes.
+pub fn icmp_code_text(kind: u64, code: u64) -> str {
+    let s: str = match kind {
+        3u64 => icmp_unreach_name(code),
+        5u64 => icmp_redirect_name(code),
+        11u64 => icmp_ttl_name(code),
+        12u64 => icmp_param_name(code),
+        6u64 => if code == 0u64 { "Alternate address for host" } else { "" }
+        9u64 => match code { 0u64 => "Normal router advertisement", 16u64 => "Does not route common traffic", _ => "" }
+        40u64 => match code {
+            0u64 => "Bad SPI", 1u64 => "Authentication Failed", 2u64 => "Decompression Failed", 3u64 => "Decryption Failed"
+            4u64 => "Need Authentication", 5u64 => "Need Authorization", _ => ""
+        }
+        42u64 => if code == 0u64 { "No error" } else { "" }
+        43u64 => match code {
+            0u64 => "No error", 1u64 => "Malformed Query", 2u64 => "No Such Interface", 3u64 => "No Such Table Entry"
+            4u64 => "Multiple Interfaces Satisfy Query", _ => ""
+        }
+        _ => { return "" }
+    }
+    if s.len() > 0u64 { s } else { "Unknown code: $code" }
+}
+
+pub fn icmp_kind_text(kind: u64) -> str {
+    let s = icmp_type_name(kind)
+    if s.len() > 0u64 { s } else { "Unknown ICMP (obsolete or malformed?)" }
+}
+
+priv fn put_icmp_info(mut o: std.bytes.Bytes, b: [u8], cap: Capture, i: u64, p: Pkt) fails { Short } {
+    let l4 = p.l4.to_u64()
+    let kind = c8(b, l4)?
+    let code = c8(b, l4 + 1u64)?
+    c8(b, l4 + 5u64)?
+    let name = if kind == 9u64 && (code == 0u64 || code == 16u64) { "Mobile IP Advertisement" } else { icmp_kind_text(kind) }
+    o.push_str(name)
+    for _ in name.len()..20u64 { o.push_byte(32u8) }
+    let what = icmp_code_text(kind, code)
+    if what.len() > 0u64 {
+        o.push_str(" (")
+        o.push_str(what)
+        o.push_byte(41u8)
+    }
+    let ident = kind == 0u64 || kind == 8u64 || (kind >= 13u64 && kind <= 18u64)
+    if !ident { return }
+    let id = c16(b, l4 + 4u64)?
+    let seq = c16(b, l4 + 6u64)?
+    o.push_str(" id=0x")
+    hex(mut o, id, 4u64)
+    o.push_str(", seq=")
+    o.push_u64(seq)
+    o.push_byte(47u8)
+    o.push_u64(((seq & 255u64) << 8u64) | (seq >> 8u64))
+    o.push_str(", ttl=")
+    o.push_u64(r8(b, p.l3.to_u64() + 8u64))
+    if kind == 0u64 || kind == 8u64 { put_ping(mut o, cap, i, kind == 8u64, is_group4(ip4_dst(b, p.l3.to_u64(), (r8(b, p.l3.to_u64()) & 15u64) * 4u64))) }
+}
+
+/// 0 for a unicast address, 1 for multicast, 2 for broadcast.
+priv fn is_group4(v: u64) -> u64 { if v == 0xffffffffu64 { 2u64 } else if (v >> 28u64) == 14u64 { 1u64 } else { 0u64 } }
+
+/// How an echo request and its reply were matched.
+priv fn put_ping(mut o: std.bytes.Bytes, cap: Capture, i: u64, request: bool, group: u64) {
+    match cap.ping_of(i) {
+        .Some(x) => {
+            o.push_str(if request { " (reply in " } else { " (request in " })
+            o.push_u64(x)
+            o.push_byte(41u8)
+        }
+        .None => {
+            if !request { return }
+            o.push_str(if group == 0u64 { " (no response found!)" } else if group == 1u64 { " (multicast)" } else { " (broadcast)" })
+        }
+    }
+}
+
+priv fn put_icmp6_info(mut o: std.bytes.Bytes, b: [u8], cap: Capture, i: u64, p: Pkt) fails { Short } {
+    let l4 = p.l4.to_u64()
+    let kind = c8(b, l4)?
+    put_name(mut o, icmp6_type_name(kind), kind)
+    c8(b, l4 + 1u64)?
+    c16(b, l4 + 2u64)?
+    if kind == 128u64 || kind == 129u64 {
+        let id = c16(b, l4 + 4u64)?
+        let seq = c16(b, l4 + 6u64)?
+        o.push_str(" id=0x")
+        hex(mut o, id, 4u64)
+        o.push_str(", seq=")
+        o.push_u64(seq)
+        o.push_str(", hop limit=")
+        o.push_u64(r8(b, p.l3.to_u64() + 7u64))
+        put_ping(mut o, cap, i, kind == 128u64, if b[p.l3.to_u64() + 24u64] == 255u8 { 1u64 } else { 0u64 })
+        return
+    }
+    if kind < 133u64 || kind > 137u64 { return }
+    let end = l4 + l4_len(b, p)
+    let at: u64 = 0u64
+    if kind == 133u64 { at = l4 + 8u64 }
+    else if kind == 134u64 { at = l4 + 16u64 }
+    else {
+        want(b, l4 + 8u64, 16u64)?
+        if kind == 135u64 {
+            o.push_str(" for ")
+            put_ip6(mut o, b, l4 + 8u64)
+        } else if kind == 136u64 {
+            o.push_byte(32u8)
+            put_ip6(mut o, b, l4 + 8u64)
+            o.push_str(" (")
+            let f = r8(b, l4 + 4u64)
+            let sep = false
+            if (f & 128u64) != 0u64 { o.push_str("rtr"); sep = true }
+            if (f & 64u64) != 0u64 { if sep { o.push_str(", ") }; o.push_str("sol"); sep = true }
+            if (f & 32u64) != 0u64 { if sep { o.push_str(", ") }; o.push_str("ovr"); sep = true }
+            if !sep { o.push_str("none") }
+            o.push_byte(41u8)
+        }
+        at = l4 + (if kind == 137u64 { 40u64 } else { 24u64 })
+    }
+    // Link-layer addresses in the options.
+    while at + 2u64 <= end {
+        let opt = c8(b, at)?
+        let size = c8(b, at + 1u64)? * 8u64
+        if size == 0u64 { return }
+        if (opt == 1u64 || opt == 2u64) && size == 8u64 {
+            want(b, at + 2u64, 6u64)?
+            o.push_str(if opt == 1u64 { " from " } else { " is at " })
+            put_mac(mut o, b, at + 2u64)
+        }
+        at += size
+    }
+}
+
+pub fn icmp6_code_text(kind: u64, code: u64) -> str {
+    let s: str = match kind {
+        1u64 => { let s = icmp6_unreach_name(code); return if s.len() > 0u64 { s } else { "Unknown" } }
+        3u64 => icmp6_time_name(code),
+        4u64 => icmp6_param_name(code),
+        _ => { return "" }
+    }
+    if s.len() > 0u64 { s } else { "Unknown ($code)" }
+}
+
+// ---------------------------------------------------------------------------
+// TCP
+// ---------------------------------------------------------------------------
+
+/// The flag names, as in `SYN, ACK`. `ace` reads the three ECN bits as one counter.
+pub fn put_flags(mut o: std.bytes.Bytes, flags: u64, ace: bool) {
+    let from = o.len()
+    let names = ["FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR", "AE"]
+    for i in 0u64..(if ace { 6u64 } else { 9u64 }) {
+        if (flags & (1u64 << i)) == 0u64 { continue }
+        if o.len() > from { o.push_str(", ") }
+        o.push_str(names[i])
+    }
+    if ace {
+        o.push_str(", ACE=")
+        o.push_u64((flags >> 6u64) & 7u64)
+    }
+    if (flags & 0xe00u64) != 0u64 {
+        if o.len() > from { o.push_str(", ") }
+        o.push_str("Reserved")
+    }
+    if o.len() == from { o.push_str("<None>") }
+}
+
+priv fn put_analysis(mut o: std.bytes.Bytes, cap: Capture, i: u64, a: u16) {
+    if (a & A_ZWPROBE_ACK) != 0u16 { o.push_str("[TCP ZeroWindowProbeAck] ") }
+    if (a & A_ZEROWIN) != 0u16 { o.push_str("[TCP ZeroWindow] ") }
+    if (a & A_ZWPROBE) != 0u16 { o.push_str("[TCP ZeroWindowProbe] ") }
+    if (a & A_DUPACK) != 0u16 {
+        if cap.dup_of(i) is .Some(d) {
+            o.push_str("[TCP Dup ACK ")
+            o.push_u64(d.of.to_u64())
+            o.push_byte(35u8)
+            o.push_u64(d.num.to_u64())
+            o.push_str("] ")
+        }
+    }
+    if (a & A_KEEPALIVE_ACK) != 0u16 { o.push_str("[TCP Keep-Alive ACK] ") }
+    if (a & A_KEEPALIVE) != 0u16 { o.push_str("[TCP Keep-Alive] ") }
+    if (a & A_WINFULL) != 0u16 { o.push_str("[TCP Window Full] ") }
+    if (a & A_WINUPD) != 0u16 { o.push_str("[TCP Window Update] ") }
+    if (a & A_ACK_LOST) != 0u16 { o.push_str("[TCP ACKed unseen segment] ") }
+    if (a & A_LOST) != 0u16 { o.push_str("[TCP Previous segment not captured] ") }
+    if (a & A_OOO) != 0u16 { o.push_str("[TCP Out-Of-Order] ") }
+    if (a & A_SPURIOUS) != 0u16 { o.push_str("[TCP Spurious Retransmission] ") }
+    if (a & A_FAST) != 0u16 { o.push_str("[TCP Fast Retransmission] ") }
+    if (a & A_RETRANS) != 0u16 { o.push_str("[TCP Retransmission] ") }
+    if (a & A_REUSED) != 0u16 { o.push_str("[TCP Port numbers reused] ") }
+}
+
+@inline priv fn put_num(mut o: std.bytes.Bytes, label: str, v: u64) {
+    o.push_str(label)
+    o.push_u64(v)
+}
+
+/// The window after scaling, as the conversation's handshake set it.
+pub fn scaled_window(win: u64, flags: u64, side: Side) -> u64 {
+    if (flags & F_SYN) != 0u64 || side.scale <= 0i32 { win } else { win << side.scale.to_u64() }
+}
+
+priv fn put_tcp_info(mut o: std.bytes.Bytes, b: [u8], cap: Capture, i: u64, p: Pkt) fails { Short } {
+    let from = o.len()
+    if p.ana != 0u16 { put_analysis(mut o, cap, i, p.ana) }
+    let words = o.len()
+    try { put_segment(mut o, b, cap, p)? } catch {
+        Short { bad } => {
+            // The analysis is only shown for segments that could be read to the end.
+            let rest = std.bytes.Bytes.with_capacity(o.len() - words)
+            rest.push_bytes(o.view_of()[words..o.len()])
+            o.truncate(from)
+            o.push_bytes(rest.view_of())
+            fail Short { bad }
+        }
+    }
+}
+
+priv fn put_segment(mut o: std.bytes.Bytes, b: [u8], cap: Capture, p: Pkt) fails { Short } {
+    let l4 = p.l4.to_u64()
+    put_ports(mut o, b, l4)?
+    let c = cap.tcp[p.conv.to_u64()]
+    let f = (p.dir & D_HI).to_u64()
+    let me: Side = c.side[f]
+    let base = c.side[1u64 - f].base.to_u64()
+    let flags = r16(b, l4 + 12u64) & 4095u64
+    let hlen = (r8(b, l4 + 12u64) >> 4u64) * 4u64
+    o.push_str(" [")
+    put_flags(mut o, flags, c.ace && (flags & F_SYN) == 0u64)
+    put_num(mut o, "] Seq=", seq_sub(r32(b, l4 + 4u64), me.base.to_u64()))
+    let ack = r32(b, l4 + 8u64)
+    if (flags & F_ACK) != 0u64 { put_num(mut o, " Ack=", seq_sub(ack, base)) }
+    if hlen < 20u64 {
+        put_num(mut o, ", bogus TCP header length (", hlen)
+        o.push_str(", must be at least 20)")
+        return
+    }
+    put_num(mut o, " Win=", scaled_window(c16(b, l4 + 14u64)?, flags, me))
+    let urg = c16(b, l4 + 18u64)?
+    if (flags & F_URG) != 0u64 { put_num(mut o, " Urg=", urg) }
+    let size = l4_len(b, p)
+    if size >= hlen { put_num(mut o, " Len=", size - hlen) }
+    if hlen > 20u64 { put_tcp_options(mut o, b, l4 + 20u64, l4 + hlen, base, if (flags & F_ACK) != 0u64 { seq_sub(ack, base) } else { ack })? }
+}
+
+priv fn put_tcp_options(mut o: std.bytes.Bytes, b: [u8], from: u64, end: u64, base: u64, ack: u64) fails { Short } {
+    let i = from
+    while i < end {
+        let kind = c8(b, i)?
+        if kind == 0u64 {
+            while i < end { if c8(b, i)? != 0u64 { return }; i += 1u64 }
+            return
+        }
+        if kind == 1u64 { i += 1u64; continue }
+        if i + 1u64 >= end { return }
+        let n = c8(b, i + 1u64)?
+        if n < 2u64 || i + n > end { return }
+        want(b, i, n)?
+        let v = i + 2u64
+        match kind {
+            2u64 => { if n == 4u64 { put_num(mut o, " MSS=", r16(b, v)) } }
+            3u64 => { if n == 3u64 { put_num(mut o, " WS=", 1u64 << min64(r8(b, v), 14u64)) } }
+            4u64 => { o.push_str(" SACK_PERM") }
+            5u64 => {
+                let at = v
+                // Wireshark takes a missing first range for a repeated one, and then fails to read it.
+                if n < 10u64 && at_or_before(0u64, ack) { fail Short {} }
+                while at + 8u64 <= i + n {
+                    put_num(mut o, " SLE=", seq_sub(r32(b, at), base))
+                    put_num(mut o, " SRE=", seq_sub(r32(b, at + 4u64), base))
+                    at += 8u64
+                }
+            }
+            6u64 | 7u64 => { if n == 6u64 { put_num(mut o, " ECHO=", r32(b, v)) } }
+            8u64 => {
+                if n == 10u64 {
+                    put_num(mut o, " TSval=", r32(b, v))
+                    put_num(mut o, " TSecr=", r32(b, v + 4u64))
+                }
+            }
+            11u64 | 12u64 | 13u64 => { if n == 6u64 { put_num(mut o, " CC=", r32(b, v)) } }
+            19u64 => { o.push_str(" MD5") }
+            28u64 => { if n == 4u64 { put_num(mut o, " USER_TO=", r16(b, v) & 0x7fffu64) } }
+            29u64 => { o.push_str("TCP AO") }
+            34u64 => { o.push_str(if n == 2u64 { " TFO=R" } else { " TFO=C" }) }
+            172u64 | 174u64 => { put_acc_ecn(mut o, b, v, n - 2u64, kind == 172u64) }
+            253u64 | 254u64 => {
+                if n >= 4u64 {
+                    let id = r16(b, v)
+                    if id == 0xf989u64 { o.push_str(if n == 4u64 { " TFO=R" } else { " TFO=C" }) }
+                    else if (id | 1u64) == 0xacc1u64 { put_acc_ecn(mut o, b, v + 2u64, n - 4u64, id == 0xacc0u64) }
+                    else if id != 0x00acu64 { o.push_str(" ExID="); o.push_hex(id, 0u64, .Upper) }
+                }
+            }
+            _ => {}
+        }
+        i += n
+    }
+}
+
+/// The byte counters of the Accurate ECN option, whose order depends on the option kind.
+priv fn put_acc_ecn(mut o: std.bytes.Bytes, b: [u8], at: u64, n: u64, order0: bool) {
+    if n == 0u64 { o.push_str(" AccECN"); return }
+    if n != 3u64 && n != 6u64 && n != 9u64 { return }
+    put_num(mut o, if order0 { " EE0B=" } else { " EE1B=" }, r24(b, at))
+    if n >= 6u64 { put_num(mut o, " ECEB=", r24(b, at + 3u64)) }
+    if n >= 9u64 { put_num(mut o, if order0 { " EE1B=" } else { " EE0B=" }, r24(b, at + 6u64)) }
+}

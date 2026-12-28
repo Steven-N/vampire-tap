@@ -1,0 +1,229 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// VoIP calls and SIP flows, found by Wireshark's ui/voip_calls.c; the columns of ui/qt/models/voip_calls_info_model.cpp and
+// what ui/qt/voip_calls_dialog.cpp does with them.
+//   Copyright 2003, Ericsson Italy; by Alejandro Vaquero, Francisco Alcoba
+//   Copyright 2004, Iskratel; by Miha Jemec
+//
+// Screen: src/gui/screen/voip.blood. Ledger: D-TEL-01 to 13.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Calls: `voip,calls` and `voip,sip`
+// ============================================================================
+//
+// `calls` leaves out SIP requests that do not begin a call; `sip` has all. One row for each call, in the order they begin.
+// The key of a row is `number of its first packet * 65536 + number of the call`, see [[call_key]].
+//
+// The calls are found by some twenty taps, which C starts and ends itself; `r.data` is its `voip_calls_tapinfo_t`.
+//
+//     shown      value: 1 to count only the packets shown
+//     absolute   value: 1 for the time of day instead of the time since the first packet
+//     filter     answers with a filter for the messages of the calls and their streams
+//     streams    answers with the keys of the RTP streams of the calls, a space between: see [[stream_key]]
+
+fn voip_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let info = voip_new(mut c, if args.starts_with("sip") { ws.at_of.FLOW_ALL } else { ws.at_of.FLOW_ONLY_INVITES })?
+    r.data = info
+    c.voip_calls_init_all_taps(info)?
+    // As in Wireshark's window: with a display filter only what it shows is counted at first.
+    if c.u32(CF + ws.at_of.capture_file_dfilter) != 0 {
+        c.voip_calls_set_apply_display_filter(info, true)?
+        r.flags = RTP_SHOWN
+    }
+    r.heed = .Packets
+    ""
+}
+/// What C counts in; its taps do not run yet. `which`: one of C's FLOW_….
+fn voip_new(mut c: rt.Cx, which: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let info = c.g_malloc0(ws.at_of.size_voip_calls_tapinfo_t)?
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_tap_reset, ws.f.cb_voip_reset)
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_callsinfos, c.g_queue_new()?)
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_h225_cstype, ws.at_of.H225_OTHER)
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_fs_option, which)
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_graph_analysis, c.sequence_analysis_info_new()?)
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_session, c.u32(CF + ws.at_of.capture_file_epan))
+    info
+}
+/// A new run begins. C forgets its calls only if it is told to, and the messages never.
+pub fn rt.Cx.cb_voip_reset(mut c: rt.Cx, info: u32) needs { rt.World } fails { rt.Thrown } {
+    c.voip_calls_reset_all_taps(info)?
+    c.sequence_analysis_info_free(c.u32(info + ws.at_of._voip_calls_tapinfo_graph_analysis))?
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_graph_analysis, c.sequence_analysis_info_new()?)
+    // Another file may be open by now.
+    c.set_u32(info + ws.at_of._voip_calls_tapinfo_session, c.u32(CF + ws.at_of.capture_file_epan))
+}
+
+fn voip_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { voip_end(mut c, r.data)? }
+/// Ends the taps, and frees what [[voip_new]] made.
+fn voip_end(mut c: rt.Cx, info: u32) needs { rt.World } fails { rt.Thrown } {
+    c.voip_calls_remove_all_tap_listeners(info)?
+    c.voip_calls_reset_all_taps(info)?
+    c.g_queue_free(c.u32(info + ws.at_of._voip_calls_tapinfo_callsinfos))?
+    c.sequence_analysis_info_free(c.u32(info + ws.at_of._voip_calls_tapinfo_graph_analysis))?
+    c.g_free(info)?
+}
+
+// ---------------------------------------------------------------------------
+// What belongs to a call
+// ---------------------------------------------------------------------------
+
+/// The calls: each is a `voip_calls_info_t`.
+fn voip_list(c: rt.Cx, info: u32) -> Vec<u32> { queue_at(c, c.u32(info + ws.at_of._voip_calls_tapinfo_callsinfos)) }
+/// The messages of all calls and the beginnings of their streams, in the order C met them: each is a `seq_analysis_item_t`.
+fn voip_messages(c: rt.Cx, info: u32) -> Vec<u32> {
+    let graph = c.u32(info + ws.at_of._voip_calls_tapinfo_graph_analysis)
+    if graph == 0 { [] } else { queue_at(c, c.u32(graph + ws.at_of._seq_analysis_info_items)) }
+}
+/// What a GQueue holds: it begins with a pointer to its first GList.
+fn queue_at(c: rt.Cx, queue: u32) -> Vec<u32> { if queue == 0 { [] } else { list_at(c, c.u32(queue)) } }
+
+/// What a call is called. Its number may be given anew when the filter changes; its first packet stays the same.
+@overflow(wrap)
+fn call_key(c: rt.Cx, call: u32) -> u64 {
+    let first = c.u32(call + ws.at_of._voip_calls_info_start_fd)
+    (if first == 0 { 0u64 } else { c.u32(first + ws.at_of.frame_data_num).to_u64() }) * 65536 + c.u16(call + ws.at_of._voip_calls_info_call_num).to_u64()
+}
+/// The numbers of the calls with these keys, as they stand in `conv_num` of the messages.
+@overflow(wrap)
+fn calls_named(keys: Vec<u64>) -> std.Set<u32> {
+    let out: std.Set<u32> = std.Set.new()
+    for k in keys { let _ = out.insert((k & 0xFFFF).to_u32()) }
+    out
+}
+
+/// The RTP streams of these calls, each a `rtpstream_info_t`, first those of the first call. A stream belongs to the call of
+/// the message that stands at its first packet, as VoipCallsDialog::tapDraw has it.
+@overflow(wrap)
+fn streams_of_calls(c: rt.Cx, info: u32, keys: Vec<u64>) -> Vec<u32> {
+    let call_at: std.Map<u32, u32> = std.Map.new()
+    for m in voip_messages(c, info) { let _ = call_at.insert(c.u32(m + ws.at_of._seq_analysis_item_frame_number), c.u16(m + ws.at_of._seq_analysis_item_conv_num).to_u32()) }
+    let of_call: std.Map<u32, Vec<u32>> = std.Map.new()
+    for p in list_at(c, c.u32(info + ws.at_of._voip_calls_tapinfo_rtpstream_list)) {
+        let first = c.u32(c.u32(p + ws.at_of.rtpstream_info_t_start_fd) + ws.at_of.frame_data_num)
+        let call = if call_at.contains(first) { call_at.get(first) ?? 0u32 } else { c.u16(p + ws.at_of.rtpstream_info_t_call_num).to_u32() }
+        let have = of_call.get(call) ?? []
+        have.push(p)
+        let _ = of_call.insert(call, have)
+    }
+    let out: Vec<u32> = []
+    let done: std.Set<u32> = std.Set.new()
+    for k in keys {
+        let call = (k & 0xFFFF).to_u32()
+        if done.contains(call) { continue }
+        let _ = done.insert(call)
+        for p in of_call.get(call) ?? [] { out.push(p) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn voip_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let absolute = (r.flags & RTP_ABSOLUTE) != 0
+    let f = Filler.new([
+        col("start", "Start Time", .Seconds), col("stop", "Stop Time", .Seconds), col("speaker", "Initial Speaker", .Text)
+        col("from", "From", .Text), col("to", "To", .Text), col("protocol", "Protocol", .Text), col("duration", "Duration", .Real { digits: 0 })
+        col("packets", "Packets", .Count), col("state", "State", .Text), col("comments", "Comments", .Text)
+    ])
+    for p in voip_list(c, r.data) {
+        let first = c.u32(p + ws.at_of._voip_calls_info_start_fd)
+        let last = c.u32(p + ws.at_of._voip_calls_info_stop_fd)
+        f.row(call_key(c, p), if first == 0 { 0u32 } else { c.u32(first + ws.at_of.frame_data_num) })
+        for (fd, at) in [(first, ws.at_of._voip_calls_info_start_rel_ts), (last, ws.at_of._voip_calls_info_stop_rel_ts)] {
+            let s = seconds_at(c, p + at)
+            if absolute { f.both(if fd == 0 { "" } else { day_text(mut c, fd + ws.at_of.frame_data_abs_ts, 0) }, s) } else { f.num(s) }
+        }
+        f.text(wmem_text(mut c, c.address_to_display(0, p + ws.at_of._voip_calls_info_initial_speaker)?)?)
+        f.text(text_at(c, c.u32(p + ws.at_of._voip_calls_info_from_identity)))
+        f.text(text_at(c, c.u32(p + ws.at_of._voip_calls_info_to_identity)))
+        let protocol = c.u32(p + ws.at_of._voip_calls_info_protocol)
+        let own = c.u32(p + ws.at_of._voip_calls_info_protocol_name)
+        f.text(text_at(c, if protocol == ws.at_of.VOIP_COMMON && own != 0 { own } else { c.u32(ws.g.voip_protocol_name + protocol * 4) }))
+        // Whole seconds of the clock, not of the time that passed: as Wireshark counts.
+        let long = if first == 0 || last == 0 { 0i64 } else { c.i64(last + ws.at_of.frame_data_abs_ts) - c.i64(first + ws.at_of.frame_data_abs_ts) }
+        f.both(clock_text(long), long.to_f64())
+        f.num(c.u32(p + ws.at_of._voip_calls_info_npackets).to_f64())
+        f.text(text_at(c, c.u32(ws.g.voip_call_state_name + c.u32(p + ws.at_of._voip_calls_info_call_state) * 4)))
+        f.text(call_remark(c, p, protocol))
+        f.sheet.ink.push(.Plain)
+    }
+    [.Sheet { of: f.sheet }]
+}
+
+/// `01:02:03`.
+@overflow(wrap)
+fn clock_text(seconds: i64) -> str {
+    let o = std.bytes.Bytes.with_capacity(8)
+    let s = seconds.to_u32()
+    put_wide(mut o, (s / 3600).to_i32(), 2)
+    o.push_str(":")
+    put_wide(mut o, (s % 3600 / 60).to_i32(), 2)
+    o.push_str(":")
+    put_wide(mut o, (s % 60).to_i32(), 2)
+    o.into_str_lossy()
+}
+
+/// What is said about a call beside its columns: it depends on the protocol.
+priv fn call_remark(c: rt.Cx, call: u32, protocol: u32) -> str {
+    let own = c.u32(call + ws.at_of._voip_calls_info_prot_info)
+    if protocol == ws.at_of.VOIP_ISUP && own != 0 {
+        let net = c.u8(own + ws.at_of._isup_calls_info_ni)
+        return "$net-${c.u32(own + ws.at_of._isup_calls_info_opc)} → $net-${c.u32(own + ws.at_of._isup_calls_info_dpc)}"
+    }
+    if protocol == ws.at_of.VOIP_H323 && own != 0 {
+        let setup = c.bool(own + ws.at_of.h323_calls_info_t_is_faststart_Setup)
+        let fast = setup && (c.u32(call + ws.at_of._voip_calls_info_call_state) == ws.at_of.VOIP_CALL_SETUP || c.bool(own + ws.at_of.h323_calls_info_t_is_faststart_Proc))
+        return "Tunneling: ${on_or_off(c.bool(own + ws.at_of.h323_calls_info_t_is_h245Tunneling))}  Fast Start: ${on_or_off(fast)}"
+    }
+    text_at(c, c.u32(call + ws.at_of._voip_calls_info_call_comment))
+}
+priv fn on_or_off(on: bool) -> str { if on { "On" } else { "Off" } }
+
+// ---------------------------------------------------------------------------
+// What can be done with calls
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn voip_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let on = value == "1"
+    match verb {
+        "absolute" => { r.flags = if on { r.flags | RTP_ABSOLUTE } else { r.flags & ~RTP_ABSOLUTE }; .Draw }
+        "shown" => {
+            r.flags = if on { r.flags | RTP_SHOWN } else { r.flags & ~RTP_SHOWN }
+            c.voip_calls_set_apply_display_filter(r.data, on)?
+            .Again
+        }
+        "filter" => {
+            let wanted = calls_named(if keys.is_empty() { keys_in(value) } else { keys.clone() })
+            let o = std.bytes.Bytes.with_capacity(256)
+            for m in voip_messages(c, r.data) {
+                if !wanted.contains(c.u16(m + ws.at_of._seq_analysis_item_conv_num).to_u32()) { continue }
+                if o.len() > 0 { o.push_str(",") }
+                o.push_str("${c.u32(m + ws.at_of._seq_analysis_item_frame_number)}")
+            }
+            if o.len() == 0 { return .Nothing }
+            let list = o.into_str_lossy()
+            .Text { text: "frame.number in {$list} or rtp.setup-frame in {$list}" }
+        }
+        "streams" => {
+            let o = std.bytes.Bytes.with_capacity(256)
+            // C counts a stream anew each time it is set up; here it is one.
+            let said: std.Set<u64> = std.Set.new()
+            for p in streams_of_calls(c, r.data, if keys.is_empty() { keys_in(value) } else { keys.clone() }) {
+                let k = stream_key(mut c, p)?
+                if said.contains(k) { continue }
+                let _ = said.insert(k)
+                if o.len() > 0 { o.push_str(" ") }
+                o.push_str("$k")
+            }
+            .Text { text: o.into_str_lossy() }
+        }
+        _ => .Nothing
+    }
+}

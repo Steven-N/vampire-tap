@@ -1,0 +1,364 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The packet as a drawing: every protocol is a table of 32 bits a line, as in RFCs.
+// Which fields are in it and where follows ui/qt/packet_diagram.cpp of Wireshark, Copyright 1998 Gerald Combs.
+
+namespace vamptap
+
+pub const DIA_BITS: u64 = 32u64
+
+/// A field in the table, or bytes that nobody named. `bit` is where it stands in the table, not in the packet: of a long field only the
+/// first and the last line are drawn.
+pub struct Cell { line: Option<u64>, bit: u64, bits: u64, cut: bool }
+
+/// The table of one protocol: `line` is its line in the details, `rows` how many lines it has.
+pub struct Sheaf { line: u64, name: str, cells: Vec<Cell>, rows: u64 }
+
+/// Bits that a field takes: where it starts in its first byte, and how many, 0 for whole bytes.
+priv fn App.bits_of(s: App, k: u64) -> (u64, u64) {
+    if k < s.facts.len() && s.facts[k].bits > 0u8 { return (s.facts[k].bit.to_u64(), s.facts[k].bits.to_u64()) }
+    // Our own lines begin with a picture of the bits: `.... 0101 = Header Length: 20 bytes (5)`.
+    let t = s.tree.text(k)
+    let first: Option<u64> = .None
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        if c == 61u8 { return (if first is .Some(b) && count > 0u64 { (b, count) } else { (0u64, 0u64) }) }
+        if c == 32u8 { continue }
+        if c == 46u8 { at += 1u64; continue }
+        if c != 48u8 && c != 49u8 { return (0u64, 0u64) }
+        if first is .None { first = .Some(at) }
+        at += 1u64
+        count += 1u64
+    }
+    (0u64, 0u64)
+}
+
+/// Works out the tables. Called when the details change, so that drawing has little to do.
+pub fn App.lay_diagram(mut s: App) {
+    s.sheaves = []
+    if !s.view.diagram { return }
+    let top: u64 = 0u64
+    let k: u64 = 0u64
+    while k < s.tree.nodes.len() {
+        let end = s.below(k)
+        let n: Node = s.tree.nodes[k]
+        // The first line is the frame itself.
+        if top > 0u64 && n.len > 0u32 && !n.hidden { let x = s.sheaf(k, end); if x.cells.len() > 0u64 { s.sheaves.push(move x) } }
+        top += 1u64
+        k = end
+    }
+    s.settle()
+}
+
+priv fn App.sheaf(s: App, top: u64, end: u64) -> Sheaf {
+    let from = s.tree.nodes[top].at.to_u64()
+    let depth = s.tree.nodes[top].depth
+    let spans: Vec<(Option<u64>, u64, u64)> = []
+    let last: Option<u64> = .None
+    let k = top + 1u64
+    while k < end {
+        let n: Node = s.tree.nodes[k]
+        let here = k
+        k += 1u64
+        if n.depth != depth + 1u8 || n.gen || n.hidden || n.at.to_u64() < from { continue }
+        let (bit, bits) = s.bits_of(here)
+        let start = (n.at.to_u64() - from) * 8u64 + bit
+        let len = if bits > 0u64 { bits } else { n.len.to_u64() * 8u64 }
+        if len == 0u64 || (last is .Some(x) && start <= x) { continue }
+        last = .Some(start)
+        if spans.len() > 0u64 {
+            let (line, a, b) = spans[spans.len() - 1u64]
+            if a + b > start { spans[spans.len() - 1u64] = (line, a, start - a) }
+            else if a + b < start { spans.push((.None, a + b, start - a - b)) }
+        }
+        spans.push((.Some(here), start, len))
+    }
+    let out = Sheaf { line: top, name: s.title_of(top), cells: [], rows: 0u64 }
+    let bit: u64 = 0u64
+    for (line, _, len) in spans {
+        let (short, cut) = folded(bit % DIA_BITS, len)
+        out.cells.push(Cell { line, bit, bits: short, cut })
+        bit += short
+    }
+    out.rows = (bit + DIA_BITS - 1u64) / DIA_BITS
+    out
+}
+
+/// How many bits of a long field are drawn, and whether some are left out.
+priv fn folded(at: u64, len: u64) -> (u64, bool) {
+    if at + len <= DIA_BITS { return (len, false) }
+    let one = DIA_BITS - at
+    let rest = len - one
+    let cut = false
+    if at == 0u64 && rest >= DIA_BITS { rest = rest % DIA_BITS; cut = true }
+    let two = min64(rest, DIA_BITS)
+    rest -= two
+    if rest > DIA_BITS { rest = rest % DIA_BITS; cut = true }
+    (one + two + rest, cut)
+}
+
+/// The name of a protocol, without what is said about it.
+priv fn App.title_of(s: App, k: u64) -> str {
+    if k < s.facts.len() && s.facts[k].name.len() > 0u64 { return s.facts[k].name.clone() }
+    let t = s.tree.text(k)
+    t[0u64..split_title(t)].clone()
+}
+
+/// What is written in a cell: the name of the field, and below it all of the line if values are wanted.
+priv fn App.cell_words(s: App, k: u64) -> (str, str) {
+    let t = s.tree.text(k)
+    // The picture of the bits is in the drawing already.
+    let from: u64 = 0u64
+    if s.bits_of(k).1 > 0u64 { for i in 0u64..t.len() { if t.byte(i) == 61u8 { from = min64(i + 2u64, t.len()); break } } }
+    let words = t[from..t.len()]
+    let name: str = if k < s.facts.len() && s.facts[k].name.len() > 0u64 { s.facts[k].name.clone() } else { let cut = split_label(words); if cut > 2u64 { words[0u64..(cut - 2u64)].clone() } else { words.clone() } }
+    (name, words.clone())
+}
+
+// The room for one table, from its title to the next one.
+priv const DIA_TITLE: f32 = 26.0
+priv const DIA_SCALE: f32 = 18.0
+priv const DIA_GAP: f32 = 18.0
+priv const DIA_X: f32 = 14.0
+
+/// The width of a bit, and the height of a line.
+priv fn App.dia_size(s: App, w: f32) -> (f32, f32) {
+    let z = s.look.zoom
+    (fclamp((w - 2.0 * DIA_X - 6.0) / pt(DIA_BITS), 13.0 * z, 30.0 * z), (if s.view.diagram_values { 38.0 } else { 26.0 }) * z)
+}
+
+priv fn Sheaf.high(x: Sheaf, row: f32) -> f32 { DIA_TITLE + DIA_SCALE + pt(x.rows) * row + DIA_GAP }
+
+pub fn App.dia_most(s: App) -> f32 {
+    let r = s.panes().diagram
+    let (_, row) = s.dia_size(r.w)
+    let all: f32 = 8.0
+    for x in s.sheaves { all += x.high(row) }
+    fmax(all - r.h, 0.0)
+}
+
+/// How far it is moved to the left, where the pane is too narrow for 32 bits.
+pub fn App.dia_wide(s: App) -> f32 { let w = s.panes().diagram.w; fmax(s.dia_size(w).0 * pt(DIA_BITS) + 2.0 * DIA_X - w, 0.0) }
+
+/// Scrolls so that the cell of the selected line is seen.
+pub fn App.see_cell(mut s: App) {
+    let .Some(k) = s.line else { return }
+    let r = s.panes().diagram
+    if r.w <= 0.0 { return }
+    let (_, row) = s.dia_size(r.w)
+    let y: f32 = 8.0
+    for x in s.sheaves {
+        for c in x.cells {
+            if c.line != .Some(k.to_u64()) { continue }
+            let a = y + DIA_TITLE + DIA_SCALE + pt(c.bit / DIA_BITS) * row
+            if a < s.dia_top + 4.0 || a + row > s.dia_top + r.h { s.dia_top = a - r.h * 0.4 }
+            return
+        }
+        y += x.high(row)
+    }
+}
+
+/// The parts of a cell, line by line: x, width and line, in bits.
+priv fn Cell.parts(c: Cell) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let at = c.bit
+    let left = c.bits
+    while left > 0u64 {
+        let x = at % DIA_BITS
+        let w = min64(DIA_BITS - x, left)
+        out.push((x, w, at / DIA_BITS))
+        at += w
+        left -= w
+    }
+    out
+}
+
+priv fn draw_diagram(s: App, l: Look, p: Panes, mut v: ui.View<Act>) {
+    let r = p.diagram
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        fill(mut v, 0.0, HEAD_H - 1.0, r.w, 1.0, l.line, 0.0)
+        write(mut v, "Diagram", 12.0, r.w - 20.0, HEAD_H - 4.0, face(11.0, ui.FACE_SEMIBOLD), l.soft)
+    }
+    let (bit, row) = s.dia_size(r.w)
+    v.col("page", ui.Box { h: .Fixed(r.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        if s.sheaves.len() == 0u64 { write(mut v, "Nothing to draw.", 0.0, r.w, 20.0, ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), l.soft) }
+        let y = 8.0 - s.dia_top
+        for x in s.sheaves {
+            let high = x.high(row)
+            if y + high > 0.0 && y < r.h { draw_sheaf(s, l, x, DIA_X - s.dia_left, y, bit, row, r.h, mut v) }
+            y += high
+        }
+        thumb(l, r.w, r.h, r.h + s.dia_most(), s.dia_top, mut v)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        match e.kind {
+            .Down { button, .. } => {
+                let k = s.cell_at(e.x, e.y, r.w)
+                if button is .Right { return .Send(.AskMenu { of: .Diagram, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                if k is .Some(line) { .Send(.PickField { line }) } else { .Take }
+            }
+            .Wheel { dx, dy, precise, .. } => .Send(.ScrollDiagram { by: if precise { dy } else { dy * 40.0 }, side: dx })
+            .Key { key, .. } => match key {
+                .Down | .Right => .Send(.MoveField { by: 1 })
+                .Up | .Left => .Send(.MoveField { by: -1 })
+                .PageDown | .Space => .Send(.ScrollDiagram { by: r.h - 40.0 })
+                .PageUp => .Send(.ScrollDiagram { by: 40.0 - r.h })
+                .Home => .Send(.ScrollDiagram { by: -1.0e9 })
+                .End => .Send(.ScrollDiagram { by: 1.0e9 })
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, "Packet diagram")
+}
+
+/// The line of the details under a point of the pane.
+priv fn App.cell_at(s: App, x: f32, y: f32, w: f32) -> Option<u64> {
+    let (bit, row) = s.dia_size(w)
+    let top = 8.0 - s.dia_top
+    let across = x - DIA_X + s.dia_left
+    if across < 0.0 || across >= bit * pt(DIA_BITS) { return .None }
+    for t in s.sheaves {
+        let high = t.high(row)
+        if y >= top && y < top + high {
+            let down = y - top - DIA_TITLE - DIA_SCALE
+            if down < 0.0 { return if y < top + DIA_TITLE { .Some(t.line) } else { .None } }
+            let at = (down / row).to_u64() * DIA_BITS + (across / bit).to_u64()
+            for c in t.cells { if at >= c.bit && at < c.bit + c.bits { return c.line } }
+            return .None
+        }
+        top += high
+    }
+    .None
+}
+
+/// The next or the last field of the drawing.
+pub fn App.move_field(mut s: App, by: i64) {
+    let all: Vec<u64> = []
+    let here: Option<u64> = .None
+    for x in s.sheaves { for c in x.cells { if c.line is .Some(k) { if s.line == .Some(k.to_u32()) { here = .Some(all.len()) }; all.push(k) } } }
+    if all.len() == 0u64 { return }
+    let n = all.len().to_i64()
+    let to = if here is .Some(k) { k.to_i64() + by } else { 0 }
+    s.pick_line(all[(if to < 0 { 0 } else if to >= n { n - 1 } else { to }).to_u64()])
+}
+
+/// Text at a height of its own, cut off where the room ends.
+priv fn label(mut v: ui.View<Act>, text: str, r: ui.Rect, font: ui.Font, color: ui.Color) {
+    if text.len() == 0u64 || r.w <= 4.0 { return }
+    let h = font.size_pt * 1.24
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: r.x, y: r.y + (r.h - h) / 2.0, w: r.w, h }, color, font })
+}
+
+priv fn draw_sheaf(s: App, l: Look, x: Sheaf, left: f32, top: f32, bit: f32, row: f32, seen: f32, mut v: ui.View<Act>) {
+    let z = l.zoom
+    let wide = bit * pt(DIA_BITS)
+    let bold = l.body(12.0, ui.FACE_SEMIBOLD)
+    let small = l.body(9.5, ui.FACE_REGULAR)
+    let on_title = s.line == .Some(x.line.to_u32())
+    if on_title {
+        let w = fmin(v.measure_text(x.name, bold) + 14.0, wide)
+        fill(mut v, left - 7.0, top + 2.0, w, DIA_TITLE - 7.0, if s.pane == HOLD_DIAGRAM { l.red } else { l.red_soft }, 3.0)
+    }
+    label(mut v, x.name, ui.Rect { x: left, y: top, w: wide, h: DIA_TITLE - 3.0 }, bold, if on_title { if s.pane == HOLD_DIAGRAM { l.on_red } else { l.on_soft } } else { l.text })
+    // The scale: a mark for each bit, a longer one for each byte.
+    let base = top + DIA_TITLE + DIA_SCALE
+    for k in 0u64..(DIA_BITS + 1u64) {
+        let h: f32 = if k % 8u64 == 0u64 { 7.0 } else { 3.5 }
+        fill(mut v, left + pt(k) * bit - 0.5, base - h, 1.0, h, l.line, 0.0)
+    }
+    for k in [0u64, 7u64, 8u64, 15u64, 16u64, 23u64, 24u64, 31u64] {
+        let words = "$k"
+        let w = v.measure_text(words, small)
+        let at = left + pt(k) * bit + (bit - w) / 2.0
+        label(mut v, words, ui.Rect { x: at, y: base - DIA_SCALE - 1.0, w: w + 4.0, h: DIA_SCALE - 6.0 }, small, l.faint)
+    }
+    let frame = ui.Color.mix_srgb(l.line, l.faint, 0.35)
+    for c in x.cells {
+        let parts = c.parts()
+        let ys = base + pt(parts[0u64].2) * row
+        if ys > seen || base + pt(parts[parts.len() - 1u64].2 + 1u64) * row < 0.0 { continue }
+        let on = c.line is .Some(k) && s.line == .Some(k.to_u32())
+        let lit = s.view.hover && c.line is .Some(k) && s.hex_over is .Some(at) && covers(s.tree.nodes[k], at) && s.source_of_line(k) == s.source
+        let back: Option<ui.Color> = if on { .Some(if s.pane == HOLD_DIAGRAM || s.pane == PANE_TREE || s.pane == PANE_HEX { l.red } else { l.red_soft }) } else if lit { .Some(l.tint) } else if c.line is .None { .Some(l.head) } else { .None }
+        for (a, w, r) in parts { if back is .Some(b) { fill(mut v, left + pt(a) * bit, base + pt(r) * row, pt(w) * bit, row, b, 0.0) } }
+        // Its outline: below and at the right of every part, where the cell itself does not go on.
+        for (a, w, r) in parts {
+            let y = base + pt(r) * row
+            let below = c.bit + c.bits > (r + 1u64) * DIA_BITS + a
+            let end = a + w
+            if !below { fill(mut v, left + pt(a) * bit, y + row - 0.5, pt(w) * bit, 1.0, frame, 0.0) }
+            else {
+                // The next line goes on under a part of this one.
+                let next = min64(c.bit + c.bits - (r + 1u64) * DIA_BITS, DIA_BITS)
+                if next < end { fill(mut v, left + pt(max64(next, a)) * bit, y + row - 0.5, pt(end - max64(next, a)) * bit, 1.0, frame, 0.0) }
+                if a > 0u64 && r == parts[0u64].2 { fill(mut v, left, y + row - 0.5, pt(a) * bit, 1.0, frame, 0.0) }
+            }
+            if end < DIA_BITS { fill(mut v, left + pt(end) * bit - 0.5, y, 1.0, row, frame, 0.0) }
+        }
+        if c.cut { draw_cut(l, left, base + pt(parts[if parts.len() > 2u64 { 1u64 } else { 0u64 }].2) * row, wide, row, mut v) }
+        // The name stands in the widest part.
+        let best = parts[0u64]
+        for q in parts { if q.1 > best.1 { best = q } }
+        let room = ui.Rect { x: left + pt(best.0) * bit + 3.0, y: base + pt(best.2) * row, w: pt(best.1) * bit - 6.0, h: row }
+        let .Some(k) = c.line else { cell_text(l, "Gap in dissection", room, l.faint, mut v); continue }
+        let (name, words) = s.cell_words(k)
+        let keys = s.pane == HOLD_DIAGRAM || s.pane == PANE_TREE || s.pane == PANE_HEX
+        let ink = if on { if keys { l.on_red } else { l.on_soft } } else { l.text }
+        if s.view.diagram_values && words != name {
+            cell_text(l, name, ui.Rect { x: room.x, y: room.y + 2.0 * z, w: room.w, h: row / 2.0 - 2.0 * z }, if on { ink } else { l.soft }, mut v)
+            cell_text(l, words, ui.Rect { x: room.x, y: room.y + row / 2.0 - 1.0 * z, w: room.w, h: row / 2.0 - 2.0 * z }, ink, mut v)
+        } else { cell_text(l, name, room, ink, mut v) }
+    }
+    // Around the whole.
+    fill(mut v, left, base - 0.5, wide, 1.0, frame, 0.0)
+    let used = x.cells[x.cells.len() - 1u64].bit + x.cells[x.cells.len() - 1u64].bits
+    fill(mut v, left - 0.5, base, 1.0, pt(x.rows) * row, frame, 0.0)
+    fill(mut v, left + wide - 0.5, base, 1.0, pt(used / DIA_BITS) * row, frame, 0.0)
+}
+
+priv fn covers(n: Node, at: u64) -> bool { at >= n.at.to_u64() && at < n.at.to_u64() + n.len.to_u64() }
+
+/// Two short strokes at both ends say that lines are left out.
+priv fn draw_cut(l: Look, x: f32, y: f32, wide: f32, row: f32, mut v: ui.View<Act>) {
+    for side in [x, x + wide] {
+        fill(mut v, side - 2.0, y + row / 2.0 - 2.5, 4.0, 5.0, l.page, 0.0)
+        for up in [row / 2.0 - 2.5, row / 2.0 + 2.5] {
+            v.tris([tri(side - 5.0, y + up + 2.2, side - 5.0, y + up + 1.0, side + 5.0, y + up - 2.2, l.soft), tri(side - 5.0, y + up + 2.2, side + 5.0, y + up - 1.0, side + 5.0, y + up - 2.2, l.soft)])
+        }
+    }
+}
+
+/// In the middle; smaller where the room is short, and then with "…".
+priv fn cell_text(l: Look, text: str, r: ui.Rect, ink: ui.Color, mut v: ui.View<Act>) {
+    if r.w < 6.0 { return }
+    let font = l.body(11.0, ui.FACE_REGULAR)
+    let w = v.measure_text(text, font)
+    if w > r.w { font = l.body(9.0, ui.FACE_REGULAR); w = v.measure_text(text, font) }
+    if w <= r.w { label(mut v, text, ui.Rect { x: r.x + (r.w - w) / 2.0, y: r.y, w: w + 2.0, h: r.h }, font, ink); return }
+    let short = vamptap.menu.fit(mut v, text, font, r.w)
+    if short.len() <= 3u64 { return }
+    label(mut v, short, ui.Rect { x: r.x, y: r.y, w: r.w + 2.0, h: r.h }, font, ink)
+}
+
+/// How wide and high all of it is, with the width of the pane.
+pub fn App.dia_whole(s: App) -> (f32, f32) {
+    let (bit, row) = s.dia_size(s.panes().diagram.w)
+    let h: f32 = 0.0
+    for x in s.sheaves { h += x.high(row) }
+    (bit * pt(DIA_BITS) + 2.0 * DIA_X, if h > 0.0 { h + 8.0 } else { 0.0 })
+}
+
+/// The part from `top` on, without the pane around it: diagram_image.blood.
+pub fn draw_whole(s: App, top: f32, w: f32, h: f32, mut v: ui.View<Act>) {
+    let l = s.look
+    let (bit, row) = s.dia_size(s.panes().diagram.w)
+    v.col("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        let y = 8.0 - top
+        for x in s.sheaves { let high = x.high(row); if y + high > 0.0 && y < h { draw_sheaf(s, l, x, DIA_X, y, bit, row, h, mut v) }; y += high }
+    }
+}

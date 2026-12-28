@@ -1,0 +1,378 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Subscribers of mobile networks, and voice of military simulations
+// ============================================================================
+//
+//     imsi                          the numbers seen in the capture; `filter` gives the filter of the chosen ones
+//     dis,streams                   the streams of sound; `filter` that of the first key
+//     dis,analysis,KEY              one of them: a form, its packets, a graph and the list of all streams
+//
+//     sound, `value` KEY            the last part is then the sound of this stream: 16 bits a sample, the low byte first, the rate in its note
+//     stream, `value` KEY           another stream in the analysis
+//
+// The key of a stream is its place in the order in which they begin, from 1 on. The counting is in imsi_dis_count.blood. From Wireshark's
+// ui/qt/imsi_list_dialog.cpp, ui/tap-dis-common.c, ui/qt/dis_stream_dialog.cpp, dis_stream_analysis_dialog.cpp and dis_audio_stream.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Screen: src/gui/screen/imsi_dis.blood. Ledger: D-TEL-39 to 41, D-TEL-64 to 67.
+
+/// The packet, the number and the protocol: two texts.
+priv const IMSI_SIZE: u32 = 12
+/// See `rt.Cx.cb_dis_packet`.
+priv const DIS_SIZE: u32 = 80
+
+/// The analysis: its name ends with the number of the stream.
+priv fn is_one(r: Report) -> bool { r.name.starts_with("dis,analysis") }
+
+fn imsi_dis_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.name == "imsi" {
+        r.data = tape_new(mut c, IMSI_SIZE)?
+        let tap = give_text(mut c, "imsi")
+        let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, ws.f.cb_imsi_packet)?
+        c.free(tap)
+        return e
+    }
+    if is_one(r) { let (_, key) = cut_at_comma(args); r.more = std.num.parse_u32(key) ?? 1u32 }
+    r.data = tape_new(mut c, DIS_SIZE)?
+    let tap = give_text(mut c, "dis")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, ws.f.cb_dis_packet)?
+    c.free(tap)
+    e
+}
+
+fn imsi_dis_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { tape_free(mut c, r.data)? }
+
+fn imsi_dis_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name == "imsi" { return [.Sheet { of: imsi_sheet(c, r.data) }] }
+    if is_one(r) { return dis_analysis(c, mut r) }
+    let list = dis_list(c, r.data)
+    let out: Vec<vamptap.data.Body> = [.Sheet { of: dis_sheet(c, list) }]
+    if r.flags != 0 { out.push(dis_sound(c, r.data, list, r.flags)); r.flags = 0 }
+    out
+}
+
+fn imsi_dis_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "filter" => {
+            if r.name == "imsi" {
+                let (list, all) = (imsi_list(c, r.data), "")
+                for k in keys { if k > 0 && k <= list.len() { all = "$all${if all.is_empty() { "" } else { " || " }}e212.assoc.imsi == \"${list[k - 1].number}\"" } }
+                return if all.is_empty() { .Nothing } else { .Text { text: if keys.len() > 1 { "($all)" } else { all } } }
+            }
+            let list = dis_list(c, r.data)
+            let k = if keys.is_empty() { r.more.to_u64() } else { keys[0] }
+            if k == 0 || k > list.len() { return .Nothing }
+            .Text { text: dis_filter(c, list[k - 1].at) }
+        }
+        "sound" => { r.flags = std.num.parse_u32(value) ?? 0u32; .Draw }
+        "stream" => { r.more = std.num.parse_u32(value) ?? 1u32; .Draw }
+        _ => .Nothing
+    }
+}
+
+// ----------------------------------------------------------------------------
+// IMSI
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rt.Cx.cb_imsi_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, of: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let number = c.u32(of + ws.at_of.tap_imsi_info_t_imsi)
+    if number == 0 { return 0 }
+    let kept = tape_keep(mut c, tape, number)?
+    let protocol = tape_keep(mut c, tape, c.u32(of + ws.at_of.tap_imsi_info_t_protocol))?
+    let p = tape_add(mut c, tape)?
+    c.set_u32(p, c.u32(of + ws.at_of.tap_imsi_info_t_frame_number))
+    c.set_u32(p + 4, kept)
+    c.set_u32(p + 8, protocol)
+    1
+}
+
+priv struct ImsiRow { number: str, packets: u64, first: u32, last: u32, seen: u32, protocols: Vec<u32> }
+
+/// A packet counts once for each number, however often its protocols name it.
+@overflow(wrap)
+priv fn imsi_list(c: rt.Cx, tape: u32) -> Vec<ImsiRow> {
+    let list: Vec<ImsiRow> = []
+    let places: std.Map<u32, u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * IMSI_SIZE
+        let (frame, name, protocol) = (c.u32(p), c.u32(p + 4), c.u32(p + 8))
+        let k = places.lookup(name) ?? list.len()
+        if k == list.len() {
+            let _ = places.insert(name, k)
+            list.push(ImsiRow { number: text_at(c, name), packets: 0, first: frame, last: frame, seen: 0, protocols: [] })
+        }
+        // Packets come in their order, so the same one again comes at once.
+        if list[k].seen != frame { list[k].seen = frame; list[k].packets += 1; list[k].last = std.num.max(list[k].last, frame) }
+        if protocol != 0 && !list[k].protocols.contains(protocol) { list[k].protocols.push(protocol) }
+    }
+    list
+}
+
+priv fn imsi_sheet(c: rt.Cx, tape: u32) -> vamptap.data.Sheet {
+    let f = Filler.new([col("imsi", "IMSI", .Text), col("packets", "Packets", .Count), col("first", "First Frame", .Real { digits: 0 }), col("last", "Last Frame", .Real { digits: 0 }), col("protocols", "Protocols", .Text)])
+    let list = imsi_list(c, tape)
+    for k in 0..list.len() {
+        let x = list[k]
+        f.row(k + 1, x.first)
+        f.text(x.number)
+        f.num(x.packets.to_f64())
+        f.num(x.first.to_f64())
+        f.num(x.last.to_f64())
+        let all: str = ""
+        for p in x.protocols { all = if all.is_empty() { text_at(c, p) } else { "$all, ${text_at(c, p)}" } }
+        f.text(all)
+    }
+    move f.sheet
+}
+
+// ----------------------------------------------------------------------------
+// DIS
+// ----------------------------------------------------------------------------
+
+/// `dis_tap_info_t`: its members, as C lays them out.
+priv const DIS_VALID: u32 = 0
+priv const DIS_PDU: u32 = 1
+priv const DIS_RADIO: u32 = 2
+priv const DIS_SITE: u32 = 4
+priv const DIS_APPL: u32 = 6
+priv const DIS_ENTITY: u32 = 8
+priv const DIS_STATE: u32 = 10
+priv const DIS_CODEC: u32 = 12
+priv const DIS_STAMP: u32 = 16
+priv const DIS_RATE: u32 = 20
+priv const DIS_SAMPLES: u32 = 24
+priv const DIS_WHOLE: u32 = 28
+priv const DIS_OFFSET: u32 = 32
+priv const DIS_LEN: u32 = 36
+priv const DIS_DATA: u32 = 40
+priv const DIS_CODEC_NAME: u32 = 44
+
+/// DIS_TAP_PDU_TRANSMITTER and DIS_TAP_PDU_SIGNAL.
+priv const DIS_TRANSMITTER: u8 = 25
+priv const DIS_SIGNAL: u8 = 26
+
+/// A record: seconds, nanoseconds, the packet; the two addresses as they are and as they are called; ports, radio, entity; what kind of PDU;
+/// time stamp, rate, samples, bytes; the sound and the name of its codec.
+@overflow(wrap)
+pub fn rt.Cx.cb_dis_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, of: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if c.u8(of + DIS_VALID) == 0 { return 0 }
+    let pdu = c.u8(of + DIS_PDU)
+    if pdu != DIS_TRANSMITTER && pdu != DIS_SIGNAL { return 0 }
+    let pool = c.u32(pinfo + ws.at_of.packet_info_pool)
+    let names: [u32; 4] = [0, 0, 0, 0]
+    for k in 0u32..2 {
+        let a = pinfo + (if k == 0 { ws.at_of.packet_info_src } else { ws.at_of.packet_info_dst })
+        let plain = c.address_to_str(pool, a)?
+        names[k.to_u64()] = tape_keep(mut c, tape, plain)?
+        let shown = c.address_to_display(pool, a)?
+        names[k.to_u64() + 2] = tape_keep(mut c, tape, shown)?
+    }
+    let whole = c.u8(of + DIS_WHOLE) != 0
+    let bytes = c.u32(of + DIS_LEN)
+    let sound: u32 = 0
+    if pdu == DIS_SIGNAL && whole && bytes > 0 && c.u32(of + DIS_DATA) != 0 { sound = c.g_string_chunk_insert_len(c.u32(tape + TAPE_TEXTS), c.u32(of + DIS_DATA) + c.u32(of + DIS_OFFSET), bytes.to_i32())? }
+    let codec = tape_keep(mut c, tape, c.u32(of + DIS_CODEC_NAME))?
+    let p = tape_add(mut c, tape)?
+    let time = pinfo + ws.at_of.packet_info_rel_ts
+    c.set_u64(p, c.u64(time))
+    c.set_u32(p + 8, c.u32(time + 8))
+    c.set_u32(p + 12, c.u32(pinfo + ws.at_of.packet_info_num))
+    for k in 0u32..4 { c.set_u32(p + 16 + k * 4, names[k.to_u64()]) }
+    c.set_u16(p + 32, c.u32(pinfo + ws.at_of.packet_info_srcport).to_u16())
+    c.set_u16(p + 34, c.u32(pinfo + ws.at_of.packet_info_destport).to_u16())
+    c.set_u16(p + 36, c.u16(of + DIS_RADIO))
+    c.set_u16(p + 38, c.u16(of + DIS_SITE))
+    c.set_u16(p + 40, c.u16(of + DIS_APPL))
+    c.set_u16(p + 42, c.u16(of + DIS_ENTITY))
+    c.set_u8(p + 44, pdu)
+    c.set_u8(p + 45, c.u8(of + DIS_STATE))
+    c.set_u8(p + 46, c.u8(of + DIS_CODEC))
+    c.set_u8(p + 47, if whole { 1 } else { 0 })
+    c.set_u32(p + 48, c.u32(of + DIS_STAMP))
+    c.set_u32(p + 52, c.u32(of + DIS_RATE))
+    c.set_u32(p + 56, c.u32(of + DIS_SAMPLES))
+    c.set_u32(p + 60, bytes)
+    c.set_u32(p + 64, sound)
+    c.set_u32(p + 68, codec)
+    c.set_u32(p + 72, if c.u32(pinfo + ws.at_of.packet_info_src + ws.at_of._address_type) == ws.at_of.AT_IPv6 { 6 } else { 4 })
+    1
+}
+
+/// A packet with sound that is all there, and what its time says.
+priv struct DisSaid { p: u32, of: DisTiming }
+/// A stream. `at` and `last` are records on the tape.
+priv struct DisRow { at: u32, last: u32, codec: u8, codec_name: u32, over: bool, of: DisStream, said: Vec<DisSaid> }
+
+/// Every stream begins with sound. When the radio says that it has stopped, the next sound begins another one.
+@overflow(wrap)
+priv fn dis_list(c: rt.Cx, tape: u32) -> Vec<DisRow> {
+    let list: Vec<DisRow> = []
+    let places: std.Map<(u64, u64, u32), u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * DIS_SIZE
+        // Both addresses; both ports, the radio and the site; the application and the entity.
+        let name = (c.u64(p + 16), c.u64(p + 32), c.u32(p + 40))
+        let k = places.lookup(name) ?? list.len()
+        if c.u8(p + 44) == DIS_TRANSMITTER {
+            if k < list.len() {
+                list[k].of.others += 1
+                list[k].last = p
+                if c.u8(p + 45) == 0 { list[k].over = true }
+            }
+            continue
+        }
+        let codec = c.u8(p + 46)
+        if k == list.len() || list[k].over {
+            k = list.len()
+            let _ = places.insert(name, k)
+            list.push(DisRow { at: p, last: p, codec, codec_name: c.u32(p + 68), over: false, of: DisStream {}, said: [] })
+        }
+        list[k].last = p
+        list[k].of.signals += 1
+        if list[k].codec == 0xFF && codec != 0xFF { list[k].codec = codec; list[k].codec_name = c.u32(p + 68) }
+        if c.u8(p + 47) == 0 { list[k].of.trouble = true }
+        let of = list[k].of.time(DisPacket { secs: c.i64(p), nsecs: c.i32(p + 8), stamp: c.u32(p + 48), rate: c.u32(p + 52), samples: c.u32(p + 56), bytes: c.u32(p + 60) })
+        if c.u32(p + 64) != 0 { list[k].said.push(DisSaid { p, of }) }
+    }
+    list
+}
+
+@overflow(wrap)
+priv fn dis_time(c: rt.Cx, p: u32) -> f64 { c.i64(p).to_f64() + c.i32(p + 8).to_f64() / 1000000000.0 }
+@overflow(wrap)
+priv fn dis_entity(c: rt.Cx, p: u32) -> str { "${c.u16(p + 38)}/${c.u16(p + 40)}/${c.u16(p + 42)}" }
+@overflow(wrap)
+priv fn dis_radio(c: rt.Cx, p: u32) -> str { "0x${hex_4(c.u16(p + 36))}" }
+priv fn hex_4(n: u16) -> str { let o = ""; for k in 0u32..4 { let d = ((n.to_u32() >> ((3 - k) * 4)) & 15).to_u64(); o = "$o${"0123456789abcdef"[d..d + 1]}" }; o }
+
+/// Wireshark's filter has no addresses, and so finds other hosts with the same radio too.
+@overflow(wrap)
+priv fn dis_filter(c: rt.Cx, p: u32) -> str {
+    let v: str = if c.u32(p + 72) == 6 { "v6" } else { "" }
+    "dis && ip$v.src==${text_at(c, c.u32(p + 16))} && udp.srcport==${c.u16(p + 32)} && ip$v.dst==${text_at(c, c.u32(p + 20))} && udp.dstport==${c.u16(p + 34)} && dis.radio.radio_id==${c.u16(p + 36)} && dis.entity_id_site==${c.u16(p + 38)} && dis.entity_id_application==${c.u16(p + 40)} && dis.entity_id_entity==${c.u16(p + 42)}"
+}
+
+@overflow(wrap)
+priv fn dis_sheet(c: rt.Cx, list: [DisRow]) -> vamptap.data.Sheet {
+    let f = Filler.new([
+        col("start", "Start", .Seconds), col("end", "End", .Seconds), col("from", "Src Address", .Text), col("sport", "Src Port", .Real { digits: 0 }), col("to", "Dst Address", .Text), col("dport", "Dst Port", .Real { digits: 0 })
+        col("radio", "Radio", .Text), col("entity", "Entity", .Text), col("signal", "Signal", .Count), col("tx", "Tx", .Count), col("lost", "Lost", .Count)
+        col("delta", "Max Delta (ms)", .Real { digits: 3 }), col("mean", "Mean Jitter (ms)", .Real { digits: 3 }), col("jitter", "Max Jitter (ms)", .Real { digits: 3 }), col("trouble", "Pb", .Text)
+    ])
+    for k in 0..list.len() {
+        let x = list[k]
+        f.row(k + 1, c.u32(x.at + 12))
+        f.num(dis_time(c, x.at))
+        f.num(dis_time(c, x.last))
+        f.text(text_at(c, c.u32(x.at + 24)))
+        f.num(c.u16(x.at + 32).to_f64())
+        f.text(text_at(c, c.u32(x.at + 28)))
+        f.num(c.u16(x.at + 34).to_f64())
+        f.both(dis_radio(c, x.at), c.u16(x.at + 36).to_f64())
+        f.both(dis_entity(c, x.at), (c.u16(x.at + 38).to_u64() * 0x100000000 + c.u16(x.at + 40).to_u64() * 0x10000 + c.u16(x.at + 42).to_u64()).to_f64())
+        f.num(x.of.signals.to_f64())
+        f.num(x.of.others.to_f64())
+        f.num(x.of.lost.to_f64())
+        f.num(x.of.top_delta)
+        f.num(x.of.mean_jitter)
+        f.num(x.of.top_jitter)
+        f.text(if x.of.trouble { "X" } else { "" })
+    }
+    move f.sheet
+}
+
+/// The sound of a stream, one packet after another as Wireshark plays it, and its rate; none if nobody knows its codec.
+@overflow(wrap)
+priv fn dis_samples(c: rt.Cx, x: DisRow) -> (Vec<i16>, u32) {
+    let sound: Vec<i16> = []
+    let rate: u32 = 0
+    for s in x.said {
+        let codec = c.u8(s.p + 46)
+        if !dis_playable(codec) { continue }
+        // Wireshark takes 8000 for granted, and plays what was sent faster too slowly.
+        if rate == 0 { rate = c.u32(s.p + 52); if rate < 4000 || rate > 192000 { rate = 8000 } }
+        dis_decode(mut sound, codec, bytes_at(c, c.u32(s.p + 64), c.u32(s.p + 60)))
+    }
+    (move sound, rate)
+}
+
+priv fn dis_sound(c: rt.Cx, _tape: u32, list: [DisRow], key: u32) -> vamptap.data.Body {
+    let out: Vec<u8> = []
+    let rate: u32 = 0
+    if key > 0 && key.to_u64() <= list.len() {
+        let (sound, r) = dis_samples(c, list[key.to_u64() - 1])
+        rate = r
+        for s in sound { let n = s.to_i32() + 65536; out.push((n % 256).to_u8()); out.push((n / 256 % 256).to_u8()) }
+    }
+    .Talk { of: vamptap.data.Talk { bytes: move out, turns: [], sides: [], note: "$rate" } }
+}
+
+@overflow(wrap)
+priv fn dis_analysis(c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> {
+    let list = dis_list(c, r.data)
+    let facts: Vec<vamptap.data.Item> = []
+    let table = Filler.new([
+        col("packet", "Packet", .Real { digits: 0 }), col("time", "Time (s)", .Seconds), col("delta", "Delta (ms)", .Real { digits: 3 }), col("jitter", "Jitter (ms)", .Real { digits: 3 }), col("lost", "Lost", .Count), col("status", "Status", .Text)
+    ])
+    let names = Filler.new([col("name", "Stream", .Text)])
+    for k in 0..list.len() {
+        let p = list[k].at
+        names.row(k + 1, c.u32(p + 12))
+        names.text("${text_at(c, c.u32(p + 24))}:${c.u16(p + 32)} → ${text_at(c, c.u32(p + 28))}:${c.u16(p + 34)}, radio ${dis_radio(c, p)}, entity ${dis_entity(c, p)}, from ${fixed(dis_time(c, p), 6)} s")
+    }
+    let lines: Vec<vamptap.data.Series> = []
+    if r.more > 0 && r.more.to_u64() <= list.len() {
+        let x = list[r.more.to_u64() - 1]
+        let (start, stop) = (dis_time(c, x.at), dis_time(c, x.last))
+        facts.push(fact_item("key", "${r.more}"))
+        facts.push(fact_item("codec", if x.codec_name == 0 { "Unknown" } else { text_at(c, x.codec_name) }))
+        facts.push(fact_item("duration", fixed(stop - start, 3)))
+        facts.push(fact_item("packets", "${x.of.signals + x.of.others}"))
+        facts.push(fact_item("signals", "${x.of.signals}"))
+        facts.push(fact_item("others", "${x.of.others}"))
+        facts.push(fact_item("lost", "${x.of.lost}"))
+        facts.push(fact_item("jitter", "${fixed(x.of.mean_jitter, 3)} / ${fixed(x.of.top_jitter, 3)}"))
+        facts.push(fact_item("delta", "${fixed(x.of.mean_delta, 3)} / ${fixed(x.of.top_delta, 3)}"))
+        facts.push(fact_item("first", "${c.u32(x.at + 12)}"))
+        facts.push(fact_item("start", "$start"))
+        facts.push(fact_item("stop", "$stop"))
+        let high = std.num.max(x.of.mean_jitter * 2.0, 5.0)
+        let (sound, rate) = dis_samples(c, x)
+        facts.push(fact_item("rate", "$rate"))
+        facts.push(fact_item("samples", "${sound.len()}"))
+        let (at, peaks) = dis_wave(sound, rate, start)
+        lines.push(vamptap.data.Series { key: 1, name: "Waveform", mark: .Line, ink: .Series { n: 0 }, x: move at, y: move peaks, to: [], frame: [] })
+        let marks: [(u64, str, vamptap.data.Mark, vamptap.data.Ink, f64); 3] = [
+            (2u64, "Jitter Spikes", .Circle, .Level { severity: 4 }, 1.1)
+            (3u64, "Estimated Loss", .Triangle, .Level { severity: 3 }, 1.2)
+            (4u64, "Problem Packets", .Diamond, .Series { n: 4 }, 1.3)
+        ]
+        for (key, name, mark, ink, y) in move marks {
+            let s = vamptap.data.Series { key, name, mark, ink, x: [], y: [], to: [], frame: [] }
+            for d in x.said {
+                if match key { 2 => d.of.jitter >= high, _ => d.of.lost > 0 } { s.x.push(dis_time(c, d.p)); s.y.push(y); s.frame.push(c.u32(d.p + 12)) }
+            }
+            if s.x.len() > 0 { lines.push(move s) }
+        }
+        for d in x.said {
+            let frame = c.u32(d.p + 12)
+            table.row(frame.to_u64(), frame)
+            table.num(frame.to_f64())
+            table.num(dis_time(c, d.p))
+            table.num(d.of.delta)
+            table.num(d.of.jitter)
+            table.num(d.of.lost.to_f64())
+            table.text(if d.of.lost > 0 { "Problem" } else { "OK" })
+        }
+    }
+    let graph = vamptap.data.Graph { across: vamptap.data.Axis { title: "Capture Time (s)", unit: .Seconds }, up: vamptap.data.Axis { title: "Amplitude", unit: .Real { digits: 1 } }, series: move lines, note: "" }
+    let out: Vec<vamptap.data.Body> = [.Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }, .Sheet { of: move table.sheet }, .Graph { of: move graph }, .Sheet { of: move names.sheet }]
+    if r.flags != 0 { out.push(dis_sound(c, r.data, list, r.more)); r.flags = 0 }
+    out
+}

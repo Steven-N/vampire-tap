@@ -1,0 +1,149 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Voice in DIS: loss, jitter and sound of one radio
+// ============================================================================
+//
+// Plain counting, without the library. From Wireshark's ui/tap-dis-common.c and ui/qt/dis_audio_stream.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Its telephones know two of the codecs that DIS names: 8-bit mu-law, and 16 bits as they are. So do we.
+
+/// What a packet with sound says about time.
+struct DisPacket {
+    secs: i64, nsecs: i32
+    /// The time stamp of the sender: 31 bits for an hour, and one that tells whether its clock is right.
+    stamp: u32
+    rate: u32, samples: u32, bytes: u32
+}
+/// What came of it.
+struct DisTiming { delta: f64, jitter: f64, lost: u32 }
+
+struct DisStream {
+    /// Packets with sound, those that tell about the radio, and the sound that is missing.
+    signals: u32 = 0, others: u32 = 0, lost: u32 = 0
+    top_delta: f64 = 0.0, mean_delta: f64 = 0.0, top_jitter: f64 = 0.0, mean_jitter: f64 = 0.0
+    trouble: bool = false
+    timed: u32 = 0
+    came: f64 = 0.0, nominal: f64 = 0.0, first_sent: f64 = 0.0, sent: f64 = 0.0
+    jitter: f64 = 0.0
+    /// Sound that should have been there by now, in milliseconds.
+    owed: f64 = 0.0
+}
+
+/// The stamp begins again every hour.
+priv const DIS_HOUR: f64 = 3600000.0
+
+fn dis_ms(secs: i64, nsecs: i32) -> f64 { secs.to_f64() * 1000.0 + nsecs.to_f64() / 1000000.0 }
+
+/// `disstream_info_update_timing`.
+fn DisStream.time(mut s: DisStream, p: DisPacket) -> DisTiming {
+    let now = dis_ms(p.secs, p.nsecs)
+    let sent = (p.stamp >> 1).to_f64() * DIS_HOUR / 2147483647.0
+    s.timed += 1
+    if s.timed == 1 {
+        s.came = now
+        s.first_sent = sent
+        s.sent = sent
+        return DisTiming { delta: 0.0, jitter: 0.0, lost: 0 }
+    }
+    let nominal = if sent < s.first_sent { sent + DIS_HOUR - s.first_sent } else { sent - s.first_sent }
+    let gaps = (s.timed - 1).to_f64()
+    let delta = now - s.came
+    s.top_delta = std.num.max(s.top_delta, delta)
+    s.mean_delta += (delta - s.mean_delta) / gaps
+
+    let sound: f64 = if p.rate > 0 && p.samples > 0 { p.samples.to_f64() / p.rate.to_f64() * 1000.0 } else if p.bytes > 0 { p.bytes.to_f64() / 8000.0 * 1000.0 } else { 0.0 }
+    // The time stamps of some radios do not go on as the sound does; then the sound itself tells how far apart the packets are.
+    let step = nominal - s.nominal
+    let by_stamp = step > 0.0 && !(sound > 0.0 && std.f64.abs(step - sound) > std.num.max(sound * 0.5, 5.0))
+    let wanted = if by_stamp { step } else { sound }
+
+    s.jitter = (15.0 * s.jitter + std.f64.abs(delta - wanted)) / 16.0
+    s.top_jitter = std.num.max(s.top_jitter, s.jitter)
+    s.mean_jitter += (s.jitter - s.mean_jitter) / gaps
+
+    let spoken = wanted
+    if spoken <= 0.0 {
+        spoken = sent - s.sent
+        if spoken < 0.0 { spoken += DIS_HOUR }
+    }
+    let lost: u32 = 0
+    if sound > 0.0 {
+        s.owed += spoken - sound
+        if s.owed > sound {
+            lost = (s.owed / sound).to_u32()
+            s.lost += lost
+            s.owed -= lost.to_f64() * sound
+            if lost > 0 { s.trouble = true }
+        }
+    }
+    s.came = now
+    s.sent = sent
+    s.nominal = nominal
+    DisTiming { delta, jitter: s.jitter, lost }
+}
+
+/// Whether the sound of this DIS encoding type can be played: 1 is mu-law, 4 is 16 bits, the high byte first.
+fn dis_playable(codec: u8) -> bool { codec == 1 || codec == 4 }
+
+/// A sample of 8 bits as it was before mu-law, as in `ulaw_exp_table` of Wireshark's G.711 plugin.
+fn dis_mu_law(b: u8) -> i16 {
+    let x = b.to_i32() ^ 255
+    let size = ((((x & 15) << 3) + 132) << ((x >> 4) & 7)) - 132
+    (if x & 128 != 0 { -size } else { size }).to_i16()
+}
+
+fn dis_decode(mut to: Vec<i16>, codec: u8, sound: [u8]) {
+    if codec == 1 { for b in sound { to.push(dis_mu_law(b)) } }
+    if codec == 4 { for k in 0..sound.len() / 2 { let n = sound[2 * k].to_i32() * 256 + sound[2 * k + 1].to_i32(); to.push((if n > 32767 { n - 65536 } else { n }).to_i16()) } }
+}
+
+/// The highest sample of each thousandth of a second, or of a longer time where the sound is so long that nobody could see them; from `start` on.
+fn dis_wave(sound: [i16], rate: u32, start: f64) -> (Vec<f64>, Vec<f64>) {
+    let at: Vec<f64> = []
+    let peaks: Vec<f64> = []
+    let n = sound.len()
+    if rate == 0 { return (at, peaks) }
+    let step = std.num.max(std.num.max(((rate + 500) / 1000).to_u64(), 1), n / 200000)
+    let k: u64 = 0
+    while k < n {
+        let peak: i32 = 0
+        for j in k..std.num.min(n, k + step) { let v = sound[j].to_i32(); if (if v < 0 { -v } else { v }) > (if peak < 0 { -peak } else { peak }) { peak = v } }
+        at.push(start + k.to_f64() / rate.to_f64())
+        peaks.push(peak.to_f64() / 32767.0)
+        k += step
+    }
+    (move at, move peaks)
+}
+
+/// The time stamp for a millisecond of the hour.
+fn dis_stamp(ms: f64) -> u32 { (ms * 2147483647.0 / DIS_HOUR).to_u32() << 1 }
+
+test "a stream without loss, and one where three packets are missing" {
+    let s = DisStream {}
+    // 20 ms of 160 samples; the stamp goes on with the sound.
+    for k in 0u32..10 { let t = s.time(DisPacket { secs: 5, nsecs: (k * 20000000).to_i32(), stamp: dis_stamp(3599950.0 + k.to_f64() * 20.0 - (if k > 2 { 3600000.0 } else { 0.0 })), rate: 8000, samples: 160, bytes: 160 }); assert t.lost == 0 && t.jitter < 0.001 }
+    assert s.timed == 10 && s.lost == 0 && std.f64.abs(s.mean_delta - 20.0) < 0.001 && !s.trouble
+    // 80 ms later: a step that is not the packet's length counts as unreliable, so nothing is lost by the stamp.
+    let t = s.time(DisPacket { secs: 5, nsecs: 260000000, stamp: dis_stamp(210.0), rate: 8000, samples: 160, bytes: 160 })
+    assert std.f64.abs(t.delta - 80.0) < 0.001 && t.lost == 0 && std.f64.abs(t.jitter - 3.75) < 0.01
+    // Steps of 28 ms are near enough to be believed: each third one brings the debt over 20 ms.
+    let r = DisStream {}
+    let lost: u32 = 0
+    for k in 0u32..7 { lost += r.time(DisPacket { secs: 0, nsecs: (k * 28000000).to_i32(), stamp: dis_stamp(k.to_f64() * 28.0), rate: 8000, samples: 160, bytes: 160 }).lost }
+    assert lost == 2 && r.lost == 2 && r.trouble
+}
+
+test "sound" {
+    assert dis_mu_law(0) == -32124 && dis_mu_law(127) == 0 && dis_mu_law(128) == 32124 && dis_mu_law(255) == 0 && dis_mu_law(16) == -15996 && dis_mu_law(192) == 1884
+    let v: Vec<i16> = []
+    dis_decode(mut v, 4, [0x7F, 0xFF, 0x80, 0x00, 0xFF])
+    dis_decode(mut v, 8, [1, 2, 3])
+    assert v.len() == 2 && v[0] == 32767 && v[1] == -32768
+    for _ in 0u32..14 { v.push(100) }
+    let (at, peaks) = dis_wave(v, 8000, 2.0)
+    assert at.len() == 2 && at[1] == 2.001 && peaks[0] < -1.0 && std.f64.abs(peaks[1] - 100.0 / 32767.0) < 0.0000001
+}

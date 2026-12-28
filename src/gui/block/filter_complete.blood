@@ -1,0 +1,329 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What fits at the caret of a filter, and what to offer there. Pure: text in, offers out.
+//
+// Ported from Wireshark: ui/qt/widgets/display_filter_edit.cpp, ui/qt/models/capture_filter_completer.cpp
+//   Copyright 1998 Gerald Combs
+
+namespace vamptap.filter_field
+
+@derive(Copy, Eq, Show)
+pub enum Offered { Field, Protocol, Function, Macro, Value, Operator, Filter, Recent }
+
+pub struct Offer {
+    what: Offered
+    /// What stands in the list, and dimmed beside it.
+    show: str
+    about: str
+    /// What is put in the place of the word, and whether another word follows it.
+    put: str
+    more: bool = false
+}
+
+/// A list of offers and the piece of the text they stand for.
+pub struct Offers { from: u64 = 0u64, to: u64 = 0u64, list: Vec<Offer> = [] }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Judged {
+    Empty
+    /// The desk has not answered yet.
+    Busy
+    /// Right so far, but something has to follow. Never shown as a fault.
+    Open
+    Bad
+    /// Right, but with an old name or a doubtful `!=`.
+    Old
+    Good
+}
+
+/// What is thought of a filter. `at` and `len` are the part that is wrong.
+@derive(bind.Pack)
+pub struct Verdict { text: str = "", is: Judged = .Empty, at: u64 = 0u64, len: u64 = 0u64, why: str = "" }
+
+/// One named value of a field: `text` is what a filter says, `label` what it means.
+@derive(bind.Pack)
+pub struct Value { text: str, label: str }
+
+/// A filter that was saved under a name. `inherited`: from a parent profile, so it cannot be removed here.
+pub struct Saved { name: str, text: str, inherited: bool = false }
+
+/// What a filter can be completed with, one for each program: `display` for display filters, `capture` for capture filters.
+pub struct Book {
+    names: Names
+    /// The names of the macros in `dmacros`.
+    macros: Vec<str> = []
+    /// The last filters used, newest first.
+    history: Vec<str> = []
+    saved: Vec<Saved> = []
+    /// `gui.recent_display_filter_entries.max` and `gui.autocomplete_filter`.
+    most: u64 = 10u64
+    complete: bool = true
+}
+
+/// A filter was used: it goes to the top of the history.
+pub fn Book.used(mut b: Book, text: str) {
+    if text.trim().len() == 0u64 { return }
+    let h: Vec<str> = [text.clone()]
+    for x in b.history { if x != text && h.len() < b.most { h.push(x.clone()) } }
+    b.history = move h
+}
+
+pub fn Book.saved_as(b: Book, text: str) -> Option<u64> {
+    for k in 0u64..b.saved.len() { if b.saved[k].text == text { return .Some(k) } }
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// What fits where
+// ----------------------------------------------------------------------------
+
+/// What can stand at a place.
+@derive(Copy, Eq, Show)
+pub enum Place {
+    /// A field, a protocol, a function, `not`: the start of a test.
+    Test
+    /// Behind a field: `==`, `contains`, `in` …
+    Compare
+    /// Behind `==`: a value, or another field.
+    Against
+    /// Inside `{ }`.
+    Member
+    /// Between the brackets of a function: a field.
+    Argument
+    /// Behind a whole test: `and`, `or`.
+    Join
+    /// Inside quotes, or where nothing can be offered.
+    Nowhere
+}
+
+pub struct Spot { place: Place, from: u64, to: u64, field: str }
+
+@inline priv fn wordly(c: u8) -> bool { (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8 }
+@inline priv fn literal(c: u8) -> bool { wordly(c) || c == 58u8 || c == 47u8 }
+
+/// The word around the caret, and what may stand in its place.
+pub fn spot(text: str, caret: u64) -> Spot {
+    let from = caret
+    while from > 0u64 && wordly(text.byte(from - 1u64)) { from -= 1u64 }
+    let to = caret
+    while to < text.len() && wordly(text.byte(to)) { to += 1u64 }
+    if from > 0u64 && text.byte(from - 1u64) == 36u8 { from -= 1u64 }
+    let s = Spot { place: .Test, from, to, field: "" }
+    // Which bracket each level is: 0 plain, 1 a function's.
+    let calls: Vec<bool> = Vec.new()
+    let last_word: str = ""
+    let i: u64 = 0u64
+    while i < from {
+        let c = text.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 { i += 1u64; continue }
+        if c == 34u8 || c == 39u8 {
+            i += 1u64
+            while i < text.len() && text.byte(i) != c { if text.byte(i) == 92u8 { i += 1u64 }; i += 1u64 }
+            if i >= from { s.place = .Nowhere; return s }
+            i += 1u64
+            if s.place != .Member { s.place = .Join }
+            continue
+        }
+        if literal(c) || c == 36u8 || c == 64u8 {
+            let end = i + 1u64
+            while end < from && literal(text.byte(end)) { end += 1u64 }
+            let w = text[i..end].clone()
+            s.read_word(w)
+            last_word = w
+            i = end
+            continue
+        }
+        let two = if i + 1u64 < text.len() { text.byte(i + 1u64) } else { 0u8 }
+        i += 1u64
+        match c {
+            40u8 => { let call = last_word.len() > 0u64 && is_function(last_word) && s.place == .Compare; calls.push(call); s.place = if call { .Argument } else { .Test } }
+            41u8 => { let call = calls.pop() ?? false; s.place = if call { .Compare } else { .Join } }
+            44u8 => { if s.place != .Member { s.place = if calls.len() > 0u64 && calls[calls.len() - 1u64] { .Argument } else { .Member } } }
+            91u8 => { while i < from && text.byte(i) != 93u8 { i += 1u64 }; if i >= from { s.place = .Nowhere; return s }; i += 1u64 }
+            123u8 => { s.place = .Member }
+            125u8 => { s.place = .Join }
+            61u8 | 62u8 | 60u8 | 126u8 => { s.place = .Against; while i < from && (text.byte(i) == 61u8 || text.byte(i) == 126u8) { i += 1u64 } }
+            33u8 => { if two == 61u8 || two == 126u8 { s.place = .Against; while i < from && (text.byte(i) == 61u8 || text.byte(i) == 126u8) { i += 1u64 } } else { s.place = .Test } }
+            38u8 => { if two == 38u8 { i += 1u64; s.place = .Test } else { s.place = .Against } }
+            124u8 | 94u8 => { if two == c { i += 1u64 }; s.place = .Test }
+            43u8 | 42u8 | 37u8 => { s.place = .Against }
+            _ => {}
+        }
+        last_word = ""
+    }
+    s
+}
+
+fn Spot.read_word(mut s: Spot, w: str) {
+    match w {
+        "and" | "or" | "xor" | "not" | "any" | "all" => { s.place = .Test; return }
+        "eq" | "ne" | "gt" | "lt" | "ge" | "le" | "contains" | "matches" | "bitwise_and" | "any_eq" | "all_eq" | "any_ne" | "all_ne" => { s.place = .Against; return }
+        "in" => { s.place = .Member; return }
+        _ => {}
+    }
+    match s.place {
+        .Test => { s.place = .Compare; s.field = w.clone() }
+        .Argument => { s.field = w.clone() }
+        .Against => { s.place = .Join }
+        _ => {}
+    }
+}
+
+priv const FUNCTIONS: [(str, str); 14] = [
+    ("lower", "text in small letters"), ("upper", "text in capitals"), ("len", "how many bytes"), ("count", "how often the field is in the packet")
+    ("string", "the value as text"), ("float", "as a number with a point"), ("double", "as a number with a point"), ("dec", "number as decimal text"), ("hex", "number as hexadecimal text")
+    ("oct", "number as octal text"), ("vals", "the name of the value"), ("max", "the largest"), ("min", "the smallest"), ("abs", "without its sign"),
+]
+
+priv fn is_function(w: str) -> bool {
+    for f in FUNCTIONS { if f.0 == w { return true } }
+    w.starts_with("ip_")
+}
+
+priv const TESTS: [(str, str); 6] = [("==", "is equal to"), ("!=", "is not equal to"), ("contains", "has these bytes or this text in it"), ("matches", "fits this regular expression"), ("in", "is one of { … }"), (">", "is larger than")]
+priv const MORE_TESTS: [(str, str); 6] = [("<", "is smaller than"), (">=", "is this or larger"), ("<=", "is this or smaller"), ("&", "has one of these bits"), ("===", "all of them are equal to"), ("!==", "one of them is not equal to")]
+priv const JOINS: [(str, str); 3] = [("and", "both have to be true"), ("or", "one of them has to be true"), ("xor", "exactly one of them is true")]
+
+/// How long a list can get. More would not be read.
+pub const OFFERS: u64 = 100u64
+
+/// What to offer at the caret. `values` are those of `spot(…).field`, if they have come.
+/// `asked`: the reader wants the list (Down) although no word was started.
+pub fn complete(text: str, caret: u64, b: Book, values: Vec<Value>, asked: bool) -> Offers {
+    let s = spot(text, caret)
+    let word = text[s.from..caret].clone()
+    let o = Offers { from: s.from, to: s.to }
+    if s.place == .Nowhere || (word.len() == 0u64 && !asked) { return o }
+    if s.from == 0u64 || (word.len() > 0u64 && text.trim().len() > word.len()) { o.whole_filters(text, b) }
+    let whole = o.list.len()
+    match s.place {
+        .Test | .Argument => {
+            if word.starts_with("$") { o.macros(word, b) }
+            else {
+                if s.place == .Test { o.words([("not", "the opposite")], word) }
+                o.fields(word, b)
+                if word.len() > 0u64 { for f in FUNCTIONS { if f.0.starts_with(word) { o.list.push(Offer { what: .Function, show: "${f.0}(…)", about: f.1.clone(), put: "${f.0}(", more: true }) } } }
+            }
+        }
+        .Compare => { o.words(TESTS, word); o.words(MORE_TESTS, word) }
+        .Join => { o.words(JOINS, word) }
+        .Against | .Member => { o.values(word, values, b, s.field); if word.len() > 1u64 && s.place == .Against { o.fields(word, b) } }
+        .Nowhere => {}
+    }
+    // The word as it stands is no help.
+    if o.list.len() == whole + 1u64 && o.list[whole].put.trim() == text[s.from..s.to] { let n = o.list.len() - 1u64; o.list.truncate(n) }
+    o
+}
+
+/// Saved and recent filters that begin with everything typed so far. They take the place of the whole text.
+priv fn Offers.whole_filters(mut o: Offers, text: str, b: Book) {
+    let t = text.trim()
+    if t.len() == 0u64 { return }
+    for x in b.saved { if x.text.len() > t.len() && complex(x.text) && x.text.starts_with(t) && o.list.len() < 4u64 { o.list.push(Offer { what: .Filter, show: x.text.clone(), about: x.name.clone(), put: x.text.clone() }) } }
+    for x in b.history {
+        if x.len() > t.len() && complex(x) && x.starts_with(t) && o.list.len() < 6u64 && b.saved_as(x) is .None { o.list.push(Offer { what: .Recent, show: x.clone(), about: "used before", put: x.clone() }) }
+    }
+}
+
+/// More than the name of a field.
+priv fn complex(t: str) -> bool { for i in 0u64..t.len() { if !wordly(t.byte(i)) { return true } }; false }
+
+priv fn Offers.words(mut o: Offers, list: [(str, str)], word: str) {
+    for x in list { if x.0.starts_with(word) && x.0 != word { o.list.push(Offer { what: .Operator, show: x.0.clone(), about: x.1.clone(), put: x.0.clone(), more: true }) } }
+}
+
+priv fn Offers.fields(mut o: Offers, word: str, b: Book) {
+    if o.list.len() >= OFFERS { return }
+    if word.len() == 0u64 {
+        for name in COMMON { if b.names.find(name) is .Some(k) { o.name(b.names, k) } }
+        return
+    }
+    for k in b.names.offer(word, OFFERS - o.list.len()) { o.name(b.names, k.to_u64()) }
+}
+
+priv fn Offers.name(mut o: Offers, n: Names, k: u64) {
+    let name = n.name(k)
+    o.list.push(Offer { what: if n.kind(k) == .Protocol { .Protocol } else { .Field }, show: name.clone(), about: n.label(k), put: name })
+}
+
+priv fn Offers.macros(mut o: Offers, word: str, b: Book) {
+    for m in b.macros { if m.starts_with(word[1u64..word.len()]) { o.list.push(Offer { what: .Macro, show: "$$${m}", about: "macro", put: "$$${m}(", more: true }) } }
+}
+
+priv fn Offers.values(mut o: Offers, word: str, values: Vec<Value>, b: Book, field: str) {
+    let w = lowered(word)
+    // Those that begin with it come before those that have it further on.
+    for turn in 0u64..2u64 {
+        for x in values {
+            if o.list.len() >= OFFERS { return }
+            let label = lowered(x.label)
+            let at_start = x.text.starts_with(word) || begins(label.view_of(), w.view_of())
+            let fits = if turn == 0u64 { at_start } else { !at_start && std.bytes.find(label.view_of(), 0u64, label.len(), w.view_of()) < label.len() }
+            if fits { o.list.push(Offer { what: .Value, show: x.text.clone(), about: x.label.clone(), put: x.text.clone() }) }
+        }
+    }
+    if values.len() == 0u64 && b.names.find(field) is .Some(k) && b.names.kind(k) == .Bool { o.words([("True", "it is set"), ("False", "it is not set")], word) }
+}
+
+// ----------------------------------------------------------------------------
+// Capture filters
+// ----------------------------------------------------------------------------
+
+/// The words of pcap-filter(7).
+priv const PRIMITIVES: [str; 73] = [
+    "ether proto", "ip", "ip6", "arp", "rarp", "atalk", "aarp", "decnet", "iso", "stp", "ipx", "netbeui", "moprc", "mopdl", "tcp", "udp", "icmp"
+    "clnp", "esis", "isis", "l1", "l2", "iih", "lsp", "snp", "csnp", "psnp", "action", "decnet dst", "decnet host", "decnet src", "dir"
+    "dst host", "dst net", "dst port", "dst portrange", "ether broadcast", "ether dst", "ether host", "ether multicast", "ether src", "gateway"
+    "greater", "host", "ifname", "ip broadcast", "ip multicast", "ip proto", "ip protochain", "ip6 multicast", "ip6 proto", "ip6 protochain", "iso proto"
+    "lat", "less", "mpls", "net", "on", "port", "portrange", "reason", "rnr", "rset", "rulenum", "ruleset", "src host", "src net", "src port", "src portrange"
+    "srnr", "subrulenum", "subtype", "type",
+]
+priv const MORE_PRIMITIVES: [str; 7] = ["vlan", "wlan addr1", "wlan addr2", "wlan addr3", "wlan addr4", "wlan ra", "wlan ta"]
+
+priv fn primitive_byte(c: u8) -> bool { (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 }
+
+/// The same for a capture filter: only the words libpcap has, and filters saved or used before.
+pub fn complete_capture(text: str, caret: u64, b: Book, asked: bool) -> Offers {
+    let from = caret
+    while from > 0u64 && primitive_byte(text.byte(from - 1u64)) { from -= 1u64 }
+    let to = caret
+    while to < text.len() && primitive_byte(text.byte(to)) { to += 1u64 }
+    let word = text[from..caret].clone()
+    let o = Offers { from, to }
+    if word.len() == 0u64 && !asked { return o }
+    o.whole_filters(text, b)
+    for p in PRIMITIVES { if p.starts_with(word) && p != word { o.list.push(Offer { what: .Operator, show: p.clone(), about: "", put: p.clone(), more: true }) } }
+    for p in MORE_PRIMITIVES { if p.starts_with(word) && p != word { o.list.push(Offer { what: .Operator, show: p.clone(), about: "", put: p.clone(), more: true }) } }
+    o
+}
+
+// ----------------------------------------------------------------------------
+// Taking an offer
+// ----------------------------------------------------------------------------
+
+/// The text with the offer in it, and where the caret goes.
+pub fn Offers.take(o: Offers, k: u64, text: str) -> (str, u64) {
+    let x = o.list[k]
+    if x.what == .Filter || x.what == .Recent { return (x.put.clone(), x.put.len()) }
+    let rest = text[o.to..text.len()]
+    // Something always follows an operator; behind a field the reader may want a dot first.
+    let gap = if x.more && !x.put.ends_with("(") && !rest.starts_with(" ") { " " } else { "" }
+    let head = "${text[0u64..o.from]}${x.put}$gap"
+    ("$head$rest", head.len())
+}
+
+/// The two books a program has: for display filters and for capture filters.
+pub struct Books { display: Book, capture: Book }
+
+/// What can be had without the library: v0.1's own field names, no history.
+pub fn Books.few() -> Books { Books { display: Book { names: Names.few() }, capture: Book { names: Names.new() } } }
+
+/// `Told.Names`: every name of the library, and of the macros.
+pub fn Books.names(mut b: Books, move of: Names, move macros: Vec<str>) { b.display.names = move of; b.display.macros = move macros }
+
+/// `Told.Filters`, or `Told.CaptureFilters`: the last ones and the saved ones.
+pub fn Books.filters(mut b: Books, capture: bool, last: Vec<str>, saved: Vec<vamptap.desk.Saved>) {
+    let list = [Saved { name: x.name.clone(), text: x.filter.clone() } for x in saved]
+    if capture { b.capture.history = last.clone(); b.capture.saved = move list } else { b.display.history = last.clone(); b.display.saved = move list }
+}

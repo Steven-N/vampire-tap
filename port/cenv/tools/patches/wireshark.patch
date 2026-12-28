@@ -1,0 +1,748 @@
+--- a/epan/dissectors/packet-lda-neo-trailer.c	2026-12-27 09:02:32
++++ b/epan/dissectors/packet-lda-neo-trailer.c	2026-12-27 09:02:32
+@@ -191,17 +191,18 @@
+ 
+    /* Fill 10 byte timestamp buffer */
+    tvb_memcpy(tvb, picosec_buf, offset, LDA_NEO_TRAILER_PICOSEC_LENGTH);
+-   unsigned __int128 picosec_counter;
+-   picosec_counter = picosec_buf[0];
++   /* the port has no integer of 128 bits: this divides by 1000 one byte at a time, with the same result */
++   uint64_t nanosec = 0;
++   uint32_t rest = 0;
+ 
+-   /* Extract picosec from buffer */
+-   for (i = 1; i < sizeof(picosec_buf); ++i) {
+-      picosec_counter = (picosec_counter << 8) | picosec_buf[i];
++   for (i = 0; i < sizeof(picosec_buf); ++i) {
++      rest = (rest << 8) | picosec_buf[i];
++      nanosec = (nanosec << 8) | (rest / 1000);
++      rest %= 1000;
+    }
+ 
+-   /* Calculate picosec and nanosec */
+-   data->picosec = (uint16_t)(picosec_counter % 1000);
+-   data->nanosec = picosec_counter / 1000;
++   data->picosec = (uint16_t)rest;
++   data->nanosec = nanosec;
+    return true;
+ }
+ #else
+--- a/epan/proto.c
++++ b/epan/proto.c
+@@ -12402,9 +12402,9 @@
+ 		    "\n");
+ 
+ 	printf("The header field table consumes %u KiB of memory.\n",
+-		(unsigned int)(gpa_hfinfo.allocated_len * sizeof(header_field_info *) / 1024));
++		(unsigned int)(gpa_hfinfo.allocated_len * 8 / 1024));
+ 	printf("The fields themselves consume %u KiB of memory.\n",
+-		(unsigned int)(gpa_hfinfo.len * sizeof(header_field_info) / 1024));
++		(unsigned int)(gpa_hfinfo.len * 72 / 1024));
+ 
+ 	return (gpa_hfinfo.allocated_len > PROTO_PRE_ALLOC_HF_FIELDS_MEM);
+ }
+--- a/epan/dissectors/file-elf.c
++++ b/epan/dissectors/file-elf.c
+@@ -1374,7 +1374,7 @@
+         break;
+     default:
+         expert_add_info(pinfo, ti, &ei_invalid_class);
+-        register_size = sizeof(void *);
++        register_size = 8; /* the size of a pointer on the Mac */
+     }
+     offset += 1;
+ 
+--- a/epan/dissectors/packet-hdfs.c
++++ b/epan/dissectors/packet-hdfs.c
+@@ -150,7 +150,7 @@
+             } else if (hdfs_str_eq(tvb, offset - length, "short", length)) {
+                 length = 2;
+             } else {
+-                length = sizeof(type_name);
++                length = 8; /* the size of a pointer on the Mac */
+             }
+ 
+             proto_tree_add_item(hdfs_tree, hf_hdfs_paramvalnum, tvb, offset, length, ENC_BIG_ENDIAN);
+--- a/epan/tvbuff.c
++++ b/epan/tvbuff.c
+@@ -1033,7 +1033,7 @@
+ /************** ACCESSORS **************/
+ 
+ void *
+-tvb_memcpy(tvbuff_t *tvb, void *target, const unsigned offset, size_t length)
++tvb_memcpy(tvbuff_t *tvb, void *target, const unsigned offset, uint64_t length)
+ {
+ 	DISSECTOR_ASSERT(tvb && tvb->initialized);
+ 
+@@ -1076,7 +1076,7 @@
+  * lifetime.
+  */
+ void *
+-tvb_memdup(wmem_allocator_t *scope, tvbuff_t *tvb, const unsigned offset, size_t length)
++tvb_memdup(wmem_allocator_t *scope, tvbuff_t *tvb, const unsigned offset, uint64_t length)
+ {
+ 	void  *duped;
+ 
+--- a/epan/tvbuff.h
++++ b/epan/tvbuff.h
+@@ -2054,7 +2054,7 @@
+  * @see tvb_memdup
+  */
+ WS_DLL_PUBLIC void *tvb_memcpy(tvbuff_t *tvb, void *target, const unsigned offset,
+-    size_t length);
++    uint64_t length); /* port: 8 bytes as on the Mac, where a negative length is far above UINT_MAX */
+ 
+ /**
+  * @brief Duplicate a block of data from a tvbuff into a newly allocated buffer.
+@@ -2077,7 +2077,7 @@
+  * @return Pointer to the newly allocated buffer containing the copied data.
+  */
+ WS_DLL_PUBLIC void *tvb_memdup(wmem_allocator_t *scope, tvbuff_t *tvb,
+-    const unsigned offset, size_t length);
++    const unsigned offset, uint64_t length);
+ 
+ /**
+  * @brief Returns a raw pointer to tvbuff data. Use with extreme caution.
+--- a/epan/wslua/wslua_struct.c
++++ b/epan/wslua/wslua_struct.c
+@@ -225,7 +225,7 @@
+     case 'H': case 'h': return sizeof(short);
+     case 'L': case 'l': return sizeof(long long);
+     case 'E': case 'e': return sizeof(int64_t);
+-    case 'T': return sizeof(size_t);
++    case 'T': return 8; /* sizeof(size_t) on the Mac */
+     case 'f': return sizeof(float);
+     case 'd': return sizeof(double);
+     case 'x': return getnum(L, fmt, 1);
+--- a/file.c
++++ b/file.c
+@@ -1260,18 +1260,94 @@
+     cf->rfcode = rfcode;
+ }
+ 
++/*
++ * The port filters on all cores: the process makes copies of itself, which share its memory until they write to it, and
++ * each copy looks at some of the packets with cf_many_part(). See src/over/many.blood.
++ *
++ * vt_many() puts into `known`, by the number of the packet, 1 if it does not pass and 2 if it does; 0 means that nobody
++ * looked at it. False: there can be no copies. It calls `tick` with how many are done, which says whether to go on.
++ */
++#define MANY_PACKETS 128U   /* so many at a time */
++
++extern bool vt_many(capture_file *cf, uint32_t frames_count, uint8_t *known, bool (*tick)(uint32_t done, void *data), void *data);
++extern bool vt_guard_rescan_prepare(capture_file *cf, uint32_t frames_count, uint8_t *known);
++extern void vt_row_cache_reset(void);
++extern bool vt_row_cache_want(capture_file *cf);
++extern void vt_row_cache_put(capture_file *cf, frame_data *fdata, epan_dissect_t *edt, column_info *cinfo);
++void cf_many_part(capture_file *cf, uint32_t frames_count, int from, int to);
++bool cf_filter_on_copies(capture_file *cf);
++
++typedef struct {
++    uint32_t frame;
++    uint32_t count;     /* bytes in `on` */
++    uint32_t on[100];
++} many_depends_t;
++
+ static void
++many_depends(void *key, void *value _U_, void *user_data)
++{
++    many_depends_t *d = (many_depends_t *)user_data;
++
++    if (d->count < sizeof(d->on)) {
++        d->on[d->count / 4] = GPOINTER_TO_UINT(key);
++        d->count += 4;
++    } else
++        d->frame = 0;
++}
++
++/* Whether the display filter can be tried on each packet by itself, and there is enough of them. */
++bool
++cf_filter_on_copies(capture_file *cf)
++{
++    static const char *const by_order[] = { "frame.time_delta_displayed" };   /* those that look at the packets shown before */
++    unsigned i;
++
++    if (cf->count < 2000 || tap_listeners_require_dissection())
++        return false;
++    if (cf->dfcode == NULL)
++        return true;
++    for (i = 0; i < array_length(by_order); i++) {
++        if (dfilter_interested_in_field(cf->dfcode, proto_registrar_get_id_byname(by_order[i])))
++            return false;
++    }
++    if (dfilter_requires_columns(cf->dfcode)) {
++        if (dfilter_interested_in_field(cf->dfcode, proto_get_id_by_filter_name("_ws.col")))
++            return false;
++        for (i = 0; i < (unsigned)cf->cinfo.num_cols; i++) {
++            const col_item_t *col = &cf->cinfo.columns[i];
++            if ((col->col_fmt == COL_DELTA_TIME_DIS || col->col_fmt == COL_CUMULATIVE_BYTES || col->col_fmt == COL_NUMBER_DIS ||
++                (col->col_custom_fields != NULL && strstr(col->col_custom_fields, by_order[0]) != NULL)) &&
++                dfilter_interested_in_field(cf->dfcode, col->hf_id))
++                return false;
++        }
++    }
++    return true;
++}
++
++static void
+ add_packet_to_packet_list(frame_data *fdata, capture_file *cf,
+         epan_dissect_t *edt, dfilter_t *dfcode, column_info *cinfo,
+-        wtap_rec *rec, bool add_to_packet_list)
++        wtap_rec *rec, bool add_to_packet_list, uint8_t known)
+ {
+     frame_data_set_before_dissect(fdata, &cf->elapsed_time,
+             &cf->provider.ref, cf->provider.prev_dis);
+     cf->provider.prev_cap = fdata;
+ 
++    if (known != 0) {
++        /* A copy has looked at it. */
++        fdata->passed_dfilter = known == 2 ? 1 : 0;
++        if (fdata->passed_dfilter && dfcode != NULL && fdata->dependent_frames) {
++            g_hash_table_foreach(fdata->dependent_frames, find_and_mark_frame_depended_upon, cf->provider.frames);
++        }
++        goto counted;
++    }
++
+     if (dfcode != NULL) {
+         epan_dissect_prime_with_dfilter(edt, dfcode);
+     }
++    if (cinfo != NULL) {
++        col_custom_prime_edt(edt, cinfo);
++    }
+ #if 0
+     /* Prepare coloring rules, this ensures that display filter rules containing
+      * frame.color_rule references are still processed.
+@@ -1301,6 +1377,7 @@
+         }
+     }
+ 
++counted:
+     if (fdata->passed_dfilter || fdata->ref_time) {
+         cf->displayed_count++;
+         fdata->dis_num = cf->displayed_count;
+@@ -1314,6 +1391,9 @@
+     if (fdata->passed_dfilter || fdata->ref_time)
+     {
+         frame_data_set_after_dissect(fdata, &cf->cum_bytes);
++        if (known == 0 && cinfo != NULL && !add_to_packet_list && !cf->redissecting && vt_row_cache_want(cf)) {
++            vt_row_cache_put(cf, fdata, edt, cinfo);
++        }
+         /* The only way we use prev_dis is to get the time stamp of
+          * the previous displayed frame, so ignore it if it doesn't
+          * have a time stamp, because we're presumably interested in
+@@ -1333,7 +1413,89 @@
+         cf->last_displayed = fdata->num;
+     }
+ 
+-    epan_dissect_reset(edt);
++    if (known == 0)
++        epan_dissect_reset(edt);
++}
++
++/* What a copy of the process does: takes numbers of packets from `from`, and says what it finds to `to`. It ends early if
++ * something is wrong; the packets that nobody told of are then looked at in the usual way. */
++void
++cf_many_part(capture_file *cf, uint32_t frames_count, int from, int to)
++{
++    column_info   *cinfo = dfilter_requires_columns(cf->dfcode) ? &cf->cinfo : NULL;
++    epan_dissect_t edt;
++    wtap_rec       rec;
++    uint32_t       first, at = 1, i;
++    int            err;
++    many_depends_t depends;
++    struct {
++        uint32_t first;
++        uint32_t count;
++        uint8_t  known[MANY_PACKETS];
++    } said;
++
++    /* The place in the file belongs to all copies. This opens it again. */
++    if (!wtap_fdreopen(cf->provider.wth, cf->filename, &err))
++        return;
++    wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
++    epan_dissect_init(&edt, cf->epan, true, false);
++    while (read(from, &first, sizeof first) == (ssize_t)sizeof first) {
++        /* What times are measured from is handed on from packet to packet. */
++        for (; at < first && at <= frames_count; at++) {
++            frame_data *fdata = frame_data_sequence_find(cf->provider.frames, at);
++            frame_data_set_before_dissect(fdata, &cf->elapsed_time, &cf->provider.ref, cf->provider.prev_dis);
++            cf->provider.prev_cap = fdata;
++        }
++        for (i = 0; i < MANY_PACKETS && at <= frames_count; i++, at++) {
++            frame_data *fdata = frame_data_sequence_find(cf->provider.frames, at);
++            frame_data_aggregation_free(fdata);
++            if (!cf_read_record_no_alert(cf, fdata, &rec))
++                return;
++            add_packet_to_packet_list(fdata, cf, &edt, cf->dfcode, cinfo, &rec, false, 0);
++            said.known[i] = fdata->passed_dfilter ? 2 : 1;
++            if (fdata->dependent_frames) {
++                depends.frame = at;
++                depends.count = 0;
++                g_hash_table_foreach(fdata->dependent_frames, many_depends, &depends);
++                /* Few packets depend on so many that they have no room. */
++                if (depends.frame == 0)
++                    said.known[i] = 0;
++                else {
++                    depends.frame |= 0x80000000;
++                    if (write(to, &depends, 8 + depends.count) < 0)
++                        return;
++                }
++            }
++        }
++        said.first = first;
++        said.count = i;
++        if (write(to, &said, 8 + i) < 0)
++            return;
++    }
++}
++
++typedef struct {
++    capture_file *cf;
++    const char   *action;
++    const char   *action_item;
++    progdlg_t    *progbar;
++} many_tick_t;
++
++static bool
++many_tick(uint32_t done, void *data)
++{
++    many_tick_t *t = (many_tick_t *)data;
++    capture_file *cf = t->cf;
++    char  status_str[STATUS_LEN];
++    float share = (float)done / cf->count;
++
++    if (t->progbar == NULL)
++        t->progbar = delayed_create_progress_dlg(cf->window, t->action, t->action_item, true, &cf->stop_flag, share);
++    if (t->progbar != NULL) {
++        snprintf(status_str, sizeof(status_str), "%4u of %u frames", done, cf->count);
++        update_progress_dlg(t->progbar, share, status_str);
++    }
++    return !cf->stop_flag;
+ }
+ 
+ /*
+@@ -1414,7 +1576,7 @@
+         /* When a redissection is in progress (or queued), do not process packets.
+          * This will be done once all (new) packets have been scanned. */
+         if (!cf->redissecting && cf->redissection_queued == RESCAN_NONE) {
+-            add_packet_to_packet_list(fdata, cf, edt, dfcode, cinfo, rec, true);
++            add_packet_to_packet_list(fdata, cf, edt, dfcode, cinfo, rec, true, 0);
+         }
+     }
+ }
+@@ -1718,6 +1880,7 @@
+     bool        add_to_packet_list = false;
+     bool        compiled _U_;
+     uint32_t    frames_count;
++    uint8_t    *known = NULL;
+     rescan_type queued_rescan_type = RESCAN_NONE;
+ 
+     if (cf->state == FILE_CLOSED || cf->state == FILE_READ_PENDING) {
+@@ -1728,6 +1891,7 @@
+     cf->redissection_queued = RESCAN_NONE;
+     ws_assert(!cf->read_lock);
+     cf->read_lock = true;
++    vt_row_cache_reset();
+ 
+     wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+ 
+@@ -1776,10 +1940,11 @@
+     /* Get the union of the flags for all tap listeners. */
+     tap_flags = union_of_tap_listener_flags();
+ 
+-    /* If the display filter or any tap listeners require the columns,
+-     * construct them. */
++    /* If the display filter, any tap listeners, or the GUI row cache require
++     * the columns, construct them. */
++    bool cache_rows = (!redissect && cf->dfcode != NULL && vt_row_cache_want(cf));
+     cinfo = (tap_listeners_require_columns() ||
+-        dfilter_requires_columns(cf->dfcode)) ? &cf->cinfo : NULL;
++        dfilter_requires_columns(cf->dfcode) || cache_rows) ? &cf->cinfo : NULL;
+ 
+     /*
+      * Determine whether we need to create a protocol tree.
+@@ -1797,7 +1962,8 @@
+     create_proto_tree =
+         (cf->dfcode != NULL || filtering_tap_listeners ||
+          (tap_flags & TL_REQUIRES_PROTO_TREE) ||
+-         (redissect && postdissectors_want_hfids()));
++         (redissect && postdissectors_want_hfids()) ||
++         (cache_rows && have_custom_cols(&cf->cinfo)));
+ 
+     reset_tap_listeners();
+     /* Which frame, if any, is the currently selected frame?
+@@ -1890,6 +2056,28 @@
+ 
+     epan_dissect_init(&edt, cf->epan, create_proto_tree, false);
+ 
++    if (!redissect && cf->dfcode != NULL && frames_count >= 2 &&
++            !tap_listeners_require_dissection() && !have_filtering_tap_listeners()) {
++        known = (uint8_t *)g_malloc0((size_t)frames_count + 1);
++        if (!vt_guard_rescan_prepare(cf, frames_count, known)) {
++            g_free(known);
++            known = NULL;
++        }
++    }
++
++    if (!redissect && known == NULL && cf_filter_on_copies(cf)) {
++        many_tick_t tick = { cf, action, action_item, NULL };
++
++        known = (uint8_t *)g_malloc0((size_t)frames_count + 1);
++        if (cf->dfcode == NULL)
++            memset(known, 2, (size_t)frames_count + 1);
++        else if (!vt_many(cf, frames_count, known, many_tick, &tick)) {
++            g_free(known);
++            known = NULL;
++        }
++        progbar = tick.progbar;
++    }
++
+     if (redissect) {
+         /*
+          * Decryption secrets and name resolution blocks are read while
+@@ -1947,7 +2135,7 @@
+             break;
+         }
+ 
+-        if (cf->stop_flag) {
++        if (cf->stop_flag && (known == NULL || known[framenum] == 0)) {
+             /* Well, the user decided to abort the filtering.  Just stop.
+ 
+                XXX - go back to the previous filter?  Users probably just
+@@ -1979,7 +2167,7 @@
+         /* Frame dependencies from the previous dissection/filtering are no longer valid. */
+         fdata->dependent_of_displayed = 0;
+ 
+-        if (!cf_read_record(cf, fdata, &rec))
++        if ((known == NULL || known[framenum] == 0) && !cf_read_record(cf, fdata, &rec))
+             break; /* error reading the frame */
+ 
+         /* If the previous frame is displayed, and we haven't yet seen the
+@@ -1988,10 +2176,17 @@
+         if (prev_frame_num != -1 && !selected_frame_seen && prev_frame->passed_dfilter) {
+             preceding_frame_num = prev_frame_num;
+             preceding_frame = prev_frame;
++        }
++
++        if (cache_rows && cinfo != NULL && !vt_row_cache_want(cf)) {
++            cache_rows = false;
++            if (!tap_listeners_require_columns() && !dfilter_requires_columns(cf->dfcode)) {
++                cinfo = NULL;
++            }
+         }
+ 
+         add_packet_to_packet_list(fdata, cf, &edt, cf->dfcode, cinfo, &rec,
+-                add_to_packet_list);
++                add_to_packet_list, known != NULL ? known[framenum] : 0);
+ 
+         /* If this frame is displayed, and this is the first frame we've
+            seen displayed after the selected frame, remember this frame -
+@@ -2015,6 +2210,7 @@
+ 
+     epan_dissect_cleanup(&edt);
+     wtap_rec_cleanup(&rec);
++    g_free(known);
+ 
+     /* We are done redissecting the packet list. */
+     cf->redissecting = false;
+--- a/wiretap/file_wrappers.c	2026-12-27 10:42:29
++++ b/wiretap/file_wrappers.c	2026-12-27 11:12:08
+@@ -2526,6 +2526,16 @@
+ 
+     if ((fd = ws_open(path, O_RDONLY|O_BINARY, 0000)) == -1)
+         return false;
++    if (file->fd != -1) {
++        /* A copy of the process (cf_many_part() in file.c) wants the same file, at the same place, with a place of its own. */
++        ws_statb64 before, now;
++        if (ws_fstat64(file->fd, &before) != 0 || ws_fstat64(fd, &now) != 0 || before.st_ino != now.st_ino || before.st_dev != now.st_dev ||
++            ws_lseek64(fd, ws_lseek64(file->fd, 0, SEEK_CUR), SEEK_SET) == -1) {
++            ws_close(fd);
++            return false;
++        }
++        ws_close(file->fd);
++    }
+     file->fd = fd;
+     return true;
+ }
+--- a/epan/dissectors/packet-tcp.c
++++ b/epan/dissectors/packet-tcp.c
+@@ -9354,7 +9354,7 @@
+     uint16_t   real_window;
+     unsigned   captured_length_remaining;
+     bool       desegment_ok;
+-    struct tcpinfo tcpinfo;
++    struct tcpinfo tcpinfo = { 0 }; /* the urgent pointer is not always set, and goes into exported PDUs */
+     struct tcpheader *tcph;
+     proto_item *tf_syn = NULL, *tf_fin = NULL, *tf_rst = NULL, *scaled_pi;
+     conversation_t *conv=NULL;
+--- a/rawshark.c
++++ b/rawshark.c
+@@ -32,6 +32,7 @@
+ #ifndef _WIN32
+ #include <sys/time.h>
+ #include <sys/resource.h>
++#include <sys/utsname.h>
+ #endif
+ 
+ #include <errno.h>
+@@ -851,7 +852,9 @@
+  */
+ static bool
+ raw_pipe_read(wtap_rec *rec, int *err, char **err_info, int64_t *data_offset) {
+-    struct pcap_pkthdr mem_hdr;
++    /* The Mac's libpcap has a comment of 256 bytes at the end of this record. */
++    union { struct pcap_pkthdr h; char room[sizeof(struct pcap_pkthdr) + 256]; } mem;
++    struct utsname sys;
+     struct pcaprec_hdr disk_hdr;
+     ssize_t bytes_read = 0;
+     unsigned int bytes_needed = (unsigned int) sizeof(disk_hdr);
+@@ -860,8 +863,10 @@
+     *err = 0;
+ 
+     if (want_pcap_pkthdr) {
+-        bytes_needed = sizeof(mem_hdr);
+-        ptr = (unsigned char*) &mem_hdr;
++        bytes_needed = (unsigned int) sizeof(struct pcap_pkthdr);
++        if (uname(&sys) == 0 && strcmp(sys.sysname, "Darwin") == 0)
++            bytes_needed += 256;
++        ptr = (unsigned char*) &mem;
+     }
+ 
+     /*
+@@ -901,10 +906,10 @@
+     wtap_setup_packet_rec(rec, encap);
+     rec->presence_flags = WTAP_HAS_TS|WTAP_HAS_CAP_LEN;
+     if (want_pcap_pkthdr) {
+-        rec->ts.secs = mem_hdr.ts.tv_sec;
+-        rec->ts.nsecs = (int32_t)mem_hdr.ts.tv_usec * 1000;
+-        rec->rec_header.packet_header.caplen = mem_hdr.caplen;
+-        rec->rec_header.packet_header.len = mem_hdr.len;
++        rec->ts.secs = mem.h.ts.tv_sec;
++        rec->ts.nsecs = (int32_t)mem.h.ts.tv_usec * 1000;
++        rec->rec_header.packet_header.caplen = mem.h.caplen;
++        rec->rec_header.packet_header.len = mem.h.len;
+     } else {
+         rec->ts.secs = disk_hdr.ts_sec;
+         rec->ts.nsecs = disk_hdr.ts_usec * 1000;
+--- a/tshark.c
++++ b/tshark.c
+@@ -249,6 +249,30 @@
+ 
+ static void reset_epan_mem(capture_file *cf, epan_dissect_t *edt, bool tree, bool visual);
+ 
++/* Sound conservative may-match display-filter guard (src/over/guard.blood). */
++extern uint32_t vt_guard_tshark_prepare(capture_file *cf, const char *dfilter_text,
++        bool print_details, int output_action, uint32_t resolv_flags);
++extern bool vt_guard_output_fields_safe(const void *output_fields);
++extern bool vt_guard_may_match(uint32_t handle, uint32_t framenum);
++extern void vt_guard_finish(uint32_t handle);
++
++static uint32_t vt_guard_active;
++
++static uint32_t
++vt_guard_resolv_mask(void)
++{
++    return (gbl_resolv_flags.mac_name ? 1U : 0U) |
++           (gbl_resolv_flags.network_name ? 2U : 0U) |
++           (gbl_resolv_flags.transport_name ? 4U : 0U) |
++           (gbl_resolv_flags.dns_pkt_addr_resolution ? 8U : 0U) |
++           (gbl_resolv_flags.handshake_sni_addr_resolution ? 16U : 0U) |
++           (gbl_resolv_flags.use_external_net_name_resolver ? 32U : 0U) |
++           (gbl_resolv_flags.vlan_name ? 64U : 0U) |
++           (gbl_resolv_flags.ss7pc_name ? 128U : 0U) |
++           (gbl_resolv_flags.maxmind_geoip ? 256U : 0U) |
++           (gbl_resolv_flags.tac_name ? 512U : 0U);
++}
++
+ typedef enum {
+     PROCESS_FILE_SUCCEEDED,
+     PROCESS_FILE_NO_FILE_PROCESSED,
+@@ -3544,7 +3568,7 @@
+     frame_data     fdlocal;
+     uint32_t       framenum;
+     bool           passed;
+-    int64_t        elapsed_start;
++    int64_t        elapsed_start = 0;
+ 
+     /* The frame number of this packet is one more than the count of
+        frames in this packet. */
+@@ -3603,15 +3627,23 @@
+             cinfo = &cf->cinfo;
+         }
+ 
+-        elapsed_start = g_get_monotonic_time();
++        if (opt_print_timers) {
++            elapsed_start = g_get_monotonic_time();
++        }
+         epan_dissect_run(edt, cf->cd_t, rec, &fdlocal, cinfo);
+-        tshark_elapsed.first_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        if (opt_print_timers) {
++            tshark_elapsed.first_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        }
+ 
+         /* Run the read filter if we have one. */
+         if (cf->rfcode) {
+-            elapsed_start = g_get_monotonic_time();
++            if (opt_print_timers) {
++                elapsed_start = g_get_monotonic_time();
++            }
+             passed = dfilter_apply_edt(cf->rfcode, edt);
+-            tshark_elapsed.first_pass.dfilter_read += g_get_monotonic_time() - elapsed_start;
++            if (opt_print_timers) {
++                tshark_elapsed.first_pass.dfilter_read += g_get_monotonic_time() - elapsed_start;
++            }
+         }
+     }
+ 
+@@ -3626,7 +3658,9 @@
+          * if a display filter was given and it matches this packet.
+          */
+         if (edt && cf->dfcode) {
+-            elapsed_start = g_get_monotonic_time();
++            if (opt_print_timers) {
++                elapsed_start = g_get_monotonic_time();
++            }
+             if (dfilter_apply_edt(cf->dfcode, edt) && edt->pi.fd->dependent_frames) {
+                 g_hash_table_foreach(edt->pi.fd->dependent_frames, find_and_mark_frame_depended_upon, cf->provider.frames);
+             }
+@@ -3637,7 +3671,9 @@
+                  * display filter. Selected frame number is ordinal, count is cardinal. */
+                 dfilter_load_field_references(cf->dfcode, edt->tree);
+             }
+-            tshark_elapsed.first_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            if (opt_print_timers) {
++                tshark_elapsed.first_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            }
+         }
+ 
+         cf->count++;
+@@ -3797,7 +3833,7 @@
+     column_info    *cinfo;
+     bool            passed;
+     wtap_block_t    block = NULL;
+-    int64_t         elapsed_start;
++    int64_t         elapsed_start = 0;
+ 
+     /* If we're not running a display filter and we're not printing any
+        packet information, we don't need to do a dissection. This means
+@@ -3854,15 +3890,23 @@
+         /* epan_dissect_run (and epan_dissect_reset) unref the block.
+          * We need it later, e.g. in order to copy the options. */
+         block = wtap_block_ref(rec->block);
+-        elapsed_start = g_get_monotonic_time();
++        if (opt_print_timers) {
++            elapsed_start = g_get_monotonic_time();
++        }
+         epan_dissect_run_with_taps(edt, cf->cd_t, rec, fdata, cinfo);
+-        tshark_elapsed.second_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        if (opt_print_timers) {
++            tshark_elapsed.second_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        }
+ 
+         /* Run the display filter if we have one. */
+         if (cf->dfcode) {
+-            elapsed_start = g_get_monotonic_time();
++            if (opt_print_timers) {
++                elapsed_start = g_get_monotonic_time();
++            }
+             passed = dfilter_apply_edt(cf->dfcode, edt);
+-            tshark_elapsed.second_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            if (opt_print_timers) {
++                tshark_elapsed.second_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            }
+         }
+     }
+ 
+@@ -4135,6 +4179,20 @@
+      */
+     set_resolution_synchrony(true);
+ 
++    vt_guard_active = 0;
++    if (edt != NULL && cf->dfcode != NULL && cf->rfcode == NULL &&
++            !perform_two_pass_analysis && !epan_auto_reset &&
++            pdh == NULL && selected_frame_number == 0 &&
++            !filtering_tap_listeners && tap_flags == 0 &&
++            !tap_listeners_require_dissection() &&
++            !print_details && !print_hex && !dissect_color &&
++            print_format == PR_FMT_TEXT &&
++            (output_action == WRITE_TEXT ||
++             (output_action == WRITE_FIELDS && vt_guard_output_fields_safe(output_fields)))) {
++        vt_guard_active = vt_guard_tshark_prepare(cf, dfilter_text(cf->dfcode),
++                print_details, (int)output_action, vt_guard_resolv_mask());
++    }
++
+     *err = 0;
+     got_printing_error = false;
+     while (wtap_read(cf->provider.wth, &rec, err, err_info, &data_offset) &&
+@@ -4240,6 +4298,11 @@
+         }
+     }
+ 
++    if (vt_guard_active != 0) {
++        vt_guard_finish(vt_guard_active);
++        vt_guard_active = 0;
++    }
++
+     if (edt)
+         epan_dissect_free(edt);
+ 
+@@ -4554,7 +4617,7 @@
+     column_info    *cinfo;
+     bool            passed;
+     wtap_block_t    block = NULL;
+-    int64_t         elapsed_start;
++    int64_t         elapsed_start = 0;
+ 
+     /* Count this packet. */
+     cf->count++;
+@@ -4565,6 +4628,22 @@
+     passed = true;
+ 
+     frame_data_init(&fdata, cf->count, rec, offset, cum_bytes);
++
++    /* Sound conservative guard skip: never skip frame 1; preserve ref_frame,
++       elapsed_time, and prev_cap_frame identically to an unskipped non-matching frame. */
++    if (edt && vt_guard_active != 0 && cf->count > 1 &&
++            !vt_guard_may_match(vt_guard_active, cf->count)) {
++        frame_data_set_before_dissect(&fdata, &cf->elapsed_time,
++                &cf->provider.ref, cf->provider.prev_dis);
++        if (cf->provider.ref == &fdata) {
++            ref_frame = fdata;
++            cf->provider.ref = &ref_frame;
++        }
++        prev_cap_frame = fdata;
++        cf->provider.prev_cap = &prev_cap_frame;
++        frame_data_destroy(&fdata);
++        return PROCESS_PACKET_DIDNT_PASS;
++    }
+ 
+     /* If we're going to print packet information, or we're going to
+        run a read filter, or we're going to process taps, set up to
+@@ -4615,15 +4694,23 @@
+         /* epan_dissect_run (and epan_dissect_reset) unref the block.
+          * We need it later, e.g. in order to copy the options. */
+         block = wtap_block_ref(rec->block);
+-        elapsed_start = g_get_monotonic_time();
++        if (opt_print_timers) {
++            elapsed_start = g_get_monotonic_time();
++        }
+         epan_dissect_run_with_taps(edt, cf->cd_t, rec, &fdata, cinfo);
+-        tshark_elapsed.first_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        if (opt_print_timers) {
++            tshark_elapsed.first_pass.dissect += g_get_monotonic_time() - elapsed_start;
++        }
+ 
+         /* Run the filter if we have it. */
+         if (cf->dfcode) {
+-            elapsed_start = g_get_monotonic_time();
++            if (opt_print_timers) {
++                elapsed_start = g_get_monotonic_time();
++            }
+             passed = dfilter_apply_edt(cf->dfcode, edt);
+-            tshark_elapsed.first_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            if (opt_print_timers) {
++                tshark_elapsed.first_pass.dfilter_filter += g_get_monotonic_time() - elapsed_start;
++            }
+         }
+     }
+ 

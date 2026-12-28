@@ -1,0 +1,545 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Statistics trees, simple tables and response times: one window for all that count packets by kind. Ledger: D-STAT-115 to 126, D-TEL-15,
+// D-TEL-38. Made of: Table, filter field. The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` is the name of the report, as `tshark -z` takes it: `http,tree`, `dhcp,stat`, `smb2,srt`, `rpc,srt,100003,3`, `radius,rtd`; a filter
+// may follow. The library's side: src/gui/desk/stats.blood and counters.blood.
+//
+// Follows Wireshark's ui/qt/tap_parameter_dialog.cpp, stats_tree_dialog.cpp, simple_statistics_dialog.cpp, service_response_time_dialog.cpp,
+//   rpc_service_response_time_dialog.cpp, scsi_service_response_time_dialog.cpp, response_time_delay_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.counters
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "StatsTreeDialog"
+
+@derive(Copy, Eq)
+priv enum What { Tree, Simple, Times, Delays }
+/// Which menu is open.
+@derive(Copy, Eq)
+priv enum Which { Copy, Save, Program, Version, Commands }
+
+pub struct State {
+    /// The report without what it is about and without the filter: `rpc,srt`.
+    base: str
+    what: What
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    filter: vamptap.filter_field.Field
+    came: bool = false
+    /// Rows that counted nothing: how many are left out, and whether they are shown.
+    hidden: u64 = 0u64
+    empty: bool = false
+    /// The program that is on, as `ID,VERSION`, or the command set. Empty: none yet.
+    chosen: str = ""
+    programs: Vec<Program> = []
+    /// The list of all programs.
+    all: All
+    all_open: bool = false
+    menu: vamptap.menu.State
+    which: Which = .Copy
+    trouble: str = ""
+}
+pub struct Program { name: str, id: str, version: u32, calls: u32 }
+pub struct All { sheet: vamptap.data.Sheet, table: vamptap.table.Table }
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    All { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    /// Closes the list of all programs, or takes the one that is marked.
+    CloseAll
+    Take
+}
+
+/// SCSI has a command set for each kind of device. Its number is that of the device (SCSI_DEV_SBC and so on); Wireshark's window gives the
+/// place in this list instead, and so shows nothing for the last three.
+priv const COMMANDS: [(str, str); 5] = [("0", "SBC (disk)"), ("1", "SSC (tape)"), ("5", "MMC (cd/dvd)"), ("8", "SMC (tape robot)"), ("17", "OSD (object based)")]
+
+priv fn bare() -> vamptap.data.Sheet { vamptap.data.Sheet { columns: [], cells: [], keys: [], depth: [], ink: [], frame: [], note: "" } }
+
+/// The words up to the comma, and those behind it.
+priv fn cut(s: str) -> (str, str) {
+    let at = std.bytes.find_byte(std.bytes.of_str(s), 0u64, s.len(), 44u8)
+    (s[0u64..at].clone(), if at < s.len() { s[at + 1u64..s.len()].clone() } else { "" })
+}
+
+/// As the menu calls it: `HTTP: Packet Counter`.
+priv fn title_of(base: str) -> str {
+    for kind in [vamptap.windows.Kind.Counters] {
+        if vamptap.commands.doing(.Window { kind, about: base.clone() }) is .Some(c) {
+            let group = ""
+            for part in c.at.split("/") { group = part.clone() }
+            if group.ends_with(" Statistics") { group = group[0u64..group.len() - 11u64].clone() }
+            if group == "Service Response Time" { return "${c.words}: Service Response Time" }
+            return if group == "Statistics" || group == "Telephony" || group == "Wireless" || c.words.starts_with(group) { c.words.clone() } else { "$group: ${c.words}" }
+        }
+    }
+    base.clone()
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let (first, rest) = cut(about)
+    let (second, tail) = cut(rest)
+    let what: What = match second { "tree" => .Tree, "srt" => .Times, "rtd" => .Delays, _ => .Simple }
+    let base = if second.len() == 0u64 { first.clone() } else { "$first,$second" }
+    // What the report is about stands before the filter.
+    let chosen = ""
+    if what == .Times && (first == "rpc" || first == "dcerpc") && tail.len() > 0u64 {
+        let (program, more) = cut(tail)
+        let (version, filter) = cut(more)
+        if program.len() > 0u64 { chosen = "$program,$version" }
+        tail = filter
+    } else if base == "scsi,srt" {
+        let (set, filter) = cut(tail)
+        chosen = if set.len() > 0u64 { set } else { "0" }
+        tail = filter
+    }
+    let t = vamptap.table.Table.new()
+    t.open_to = .Some(255u8)
+    t.title = title_of(base)
+    t.file = here.file.clone()
+    t.copies = if what == .Tree { .Stats } else { .Report }
+    match what {
+        .Tree => { t.wide = "name"; t.bars = ["percent"] }
+        .Times => { t.wide = "procedure"; t.bars = ["calls"]; t.offers = vamptap.table.Offers { filter: true, find: true } }
+        .Delays => { t.wide = "type"; t.bars = ["messages"] }
+        .Simple => { if base == "ansi_map" { t.offers = vamptap.table.Offers { filter: true, find: true } } }
+    }
+    let f = vamptap.filter_field.Field.new(.Form)
+    f.set(here.books.display, tail)
+    let title = t.title.clone()
+    let s = State { base, what, sheet: bare(), table: move t, filter: move f, chosen, menu: vamptap.menu.State.new(), all: All { sheet: bare(), table: vamptap.table.Table.new() } }
+    s.fit(here.w, here.h)
+    let report = s.report()
+    vamptap.windows.Opened { state: move s, title, w: if what == .Delays { 1120.0 } else { 860.0 }, h: 560.0, report, filter: tail }
+}
+
+priv fn State.has_choice(s: State) -> bool { s.base == "rpc,srt" || s.base == "dcerpc,srt" || s.base == "scsi,srt" }
+priv fn State.report(s: State) -> str { if s.chosen.len() > 0u64 { "${s.base},${s.chosen}" } else { s.base.clone() } }
+priv fn State.above(s: State) -> f32 { vamptap.window.TITLE_H + vamptap.window.LINE_H * (if s.has_choice() { 2.0 } else { 1.0 }) }
+priv fn State.fit(mut s: State, w: f32, h: f32) {
+    s.table.sized(w, vamptap.fmax(h - s.above() - vamptap.window.FOOT_H, 60.0))
+    let (aw, ah) = all_size(w, h)
+    s.all.table.sized(aw, ah)
+}
+/// How large the list of all programs is, inside its sheet.
+priv fn all_size(w: f32, h: f32) -> (f32, f32) { (vamptap.fmin(w - 104.0, 580.0), vamptap.fmax(vamptap.fmin(h - 260.0, 420.0), 80.0)) }
+
+/// Counts anew, with the filter and the program that are on now.
+priv fn State.again(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.came = false
+    s.trouble = ""
+    let out: Vec<vamptap.windows.Effect> = [.Ask { ask: .Watch { win: here.win, report: s.report(), filter: s.filter.applied.clone() } }]
+    if s.empty { out.push(.Ask { ask: .Do { win: here.win, verb: "empty", keys: [], value: "1" } }) }
+    out
+}
+
+/// What is on, for the two buttons above the table.
+priv fn State.program(s: State) -> (str, str) {
+    let (id, version) = cut(s.chosen)
+    for p in s.programs { if p.id == id || p.name == id { return (p.name.clone(), version) } }
+    (id, version)
+}
+/// The programs the capture has, those with the most calls first; each once, its versions together.
+priv fn State.present(s: State) -> Vec<Program> {
+    let out: Vec<Program> = []
+    for p in s.programs {
+        if p.calls == 0u32 { continue }
+        let k = 0u64
+        while k < out.len() && out[k].id != p.id { k += 1u64 }
+        if k == out.len() { out.push(p.clone()) } else { out[k].calls += p.calls }
+    }
+    out.sort_by { a, b => b.calls.cmp(a.calls) }
+    out
+}
+
+priv const OTHERS: u32 = 1000000u32
+priv const FORMS: [(str, str); 4] = [("Plain text", "txt"), ("CSV", "csv"), ("XML", "xml"), ("YAML", "yaml")]
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    match s.which {
+        .Copy | .Save => for k in 0u64..FORMS.len() { out.push(vamptap.menu.entry(if s.which == .Copy { "as ${FORMS[k].0}" } else { "${FORMS[k].0} (*.${FORMS[k].1})" }, k.to_u32())) }
+        .Commands => for k in 0u64..COMMANDS.len() { out.push(vamptap.menu.Entry { words: COMMANDS[k].1.clone(), what: k.to_u32(), mark: .Dot, on: s.chosen == COMMANDS[k].0 }) }
+        .Version => {
+            let id = cut(s.chosen).0
+            for k in 0u64..s.programs.len() { let p = s.programs[k]; if p.id == id { out.push(vamptap.menu.Entry { words: "${p.version}", what: k.to_u32(), mark: .Dot, on: s.chosen == "${p.id},${p.version}", key: if p.calls > 0u32 { calls_of(p.calls) } else { "" } }) } }
+        }
+        .Program => {
+            let list = s.present()
+            let id = cut(s.chosen).0
+            if list.len() > 0u64 { out.push(vamptap.menu.heading("In this capture")) }
+            for k in 0u64..list.len() { out.push(vamptap.menu.Entry { words: list[k].name.clone(), what: k.to_u32(), mark: .Dot, on: list[k].id == id, key: calls_of(list[k].calls) }) }
+            if list.len() > 0u64 { out.push(vamptap.menu.line()) }
+            out.push(vamptap.menu.Entry { words: "All Programs…", what: OTHERS })
+        }
+    }
+    out
+}
+priv fn calls_of(n: u32) -> str { if n == 1u32 { "1 call" } else { "${vamptap.commas(n.to_u64())} calls" } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let full = s.sheet.len() > 0u64
+    let facts: Vec<str> = []
+    if s.came && full { facts.push(if s.table.rows == 1u64 { "1 row" } else { "${vamptap.commas(s.table.rows)} rows" }) }
+    if s.came && s.hidden > 0u64 { facts.push(if s.hidden == 1u64 { "1 empty row not shown" } else { "${vamptap.commas(s.hidden)} empty rows not shown" }) }
+    let actions: Vec<vamptap.window.Action> = []
+    if s.empty || s.hidden > 0u64 { actions.push(vamptap.window.switch("empty", "Empty Rows", s.empty)) }
+    actions.push(vamptap.window.menu("copy", "Copy", full))
+    actions.push(vamptap.window.menu("save", "Save As…", full))
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.has_choice() { s.draw_choice(l, mut v) }
+            vamptap.window.filter_line(mut v, "filter", l, here.w, "Display filter", |mut v: ui.View<Act>, w: f32| -> () {
+                v.scope("ff", |move act: vamptap.filter_field.Act| -> Act { .Filter { act } }, |mut v: ui.View<vamptap.filter_field.Act>| -> () { vamptap.filter_field.draw(mut v, "f", s.filter, l, w) })
+            })
+            if full { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+            else { vamptap.window.empty(mut v, "none", l, s.nothing(here)) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        if s.all_open { draw_all(s.all, here, mut v) }
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// Why there are no rows.
+priv fn State.nothing(s: State, here: vamptap.windows.Here) -> str {
+    if s.trouble.len() > 0u64 { return "" }
+    if here.file.len() > 0u64 && !s.came { return "Counting the packets…" }
+    if s.has_choice() && s.base != "scsi,srt" && s.came && s.chosen.len() == 0u64 { return "No program has answered in this capture." }
+    vamptap.window.none(here, match s.what { .Times | .Delays => "answers of this kind", _ => "packets of this kind" }, s.filter.applied.trim().len() > 0u64)
+}
+
+/// `Program NFS   Version 3`, or `Commands SBC (disk)`.
+priv fn State.draw_choice(s: State, l: vamptap.Look, mut v: ui.View<Act>) {
+    let font = vamptap.face(12.0, ui.FACE_REGULAR)
+    v.row("choice", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        if s.base == "scsi,srt" {
+            let words = "Command set"
+            for (id, name) in COMMANDS { if id == s.chosen { words = name.clone() } }
+            v.text("cl", "Commands", v.style(ui.Style { color: .Some(l.soft), font }))
+            vamptap.window.action(mut v, vamptap.window.menu("commands", words), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        } else {
+            let (name, version) = s.program()
+            v.text("pl", "Program", v.style(ui.Style { color: .Some(l.soft), font }))
+            vamptap.window.action(mut v, vamptap.window.menu("program", if name.len() == 0u64 { "Choose" } else { name }, s.programs.len() > 0u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
+            v.text("vl", "Version", v.style(ui.Style { color: .Some(l.soft), font }))
+            vamptap.window.action(mut v, vamptap.window.menu("version", if version.len() == 0u64 { "–" } else { version }, version.len() > 0u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        }
+    }
+}
+
+/// All programs the library knows, to find one that the capture does not name.
+priv fn draw_all(a: All, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let (w, h) = all_size(here.w, here.h)
+    vamptap.window.sheet(mut v, "all", if a.table.find.len() > 0u64 { "Programs with “${a.table.find}”" } else { "All programs: type to find one" }, w + 40.0, l) { mut v =>
+        v.on_key(.Escape, ui.Mods {}, .CloseAll)
+        v.on_key(.Enter, ui.Mods {}, .Take)
+        v.col("list", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v => vamptap.table.draw(mut v, "programs", a.sheet, a.table, l, |move act| -> Act { .All { act } }) }
+        v.row("ends", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("count", if a.table.rows == 1u64 { "1 program" } else { "${vamptap.commas(a.table.rows)} programs" }, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            vamptap.parts.button(mut v, "cancel", "Cancel", .Plain, true, l, Act.CloseAll)
+            vamptap.parts.button(mut v, "take", "Choose", .Main, a.table.current is .Some(_), l, Act.Take)
+        }
+    }
+}
+
+/// The text in a hidden column of the row with this key.
+priv fn State.behind(s: State, key: u64, column: str) -> str {
+    if s.sheet.column(column) is .Some(c) { for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == key { return s.sheet.words(r, c) } } }
+    ""
+}
+
+priv fn State.table_does(mut s: State, here: vamptap.windows.Here, move act: vamptap.table.Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.table.hear(mut s.sheet, move act) {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Go { frame } => out.push(.Go { frame, field: "" })
+            .Do { verb, keys, .. } => { if keys.len() > 0u64 && vamptap.screen.traffic.is_filter(verb) { out.append_move(vamptap.screen.traffic.use_filter(here, verb, s.behind(keys[0u64], "filter"))) } }
+            .Selected => {
+                // Each table of a protocol calls its procedures something else.
+                if s.what == .Times && s.table.current is .Some(key) { let kind = s.behind(key, "kind"); if kind.len() > 0u64 { s.sheet.columns[0u64].title = kind } }
+            }
+            _ => {}
+        }
+    }
+    if s.table.focus(vamptap.window.inside().child("body"), "rows") is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+priv fn State.choose(mut s: State, here: vamptap.windows.Here, move chosen: str) -> Vec<vamptap.windows.Effect> {
+    if s.chosen == chosen { return [] }
+    s.chosen = chosen
+    s.sheet = bare()
+    s.table.fill(s.sheet)
+    s.again(here)
+}
+/// The version of this program with the most calls, or the newest.
+priv fn State.best_of(s: State, id: str) -> str {
+    let best: Option<Program> = .None
+    for p in s.programs { if p.id == id { if best is .Some(b) { if b.calls > p.calls || (b.calls == p.calls && b.version > p.version) { continue } }; best = .Some(p.clone()) } }
+    if best is .Some(p) { "${p.id},${p.version}" } else { "" }
+}
+
+priv fn State.show_all(mut s: State, here: vamptap.windows.Here) {
+    let sheet = vamptap.data.Sheet.new([vamptap.data.Column { id: "program", title: "Program" }, vamptap.data.Column { id: "version", title: "Version", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "calls", title: "Calls", unit: .Count }, vamptap.data.Column { id: "id", title: if s.base == "rpc,srt" { "Number" } else { "UUID" } }])
+    for k in 0u64..s.programs.len() { let p = s.programs[k]; sheet.add(k); sheet.push_text(0u64, p.name); sheet.push_num(1u64, p.version.to_f64()); sheet.push_num(2u64, p.calls.to_f64()); sheet.push_text(3u64, p.id) }
+    let t = vamptap.table.Table.new()
+    t.wide = "program"
+    let (w, h) = all_size(here.w, here.h)
+    t.sized(w, h)
+    t.fill(sheet)
+    let _ = t.hear(mut sheet, .Sort { column: "program", down: false })
+    s.all = All { sheet: move sheet, table: move t }
+    s.all_open = true
+}
+priv fn State.take(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let .Some(k) = s.all.table.current else { return [] }
+    s.all_open = false
+    let p = s.programs[k]
+    s.choose(here, "${p.id},${p.version}")
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => s.table_does(here, move act)
+        .All { act } => {
+            let done = false
+            for w in move s.all.table.hear(mut s.all.sheet, move act) { if w is .Open { .. } { done = true } }
+            if done { s.take(here) } else { [] }
+        }
+        .Filter { act } => { s.filter.hear(here.books.display, move act); s.filter_wants(here) }
+        .CloseAll => { s.all_open = false; [] }
+        .Take => s.take(here)
+        .Foot { id, at } => {
+            if id == "empty" { s.empty = !s.empty; return [.Ask { ask: .Do { win: here.win, verb: "empty", keys: [], value: if s.empty { "1" } else { "0" } } }] }
+            s.which = match id { "copy" => .Copy, "save" => .Save, "program" => .Program, "version" => .Version, _ => .Commands }
+            s.menu.open_under(at)
+            []
+        }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            match s.which {
+                .Copy | .Save => {
+                    let form: vamptap.table.Form = match what { 0u32 => .Text, 1u32 => .Csv, 2u32 => .Xml, _ => .Yaml }
+                    let text = s.table.export(s.sheet, form)
+                    if s.which == .Copy { [.Copy { text }] } else { [.Save { verb: "saved", name: "statistics.${FORMS[what.to_u64()].1}", bytes: written(text) }] }
+                }
+                .Commands => s.choose(here, COMMANDS[what.to_u64()].0.clone())
+                .Version => { let p = s.programs[what.to_u64()]; s.choose(here, "${p.id},${p.version}") }
+                .Program => {
+                    if what == OTHERS { s.show_all(here); return [] }
+                    let id = s.present()[what.to_u64()].id.clone()
+                    s.choose(here, s.best_of(id))
+                }
+            }
+        }
+    }
+}
+
+priv fn written(text: str) -> Vec<u8> { let v: Vec<u8> = []; v.push_str(text); v }
+
+/// What the filter field wants done.
+priv fn State.filter_wants(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move std.mem.replace(mut s.filter.wants, []) {
+        match move w {
+            .Check { text } => out.push(.Ask { ask: .Check { win: here.win, text, capture: false } })
+            .Values { field } => out.push(.Ask { ask: .Values { win: here.win, field } })
+            .Apply { text } => { s.filter.set(here.books.display, text); out.append_move(s.again(here)) }
+            .Copy { text } => out.push(.Copy { text })
+            .Paste => out.push(.Paste { verb: "filter" })
+            .Expression => out.push(.Open { kind: .Expression, about: "" })
+            .Save { text } => out.push(.Open { kind: .Filters, about: "display,add,$text" })
+            .Remove { .. } | .Manage => out.push(.Open { kind: .Filters, about: "display" })
+            .Focus => out.push(.Focus { id: vamptap.window.inside().child("body").child("filter").child("ff").child("f").child("box").child("mid").child("text") })
+            .Leave => out.push(.Focus { id: vamptap.window.inside().child("body").child("rows") })
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => {
+            let .Sheet { of } = move body else { return [] }
+            if part > 0u16 { return s.take_programs(here, move of) }
+            let first = !s.came
+            s.came = true
+            s.trouble = ""
+            s.hidden = if s.what == .Tree { 0u64 } else { std.num.parse_u64(cut_tab(of.note).1) ?? 0u64 }
+            s.sheet = move of
+            // The library gives a tree as texts, with the numbers behind them.
+            if s.what == .Tree { for c in 1u64..s.sheet.columns.len() { s.sheet.columns[c].unit = .Real { digits: 4u8 } } }
+            if s.what != .Tree { let title = cut_tab(s.sheet.note).0; if title.len() > 0u64 { s.table.title = title } }
+            s.table.fill(s.sheet)
+            // The order that Wireshark begins with. A tree comes in its own.
+            if first && s.table.sort.len() == 0u64 && s.what != .Tree && s.sheet.len() > 0u64 { return s.table_does(here, .Sort { column: s.sheet.columns[0u64].id.clone(), down: false }) }
+            []
+        }
+        .Text { verb, text, .. } => { match verb { "sized" => s.fit(here.w, here.h), "filter" => s.filter.paste(here.books.display, text), _ => {} }; [] }
+        .Verdict { of, .. } => { s.filter.judged(here.books.display, move of); s.filter_wants(here) }
+        .Values { field, values, .. } => { s.filter.valued(here.books.display, field, move values); [] }
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => { s.table.file = name.clone(); if name.len() == 0u64 { s.sheet = bare(); s.came = false; s.hidden = 0u64; s.programs = []; s.all_open = false; s.table.fill(s.sheet) }; [] }
+        _ => []
+    }
+}
+priv fn cut_tab(s: str) -> (str, str) {
+    let at = std.bytes.find_byte(std.bytes.of_str(s), 0u64, s.len(), 9u8)
+    (s[0u64..at].clone(), if at < s.len() { s[at + 1u64..s.len()].clone() } else { "" })
+}
+
+/// The programs came. With none chosen yet, the one with the most calls is.
+priv fn State.take_programs(mut s: State, here: vamptap.windows.Here, move of: vamptap.data.Sheet) -> Vec<vamptap.windows.Effect> {
+    let list: Vec<Program> = []
+    for r in 0u64..of.len() { list.push(Program { name: of.words(r, 0u64), version: of.num(r, 1u64).to_u32(), calls: of.num(r, 2u64).to_u32(), id: of.words(r, 3u64) }) }
+    s.programs = list
+    // A name was given: from now on it is the number.
+    let on = cut_tab(of.note).1
+    if on.len() > 0u64 { let (id, version) = cut(on); s.chosen = "$id,${version.split(".")[0u64]}"; return [] }
+    if s.chosen.len() > 0u64 { return [] }
+    let best = s.present()
+    if best.len() == 0u64 { return [] }
+    s.choose(here, s.best_of(best[0u64].id))
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---- tests ----
+
+priv fn told_sheet(mut b: vamptap.windows.Bench, rev: u64, part: u16, move of: vamptap.data.Sheet) { let win = b.id; b.told(.Body { win, rev, part, body: .Sheet { of } }) }
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Counters { act }) { b.did.push(move e) }; b.frame() }
+priv fn press_foot(mut b: vamptap.windows.Bench, id: str) { does(mut b, .Foot { id: id.clone(), at: ui.Rect { x: 200.0, y: 200.0, w: 80.0, h: 24.0 } }) }
+priv fn pick(mut b: vamptap.windows.Bench, id: str, what: u32) { press_foot(mut b, id); does(mut b, .Menu { act: .Take { level: 0u32, row: what } }) }
+priv fn watched(b: vamptap.windows.Bench) -> str { let last = ""; for e in b.did { if e is .Ask { ask } { if ask is .Watch { report, filter, .. } { last = "$report|$filter" } } }; last }
+
+priv fn http_tree() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Topic / Item" }, vamptap.data.Column { id: "count", title: "Count" }, vamptap.data.Column { id: "rate", title: "Rate (ms)" }, vamptap.data.Column { id: "percent", title: "Percent" }, vamptap.data.Column { id: "burst", title: "Burst Rate" }, vamptap.data.Column { id: "burst_time", title: "Burst Start" }])
+    let rows: [(u8, str, f64, [str; 4]); 9] = [(0u8, "Total HTTP Packets", 1204.0, ["0.0451", "100%", "1.4400", "3.101"]), (1u8, "HTTP Response Packets", 588.0, ["0.0220", "48.84%", "0.7200", "3.104"]), (2u8, "2xx: Success", 511.0, ["0.0191", "86.90%", "0.7000", "3.104"]), (3u8, "200 OK", 498.0, ["0.0187", "97.46%", "0.7000", "3.104"]), (3u8, "206 Partial Content", 13.0, ["0.0005", "2.54%", "0.0400", "9.870"]), (2u8, "4xx: Client Error", 77.0, ["0.0029", "13.10%", "0.1100", "12.450"]), (1u8, "HTTP Request Packets", 612.0, ["0.0229", "50.83%", "0.7200", "3.101"]), (2u8, "GET", 590.0, ["0.0221", "96.41%", "0.7200", "3.101"]), (1u8, "Other HTTP Packets", 4.0, ["0.0001", "0.33%", "0.0100", "40.022"])]
+    for r in 0u64..rows.len() {
+        let (depth, name, count, texts) = rows[r]
+        s.add(r); s.depth.push(depth); s.push_text(0u64, name); s.push_both(1u64, "${count.to_u64()}", count)
+        for k in 0u64..4u64 { s.push_both(k + 2u64, texts[k], std.num.parse_f64(if texts[k].ends_with("%") { texts[k][0u64..texts[k].len() - 1u64] } else { texts[k] }) ?? 0.0) }
+    }
+    s
+}
+priv fn times(name: str, rows: [(str, f64, f64, f64)]) -> vamptap.data.Sheet {
+    let of: [(str, str, vamptap.data.Unit); 7] = [("procedure", "Procedure", .Text), ("index", "Index", .Count), ("calls", "Calls", .Count), ("min", "Min SRT (s)", .Real { digits: 6u8 }), ("max", "Max SRT (s)", .Real { digits: 6u8 }), ("avg", "Avg SRT (s)", .Real { digits: 6u8 }), ("sum", "Sum SRT (s)", .Real { digits: 6u8 })]
+    let columns: Vec<vamptap.data.Column> = []
+    for (id, title, unit) in of { columns.push(vamptap.data.Column { id: id.clone(), title: title.clone(), unit }) }
+    for id in ["filter", "kind"] { columns.push(vamptap.data.Column { id: id.clone(), title: id.clone(), shown: false }) }
+    let s = vamptap.data.Sheet.new(move columns)
+    for r in 0u64..rows.len() {
+        let (what, index, calls, most) = rows[r]
+        s.add(r + 1u64); s.frame.push(100u32 + r.to_u32())
+        s.push_text(0u64, what); s.push_num(1u64, index); s.push_num(2u64, calls); s.push_num(3u64, most / 9.0); s.push_num(4u64, most); s.push_num(5u64, most / 3.0); s.push_num(6u64, most / 3.0 * calls)
+        s.push_text(7u64, "nfs.procedure_v3==${index.to_u64()}"); s.push_text(8u64, "Procedure")
+    }
+    s.note = "$name Service Response Time Statistics\t0"
+    s
+}
+priv fn some_programs(on: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "program", title: "Program" }, vamptap.data.Column { id: "version", title: "Version" }, vamptap.data.Column { id: "calls", title: "Calls" }, vamptap.data.Column { id: "id", title: "Number" }])
+    let rows: [(str, f64, f64, str); 6] = [("NFS", 2.0, 0.0, "100003"), ("NFS", 3.0, 812.0, "100003"), ("NFS", 4.0, 3.0, "100003"), ("MOUNT", 3.0, 6.0, "100005"), ("NLM", 4.0, 0.0, "100021"), ("Portmap", 2.0, 9.0, "100000")]
+    for r in 0u64..rows.len() { let (name, version, calls, id) = rows[r]; s.add(r); s.push_text(0u64, name); s.push_num(1u64, version); s.push_num(2u64, calls); s.push_text(3u64, id) }
+    s.note = "Programs\t$on"
+    s
+}
+
+test "a statistics tree, its filter and its files" {
+    let b = vamptap.windows.Bench.open(.Counters, "http,tree,ip.addr == 10.0.0.1")
+    assert b.asked("http,tree") && b.shows("HTTP: Packet Counter")
+    assert watched(b) == "http,tree|ip.addr == 10.0.0.1"
+    assert b.shows("Counting the packets…")
+    told_sheet(mut b, 1u64, 0u16, http_tree())
+    assert b.shows("206 Partial Content") && b.shows("48.84%") && b.shows("9 rows")
+    pick(mut b, "copy", 0u32)
+    assert b.copied() is .Some(text) && text.contains("Topic / Item") && text.contains(" 206 Partial Content")
+    pick(mut b, "save", 1u32)
+    assert b.did[b.did.len() - 1u64] is .Save { name, bytes, .. } && name == "statistics.csv" && bytes.len() > 300u64
+    // Another filter counts anew, and what was wrong with a filter is said.
+    b.click(400.0, 44.0 + 22.0)
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    b.type("tcp.port == 80")
+    b.press(.Enter, ui.Mods {})
+    assert watched(b) == "http,tree|tcp.port == 80"
+}
+
+test "a program of remote calls" {
+    let b = vamptap.windows.Bench.open(.Counters, "rpc,srt")
+    assert watched(b) == "rpc,srt|"
+    told_sheet(mut b, 1u64, 0u16, times("RPC", []))
+    // The one with the most calls is taken by itself.
+    told_sheet(mut b, 1u64, 1u16, some_programs(""))
+    assert watched(b) == "rpc,srt,100003,3|"
+    told_sheet(mut b, 2u64, 0u16, times("RPC", [("READ", 6.0, 640.0, 0.0312), ("GETATTR", 1.0, 160.0, 0.0021)]))
+    told_sheet(mut b, 2u64, 1u16, some_programs("100003,3"))
+    assert b.shows("GETATTR") && b.shows("NFS") && b.shows("0.031200") && b.shows("2 rows")
+    // In this capture: NFS, Portmap, MOUNT.
+    pick(mut b, "program", 2u32)
+    assert watched(b) == "rpc,srt,100000,2|"
+    told_sheet(mut b, 3u64, 0u16, times("RPC", []))
+    told_sheet(mut b, 3u64, 1u16, some_programs("100000,2"))
+    // One that the capture does not have, from the list of all.
+    pick(mut b, "program", 5u32)
+    assert b.shows("NLM") && b.shows("All programs: type to find one")
+    does(mut b, .All { act: .Find { text: "nlm" } })
+    does(mut b, .All { act: .Down { x: 40.0, y: 26.0 + 11.0, right: false, clicks: 1u32, mods: ui.Mods {} } })
+    does(mut b, .Take)
+    assert watched(b) == "rpc,srt,100021,4|"
+    told_sheet(mut b, 4u64, 0u16, times("RPC", []))
+    told_sheet(mut b, 4u64, 1u16, some_programs("100021,4"))
+    assert b.shows("No answers of this kind") || b.shows("answers of this kind")
+}
+
+test "a filter from a row, empty rows and command sets" {
+    let b = vamptap.windows.Bench.open(.Counters, "scsi,srt")
+    assert watched(b) == "scsi,srt,0|" && b.shows("SBC (disk)")
+    pick(mut b, "commands", 2u32)
+    assert watched(b) == "scsi,srt,5|" && b.shows("MMC (cd/dvd)")
+    told_sheet(mut b, 2u64, 0u16, times("SCSI", [("Read(10)", 40.0, 12.0, 0.5)]))
+    does(mut b, .Table { act: .Down { x: 40.0, y: 26.0 + 11.0, right: false, clicks: 1u32, mods: ui.Mods {} } })
+    does(mut b, .Table { act: .Do { verb: "apply.selected" } })
+    let last = b.did.len() - 1u64
+    assert b.did[last] is .Filter { text, apply } && apply && text == "nfs.procedure_v3==40"
+    let d = vamptap.windows.Bench.open(.Counters, "dhcp,stat")
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "c0", title: "DHCP Message Type" }, vamptap.data.Column { id: "c1", title: "Packets" }])
+    s.add(1u64); s.push_text(0u64, "Discover"); s.push_both(1u64, "4", 4.0)
+    s.note = "DHCP (BOOTP) Statistics\t11"
+    told_sheet(mut d, 1u64, 0u16, move s)
+    assert d.shows("Discover") && d.shows("11 empty rows not shown")
+    press_foot(mut d, "empty")
+    assert d.did[d.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, value, .. } && verb == "empty" && value == "1"
+    let e = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Counters, "http,tree")
+    assert e.shows("No capture is open.")
+}
+
+test "a hundred thousand rows" {
+    let b = vamptap.windows.Bench.open(.Counters, "ip_hosts,tree")
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Topic / Item" }, vamptap.data.Column { id: "count", title: "Count" }])
+    for r in 0u64..100000u64 { s.add(r); s.depth.push(if r == 0u64 { 0u8 } else { 1u8 }); s.push_text(0u64, "10.${r / 65536u64}.${r / 256u64 % 256u64}.${r % 256u64}"); s.push_num(1u64, (r * 7919u64 % 100000u64).to_f64()) }
+    told_sheet(mut b, 1u64, 0u16, move s)
+    assert b.shows("100,000 rows")
+    does(mut b, .Table { act: .Sort { column: "count", down: true } })
+    assert b.shows("99999")
+}

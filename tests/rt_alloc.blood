@@ -1,0 +1,123 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+test "malloc storm" {
+    for s in 0u64..8u64 { assert alloc_storm(s, 12000u64, 200000u32) }
+}
+
+test "w1a alloc edge cases: zero-size, dirty calloc reuse, realloc transitions, hardening" {
+    let c = new_machine()
+    // malloc(0) and calloc(0, *) must return non-NULL 16-byte aligned pointers
+    let z1 = c.malloc(0u32)
+    let z2 = c.calloc(0u32, 64u32)
+    let z3 = c.calloc(64u32, 0u32)
+    assert z1 != 0u32 && (z1 & 15u32) == 0u32
+    assert z2 != 0u32 && (z2 & 15u32) == 0u32
+    assert z3 != 0u32 && (z3 & 15u32) == 0u32
+    c.free(z1); c.free(z2); c.free(z3); c.free(0u32)
+
+    // calloc must ALWAYS zero recycled dirty memory across fast (<=128), medium (129..1024), and large (>1024)
+    for sz in [1u32, 15, 16, 32, 64, 128, 129, 256, 512, 1024, 1025, 4096] {
+        let p = c.malloc(sz)
+        assert p != 0u32 && (p & 15u32) == 0u32
+        let _ = c.memset(p, 0xdd, sz)
+        c.free(p)
+        let q = c.calloc(1u32, sz)
+        assert q != 0u32 && (q & 15u32) == 0u32
+        for i in 0u32..sz { assert c.u8(q + i) == 0u8 }
+        c.free(q)
+    }
+
+    // calloc overflow must fail with ENOMEM
+    c.set_errno(0i32)
+    assert c.calloc(0x100000u32, 0x100000u32) == 0u32 && c.errno() == rt.ENOMEM
+
+    // realloc(0, n) and realloc(p, 0) non-NULL semantics
+    let r0 = c.realloc(0u32, 48u32)
+    assert r0 != 0u32 && (r0 & 15u32) == 0u32
+    for i in 0u32..48u32 { c.set_u8(r0 + i, (i + 1u32).to_u8()) }
+    // Small in-place keep (n <= had && n > had/2)
+    let r1 = c.realloc(r0, 40u32)
+    assert r1 == r0
+    for i in 0u32..40u32 { assert c.u8(r1 + i) == (i + 1u32).to_u8() }
+    // Small -> larger small -> large -> shrink large -> small -> 0
+    let r2 = c.realloc(r1, 200u32)
+    assert r2 != 0u32 && c.malloc_usable_size(r2) >= 200u32
+    for i in 0u32..40u32 { assert c.u8(r2 + i) == (i + 1u32).to_u8() }
+    let r3 = c.realloc(r2, 8192u32)
+    assert r3 != 0u32 && c.malloc_usable_size(r3) >= 8192u32
+    for i in 0u32..40u32 { assert c.u8(r3 + i) == (i + 1u32).to_u8() }
+    let r4 = c.realloc(r3, 2048u32)
+    assert r4 == r3 && c.malloc_usable_size(r4) >= 2048u32
+    for i in 0u32..40u32 { assert c.u8(r4 + i) == (i + 1u32).to_u8() }
+    let r5 = c.realloc(r4, 16384u32)
+    assert r5 != 0u32 && c.malloc_usable_size(r5) >= 16384u32
+    for i in 0u32..40u32 { assert c.u8(r5 + i) == (i + 1u32).to_u8() }
+    let r6 = c.realloc(r5, 32u32)
+    assert r6 != 0u32
+    for i in 0u32..32u32 { assert c.u8(r6 + i) == (i + 1u32).to_u8() }
+    let r7 = c.realloc(r6, 0u32)
+    assert r7 != 0u32 && (r7 & 15u32) == 0u32
+    c.free(r7)
+    assert !c.fault && c.heap_is_sound()
+
+    // Hardening: double-free / bad-tag on large block must flag c.fault without corrupting heap
+    let big = c.malloc(4096u32)
+    assert big != 0u32
+    c.free(big)
+    assert !c.fault && c.heap_is_sound()
+    c.free(big)
+    assert c.fault && c.heap_is_sound()
+}
+
+/// Random malloc, realloc, calloc and free, with every block filled and looked at again.
+@overflow(wrap)
+fn alloc_storm(seed: u64, steps: u64, limit: u32) -> bool {
+    let c = rt.Cx.new_machine([])
+    let r = seed * 0x9e3779b97f4a7c15u64 + 1u64
+    let ps: Vec<(u32, u32, u8)> = []
+    let ok = true
+    for i in 0u64..steps {
+        r = r ^ (r << 13u64); r = r ^ (r >> 7u64); r = r ^ (r << 17u64)
+        let what = (r >> 5u64) % 100u64
+        let size = match (r >> 20u64) & 7u64 {
+            0u64 => (r >> 32u64) % limit.to_u64(),
+            1u64 => (r >> 32u64) % 5000u64,
+            2u64 => 64u64,
+            _ => (r >> 32u64) % 300u64,
+        }.to_u32()
+        let mark = (r >> 56u64).to_u8()
+        if what < 50u64 || ps.len() == 0u64 {
+            let zero = what < 10u64
+            let p = if zero { c.calloc(1u32, size) } else { c.malloc(size) }
+            if p == 0u32 || (p & 15u32) != 0u32 { return false }
+            if zero { for k in 0u32..size { if c.u8(p + k) != 0u8 { return false } } }
+            c.memset(p, mark.to_i32(), size)
+            ps.push((p, size, mark))
+        } else {
+            let k = (r >> 40u64) % ps.len()
+            let (p, n, m) = ps[k]
+            for j in [0u32, n / 2u32, n - 1u32] { if n > 0u32 && c.u8(p + j) != m { return false } }
+            if what < 70u64 {
+                let q = c.realloc(p, size)
+                let same = std.num.min(size, n)
+                for j in [0u32, same / 2u32, same - 1u32] { if same > 0u32 && c.u8(q + j) != m { return false } }
+                c.memset(q, mark.to_i32(), size)
+                ps[k] = (q, size, mark)
+            } else {
+                c.free(p)
+                ps[k] = ps[ps.len() - 1u64]
+                ps.truncate(ps.len() - 1u64)
+            }
+        }
+        if c.fault || (i % 1000u64 == 0u64 && !c.heap_is_sound()) { return false }
+    }
+    for (p, n, m) in ps { for j in 0u32..n { if c.u8(p + j) != m { ok = false } } }
+    for (p, _, _) in ps { c.free(p) }
+    if !c.heap_is_sound() { return false }
+    c.trim_heap()
+    if !c.heap_is_sound() { return false }
+    ok && !c.fault && c.brk < 20u64 * 1048576u64
+}

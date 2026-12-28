@@ -1,0 +1,511 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Summaries in words or small tables.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     properties                    Capture File Properties
+//     gsm_map,summary               GSM MAP
+//     mtp3,summary                  MTP3 as the window shows it
+//     hash-tables                   Conversation Hash Tables
+//     bpf  bpf,FILTER               a capture filter, compiled for each interface that is selected, or for all; without
+//                                   FILTER each with its own
+//
+// `mtp3,msus` is a table of counters: counters.blood.
+//
+// Each section of a report is a Sheet, and its note the heading. A sheet with the columns `what` and `value` is a list of
+// facts; any other is a small table, with titles. The comments of a file are a sheet with the one column `comment`, those of
+// packets are named PACKETS. A compiled filter is a sheet with the column `code`: its note is the interface, a tab, the
+// filter, and another tab and `!` if it could not be compiled.
+//
+// From ui/summary.c; ui/qt/capture_file_properties_dialog.cpp, gsm_map_summary_dialog.cpp, mtp3_summary_dialog.cpp,
+//     conversation_hash_tables_dialog.cpp, compiled_filter_output.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Screen: src/gui/screen/summaries.blood. Ledger: D-STAT-01 to 04, D-TEL-16 to 19, D-CAP-42 to 43, D-VIEW-18 to 19.
+
+namespace vamptap.desk
+
+priv const UNSAID: str = "—"
+/// How many services MTP3 has, and how many pairs of points Wireshark counts: MTP3_NUM_SI_CODE, MTP3_MAX_NUM_OPC_DPC.
+priv const SERVICES: u32 = 9
+priv const PAIRS: u32 = 50
+/// A pair: both points, then packets and bytes of each service.
+priv const PAIR: u32 = 152
+/// WTAP_ENCAP_PER_PACKET
+priv const MIXED: i32 = -1
+
+fn summaries_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.name == "mtp3,msus" { return counters_start(mut c, mut r, args)? }
+    let (first, _) = cut_at_comma(r.name)
+    match first {
+        "gsm_map" => {
+            r.data = c.g_malloc0(16)?
+            listen_by_name(mut c, mut r, "gsm_map", ws.f.cb_gsm_map_zero, ws.f.cb_gsm_map_count)?
+        }
+        "mtp3" => {
+            r.data = c.g_malloc0(4 + PAIRS * PAIR)?
+            listen_by_name(mut c, mut r, "mtp3", ws.f.cb_mtp3_zero, ws.f.cb_mtp3_count)?
+        }
+        // It has to do with interfaces, not with packets.
+        "bpf" => ""
+        _ => { r.heed = .File; "" }
+    }
+}
+fn listen_by_name(mut c: rt.Cx, mut r: Report, name: str, reset: u32, packet: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let tap = give_text(mut c, name)
+    let e = listen(mut c, mut r, tap, 0, reset, packet)?
+    c.free(tap)
+    e
+}
+
+fn summaries_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { if r.name == "mtp3,msus" { counters_stop(mut c, mut r)? } else { c.g_free(r.data)? } }
+
+fn summaries_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if r.name == "mtp3,msus" { counters_do(mut c, mut r, verb, keys, value)? } else if verb == "refresh" { .Draw } else { .Nothing }
+}
+
+fn summaries_act(mut c: rt.Cx, mut _s: Lib, out: Post, win: u32, _verb: str, _keys: Vec<u64>, _value: str) needs { rt.World } fails { rt.Thrown } { say_unwritten(mut c, out, win) }
+
+fn summaries_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name == "mtp3,msus" { return counters_body(mut c, mut r)? }
+    let (first, rest) = cut_at_comma(r.name)
+    if first == "bpf" { return compiled_filters(mut c, rest)? }
+    if c.u32(CF + ws.at_of.capture_file_state) == ws.at_of.FILE_CLOSED { return [] }
+    if first == "hash-tables" { return hash_tables(mut c)? }
+    let st = c.g_malloc0(ws.at_of.size_summary_tally)?
+    c.summary_fill_in(CF, st)?
+    c.summary_fill_in_capture(CF, ws.g.global_capture_opts, st)?
+    let all = match first { "gsm_map" => gsm_map_summary(mut c, st, r.data)?, "mtp3" => mtp3_summary(mut c, st, r.data)?, _ => file_properties(mut c, st)? }
+    let list = c.u32(st + ws.at_of.summary_tally_ifaces)
+    for i in 0..c.u32(list + 4) {
+        let p = c.u32(list) + i * ws.at_of.size_iface_summary_info
+        c.g_free(c.u32(p + ws.at_of.iface_summary_info_name))?
+        c.g_free(c.u32(p + ws.at_of.iface_summary_info_descr))?
+        c.g_free(c.u32(p + ws.at_of.iface_summary_info_cfilter))?
+    }
+    let _ = c.g_array_free(list, 1)?
+    c.g_free(st)?
+    all
+}
+
+// ---- sections ----
+
+/// A list of facts.
+priv fn facts_named(title: str) -> Filler {
+    let f = Filler.new([col("what", "", .Text), col("value", "", .Text)])
+    f.sheet.note = title.clone()
+    f
+}
+priv fn tell_fact(mut f: Filler, what: str, value: str) { f.row(f.sheet.keys.len(), 0); f.text(what); f.text(value) }
+/// A table of numbers, each of them written as Wireshark has it.
+priv fn numbers_named(title: str, titles: [str]) -> Filler {
+    let f = Filler.new([col("c$i", titles[i], if i == 0 { .Text } else { .Count }) for i in 0..titles.len()])
+    f.sheet.note = title.clone()
+    f
+}
+priv fn number_row(mut f: Filler, first: str, rest: [str]) { f.row(f.sheet.keys.len(), 0); f.text(first); for x in rest { f.both(x, std.f64.NAN) } }
+
+priv fn fixed_words(n: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(n, digits) }
+priv fn whole_words(n: f64) -> str { "${n.to_u64()}" }
+
+/// `51 kB`, as Wireshark prints sizes. Without a unit: `51 k`.
+@overflow(wrap)
+priv fn size_in_words(mut c: rt.Cx, n: f64, unit: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = c.format_size_wmem(0, n.to_i64(), unit, 1)?
+    let t = text_at(c, p)
+    c.g_free(p)?
+    t
+}
+
+/// `2 days 01:02:03`
+priv fn how_long(seconds: f64) -> str {
+    let n = seconds.to_u64()
+    let days = n / 86400
+    let time = "${two((n % 86400 / 3600).to_u32())}:${two((n % 3600 / 60).to_u32())}:${two((n % 60).to_u32())}"
+    if days == 0 { time } else if days == 1 { "1 day $time" } else { "$days days $time" }
+}
+
+/// Neither DBL_MAX nor DBL_MIN, which stand for times that nobody knows.
+priv fn is_time(t: f64) -> bool { t < 1.0e300 && !(t > 0.0 && t < 1.0e-300) }
+
+@overflow(wrap)
+priv fn file_format(mut c: rt.Cx, st: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let format = text_at(c, c.wtap_file_type_subtype_description(c.i32(st + ws.at_of.summary_tally_file_type))?)
+    let packed = c.ws_compression_type_description(c.u32(st + ws.at_of.summary_tally_compression_type))?
+    if packed == 0 { format } else { "$format (${text_at(c, packed)})" }
+}
+
+// ---- Capture File Properties ----
+
+@overflow(wrap)
+priv fn file_properties(mut c: rt.Cx, st: u32) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let all: Vec<vamptap.data.Body> = []
+    let wth = c.u32(CF + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_wth)
+    let f = facts_named("File")
+    tell_fact(mut f, "Name", text_at(c, c.u32(st + ws.at_of.summary_tally_filename)))
+    tell_fact(mut f, "Length", size_in_words(mut c, c.i64(st + ws.at_of.summary_tally_file_length).to_f64(), ws.at_of.FORMAT_SIZE_UNIT_BYTES)?)
+    tell_fact(mut f, "Hash (SHA256)", text_at(c, st + ws.at_of.summary_tally_file_sha256))
+    tell_fact(mut f, "Hash (SHA1)", text_at(c, st + ws.at_of.summary_tally_file_sha1))
+    tell_fact(mut f, "Format", file_format(mut c, st)?)
+    let encap = c.i32(st + ws.at_of.summary_tally_file_encap_type)
+    let links = ""
+    if encap == MIXED {
+        let list = c.u32(st + ws.at_of.summary_tally_packet_encap_types)
+        for i in 0..c.u32(list + 4) { links = "$links${if i > 0 { ", " } else { "" }}${text_at(c, c.wtap_encap_description(c.i32(c.u32(list) + i * 4))?)}" }
+    } else { links = text_at(c, c.wtap_encap_description(encap)?) }
+    tell_fact(mut f, "Encapsulation", links)
+    let snap = c.u32(st + ws.at_of.summary_tally_snap)
+    if snap != 0 { tell_fact(mut f, "Snapshot length", "$snap") }
+    all.push(.Sheet { of: f.sheet })
+
+    let begun = c.f64(st + ws.at_of.summary_tally_cap_start_time)
+    let ended = c.f64(st + ws.at_of.summary_tally_cap_end_time)
+    let first = c.f64(st + ws.at_of.summary_tally_start_time)
+    let last = c.f64(st + ws.at_of.summary_tally_stop_time)
+    if is_time(begun) || is_time(ended) || is_time(first) || is_time(last) {
+        let f = facts_named("Time")
+        if is_time(begun) { tell_fact(mut f, "Capture start", date_of(mut c, begun.to_i64())) }
+        if is_time(first) { tell_fact(mut f, "First packet", date_of(mut c, first.to_i64())) }
+        if is_time(last) { tell_fact(mut f, "Last packet", date_of(mut c, last.to_i64())) }
+        if is_time(ended) { tell_fact(mut f, "Capture end", date_of(mut c, ended.to_i64())) }
+        if is_time(first) && is_time(last) { tell_fact(mut f, "Elapsed (first to last packet)", how_long(c.f64(st + ws.at_of.summary_tally_elapsed_time))) }
+        if is_time(begun) && is_time(ended) { tell_fact(mut f, "Elapsed capturing", how_long(ended - begun)) }
+        all.push(.Sheet { of: f.sheet })
+    }
+
+    let count = c.u32(st + ws.at_of.summary_tally_packet_count)
+    let sections = if wth == 0 { 0u32 } else { c.wtap_file_get_num_shbs(wth)? }
+    for n in 0..sections {
+        let block = c.wtap_file_get_shb(wth, n)?
+        let before = if sections > 1 { "Section ${n + 1}: " } else { "" }
+        if block != 0 {
+            let f = facts_named("${before}Capture")
+            tell_fact(mut f, "Hardware", option_text(mut c, block, 2, "Unknown")?)
+            tell_fact(mut f, "OS", option_text(mut c, block, 3, "Unknown")?)
+            tell_fact(mut f, "Application", option_text(mut c, block, 4, "Unknown")?)
+            all.push(.Sheet { of: f.sheet })
+        }
+        let list = c.u32(st + ws.at_of.summary_tally_ifaces)
+        if c.u32(list + 4) > 0 {
+            let f = Filler.new([col("name", "Interface", .Text), col("words", "Interface Description", .Text), col("drops", "Dropped packets", .Text), col("filter", "Capture filter", .Text), col("link", "Link type", .Text), col("snap", "Packet size limit (snaplen)", .Text)])
+            f.sheet.note = "${before}Interfaces"
+            for i in 0..c.u32(list + 4) {
+                let p = c.u32(list) + i * ws.at_of.size_iface_summary_info
+                let name = c.u32(p + ws.at_of.iface_summary_info_name)
+                let words = c.u32(p + ws.at_of.iface_summary_info_descr)
+                let filter = c.u32(p + ws.at_of.iface_summary_info_cfilter)
+                f.row(i.to_u64(), 0)
+                f.text(if name == 0 { "Unknown" } else { text_at(c, name) })
+                f.text(if words == 0 { "Unknown" } else { text_at(c, words) })
+                if c.bool(p + ws.at_of.iface_summary_info_drops_known) {
+                    let drops = c.u64(p + ws.at_of.iface_summary_info_drops)
+                    f.text("$drops (${fixed_words(if count == 0 { 0.0 } else { 100.0 * drops.to_f64() / (count.to_f64() + drops.to_f64()) }, 1)}%)")
+                } else { f.text("Unknown") }
+                f.text(if filter != 0 && c.u8(filter) != 0 { text_at(c, filter) } else if name != 0 { "none" } else { "Unknown" })
+                f.text(text_at(c, c.wtap_encap_description(c.i32(p + ws.at_of.iface_summary_info_encap_type))?))
+                f.text("${c.u32(p + ws.at_of.iface_summary_info_snap)} bytes")
+            }
+            all.push(.Sheet { of: f.sheet })
+        }
+        let said = if block == 0 { 0u32 } else { c.wtap_block_count_option(block, 1)? }
+        if said > 0 {
+            let f = Filler.new([col("comment", "", .Text)])
+            f.sheet.note = "${before}Comments"
+            let at = c.g_malloc0(4)?
+            for i in 0..said {
+                if c.wtap_block_get_nth_string_option_value(block, 1, i, at)? != 0 { continue }
+                f.row((n.to_u64() << 32) | i.to_u64(), 0)
+                f.text(text_at(c, c.u32(at)))
+            }
+            c.g_free(at)?
+            all.push(.Sheet { of: f.sheet })
+        }
+    }
+
+    let secrets = if wth == 0 { 0u32 } else { c.wtap_file_get_num_dsbs(wth)? }
+    if secrets > 0 {
+        let f = Filler.new([col("type", "Type", .Text), col("size", "Size", .Text)])
+        f.sheet.note = "Decryption Secrets"
+        for i in 0..secrets {
+            let d = c.wtap_block_get_mandatory_data(c.wtap_file_get_dsb(wth, i)?)?
+            f.row(i.to_u64(), 0)
+            f.text(text_at(c, c.secrets_type_description(c.u32(d + ws.at_of.wtapng_dsb_mandatory_t_secrets_type))?))
+            f.text("${c.u32(d + ws.at_of.wtapng_dsb_mandatory_t_secrets_len)} bytes")
+        }
+        all.push(.Sheet { of: f.sheet })
+    }
+
+    all.push(.Sheet { of: file_numbers(mut c, st, last - first)? })
+    if c.u32(CF + ws.at_of.capture_file_packet_comment_count) > 0 {
+        let said = comments_sheet(mut c, true)?
+        said.note = PACKETS
+        all.push(.Sheet { of: said })
+    }
+    all
+}
+
+@overflow(wrap)
+priv fn option_text(mut c: rt.Cx, block: u32, option: u32, otherwise: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let at = c.g_malloc0(4)?
+    let t = if c.wtap_block_get_string_option_value(block, option, at)? == 0 { text_at(c, c.u32(at)) } else { "" }
+    c.g_free(at)?
+    if t.is_empty() { otherwise.clone() } else { t }
+}
+
+/// What was captured, is shown, and is marked.
+@overflow(wrap)
+priv fn file_numbers(mut c: rt.Cx, st: u32, seconds: f64) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = numbers_named("Statistics", ["Measurement", "Captured", "Displayed", "Marked"])
+    let packets = [c.u32(st + ws.at_of.summary_tally_packet_count).to_f64(), c.u32(st + ws.at_of.summary_tally_filtered_count).to_f64(), c.u32(st + ws.at_of.summary_tally_marked_count).to_f64()]
+    let bytes = [c.u64(st + ws.at_of.summary_tally_bytes).to_f64(), c.u64(st + ws.at_of.summary_tally_filtered_bytes).to_f64(), c.u64(st + ws.at_of.summary_tally_marked_bytes).to_f64()]
+    let spans = [seconds, c.f64(st + ws.at_of.summary_tally_filtered_stop) - c.f64(st + ws.at_of.summary_tally_filtered_start), c.f64(st + ws.at_of.summary_tally_marked_stop) - c.f64(st + ws.at_of.summary_tally_marked_start)]
+    number_row(mut f, "Packets", [whole_words(packets[0]), part_of(packets[1], packets[0], UNSAID), part_of(packets[2], packets[0], UNSAID)])
+    number_row(mut f, "Time span, s", [if s > 0.0 { fixed_words(s, 3) } else { UNSAID.clone() } for s in spans])
+    number_row(mut f, "Average pps", [if spans[k] > 0.0 { fixed_words(packets[k] / spans[k], 1) } else { UNSAID.clone() } for k in 0..3])
+    number_row(mut f, "Average packet size, B", [if packets[k] > 0.0 { whole_words(bytes[k] / packets[k] + 0.5) } else { UNSAID.clone() } for k in 0..3])
+    number_row(mut f, "Bytes", [whole_words(bytes[0]), part_of(bytes[1], bytes[0], "0"), part_of(bytes[2], bytes[0], "0")])
+    let rates: Vec<str> = []
+    let bits: Vec<str> = []
+    for k in 0..3 {
+        rates.push(if spans[k] > 0.0 { size_in_words(mut c, bytes[k] / spans[k], ws.at_of.FORMAT_SIZE_UNIT_NONE)? } else { UNSAID.clone() })
+        bits.push(if spans[k] > 0.0 { size_in_words(mut c, bytes[k] * 8.0 / spans[k], ws.at_of.FORMAT_SIZE_UNIT_NONE)? } else { UNSAID.clone() })
+    }
+    number_row(mut f, "Average bytes/s", rates.view_of())
+    number_row(mut f, "Average bits/s", bits.view_of())
+    f.sheet
+}
+priv fn part_of(n: f64, all: f64, none: str) -> str { if n > 0.0 && all > 0.0 { "${whole_words(n)} (${fixed_words(100.0 * n / all, 1)}%)" } else { none.clone() } }
+
+/// The two sections at the head of the telephone reports.
+@overflow(wrap)
+priv fn about_file(mut c: rt.Cx, st: u32) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let f = facts_named("File")
+    tell_fact(mut f, "Name", text_at(c, c.u32(st + ws.at_of.summary_tally_filename)))
+    tell_fact(mut f, "Length", size_in_words(mut c, c.i64(st + ws.at_of.summary_tally_file_length).to_f64(), ws.at_of.FORMAT_SIZE_UNIT_BYTES)?)
+    tell_fact(mut f, "Format", file_format(mut c, st)?)
+    let snap = c.u32(st + ws.at_of.summary_tally_snap)
+    if snap != 0 { tell_fact(mut f, "Snapshot length", "$snap") }
+    let d = facts_named("Data")
+    let count = c.u32(st + ws.at_of.summary_tally_packet_count)
+    let timed = c.u32(st + ws.at_of.summary_tally_packet_count_ts)
+    if timed == count && count >= 1 {
+        tell_fact(mut d, "First packet", date_of(mut c, c.f64(st + ws.at_of.summary_tally_start_time).to_i64()))
+        tell_fact(mut d, "Last packet", date_of(mut c, c.f64(st + ws.at_of.summary_tally_stop_time).to_i64()))
+        if timed > 1 { tell_fact(mut d, "Elapsed", how_long(c.f64(st + ws.at_of.summary_tally_elapsed_time))) }
+    }
+    tell_fact(mut d, "Packets", "$count")
+    [.Sheet { of: f.sheet }, .Sheet { of: d.sheet }]
+}
+
+// ---- GSM MAP ----
+
+pub fn rt.Cx.cb_gsm_map_zero(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } { for i in 0..4u32 { c.set_u32(data + i * 4, 0) } }
+/// Invokes and their bytes, then results and theirs.
+@overflow(wrap)
+pub fn rt.Cx.cb_gsm_map_count(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, rec: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let at = if c.bool(rec + ws.at_of.gsm_map_tap_rec_t_invoke) { data } else { data + 8 }
+    c.set_u32(at, c.u32(at) + 1)
+    c.set_u32(at + 4, c.u32(at + 4) + c.u16(rec + ws.at_of.gsm_map_tap_rec_t_size).to_u32())
+    0
+}
+
+@overflow(wrap)
+priv fn gsm_map_summary(mut c: rt.Cx, st: u32, data: u32) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let all = about_file(mut c, st)?
+    let seconds = c.f64(st + ws.at_of.summary_tally_stop_time) - c.f64(st + ws.at_of.summary_tally_start_time)
+    let timed = c.u32(st + ws.at_of.summary_tally_packet_count_ts) > 1 && seconds > 0.0
+    let (invokes, asked, results, told) = (c.u32(data), c.u32(data + 4), c.u32(data + 8), c.u32(data + 12))
+    for (title, many, one, n, bytes) in [("Invokes", "Invokes", "Invoke", invokes, asked), ("Return Results", "Return Results", "Return Result", results, told), ("Totals", "GSM MAP messages", "GSM MAP message", invokes + results, asked + told)] {
+        let f = facts_named(title)
+        tell_fact(mut f, "Total number of $many", "$n")
+        tell_fact(mut f, "Average number of $many per second", if timed { fixed_words(n.to_f64() / seconds, 1) } else { UNSAID.clone() })
+        tell_fact(mut f, "Total number of bytes for $many", "$bytes")
+        tell_fact(mut f, "Average number of bytes per $one", if n > 0 { fixed_words(bytes.to_f64() / n.to_f64(), 1) } else { UNSAID.clone() })
+        all.push(.Sheet { of: f.sheet })
+    }
+    all
+}
+
+// ---- MTP3 ----
+
+pub fn rt.Cx.cb_mtp3_zero(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } { let _ = c.memset(data, 0, 4 + PAIRS * PAIR) }
+/// Pairs of points are kept apart only because Wireshark stops at the fiftieth.
+@overflow(wrap)
+pub fn rt.Cx.cb_mtp3_count(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, rec: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let service = c.u8(rec + ws.at_of.mtp3_tap_rec_t_mtp3_si_code).to_u32()
+    if service >= SERVICES { return 0 }
+    let n = c.u32(data)
+    let i: u32 = 0
+    while i < n && c.memcmp(rec + ws.at_of.mtp3_tap_rec_t_addr_opc, data + 4 + i * PAIR, 24) != 0 { i = i + 1 }
+    let p = data + 4 + i * PAIR
+    if i == n {
+        if n == PAIRS { return 0 }
+        c.set_u32(data, n + 1)
+        let _ = c.memcpy(p, rec + ws.at_of.mtp3_tap_rec_t_addr_opc, 24)
+    }
+    let at = p + 24 + service * 8
+    c.set_u32(at, c.u32(at) + 1)
+    c.set_u32(at + 4, c.u32(at + 4) + c.u16(rec + ws.at_of.mtp3_tap_rec_t_size).to_u32())
+    1
+}
+
+@overflow(wrap)
+priv fn mtp3_summary(mut c: rt.Cx, st: u32, data: u32) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let all = about_file(mut c, st)?
+    let seconds = c.f64(st + ws.at_of.summary_tally_stop_time) - c.f64(st + ws.at_of.summary_tally_start_time)
+    let f = numbers_named("Service Indicator (SI) Totals", ["SI", "MSUs", "MSUs/s", "Bytes", "Bytes/MSU", "Bytes/s"])
+    let known = { let p = give_text(mut c, "mtp3_service_indicator_code_short_vals"); let v = c.get_external_value_string(p)?; c.free(p); v }
+    let total: f64 = 0.0
+    let total_bytes: f64 = 0.0
+    for service in 0..SERVICES {
+        let n: f64 = 0.0
+        let bytes: f64 = 0.0
+        for i in 0..c.u32(data) {
+            let at = data + 4 + i * PAIR + 24 + service * 8
+            n = n + c.u32(at).to_f64()
+            bytes = bytes + c.u32(at + 4).to_f64()
+        }
+        total = total + n
+        total_bytes = total_bytes + bytes
+        let name = c.val_to_str_const(service, known, 0)?
+        number_row(mut f, if name == 0 { "Unknown" } else { text_at(c, name) }, [whole_words(n), if seconds > 0.0 { fixed_words(n / seconds, 1) } else { UNSAID.clone() }, whole_words(bytes), if n > 0.0 { fixed_words(bytes / n, 1) } else { UNSAID.clone() }, if seconds > 0.0 { fixed_words(bytes / seconds, 1) } else { UNSAID.clone() }])
+    }
+    all.push(.Sheet { of: f.sheet })
+    let t = facts_named("Totals")
+    tell_fact(mut t, "Total MSUs", whole_words(total))
+    tell_fact(mut t, "MSUs/s", if seconds > 0.0 { fixed_words(total / seconds, 1) } else { UNSAID.clone() })
+    tell_fact(mut t, "Total Bytes", whole_words(total_bytes))
+    tell_fact(mut t, "Average Bytes/MSU", if total > 0.0 { fixed_words(total_bytes / total, 1) } else { UNSAID.clone() })
+    tell_fact(mut t, "Average Bytes/s", if seconds > 0.0 { fixed_words(total_bytes / seconds, 1) } else { UNSAID.clone() })
+    all.push(.Sheet { of: t.sheet })
+    all
+}
+
+// ---- Conversation Hash Tables ----
+
+/// What the kinds of element are called, by their number: conversation_element_type. The last one ends a key.
+priv const ELEMENTS: [str; 9] = ["Endpoint", "Address", "Port", "String", "UInt", "UInt64", "Int", "Int64", "Blob"]
+
+@overflow(wrap)
+priv fn hash_tables(mut c: rt.Cx) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let all: Vec<vamptap.data.Body> = []
+    let maps = c.get_conversation_hashtables()?
+    if maps == 0 { return all }
+    let names = c.wmem_map_get_keys(0, maps)?
+    let node = c.wmem_list_head(names)?
+    while node != 0 {
+        let name = c.wmem_list_frame_data(node)?
+        node = c.wmem_list_frame_next(node)?
+        let map = c.wmem_map_lookup(maps, name)?
+        if map == 0 { continue }
+        let keys = c.wmem_map_get_keys(0, map)?
+        let k = c.wmem_list_head(keys)?
+        let f = Filler.new(if k == 0 { [] } else { element_columns(c, c.wmem_list_frame_data(k)?) })
+        f.sheet.note = text_at(c, name)
+        while k != 0 {
+            let p = c.wmem_list_frame_data(k)?
+            k = c.wmem_list_frame_next(k)?
+            f.row(f.sheet.keys.len(), 0)
+            loop {
+                if f.at >= f.sheet.columns.len() { break }
+                let v = p + ws.at_of.conversation_element_addr_val
+                match c.u32(p) {
+                    1 => { let t = c.address_to_str(0, v)?; f.text(text_at(c, t)); c.g_free(t)? }
+                    3 => f.text(text_at(c, c.u32(v)))
+                    5 => { let n = c.u64(v); f.both("$n", n.to_f64()) }
+                    6 => { let n = c.i32(v); f.both("$n", n.to_f64()) }
+                    7 => { let n = c.i64(v); f.both("$n", n.to_f64()) }
+                    8 => { let t = ""; for i in 0..c.u32(v + 4) { let b = c.u8(c.u32(v) + i); t = "$t${hex_digit(b >> 4)}${hex_digit(b & 15)}" }; f.text(t) }
+                    _ => { let n = c.u32(v); f.both("$n", n.to_f64()) }
+                }
+                if c.u32(p) == 0 { break }
+                p = p + ws.at_of.size_conversation_element_t
+            }
+            while f.at < f.sheet.columns.len() { if f.sheet.columns[f.at].unit is .Text { f.text("") } else { f.both("", std.f64.NAN) } }
+        }
+        c.wmem_destroy_list(keys)?
+        all.push(.Sheet { of: f.sheet })
+    }
+    c.wmem_destroy_list(names)?
+    all
+}
+priv fn hex_digit(b: u8) -> str { "0123456789abcdef"[b.to_u64()..b.to_u64() + 1].clone() }
+
+@overflow(wrap)
+priv fn element_columns(c: rt.Cx, first: u32) -> Vec<vamptap.data.Column> {
+    let out: Vec<vamptap.data.Column> = []
+    let seen: [u32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let p = first
+    loop {
+        let kind = c.u32(p).to_u64()
+        if kind > 8 { break }
+        seen[kind] = seen[kind] + 1
+        let title = if kind == 0 { ELEMENTS[0].clone() } else { "${ELEMENTS[kind]} ${seen[kind]}" }
+        out.push(col("e${out.len()}", title, if kind == 1 || kind == 3 || kind == 8 { .Text } else { .Real { digits: 0 } }))
+        if kind == 0 { break }
+        p = p + ws.at_of.size_conversation_element_t
+    }
+    out
+}
+
+// ---- Compiled Filter Output ----
+
+@overflow(wrap)
+priv fn compiled_filters(mut c: rt.Cx, filter: str) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let all: Vec<vamptap.data.Body> = []
+    let list = c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_all_ifaces)
+    if list == 0 { return all }
+    let some = false
+    for i in 0..c.u32(list + 4) { if c.bool(c.u32(list) + i * ws.at_of.size_interface_tag + ws.at_of.interface_tag_selected) { some = true } }
+    for i in 0..c.u32(list + 4) {
+        let p = c.u32(list) + i * ws.at_of.size_interface_tag
+        if some && !c.bool(p + ws.at_of.interface_tag_selected) { continue }
+        let own = c.u32(p + ws.at_of.interface_tag_cfilter)
+        let text = if !filter.is_empty() { filter.clone() } else if own == 0 { "" } else { text_at(c, own) }
+        let kind = c.u32(p + ws.at_of.interface_tag_if_info_type)
+        let (good, code) = match kind {
+            2 => (false, "Capture filters cannot be compiled for pipes.")
+            3 => (false, "Capture filters cannot be compiled for standard input.")
+            8 => compiled_here(mut c, c.i32(p + ws.at_of.interface_tag_active_dlt), text, c.bool(p + ws.at_of.interface_tag_optimize))?
+            _ => compiled_by_dumpcap(mut c, p, text)?
+        }
+        let f = Filler.new([col("code", "", .Text)])
+        f.sheet.note = "${text_at(c, c.u32(p + ws.at_of.interface_tag_display_name))}\t$text${if good { "" } else { "\t!" }}"
+        for line in code.trim_end().split("\n") { f.row(f.sheet.keys.len(), 0); f.text(line) }
+        all.push(.Sheet { of: f.sheet })
+    }
+    all
+}
+
+/// Asks dumpcap, which opens the interface: some have their own machine code.
+@overflow(wrap)
+priv fn compiled_by_dumpcap(mut c: rt.Cx, p: u32, text: str) -> (bool, str) needs { rt.World } fails { rt.Thrown } {
+    let at = c.g_malloc0(12)?
+    let f = give_text(mut c, text)
+    let bad = c.sync_if_bpf_filter_open(c.u32(p + ws.at_of.interface_tag_name), f, c.i32(p + ws.at_of.interface_tag_active_dlt), c.bool(p + ws.at_of.interface_tag_optimize), at, at + 4, at + 8, 0)? != 0
+    let from = c.u32(if bad { at + 4 } else { at })
+    let said = if from == 0 { "" } else { text_at(c, from) }
+    for i in 0..3u32 { c.g_free(c.u32(at + i * 4))? }
+    c.free(f)
+    c.g_free(at)?
+    (!bad, said)
+}
+
+/// Compiles for a link type alone, for programs that capture without libpcap.
+@overflow(wrap)
+priv fn compiled_here(mut c: rt.Cx, link: i32, text: str, optimize: bool) -> (bool, str) needs { rt.World } fails { rt.Thrown } {
+    let pd = c.pcap_open_dead(link, 262144)?
+    if pd == 0 { return (false, "") }
+    let f = give_text(mut c, text)
+    let code = c.malloc(ws.at_of.size_bpf_program)
+    let bad = c.pcap_compile(pd, code, f, if optimize { 1 } else { 0 }, 0)? < 0
+    let out = ""
+    if bad { out = text_at(c, c.pcap_geterr(pd)?) } else {
+        for i in 0..c.u32(code) { out = "$out${text_at(c, c.bpf_image(c.u32(code + 4) + i * ws.at_of.size_bpf_insn, i.to_i32())?)}\n" }
+        c.pcap_freecode(code)?
+    }
+    c.free(code)
+    c.free(f)
+    c.pcap_close(pd)?
+    (!bad, out)
+}

@@ -1,0 +1,138 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Starts a program that writes its TLS keys to a file.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     launch.read      the two values as the preferences have them: `keylog: PATH`, `command: LINE`
+//     launch.save      puts the two values into the preferences `tls.keylog_file` and `gui.tlskeylog_command`
+//     launch.start     the same, and starts the command with SSLKEYLOGFILE set. Answered with the number of the program
+//     launch.program   `value` is a file that was chosen: the command line for it
+//
+// `value` is `keylog: PATH`, and in the next line `command: LINE`.
+//
+// Screen: src/gui/screen/tls_launcher.blood. Ledger: D-TOOL-13 to 17.
+//
+// Ported from Wireshark: ui/qt/tlskeylog_launcher_dialog.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+const KEYLOG: str = "tls.keylog_file"
+const COMMAND: str = "gui.tlskeylog_command"
+
+fn launch_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let given = pairs_in(value)
+    match verb {
+        "launch.read" => {
+            let text = "keylog: ${setting(mut c, "tls", "keylog_file")?}\ncommand: ${setting(mut c, "gui", "tlskeylog_command")?}"
+            tell(mut c, out, .Text { win, verb: verb.clone(), text })
+        }
+        "launch.save" => { if keep_launch(mut c, mut s, out, win, given)? { tell(mut c, out, .Text { win, verb: verb.clone(), text: "" }) } }
+        "launch.start" => {
+            let keylog = value_in(given, "keylog")
+            let words = split_command(value_in(given, "command"))
+            if keylog.is_empty() || words.is_empty() { return }
+            if !keep_launch(mut c, mut s, out, win, given)? { return }
+            let (pid, why) = start_with_keys(mut c, words, keylog)?
+            if why.is_empty() { tell(mut c, out, .Text { win, verb: verb.clone(), text: "$pid" }) } else { tell(mut c, out, .Trouble { win, title: "Error launching command", text: why }) }
+        }
+        "launch.program" => { tell(mut c, out, .Text { win, verb: verb.clone(), text: command_for(mut c, value) }) }
+        _ => {}
+    }
+}
+
+/// The value of one preference, as it is now.
+fn setting(mut c: rt.Cx, module: str, name: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let m = give_text(mut c, module)
+    let n = give_text(mut c, name)
+    let at = c.prefs_find_module(m)?
+    let p = if at == 0 { 0u32 } else { c.prefs_find_preference(at, n)? }
+    c.free(m)
+    c.free(n)
+    if p == 0 { "" } else { value_of(mut c, p, ws.at_of.pref_current)? }
+}
+
+/// Puts both values into the preferences. False if one was not taken.
+priv fn keep_launch(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, given: Vec<(str, str)>) -> bool needs { rt.World } fails { rt.Thrown } {
+    for p in [(KEYLOG, "keylog"), (COMMAND, "command")] {
+        let why = set_one(mut c, s.room, p.0, value_in(given, p.1))?
+        if !why.is_empty() { tell(mut c, out, .Trouble { win, title: "", text: "${p.0}: $why" }); return false }
+    }
+    settle(mut c, mut s, out, changed_effect(mut c)?)?
+    true
+}
+
+/// Starts a program that lives on by itself. Its number, or why it did not start.
+@overflow(wrap)
+fn start_with_keys(mut c: rt.Cx, words: Vec<str>, keylog: str) -> (i32, str) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    let args = c.malloc((words.len().to_u32() + 1) * 4)
+    for i in 0..words.len() { let p = give_text(mut c, words[i]); c.set_u32(args + i.to_u32() * 4, p) }
+    c.set_u32(args + words.len().to_u32() * 4, 0)
+    let name = give_text(mut c, "SSLKEYLOGFILE")
+    let path = give_text(mut c, keylog)
+    let env = c.g_environ_setenv(c.g_get_environ()?, name, path, 1)?
+    c.set_u32(fp, 0)
+    c.set_u32(fp + 4, 0)
+    // G_SPAWN_SEARCH_PATH
+    let went = c.g_spawn_async(0, args, env, 4, 0, 0, fp, fp + 4)? != 0
+    let e = c.u32(fp + 4)
+    let why = if went { "" } else if e == 0 { "The program did not start." } else { text_at(c, c.u32(e + ws.at_of.GError_message)) }
+    if e != 0 { c.g_error_free(e)? }
+    let pid = if went { c.i32(fp) } else { 0i32 }
+    c.g_strfreev(env)?
+    c.free(name)
+    c.free(path)
+    for i in 0..words.len() { c.free(c.u32(args + i.to_u32() * 4)) }
+    c.free(args)
+    c.leave(fp)
+    (pid, why)
+}
+
+/// Takes a command line apart as Qt's `QProcess::splitCommand` does: spaces between the words, unless they stand in
+/// double quotes; three double quotes are one that is meant.
+pub fn split_command(line: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let b = std.bytes.of_str(line)
+    let word = std.bytes.Bytes.new()
+    let quotes: u32 = 0
+    let inside = false
+    for i in 0..b.len() {
+        if b[i] == '"' {
+            quotes = quotes + 1
+            if quotes == 3 { quotes = 0; word.push_byte('"') }
+            continue
+        }
+        if quotes != 0 { if quotes == 1 { inside = !inside }; quotes = 0 }
+        if !inside && (b[i] == ' ' || (b[i] >= 9 && b[i] <= 13)) {
+            if word.len() > 0 { v.push(std.text.from_utf8_lossy(word.view_of())); word = std.bytes.Bytes.new() }
+        } else { word.push_byte(b[i]) }
+    }
+    if word.len() > 0 { v.push(std.text.from_utf8_lossy(word.view_of())) }
+    v
+}
+
+test "a command line falls apart as in Qt" {
+    assert split_command("firefox -profile /tmp/ff") == ["firefox", "-profile", "/tmp/ff"]
+    assert split_command("\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\"  --user-data-dir=/tmp/cr ") == ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--user-data-dir=/tmp/cr"]
+    assert split_command("say \"\"\"now\"\"\" a\" b \"c") == ["say", "\"now\"", "a b c"]
+    assert split_command("  ").is_empty()
+}
+
+/// The command line for a program that was chosen. Of an application of macOS it is the program inside.
+priv fn command_for(mut c: rt.Cx, path: str) -> str needs { rt.World } {
+    let at = path.clone()
+    if at.ends_with(".app") {
+        let name = at[0..at.len() - 4]
+        let from = 0u64
+        for i in 0..name.len() { if name.byte(i) == '/' { from = i + 1 } }
+        // Qt's `baseName`: up to the first point.
+        let to = std.bytes.find_byte(std.bytes.of_str(name), from, name.len(), '.')
+        let inner = "$at/Contents/MacOS/${name[from..to]}"
+        let p = give_text(mut c, inner)
+        if c.access(p, 0) == 0 { at = move inner }
+        c.free(p)
+    }
+    if at.contains(" ") { "\"$at\"" } else { at }
+}

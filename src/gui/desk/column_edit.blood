@@ -1,0 +1,129 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/column_editor_frame.cpp, ui/qt/main_window.cpp, ui/qt/wireshark_main_window_slots.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// One column: what is known of it, a new one, another one in its place
+// ============================================================================
+//
+//     column.edit    key: a column. value: its title, the number of its kind, the fields, the occurrence, the form, a line each
+//     column.add     key: the column it goes before, 0 for the usual place. value: a title, a line end, a field
+//                    Answered with Text `column.new`: its place; or with Trouble if there is one with this field
+//     column.check   value: fields. Answered with Text: three times 0 or 1 (they can be used; as strings; as in the
+//                    details), a line end, the fields
+//
+// After the columns themselves goes the Text `columns.more`: for each one a line with tabs between the number of its kind,
+// the occurrence, the form (U values, R strings, D details), whether strings and details are possible, how it was aligned
+// by the user (L, C, R or -), how it is otherwise, its fields and what it is in words. Then a zero, the number of the kind
+// that is made of fields, and the names of all kinds.
+
+/// False: it was none of these.
+@overflow(wrap)
+fn column_act(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    if !verb.starts_with("column.") { return false }
+    let v = [x.clone() for x in value.split("\n")]
+    match verb {
+        "column.check" => {
+            let p = give_text(mut c, value)
+            defer c.free(p)
+            let good = usable(mut c, s, p)?
+            tell(mut c, out, .Text { win: 0, verb: "column.check", text: "${bit(good)}${bit(good && c.column_prefs_custom_display_strings(p)?)}${bit(good && c.column_prefs_custom_display_details(p)?)}\n$value" })
+        }
+        "column.edit" => {
+            if keys.is_empty() || v.len() < 5 || keys[0] >= c.u32(ws.g.prefs + ws.at_of.e_prefs_num_cols).to_u64() { return true }
+            let k = keys[0].to_i32()
+            let kind = (signed_in(v[1]) ?? 0 - 1).to_i32()
+            if kind < 0 || kind >= ws.at_of.NUM_COL_FMTS.to_i32() { return true }
+            let title = give_text(mut c, v[0])
+            c.set_column_title(k, title)?
+            c.free(title)
+            c.set_column_format(k, kind)?
+            if kind == ws.at_of.COL_CUSTOM.to_i32() {
+                let fields = give_text(mut c, v[2])
+                c.set_column_custom_fields(k, fields)?
+                c.free(fields)
+                if signed_in(v[3]) is .Some(n) { c.set_column_custom_occurrence(k, n.to_i32())? }
+                if v[4].len() > 0 { c.set_column_display_format(k, v[4].byte(0).to_i8())? }
+            }
+            c.recent_set_column_format(k, kind)?
+            settle(mut c, mut s, out, EFFECT_COLUMNS)?
+            list_anew(mut c, mut s, out)?
+        }
+        "column.add" => {
+            if keys.is_empty() || v.len() < 2 { return true }
+            let field = give_text(mut c, v[1])
+            defer c.free(field)
+            let had = c.column_prefs_has_custom(field)?
+            // Dropped on a heading, there may be a second one.
+            if had >= 0 && keys.len() < 2 {
+                let there = text_at(c, c.get_column_title(had)?)
+                if !c.get_column_visible(had)? { c.set_column_visible(had, true)?; settle(mut c, mut s, out, EFFECT_COLUMNS)? }
+                tell(mut c, out, .Text { win: 0, verb: "column.there", text: if there == v[0] { "The “$there” column already exists." } else { "The “${v[0]}” column already exists as “$there”." } })
+                return true
+            }
+            let title = give_text(mut c, v[0])
+            let k = c.column_prefs_add_custom(ws.at_of.COL_CUSTOM.to_i32(), title, field, keys[0].to_i32())?
+            c.free(title)
+            settle(mut c, mut s, out, EFFECT_COLUMNS)?
+            tell(mut c, out, .Text { win: 0, verb: "column.new", text: "$k" })
+            list_anew(mut c, mut s, out)?
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A number with or without a sign.
+priv fn signed_in(t: str) -> Option<i64> {
+    let minus = t.starts_with("-")
+    let digits = if minus || t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(n) = parsed else { return .None }
+    if n > 0x7FFF_FFFF { return .None }
+    .Some(if minus { 0 - n.to_i64() } else { n.to_i64() })
+}
+
+priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// As SyntaxLineEdit::checkCustomColumn has it: whatever is a display filter can be a column.
+priv fn usable(mut c: rt.Cx, s: Lib, text: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.u8(text) == 0 { return false }
+    c.set_u32(s.room, 0)
+    let ok = c.dfilter_compile_full(text, s.room, 0, 6, CF)?
+    let code = c.u32(s.room)
+    if code != 0 { c.dfilter_free(code)? }
+    ok
+}
+
+/// The columns, and what else is known of them.
+@overflow(wrap)
+fn tell_columns(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    tell(mut c, out, .Columns { of: columns(mut c, mut s)? })
+    let o = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..c.i32(CF + ws.at_of.capture_file_cinfo + ws.at_of.epan_column_info_num_cols) {
+        let kind = c.get_column_format(i)?
+        let fields = if kind == ws.at_of.COL_CUSTOM.to_i32() { text_at(c, c.get_column_custom_fields(i)?) } else { "" }
+        let by_hand = c.recent_get_column_xalign(i)?.to_u8()
+        o.push_str("$kind\t${c.get_column_custom_occurrence(i)?}\t${letter(c.get_column_display_format(i)?.to_u8())}\t${bit(c.display_column_strings(i, CF)?)}\t${bit(c.display_column_details(i, CF)?)}\t")
+        o.push_str("${letter(by_hand)}\t${if c.right_justify_column(i, CF)? { "R" } else { "L" }}\t$fields\t${text_at(c, c.col_format_desc(kind)?)}\n")
+    }
+    o.push_byte(0u8)
+    o.push_str("${ws.at_of.COL_CUSTOM}")
+    for i in 0..ws.at_of.NUM_COL_FMTS.to_i32() { o.push_str("\n${text_at(c, c.col_format_desc(i)?)}") }
+    tell(mut c, out, .Text { win: 0, verb: "columns.more", text: std.text.from_utf8_lossy(o.view_of()) })
+}
+priv fn letter(x: u8) -> str { if x < 'A' { "-" } else { std.text.from_utf8_lossy([x]) } }
+
+/// What a column is made of, for finding it again after the columns were changed. "" when there is none.
+@overflow(wrap)
+fn makings(c: rt.Cx, k: u32) -> str {
+    let info = CF + ws.at_of.capture_file_cinfo
+    if k >= c.u32(info + ws.at_of.epan_column_info_num_cols) { return "" }
+    let at = c.u32(info + ws.at_of.epan_column_info_columns) + k * ws.at_of.size_col_item_t
+    "${c.u32(at + ws.at_of.col_item_t_col_fmt)} ${c.i32(at + ws.at_of.col_item_t_col_custom_occurrence)} ${text_at(c, c.u32(at + ws.at_of.col_item_t_col_custom_fields))}"
+}

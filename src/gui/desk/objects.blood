@@ -1,0 +1,201 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's ui/qt/models/export_objects_model.cpp and export_object_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Files that were sent over the network: `objects,http`
+// ============================================================================
+//
+// The protocols are those that `tshark --export-objects help` lists: dicom, ftp-data, http, imf, smb, tftp, x509af, zip.
+// A key is the place of the object in the list. Two columns are for the window alone: `safe` is the name an object is
+// saved under, and `unique` is 1 for the first of all objects that are the same.
+//
+//     write     writes the first of `keys` to the file `value`
+//     write-in  writes all of `keys` into the folder `value`, as `tshark --export-objects` does
+//     preview   writes the first of `keys` where a program of the system can open it, and says where
+
+/// `r.data`: C's `export_object_list_t`, and behind it a GPtrArray of the objects and what the protocol wants called
+/// before a new run.
+priv const OBJECTS: u32 = 12
+priv const OBJECTS_RESET: u32 = 16
+priv const OBJECTS_SIZE: u32 = 20
+priv const OBJECT_NAME_MOST: u32 = 255
+priv const FILE_IS_THERE: u32 = 16
+
+@overflow(wrap)
+fn objects_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = give_text(mut c, args)
+    let eo = c.get_eo_by_name(name)?
+    c.free(name)
+    if eo == 0 { return "“$args” carries no files that can be saved." }
+    r.data = c.g_malloc0(OBJECTS_SIZE)?
+    c.set_u32(r.data + ws.at_of.export_object_list_t_add_entry, ws.f.cb_object_add)
+    c.set_u32(r.data + ws.at_of.export_object_list_t_get_entry, ws.f.cb_object_get)
+    c.set_u32(r.data + ws.at_of.export_object_list_t_gui_data, r.data)
+    c.set_u32(r.data + OBJECTS, c.g_ptr_array_new()?)
+    c.set_u32(r.data + OBJECTS_RESET, c.get_eo_reset_func(eo)?)
+    r.more = eo
+    listen(mut c, mut r, c.get_eo_tap_listener_name(eo)?, 0, ws.f.cb_objects_reset, c.get_eo_packet_func(eo)?)?
+}
+
+@overflow(wrap)
+fn objects_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    c.cb_objects_reset(r.data)?
+    let _ = c.g_ptr_array_free(c.u32(r.data + OBJECTS), 1)?
+    c.g_free(r.data)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_object_add(mut c: rt.Cx, data: u32, entry: u32) needs { rt.World } fails { rt.Thrown } {
+    if entry != 0 { c.g_ptr_array_add(c.u32(data + OBJECTS), entry)? }
+}
+/// Protocols that put an object together from several packets ask for the one they are at.
+@overflow(wrap)
+pub fn rt.Cx.cb_object_get(mut c: rt.Cx, data: u32, row: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let list = c.u32(data + OBJECTS)
+    if row < 0 || row.to_u32() >= c.u32(list + 4) { return 0 }
+    c.u32(c.u32(list) + row.to_u32() * 4)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_objects_reset(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    let list = c.u32(data + OBJECTS)
+    for p in array_at(c, list) { c.eo_free_entry(p)? }
+    let _ = c.g_ptr_array_set_size(list, 0)?
+    let f = c.u32(data + OBJECTS_RESET)
+    if f != 0 { let _ = c.call(f, [])? }
+}
+
+/// The name an object is saved under. `again`: how many files of that name there are already.
+@overflow(wrap)
+priv fn object_name(mut c: rt.Cx, p: u32, again: i32) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = c.u32(p + ws.at_of.export_object_entry_t_filename)
+    let type_ = c.u32(p + ws.at_of.export_object_entry_t_content_type)
+    let made = 0u32
+    if name == 0 {
+        let end = text_at(c, type_)
+        made = give_text(mut c, "object${c.u32(p + ws.at_of.export_object_entry_t_pkt_num)}${if end.is_empty() { "" } else { "." }}$end")
+        name = made
+    }
+    let g = c.eo_massage_str(name, OBJECT_NAME_MOST, again)?
+    let s = gstring(c, g)
+    let _ = c.g_string_free(g, 1)?
+    c.free(made)
+    s
+}
+
+@overflow(wrap)
+fn objects_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([
+        col("packet", "Packet", .Real { digits: 0 }), col("host", "Hostname", .Text), col("type", "Content Type", .Text), col("size", "Size", .Bytes)
+        col("name", "Filename", .Text), col("safe", "Saved as", .Text), col("unique", "Unique", .Count), col("kind", "Kind", .Text)
+    ])
+    for k in 5..8 { f.sheet.columns[k].shown = false }
+    let known: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
+    let list = array_at(c, c.u32(r.data + OBJECTS))
+    for i in 0..list.len() {
+        let p = list[i]
+        let packet = c.u32(p + ws.at_of.export_object_entry_t_pkt_num)
+        f.row(i, packet)
+        f.num(packet.to_f64())
+        f.text(text_at(c, c.u32(p + ws.at_of.export_object_entry_t_hostname)))
+        f.text(text_at(c, c.u32(p + ws.at_of.export_object_entry_t_content_type)))
+        f.num(c.u32(p + ws.at_of.export_object_entry_t_payload_len).to_f64())
+        f.text(text_at(c, c.u32(p + ws.at_of.export_object_entry_t_filename)))
+        f.text(object_name(mut c, p, 0)?)
+        // The first of its like, and others of the same packet, as in Wireshark.
+        let hash = c.eo_entry_hash(p)?
+        let alike = known.get(hash) ?? []
+        let first = 0u32
+        for q in alike { if first == 0 && c.eo_entry_equal(p, q)? { first = q } }
+        if first == 0 { alike.push(p); known.insert(hash, alike) }
+        f.num(if first == 0 || c.u32(first + ws.at_of.export_object_entry_t_pkt_num) == packet { 1.0 } else { 0.0 })
+        f.text(kind_of_bytes(bytes_at(c, c.u32(p + ws.at_of.export_object_entry_t_payload_data), std.num.min(c.u32(p + ws.at_of.export_object_entry_t_payload_len), 16384))))
+    }
+    f.sheet.note = text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(c.get_eo_proto_id(r.more)?)?)?)
+    [.Sheet { of: f.sheet }]
+}
+
+/// The end of the name for what can be looked at in another program, "" for all else. Found from the bytes alone, because
+/// name and type come from the network. Never for what may hold a program, as HTML and SVG do.
+pub fn kind_of_bytes(b: [u8]) -> str {
+    if starts(b, b"GIF87a") || starts(b, b"GIF89a") { return "gif" }
+    if starts(b, b"\x89PNG") { return "png" }
+    if b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "jpg" }
+    if b.is_empty() { return "" }
+    // Text has no control characters at its start, and is no markup, script or document of a kind of its own.
+    for x in b[0..std.num.min(b.len(), 128)] { if x < 32 && x != 9 && x != 10 && x != 13 && x != 12 && x != 27 { return "" } }
+    let at: u64 = 0
+    while at < b.len() && b[at] <= 32 { at = at + 1 }
+    let rest = b[at..b.len()]
+    if starts(rest, b"<") || starts(rest, b"#!") || starts(rest, b"%PDF") || starts(rest, b"%!") || starts(rest, b"{\\rtf") { return "" }
+    "txt"
+}
+priv fn starts(b: [u8], word: [u8]) -> bool { b.len() >= word.len() && b[0..word.len()] == word }
+
+@overflow(wrap)
+fn objects_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let list = array_at(c, c.u32(r.data + OBJECTS))
+    let picked = [list[k] for k in keys if k < list.len()]
+    if picked.is_empty() || (value.is_empty() && verb != "preview") { return .Nothing }
+    match verb {
+        "write" => if write_object(mut c, picked[0], value)? { .Text { text: value.clone() } } else { .Nothing }
+        "write-in" => {
+            let most = c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_max_export_objects)
+            for p in picked {
+                let n: u32 = 0
+                let path = ""
+                loop {
+                    path = vamptap.files.under(value, object_name(mut c, p, n.to_i32())?)
+                    let there = give_text(mut c, path)
+                    let taken = c.g_file_test(there, FILE_IS_THERE)? != 0
+                    c.free(there)
+                    if !taken { break }
+                    n = n + 1
+                    if n >= most { break }
+                }
+                // What went wrong is said already; the rest will not go better.
+                if !write_object(mut c, p, path)? { return .Nothing }
+                if vamptap.over.is_halted(mut c) { break }
+            }
+            .Text { text: value.clone() }
+        }
+        "preview" => {
+            let p = picked[0]
+            let b = bytes_at(c, c.u32(p + ws.at_of.export_object_entry_t_payload_data), c.u32(p + ws.at_of.export_object_entry_t_payload_len)).to_vec()
+            let kind = kind_of_bytes(b.view_of())
+            if kind.is_empty() { return .Wrong { text: "Objects with this content cannot be previewed. Save the object to open it." } }
+            // A folder that only the user can read; the file is named here, with the end that its bytes ask for.
+            let form = give_text(mut c, "${text_at(c, c.g_get_tmp_dir()?)}/vamptap_preview_XXXXXX")
+            let dir = c.g_mkdtemp(form)?
+            let path = "${text_at(c, dir)}/preview.$kind"
+            let made = dir != 0 && write_object(mut c, p, path)?
+            c.free(form)
+            if !made { return .Wrong { text: "The file for the preview could not be written." } }
+            .Text { text: path }
+        }
+        _ => .Nothing
+    }
+}
+
+@overflow(wrap)
+priv fn write_object(mut c: rt.Cx, p: u32, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let name = give_text(mut c, path)
+    let ok = c.write_file_binary_mode(name, c.u32(p + ws.at_of.export_object_entry_t_payload_data), c.u32(p + ws.at_of.export_object_entry_t_payload_len))?
+    c.free(name)
+    ok
+}
+
+fn objects_act(mut _c: rt.Cx, mut _s: Lib, _out: Post, _win: u32, _verb: str, _keys: Vec<u64>, _value: str) needs { rt.World } fails { rt.Thrown } {}
+
+test "what an object can be shown as is found from its bytes" {
+    assert kind_of_bytes(b"GIF89a\x01\x00") == "gif"
+    assert kind_of_bytes(b"\x89PNG\r\n\x1a\n") == "png"
+    assert kind_of_bytes(b"hello, world\n") == "txt"
+    assert kind_of_bytes(b"  <html><script>") == ""
+    assert kind_of_bytes(b"MZ\x90\x00\x03") == ""
+    assert kind_of_bytes(b"") == ""
+}

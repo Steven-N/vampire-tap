@@ -1,0 +1,156 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Resolved addresses, ports and vendors.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     addresses      three Sheets: what the capture's addresses are called, the names of ports, and the comment on names in the file
+//     hosts          addresses and names of hosts alone, as tshark prints them; `hosts,ipv4` or `hosts,ipv6` for one kind
+//     manuf          every block of hardware addresses and its vendor
+//
+// The hidden column `filter` finds the packets of an address or port. Names are found while packets are read and shown, so
+// there are more of them later: `refresh` looks again.
+//
+// From ui/cli/tap-hosts.c; ui/qt/resolved_addresses_dialog.cpp, manuf_dialog.cpp, models/resolved_addresses_models.cpp,
+//     models/manuf_table_model.cpp.
+// Screen: src/gui/screen/addresses.blood. Ledger: D-STAT-05 to 23, D-TOOL-08 to 12.
+
+namespace vamptap.desk
+
+/// C's NAME_RESOLVED and RESOLVED_ADDRESS_USED: it has a name, and somebody asked for it.
+priv const NAMED: u32 = 2
+priv const NAMED_AND_USED: u32 = 6
+/// OPT_COMMENT of a pcapng block.
+priv const NRB_COMMENT: u32 = 1
+
+fn addresses_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let first = cut_at_comma(r.name).0
+    if first == "hosts" && !(args.is_empty() || args == "ip" || args == "ipv4" || args == "ipv6") { return "“$args” is no kind of address: ip, ipv4 or ipv6." }
+    if first != "manuf" { r.heed = .File }
+    ""
+}
+
+fn addresses_do(mut c: rt.Cx, mut _r: Report, verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { if verb == "refresh" { .Draw } else { .Nothing } }
+
+fn addresses_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+fn addresses_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let (first, args) = cut_at_comma(r.name)
+    match first {
+        "manuf" => [.Sheet { of: vendor_blocks(mut c)? }]
+        "hosts" => {
+            let f = Filler.new([col("address", "Address", .Text), col("name", "Name", .Text)])
+            if args != "ipv6" { put_hosts(mut c, mut f, 4, NAMED, false)? }
+            if args.is_empty() || args == "ipv6" { put_hosts(mut c, mut f, 6, NAMED, false)? }
+            [.Sheet { of: f.sheet }]
+        }
+        _ => [.Sheet { of: named_addresses(mut c)? }, .Sheet { of: named_ports(mut c)? }, .Sheet { of: names_comment(mut c)? }]
+    }
+}
+
+/// The entries of one of the library's maps, in the order it goes through them.
+@overflow(wrap)
+priv fn map_pairs(mut c: rt.Cx, map: u32) -> Vec<(u32, u32)> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<(u32, u32)> = []
+    if map == 0 { return out }
+    let list = c.g_ptr_array_new()?
+    c.wmem_map_foreach(map, ws.f.cb_programs_pair, list)?
+    for i in 0..c.u32(list + 4) / 2 { out.push((c.u32(c.u32(list) + i * 8), c.u32(c.u32(list) + i * 8 + 4))) }
+    let _ = c.g_ptr_array_free(list, 1)?
+    out
+}
+
+@overflow(wrap)
+priv fn put_hosts(mut c: rt.Cx, mut f: Filler, version: u32, want: u32, all: bool) needs { rt.World } fails { rt.Thrown } {
+    let six = version == 6
+    let map = if six { c.get_ipv6_hash_table()? } else { c.get_ipv4_hash_table()? }
+    for (_, p) in map_pairs(mut c, map)? {
+        if (c.u8(p + (if six { ws.at_of.hashipv6_flags } else { ws.at_of.hashipv4_flags })).to_u32() & want) != want { continue }
+        let address = text_at(c, p + (if six { ws.at_of.hashipv6_ip6 } else { ws.at_of.hashipv4_ip }))
+        f.row(f.sheet.len(), 0)
+        if all { f.text("Hosts") }
+        f.text(address)
+        f.text(text_at(c, p + (if six { ws.at_of.hashipv6_name } else { ws.at_of.hashipv4_name })))
+        if all { f.text(if six { "ipv6.addr == $address" } else { "ip.addr == $address" }) }
+    }
+}
+
+@overflow(wrap)
+priv fn named_addresses(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([col("type", "Type", .Text), col("address", "Address", .Text), col("name", "Name", .Text), vamptap.data.Column { shown: false, ..col("filter", "Filter", .Text) }])
+    put_hosts(mut c, mut f, 4, NAMED_AND_USED, true)?
+    put_hosts(mut c, mut f, 6, NAMED_AND_USED, true)?
+    let map = c.get_eth_hashtable()?
+    for (_, p) in map_pairs(mut c, map)? {
+        if !c.get_hash_ether_used(p)? { continue }
+        let address = text_at(c, c.get_hash_ether_hexaddr(p)?)
+        put_named(mut f, "Ethernet Addresses", address, text_at(c, c.get_hash_ether_resolved_name(p)?), "eth.addr == $address")
+    }
+    let map = c.get_manuf_hashtable()?
+    for (key, p) in map_pairs(mut c, map)? {
+        if !c.get_hash_manuf_used(p)? { continue }
+        let address = "${hex_wide(key >> 16 & 255, 2)}:${hex_wide(key >> 8 & 255, 2)}:${hex_wide(key & 255, 2)}"
+        put_named(mut f, "Ethernet Manufacturers", address, text_at(c, c.get_hash_manuf_resolved_name(p)?), "eth.addr[0:3] == $address")
+    }
+    let map = c.get_wka_hashtable()?
+    for (key, p) in map_pairs(mut c, map)? {
+        if !c.get_hash_wka_used(p)? { continue }
+        let address = hex_wide(c.u8(key).to_u32(), 2)
+        for i in 1u32..6u32 { address = "$address:${hex_wide(c.u8(key + i).to_u32(), 2)}" }
+        put_named(mut f, "Ethernet Well-Known Addresses", address, text_at(c, c.get_hash_wka_resolved_name(p)?), "eth.addr == $address")
+    }
+    f.sheet
+}
+priv fn put_named(mut f: Filler, kind: str, address: str, name: str, filter: str) { f.row(f.sheet.len(), 0); f.text(kind); f.text(address); f.text(name); f.text(filter) }
+
+@overflow(wrap)
+priv fn named_ports(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([col("name", "Name", .Text), col("port", "Port", .Real { digits: 0 }), col("type", "Type", .Text), vamptap.data.Column { shown: false, ..col("filter", "Filter", .Text) }])
+    let map = c.get_serv_port_hashtable()?
+    for (key, name) in map_pairs(mut c, map)? {
+        // C's port_type.
+        let kind = match c.u32(key + ws.at_of.serv_port_key_t_type) { 1 => "sctp", 2 => "tcp", 3 => "udp", 4 => "dccp", _ => "" }
+        if name == 0 || kind.is_empty() { continue }
+        let port = c.u16(key + ws.at_of.serv_port_key_t_port).to_u32()
+        f.row(f.sheet.len(), 0)
+        f.text(text_at(c, name))
+        f.num(port.to_f64())
+        f.text(kind)
+        f.text("$kind.port == $port")
+    }
+    f.sheet
+}
+
+/// What the file says about its names: the comment of its Name Resolution Block. Of several, the first.
+@overflow(wrap)
+priv fn names_comment(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([col("comment", "Comment", .Text)])
+    let file = c.u32(file_of_file())
+    let block = if file == 0 { 0 } else { c.wtap_file_get_nrb(file)? }
+    if block != 0 {
+        let at = c.calloc(1, 4)
+        if c.wtap_block_get_nth_string_option_value(block, NRB_COMMENT, 0, at)? == 0 && c.u32(at) != 0 { f.row(0, 0); f.text(text_at(c, c.u32(at))) }
+        c.free(at)
+    }
+    f.sheet
+}
+
+/// 58,000 blocks, those of three bytes first in each case.
+@overflow(wrap)
+priv fn vendor_blocks(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([col("block", "Address Block", .Text), vamptap.data.Column { shown: false, ..col("short", "Short Name", .Text) }, col("vendor", "Vendor Name", .Text)])
+    let size = ws.at_of.ws_manuf_long_name + 4
+    let iter = c.calloc(1, ws.at_of.ws_manuf_iter_buf36 + size)
+    let item = c.calloc(1, size + 64)
+    let words = item + size
+    c.ws_manuf_iter_init(iter)?
+    while c.ws_manuf_iter_next(iter, item)? {
+        f.row(f.sheet.len(), 0)
+        f.text(text_at(c, c.ws_manuf_block_str(words, 64, item)?))
+        f.text(text_at(c, c.u32(item + ws.at_of.ws_manuf_short_name)))
+        f.text(text_at(c, c.u32(item + ws.at_of.ws_manuf_long_name)))
+    }
+    c.free(iter)
+    c.free(item)
+    f.sheet
+}

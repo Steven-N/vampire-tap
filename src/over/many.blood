@@ -1,0 +1,392 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.over
+
+// ============================================================================
+// Work on packets with all cores (thread-safe CoW-cloned `rt.Cx` worker pool)
+// ============================================================================
+//
+// Wireshark looks at one packet after the other. Here we snapshot the live `rt.Cx`
+// once into an unlinked backing file (`rt.Cx.begin_cow_clone`) and spawn up to 8
+// isolated worker machines (`rt.CowClone.spawn`, `MAP_PRIVATE | MAP_FIXED` with
+// `pread` fallback) inside `std.tasks.PoolTasks` threads. Each worker has its own
+// copy-on-write view of conversations, reassembled streams, and allocator state
+// with zero `fork(2)` syscalls — safe in both GUI desk mode and CLI.
+//
+//     here                                        worker thread
+//     numbers of pieces   ──── one pipe ────▶     takes the next, whoever comes first
+//     what is found       ◀─── one pipe each ──   says it: two numbers of 4 bytes and as many bytes as the second says
+//
+// It pays when every packet has been seen once, which is when a file is open.
+//
+//     let ok = on_copies(mut c, count, 128, |mut c, hand| {
+//         while hand.next() is .Some(first) { … hand.say(i, bytes) … }     // in a worker
+//     }, |mut c, i, bytes| { if i != TICK { … }; !stopped })                // here
+//
+// `false`: there can be no copies, and nothing was done. What a worker did not say, for whatever reason, has to be done here.
+
+/// C's O_NONBLOCK.
+priv const DO_NOT_WAIT: i32 = 4
+/// Hard cap on CoW worker threads (balances memory/dispatch overhead vs speedup).
+priv const MAX_WORKERS: u32 = 8u32
+/// Skip CoW backing-file setup on tiny workloads so small files/sorts pay 0 ms overhead.
+priv const MIN_PARALLEL_COUNT: u32 = 256u32
+
+/// Not a number that anybody says: time went by.
+pub const TICK: u32 = 0xFFFFFFFF
+
+/// What a worker has to do with us.
+@derive(Copy) pub struct Hand { pub work: i32, pub said: i32 }
+
+/// The first number of the next piece.
+pub fn Hand.next(h: Hand) -> Option<u32> needs { rt.Os } {
+    let b = [0u8; 4]
+    if rt.Os.read(h.work, mut b[0..4]) != 4 { return .None }
+    .Some(b[0..4].load_u32_le(0))
+}
+
+pub fn Hand.say(h: Hand, i: u32, bytes: [u8]) needs { rt.Os } {
+    let o = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    o.push_u32_le(i)
+    o.push_u32_le(bytes.len().to_u32())
+    o.push_bytes(bytes)
+    let v = o.view_of()
+    let at: u64 = 0
+    while at < v.len() {
+        let n = rt.Os.write(h.said, v[at..v.len()])
+        // Never call rt.Os.leave(1) in-process: return cleanly if the pipe fails.
+        if n <= 0 { return }
+        at = at + n.to_u64()
+    }
+}
+
+/// How many cores: `VAMPTAP_CORES` if set, or as many logical CPUs as the OS reports (`rt.Os.cpu_count()`).
+fn cores(mut c: rt.Cx) -> u32 needs { rt.Os } {
+    let name = c.malloc(16)
+    if name != 0 {
+        c.m.copy_from_slice(name.to_u64(), b"VAMPTAP_CORES\0", 0, 14)
+        let set = c.getenv(name)
+        c.free(name)
+        if set != 0 && c.u8(set) != 0 {
+            let n = c.atoi(set)
+            return if n <= 0 { 0u32 } else { n.to_u32() }
+        }
+    }
+    std.num.min(std.num.max(rt.Os.cpu_count(), 1u64), 0xffffffffu64).to_u32()
+}
+
+/// Effective parallel worker count (respecting `VAMPTAP_CORES`, capped at `MAX_WORKERS = 8`).
+pub fn worker_cores(mut c: rt.Cx) -> u32 needs { rt.Os } {
+    std.num.min(cores(mut c), MAX_WORKERS)
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe Wiretap `random_fh` reopen/close for in-process CoW workers
+// ---------------------------------------------------------------------------
+//
+// Unlike `fork(2)` (where each child had its own kernel fd table), worker threads share the host
+// process's fd table. Wiretap's `file_fdreopen()` closes the old `file->fd` when `file->fd != -1`,
+// which would close the parent capture's open fd and race across workers. Capturing the parent's
+// `(dev, ino, pos)` once before spawning workers lets each worker open its own independent fd
+// (matching `wtap_fdreopen` checks), detach `parent_fd`, and close its own fd on exit with zero
+// leaks and zero interference with the parent or sibling workers.
+
+@derive(Copy) pub struct WtapOrigin {
+    pub random_fh: u32
+    pub parent_fd: i32
+    pub has_parent: bool
+    pub dev: u32
+    pub ino: u64
+    pub pos: i64
+}
+
+priv fn empty_wtap_origin() -> WtapOrigin {
+    WtapOrigin { random_fh: 0u32, parent_fd: -1i32, has_parent: false, dev: 0u32, ino: 0u64, pos: 0i64 }
+}
+
+/// Captures parent `wth->random_fh` identity and offset on the parent thread before spawning workers.
+@overflow(wrap)
+pub fn prepare_wtap_origin(c: rt.Cx, wth: u32) -> WtapOrigin needs { rt.Os } {
+    if wth == 0u32 || wth.to_u64() + 8u64 > c.brk { return empty_wtap_origin() }
+    let random_fh = c.u32(wth + 4u32)
+    if random_fh == 0u32 || random_fh.to_u64() + 4u64 > c.brk { return empty_wtap_origin() }
+    let parent_fd = c.i32(random_fh)
+    if parent_fd < 0i32 {
+        return WtapOrigin { random_fh, parent_fd: -1i32, has_parent: false, dev: 0u32, ino: 0u64, pos: 0i64 }
+    }
+    let st = rt.FileInfo { atime: (0i64, 0i64), mtime: (0i64, 0i64), ctime: (0i64, 0i64), birth: (0i64, 0i64) }
+    let ok_st = rt.Os.stat_open(parent_fd, mut st) == 0i32
+    let pos = rt.Os.seek(parent_fd, 0i64, 1i32)
+    WtapOrigin { random_fh, parent_fd, has_parent: ok_st && pos >= 0i64, dev: st.dev, ino: st.ino, pos }
+}
+
+/// Opens an independent read-only fd for `w`'s `random_fh` matching `origin`, without ever closing
+/// or mutating `origin.parent_fd`.
+@overflow(wrap)
+pub fn reopen_wtap_for_worker(mut w: rt.Cx, origin: WtapOrigin, filename: u32) -> bool needs { rt.Os } {
+    if origin.random_fh == 0u32 || filename == 0u32 { return false }
+    if w.u8(filename) == '-' && w.u8(filename + 1u32) == 0u8 { return false }
+    if origin.parent_fd >= 0i32 && !origin.has_parent { return false }
+    // Detach parent's fd immediately so nothing in this worker can ever close it.
+    w.set_i32(origin.random_fh, -1i32)
+    let fd = w.open(filename, 0i32, 0u32)
+    if fd < 0i32 { return false }
+    let st = rt.FileInfo { atime: (0i64, 0i64), mtime: (0i64, 0i64), ctime: (0i64, 0i64), birth: (0i64, 0i64) }
+    if rt.Os.stat_open(fd, mut st) != 0i32 || (st.mode.to_u32() & 0o170000u32) != 0o100000u32 {
+        let _ = rt.Os.close(fd)
+        return false
+    }
+    if origin.has_parent {
+        if st.dev != origin.dev || st.ino != origin.ino || rt.Os.seek(fd, origin.pos, 0i32) != origin.pos {
+            let _ = rt.Os.close(fd)
+            return false
+        }
+    }
+    w.set_i32(origin.random_fh, fd)
+    true
+}
+
+/// Closes whatever private fd the worker opened for `random_fh` (never closing `origin.parent_fd`).
+pub fn close_wtap_for_worker(mut w: rt.Cx, origin: WtapOrigin) needs { rt.Os } {
+    if origin.random_fh == 0u32 { return }
+    let fd = w.i32(origin.random_fh)
+    if fd >= 0i32 && fd != origin.parent_fd { let _ = rt.Os.close(fd) }
+    w.set_i32(origin.random_fh, -1i32)
+}
+
+/// Shares the numbers from 1 to `count` out in pieces of `piece` across thread-safe CoW-cloned
+/// worker `rt.Cx` instances inside `std.tasks.PoolTasks`. `body` runs on each worker thread, `got`
+/// runs on the caller thread for each message received (and with [[TICK]] and no bytes ~20 times/s).
+/// When `got` returns `false`, remaining work tokens are drained and every worker exits and joins
+/// cleanly with zero `SIGPIPE` and zero `fork(2)` syscalls. Works in both GUI desk mode and CLI.
+@inline
+pub fn on_copies(mut c: rt.Cx, count: u32, piece: u32, body: (mut rt.Cx, Hand) -> (), got: (mut rt.Cx, u32, [u8]) -> bool) -> bool needs { rt.World } {
+    if piece == 0u32 || count < MIN_PARALLEL_COUNT { return false }
+    let copies = std.num.min(worker_cores(mut c), count / piece / 2u32 + 1u32)
+    if copies < 2u32 { return false }
+
+    let cc = match c.begin_cow_clone() {
+        .Some(v) => v
+        .None => { return false }
+    }
+    let work = (-1i32, -1i32)
+    if rt.Os.pipe(mut work) < 0i32 {
+        cc.close()
+        return false
+    }
+    let ears: Vec<i32> = Vec.with_capacity(copies.to_u64())
+    let saids: Vec<i32> = Vec.with_capacity(copies.to_u64())
+    for _ in 0u32..copies {
+        let said = (-1i32, -1i32)
+        if rt.Os.pipe(mut said) < 0i32 { break }
+        ears.push(said.0)
+        saids.push(said.1)
+    }
+    if ears.len() < 2u64 {
+        let _ = rt.Os.close(work.0)
+        let _ = rt.Os.close(work.1)
+        for fd in ears { let _ = rt.Os.close(fd) }
+        for fd in saids { let _ = rt.Os.close(fd) }
+        cc.close()
+        return false
+    }
+
+    // work.0 stays open on the parent until after work.1 closes and all workers join,
+    // so writing to work.1 can never raise SIGPIPE even if all workers return early.
+    let _ = rt.Os.set_flags(work.1, DO_NOT_WAIT)
+    let started = std.sync.Atomic.new(0u32)
+    let work_r = work.0
+    let work_w = work.1
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(saids.len())
+        for idx in 0u64..saids.len() {
+            let said_w = saids[idx]
+            let task = fork {
+                if cc.spawn() is .Some(w) {
+                    started.fetch_add(1u32, .Relaxed)
+                    // Detach parent GUI bell/door pipes so workers never interleave bell frames or steal door knocks.
+                    w.set_u32(BELL, 0u32)
+                    w.set_u32(DOOR, 0u32)
+                    w.set_u32(HALTED, 0u32)
+                    body(mut w, Hand { work: work_r, said: said_w })
+                }
+                // Each worker closes only its own write end right before exiting.
+                let _ = rt.Os.close(said_w)
+            }
+            tasks.push(move task)
+        }
+
+        let next: u32 = 1u32
+        let open = true
+        let ticked = rt.Os.ticks()
+        let rest: Vec<Vec<u8>> = []
+        for _ in ears { rest.push([]) }
+        let part = Vec.filled<u8>(65536u64, 0u8)
+        let list = Vec.filled<u8>(ears.len() * 8u64, 0u8)
+        for i in 0u64..ears.len() {
+            std.bytes.store_u32_le_slice(mut list[0..list.len()], i * 8u64, ears[i].to_u32())
+            list[i * 8u64 + 4u64] = 1u8
+        }
+        let left = ears.len()
+        let on = true
+        while on && left > 0u64 {
+            if open { next = hand_out(work_w, next, count, piece) }
+            if open && next > count { let _ = rt.Os.close(work_w); open = false }
+            for i in 0u64..ears.len() { list[i * 8u64 + 6u64] = 0u8; list[i * 8u64 + 7u64] = 0u8 }
+            let ready = rt.Os.poll(mut list[0..list.len()], 50i32)
+            let pending: Vec<(u32, Vec<u8>)> = []
+            if rt.Os.ticks() - ticked > 50000000i64 {
+                ticked = rt.Os.ticks()
+                pending.push((TICK, []))
+            }
+            if ready > 0i32 {
+                for i in 0u64..ears.len() {
+                    if list[0..list.len()].load_i32_le(i * 8u64) < 0i32 { continue }
+                    if list[i * 8u64 + 6u64] == 0u8 && list[i * 8u64 + 7u64] == 0u8 { continue }
+                    let n = rt.Os.read(ears[i], mut part[0..part.len()])
+                    if n <= 0i64 {
+                        std.bytes.store_u32_le_slice(mut list[0..list.len()], i * 8u64, 0xFFFFFFFFu32)
+                        left = left - 1u64
+                        continue
+                    }
+                    rest[i].push_bytes(part[0..n.to_u64()])
+                    let at: u64 = 0u64
+                    while at + 8u64 <= rest[i].len() {
+                        let size = rest[i][0..rest[i].len()].load_u32_le(at + 4u64).to_u64()
+                        if at + 8u64 + size > rest[i].len() { break }
+                        pending.push((rest[i][0..rest[i].len()].load_u32_le(at), rest[i][at + 8u64..at + 8u64 + size].to_vec()))
+                        at = at + 8u64 + size
+                    }
+                    if at > 0u64 { rest[i] = rest[i][at..rest[i].len()].to_vec() }
+                }
+            }
+            for item in move pending {
+                on = got(mut c, item.0, item.1.view_of())
+                if !on { break }
+            }
+        }
+
+        // Close work.1 immediately so no further piece tokens are queued.
+        if open { let _ = rt.Os.close(work_w); open = false }
+        // On early stop, drain unread 4-byte piece tokens from work.0 (never blocks since
+        // work.1 is already closed, and 4096 % 4 == 0 preserves 4-byte token framing) so
+        // workers hit EOF immediately after finishing at most their single in-flight piece.
+        if left > 0u64 {
+            let drain = [0u8; 4096]
+            while rt.Os.read(work_r, mut drain[0..4096]) > 0i64 {}
+        }
+        // Drain all worker result pipes until every worker closes its write end (EOF).
+        // This guarantees workers never block on a full pipe and never trigger SIGPIPE.
+        while left > 0u64 {
+            for i in 0u64..ears.len() { list[i * 8u64 + 6u64] = 0u8; list[i * 8u64 + 7u64] = 0u8 }
+            let ready = rt.Os.poll(mut list[0..list.len()], 50i32)
+            if ready <= 0i32 { continue }
+            for i in 0u64..ears.len() {
+                if list[0..list.len()].load_i32_le(i * 8u64) < 0i32 { continue }
+                if list[i * 8u64 + 6u64] == 0u8 && list[i * 8u64 + 7u64] == 0u8 { continue }
+                let n = rt.Os.read(ears[i], mut part[0..part.len()])
+                if n <= 0i64 {
+                    std.bytes.store_u32_le_slice(mut list[0..list.len()], i * 8u64, 0xFFFFFFFFu32)
+                    left = left - 1u64
+                }
+            }
+        }
+
+        for t in move tasks { let _ = std.tasks.Task.join(move t) }
+    }
+
+    let _ = rt.Os.close(work_r)
+    for e in ears { let _ = rt.Os.close(e) }
+    cc.close()
+    started.load(.Acquire) > 0u32
+}
+
+/// Writes numbers of pieces until the pipe is full. Gives the first that found no room.
+@overflow(wrap)
+fn hand_out(work: i32, from: u32, count: u32, piece: u32) -> u32 needs { rt.Os } {
+    let next: u64 = from.to_u64()
+    let limit: u64 = count.to_u64()
+    let step: u64 = piece.to_u64()
+    let b = [0u8; 512]
+    while next <= limit {
+        let n: u64 = 0u64
+        while n < 128u64 && next + n * step <= limit {
+            std.bytes.store_u32_le_slice(mut b[0..512], n * 4u64, (next + n * step).to_u32())
+            n = n + 1u64
+        }
+        // A pipe takes <= PIPE_BUF whole or not at all.
+        let w = rt.Os.write(work, b[0..n * 4u64])
+        if w <= 0i64 { return next.to_u32() }
+        next = next + (w / 4i64).to_u64() * step
+    }
+    next.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// The display filter
+// ---------------------------------------------------------------------------
+
+/// Tries the display filter on every packet. The other half is in C: `cf_many_part` and `rescan_packets` in Wireshark's
+/// file.c, see port/cenv/tools/patches/wireshark.patch. C calls `tick(done, data)` for how far it is; the answer is whether
+/// to go on.
+@overflow(wrap)
+pub fn rt.Cx.vt_many(mut c: rt.Cx, cf: u32, frames: u32, known: u32, tick: u32, data: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let done: u32 = 0
+    let thrown = false
+    let wth = c.u32(cf + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_wth)
+    let origin = prepare_wtap_origin(c, wth)
+    let fname = c.u32(cf + ws.at_of.capture_file_filename)
+    let ok = on_copies(mut c, frames, 128, |mut w, h| {
+        if !reopen_wtap_for_worker(mut w, origin, fname) { return }
+        try { w.cf_many_part(cf, frames, h.work, h.said)? } catch { rt.Thrown { .. } => {} }
+        close_wtap_for_worker(mut w, origin)
+    }, |mut c, i, b| {
+        let go = true
+        try {
+            if i == TICK { go = (c.call(tick, [done.to_u64(), data.to_u64()])? & 255) != 0 } else {
+                note_known(mut c, cf, frames, known, i, b)?
+                if (i & DEPENDS) == 0 { done = done + b.len().to_u32() }
+            }
+        } catch { rt.Thrown { .. } => { thrown = true } }
+        go && !thrown
+    })
+    if thrown { fail rt.Thrown {} }
+    ok
+}
+
+/// In file.c a packet's number has this bit when the numbers behind it are those of the packets that it depends on.
+priv const DEPENDS: u32 = 0x80000000
+
+@overflow(wrap)
+priv fn note_known(mut c: rt.Cx, cf: u32, frames: u32, known: u32, i: u32, b: [u8]) needs { rt.World } fails { rt.Thrown } {
+    if (i & DEPENDS) != 0 {
+        let frame = c.frame_data_sequence_find(c.u32(cf + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_frames), i & 0x7FFFFFFF)?
+        for k in 0..b.len() / 4 { c.mark_frame_as_depended_upon(frame, b.load_u32_le(k * 4))? }
+    } else if i >= 1 && i + b.len().to_u32() <= frames + 1 { c.m.copy_from_slice((known + i).to_u64(), b, 0, b.len()) }
+}
+
+/// Marks the packets that a shown one depends on, and those that these depend on. C calls itself for each, and a chain of
+/// repeated segments can be thousands long; this keeps a list.
+///   epan/frame_data_sequence.c, Copyright 1998 Gerald Combs <gerald@wireshark.org>
+@overflow(wrap)
+pub fn rt.Cx.find_and_mark_frame_depended_upon(mut c: rt.Cx, key: u32, value: u32, user_data: u32) needs { rt.World } fails { rt.Thrown } {
+    if user_data == 0 { return }
+    let list: Vec<u32> = [key]
+    while !list.is_empty() {
+        let frame = list.pop() ?? 0
+        if frame == 0 { continue }
+        let fdata = c.frame_data_sequence_find(user_data, frame)?
+        // The first two bits: it is shown itself, or it is marked already.
+        let bits = c.u32(fdata + ws.at_of.frame_data_passed_dfilter)
+        if (bits & 3) != 0 { continue }
+        c.set_u32(fdata + ws.at_of.frame_data_passed_dfilter, bits | 2)
+        let on = c.u32(fdata + ws.at_of.frame_data_dependent_frames)
+        if on == 0 { continue }
+        let keys = c.g_hash_table_get_keys(on)?
+        let at = keys
+        while at != 0 { list.push(c.u32(at)); at = c.u32(at + 4) }
+        c.g_list_free(keys)?
+    }
+}

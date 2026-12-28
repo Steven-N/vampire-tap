@@ -1,0 +1,148 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's epan/dissectors/packet-dns.c:
+//   Copyright 2004 Nicolas DICHTEL, 2002 Tim Potter, 1999 Andrew Tridgell, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Which DNS response answers which query
+// ============================================================================
+
+/// The query and response that a DNS packet belongs to. Packets are counted from 1, and 0 is none.
+@derive(Copy)
+pub struct Talk {
+    pkt: u32
+    req: u32
+    rep: u32
+    /// A repeat of the query `req` or of the response `rep`.
+    again: bool
+    /// When the query was sent.
+    ts: u64
+}
+
+@derive(Copy)
+priv struct Ask { req: u32, rep: u32, ts: u64 }
+
+@derive(Copy)
+priv struct Seen { pkt: u32, ask: u32, answer: bool }
+
+/// Queries and responses are matched by their id within one conversation.
+priv struct Desk { keys: Keys, last: Vec<u32>, asks: Vec<Ask>, seen: Vec<Seen> }
+
+/// A query sent again within this many nanoseconds is a repeat rather than a new one.
+priv const AGAIN: i64 = 5000000000
+
+priv const NO_ASK: u32 = 4294967295u32
+
+priv fn Desk.new() -> Desk { Desk { keys: Keys.empty(), last: Vec.new(), asks: Vec.new(), seen: Vec.new() } }
+
+/// Takes in packet number `no` with the message `m`.
+priv fn Desk.take(mut k: Desk, who: Key, no: u64, ts: u64, m: [u8]) {
+    if m.len() < 4u64 { return }
+    let flags = r16(m, 2u64)
+    let id = r16(m, 0u64)
+    if ((flags >> 11u64) & 15u64) == 6u64 && id == 0u64 { return }
+    let key = k.keys.add(Key { a0: who.a0, a1: who.a1, b0: who.b0, b1: id, ports: who.ports })
+    if key == k.last.len() { k.last.push(NO_ASK) }
+    let cur = k.last[key]
+    let answer = (flags & 0x8000u64) != 0u64
+    if answer {
+        if cur == NO_ASK { return }
+        if k.asks[cur.to_u64()].rep == 0u32 { k.asks[cur.to_u64()].rep = no.to_u32() }
+    } else if cur == NO_ASK || k.asks[cur.to_u64()].rep != 0u32 || ts.to_i64() - k.asks[cur.to_u64()].ts.to_i64() >= AGAIN {
+        cur = k.asks.len().to_u32()
+        k.asks.push(Ask { req: no.to_u32(), rep: 0u32, ts })
+        k.last[key] = cur
+    }
+    k.seen.push(Seen { pkt: no.to_u32(), ask: cur, answer })
+}
+
+priv fn Desk.close(k: Desk, d: [u8], pages: Vec<Page>, mut out: Vec<Talk>) {
+    for s in k.seen {
+        let a = k.asks[s.ask.to_u64()]
+        let again = if s.answer { a.rep != s.pkt } else { a.req != s.pkt }
+        if again && s.answer {
+            let i = s.pkt.to_u64() - 1u64
+            let p: Pkt = pages[i / PAGE].pkts[i % PAGE]
+            let (m, _) = udp_payload(bytes_of(d, p), p)
+            again = !asks_transfer(m)
+        }
+        out.push(Talk { pkt: s.pkt, req: a.req, rep: if again && !s.answer { 0u32 } else { a.rep }, again, ts: a.ts })
+    }
+}
+
+/// A zone transfer is answered with many responses.
+priv fn asks_transfer(m: [u8]) -> bool {
+    if m.len() < 12u64 || r16(m, 4u64) == 0u64 { return false }
+    let name = std.bytes.Bytes.with_capacity(64u64)
+    try {
+        let at = 12u64 + read_dns_name(mut name, m, 12u64)?
+        let kind = c16(m, at)?
+        kind == 251u64 || kind == 252u64
+    } catch { Short { .. } => false }
+}
+
+priv struct Part3 { talks: Vec<Talk>, local: Vec<u32> }
+
+/// Matches up the DNS packets of a capture. The result is sorted by packet.
+pub fn match_talks(d: [u8], pages: Vec<Page>, udp: Vec<Conv>, order: [std.sync.Atomic<u32>]) -> Vec<Talk> needs { std.tasks.Tasks } {
+    let runs: Vec<u64> = Vec.new()
+    for k in 0u64..udp.len() { runs.push(k) }
+    let parts: Vec<Part3> = std.tasks.par_map_dynamic(runs.view_of(), 32u64, |k: u64| -> Part3 {
+        let out = Part3 { talks: Vec.new(), local: Vec.new() }
+        let desk = Desk.new()
+        for at in udp[k].lo..udp[k].hi {
+            let i = cell(order, at)
+            let p: Pkt = pages[i / PAGE].pkts[i % PAGE]
+            if (p.dir & D_ERR) != 0u8 { continue }
+            let b = bytes_of(d, p)
+            let app = app_of(b, p)
+            if app == APP_NONE { continue }
+            if app == APP_LLMNR { out.local.push(i.to_u32()); continue }
+            let (m, _) = udp_payload(b, p)
+            desk.take(Key { a0: 0u64, a1: 0u64, b0: 0u64, b1: 0u64, ports: 0u64 }, i + 1u64, p.ts, m)
+        }
+        desk.close(d, pages, mut out.talks)
+        out
+    })
+    let all: Vec<Talk> = Vec.new()
+    let local: Vec<u64> = Vec.new()
+    for x in parts {
+        all.append_copy(x.talks)
+        for i in x.local { local.push(i.to_u64()) }
+    }
+    // LLMNR queries go to a multicast address and the responses come from elsewhere, so these are
+    // matched by who asked.
+    if local.len() > 0u64 {
+        local.sort_u64()
+        let desk = Desk.new()
+        for i in local {
+            let p: Pkt = pages[i / PAGE].pkts[i % PAGE]
+            let b = bytes_of(d, p)
+            let (m, _) = udp_payload(b, p)
+            if m.len() < 4u64 { continue }
+            let e = flow_ends(b, p.l3.to_u64(), p.net)
+            let answer = (r16(m, 2u64) & 0x8000u64) != 0u64
+            let port = r16(b, p.l4.to_u64() + (if answer { 2u64 } else { 0u64 }))
+            let who = Key { a0: if answer { e.d0 } else { e.s0 }, a1: if answer { e.d1 } else { e.s1 }, b0: port, b1: 0u64, ports: p.net.to_u64() }
+            desk.take(who, i + 1u64, p.ts, m)
+        }
+        desk.close(d, pages, mut all)
+    }
+    all.sort_unstable_by(|x, y| x.pkt.cmp(y.pkt))
+    all
+}
+
+/// What DNS packet `i` answers or is answered by.
+pub fn Capture.talk_of(c: Capture, i: u64) -> Option<Talk> {
+    let lo: u64 = 0u64
+    let hi = c.talks.len()
+    let no = (i + 1u64).to_u32()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c.talks[mid].pkt < no { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < c.talks.len() && c.talks[lo].pkt == no { .Some(c.talks[lo]) } else { .None }
+}

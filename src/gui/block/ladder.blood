@@ -1,0 +1,459 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Who sent what to whom, as a ladder: a line down for each address, and an arrow for each packet. Flow Graph and VoIP flows.
+//
+// How a screen uses it
+//
+//     let s = vamptap.ladder.State.new()
+//     s.load(data)                                  // each time the desk sends another `Ladder`
+//     s.sized(data, w, h)                           // before each draw: the room the block has
+//     v.scope("ladder", |move a: vamptap.ladder.Act| -> Msg { .Ladder { act: move a } }, |mut v: ui.View<vamptap.ladder.Act>| -> () {
+//         vamptap.ladder.draw(mut v, "ladder", data, s, look)
+//     })
+//     s.hear(data, act)                             // the block's own messages, and those the screen's buttons send
+//     let w = s.take_wants()                        // after each `hear`: what only the window can do
+//
+// `data` is a `vamptap.data.Ladder` that the screen keeps. `lanes` are the addresses. An `Arrow` goes from one lane to another by
+// their numbers; the same number twice is a packet to itself. `ink` colours the arrow; with `Plain` it gets the colour of its
+// `conv`. `wide` draws a band instead: a whole stream of packets, as RTP. `time` is shown as it is; if it is a number of seconds,
+// the time since the row above stands under it.
+//
+// To files: `vamptap.ladder.Save` writes what `tshark -z flow,NAME,standard` prints, to the byte, piece by piece, and
+// `as_text(data)` all at once. `vamptap.ladder.pages(data, state, mut paper)` puts the diagram on the pages of a PDF, and
+// `state.image(data, look, w, h)` gives what is seen as pixels, for `vamptap.graph.encoded` (PNG, JPEG, BMP).
+
+namespace vamptap.ladder
+
+pub enum Act {
+    // From the screen's own controls.
+    /// Lanes closer together or further apart. 0 is what fits the window.
+    Zoom { by: i32 }
+    /// Back to the start: Wireshark's Reset Diagram.
+    Reset
+    /// Puts packets that say the same again and again in one row.
+    Fold { on: bool }
+    /// Lower rows, with the words inside the arrows.
+    Dense { on: bool }
+    /// Selects this packet and brings it into view.
+    Packet { frame: u32 }
+    /// The next or the previous packet.
+    Step { by: i32 }
+    /// To the packet that is selected.
+    Go
+    /// Where the player is, in seconds: a line runs down with it. .None takes it away.
+    Playing { at: Option<f64> }
+    // From the diagram itself.
+    Down { x: f32, y: f32, clicks: u32 }
+    Drag { x: f32, y: f32 }
+    Up
+    Over { x: f32, y: f32 }
+    Out
+    Wheel { dx: f32, dy: f32 }
+    Menu { x: f32, y: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Focus { on: bool }
+}
+
+/// What the block can not do itself. The screen does it and forgets it.
+pub struct Wants {
+    /// Select this packet in the main window.
+    go: Option<u32>
+    /// A right click, in points from the block's corner. The arrow under it is selected.
+    menu: Option<(f32, f32)>
+}
+
+pub fn Wants.none() -> Wants { Wants { go: .None, menu: .None } }
+
+pub struct State {
+    pub wants: Wants = Wants.none()
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// From one address to the next, and what fits the window.
+    lane: f32 = LANE
+    fitted: bool = true
+    /// Points scrolled away.
+    left: f32 = 0.0
+    top: f64 = 0.0
+    /// Width of the times at the left, and of the comments at the right.
+    time_w: f32 = 78.0
+    note_w: f32 = 300.0
+    /// The reader chose the width of the comments.
+    note_set: bool = false
+    /// The selected arrow and the one under the pointer, by their place in the data.
+    pick: Option<u32> = .None
+    over: Option<u32> = .None
+    grab: Grab = .None
+    x: f32 = 0.0
+    y: f32 = 0.0
+    moved: bool = false
+    focused: bool = false
+    folded: bool = false
+    dense: bool = false
+    /// Without folding the rows are the arrows, and this is empty.
+    rows: Vec<Fold> = []
+    /// Folds that were opened again: the first arrow of each.
+    opened: Vec<u32> = []
+    count: u64 = 0u64
+    playing: Option<f64> = .None
+    /// For a picture file: without scroll bars.
+    still: bool = false
+}
+
+@derive(Copy, Eq) priv enum Grab { None, Page, Note, Bar { grip: f32 }, Under { grip: f32 } }
+
+/// One row: the arrow it shows, for how many it stands, and the last of them.
+@derive(Copy) pub struct Fold { at: u32, n: u32 = 1u32, last: u32 = 0u32, head: bool = false }
+
+priv const LANE: f32 = 140.0
+priv const LANE_MIN: f32 = 70.0
+priv const LANE_MAX: f32 = 640.0
+/// Before the first lane, where the ports stand.
+priv const SIDE: f32 = 62.0
+priv const ROW: f32 = 38.0
+priv const DENSE: f32 = 23.0
+pub const HEAD: f32 = 44.0
+
+pub fn State.new() -> State { State {} }
+
+pub fn State.take_wants(mut s: State) -> Wants { std.mem.replace(mut s.wants, Wants.none()) }
+
+/// Whether packets that say the same are in one row.
+pub fn State.folds(s: State) -> bool { s.folded }
+pub fn State.is_dense(s: State) -> bool { s.dense }
+/// The arrow the foot should speak of: the one under the pointer, or the selected one.
+pub fn State.about(s: State) -> Option<u64> { if s.over is .Some(k) { .Some(k.to_u64()) } else if s.pick is .Some(k) { .Some(k.to_u64()) } else { .None } }
+/// The packet that is selected, or 0.
+pub fn State.frame(s: State, d: vamptap.data.Ladder) -> u32 { if s.pick is .Some(k) && k.to_u64() < d.arrows.len() { d.arrows[k.to_u64()].frame } else { 0u32 } }
+
+/// Takes new data. The selected packet stays selected.
+pub fn State.load(mut s: State, d: vamptap.data.Ladder) {
+    let n = d.arrows.len()
+    if s.pick is .Some(k) && k.to_u64() >= n { s.pick = .None }
+    s.over = .None
+    s.count = n
+    let most: u64 = 6u64
+    // The width of the times: some of them are enough, and the last, which is the longest where seconds are counted.
+    let far = n / 2000u64 + 1u64
+    let k: u64 = 0u64
+    while k < n { most = std.num.max(most, d.arrows[k].time.len()); k += far }
+    if n > 0u64 { most = std.num.max(most, d.arrows[n - 1u64].time.len()) }
+    s.time_w = std.num.min(std.num.max(most.to_f64().to_f32() * 6.7 + 34.0, 78.0), 190.0)
+    s.fold(d)
+    s.fit(d)
+    s.settle(d)
+}
+
+/// Says how much room there is.
+pub fn State.sized(mut s: State, d: vamptap.data.Ladder, w: f32, h: f32) {
+    if w == s.w && h == s.h { return }
+    s.w = w
+    s.h = h
+    s.fit(d)
+    s.settle(d)
+}
+
+/// Room for the lanes, between the times and the comments.
+fn State.room(s: State) -> f32 { std.num.max(s.w - s.time_w - s.note_w, 40.0) }
+
+/// Shares the width between lanes and comments, until the reader does it.
+fn State.fit(mut s: State, d: vamptap.data.Ladder) {
+    if !s.note_set { s.note_w = std.num.min(std.num.max(s.w * 0.3, 160.0), 380.0) }
+    if !s.fitted || d.lanes.len() < 2u64 { return }
+    let gaps = (d.lanes.len() - 1u64).to_f64().to_f32()
+    s.lane = std.num.min(std.num.max((s.room() - SIDE * 2.0) / gaps, LANE), 300.0)
+}
+
+/// The width of all lanes, and the height of all rows.
+fn State.wide(s: State, d: vamptap.data.Ladder) -> f32 { SIDE * 2.0 + (std.num.max(d.lanes.len(), 1u64) - 1u64).to_f64().to_f32() * s.lane }
+fn State.tall(s: State) -> f64 { (s.row_count().to_f64() * s.row_h().to_f64()) + 16.0 }
+/// The height of a row.
+fn State.row_h(s: State) -> f32 { if s.dense { DENSE } else { ROW } }
+fn State.view(s: State) -> f32 { std.num.max(s.h - HEAD, 1.0) }
+
+fn State.settle(mut s: State, d: vamptap.data.Ladder) {
+    s.top = std.num.max(std.num.min(s.top, s.tall() - s.view().to_f64()), 0.0)
+    s.left = std.num.max(std.num.min(s.left, s.wide(d) - s.room()), 0.0)
+}
+
+// ----------------------------------------------------------------------------
+// Rows
+// ----------------------------------------------------------------------------
+
+fn State.row_count(s: State) -> u64 { if s.folded { s.rows.len() } else { s.count } }
+fn State.row(s: State, n: u64) -> Fold { if s.folded { s.rows[n] } else { Fold { at: n.to_u32(), last: n.to_u32() } } }
+
+/// Whether two arrows say the same but for their numbers.
+priv fn alike(a: vamptap.data.Arrow, b: vamptap.data.Arrow) -> bool {
+    if a.from != b.from || a.to != b.to || a.wide || b.wide || a.from_port != b.from_port || a.to_port != b.to_port { return false }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    loop {
+        while i < a.label.len() && digit(a.label.byte(i)) { i += 1u64 }
+        while j < b.label.len() && digit(b.label.byte(j)) { j += 1u64 }
+        if i >= a.label.len() || j >= b.label.len() { return i >= a.label.len() && j >= b.label.len() }
+        if a.label.byte(i) != b.label.byte(j) { return false }
+        i += 1u64
+        j += 1u64
+    }
+}
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Three or more alike become one row, also when two sides take turns, as the two directions of a call do.
+fn State.fold(mut s: State, d: vamptap.data.Ladder) {
+    s.rows.clear()
+    if !s.folded { return }
+    let n = d.arrows.len()
+    let i: u64 = 0u64
+    while i < n {
+        // The longest piece in which only two kinds of arrows come.
+        let second: Option<u64> = .None
+        let first: u64 = 1u64
+        let others: u64 = 0u64
+        let last_first = i
+        let last_second = i
+        let j = i + 1u64
+        while j < n {
+            if alike(d.arrows[i], d.arrows[j]) { first += 1u64; last_first = j } else if second is .Some(k) { if alike(d.arrows[k], d.arrows[j]) { others += 1u64; last_second = j } else { break } } else { second = .Some(j); others = 1u64; last_second = j }
+            j += 1u64
+        }
+        let a = i.to_u32()
+        if s.opened.contains(a) || (first < 3u64 && others < 3u64) || (first < 3u64 && second is .Some(_)) {
+            // Only the first is certain not to begin a fold, unless it was opened.
+            let to = if s.opened.contains(a) { j } else { i + 1u64 }
+            for k in i..to { s.rows.push(Fold { at: k.to_u32(), last: k.to_u32(), head: k == i && s.opened.contains(a) }) }
+            i = to
+            continue
+        }
+        s.rows.push(Fold { at: a, n: first.to_u32(), last: last_first.to_u32() })
+        if second is .Some(k) {
+            if others >= 3u64 { s.rows.push(Fold { at: k.to_u32(), n: others.to_u32(), last: last_second.to_u32() }) }
+            else { for m in i..j { if !alike(d.arrows[i], d.arrows[m]) { s.rows.push(Fold { at: m.to_u32(), last: m.to_u32() }) } } }
+        }
+        i = j
+    }
+}
+
+/// The row that shows an arrow, or the fold it is in.
+fn State.row_of(s: State, at: u64) -> u64 {
+    if !s.folded { return at }
+    let lo: u64 = 0u64
+    let hi = s.rows.len()
+    while hi > lo + 1u64 { let m = (lo + hi) / 2u64; if s.rows[m].at.to_u64() <= at { lo = m } else { hi = m } }
+    lo
+}
+
+fn State.row_at(s: State, y: f32) -> Option<u64> {
+    if y < HEAD || y >= s.h { return .None }
+    let n = ((s.top + (y - HEAD - 4.0).to_f64()) / s.row_h().to_f64())
+    if n < 0.0 || n.to_u64() >= s.row_count() { .None } else { .Some(n.to_u64()) }
+}
+
+fn State.show(mut s: State, d: vamptap.data.Ladder, at: u64) {
+    let y = s.row_of(at).to_f64() * s.row_h().to_f64()
+    let view = s.view().to_f64()
+    if y < s.top { s.top = y - (s.row_h() * 0.5).to_f64() } else if y + s.row_h().to_f64() + 12.0 > s.top + view { s.top = y + (s.row_h() * 1.5).to_f64() - view }
+    // Its two ends too, if they fit.
+    let a = d.arrows[at]
+    let lo = SIDE + std.num.min(a.from, a.to).to_f64().to_f32() * s.lane - SIDE
+    let hi = SIDE + std.num.max(a.from, a.to).to_f64().to_f32() * s.lane + SIDE
+    if hi > s.left + s.room() { s.left = hi - s.room() }
+    if lo < s.left { s.left = lo }
+    s.settle(d)
+}
+
+// ----------------------------------------------------------------------------
+// What was done
+// ----------------------------------------------------------------------------
+
+pub fn State.hear(mut s: State, d: vamptap.data.Ladder, move act: Act) {
+    match act {
+        .Zoom { by } => {
+            if by == 0i32 { s.fitted = true; s.fit(d); s.settle(d); return }
+            // What is in the middle stays there.
+            let middle = (s.left + s.room() / 2.0 - SIDE) / s.lane
+            let k: f32 = if by > 0i32 { 1.25 } else { 0.8 }
+            s.fitted = false
+            s.lane = std.num.min(std.num.max(s.lane * k, LANE_MIN), LANE_MAX)
+            s.left = middle * s.lane + SIDE - s.room() / 2.0
+            s.settle(d)
+        }
+        .Reset => { s.fitted = true; s.note_set = false; s.left = 0.0; s.top = 0.0; s.fit(d) }
+        .Fold { on } => {
+            if on == s.folded { return }
+            let keep = if s.pick is .Some(k) { k.to_u64() } else if s.row_count() > 0u64 { s.row(std.num.min((s.top / s.row_h().to_f64()).to_u64(), s.row_count() - 1u64)).at.to_u64() } else { 0u64 }
+            s.folded = on
+            s.opened.clear()
+            s.fold(d)
+            if d.arrows.len() > 0u64 { s.top = s.row_of(keep).to_f64() * s.row_h().to_f64(); s.settle(d) }
+        }
+        .Dense { on } => {
+            if on == s.dense { return }
+            let n = s.top / s.row_h().to_f64()
+            s.dense = on
+            s.top = n * s.row_h().to_f64()
+            s.settle(d)
+        }
+        .Packet { frame } => {
+            for k in 0u64..d.arrows.len() { if d.arrows[k].frame == frame { s.pick = .Some(k.to_u32()); s.show(d, k); return } }
+        }
+        .Step { by } => s.step(d, by)
+        .Go => { let f = s.frame(d); if f != 0u32 { s.wants.go = .Some(f) } }
+        .Playing { at } => {
+            s.playing = at
+            if at is .Some(t) {
+                // Keeps the line in sight.
+                let y = s.play_y(d, t)
+                if y < s.top || y > s.top + s.view().to_f64() - s.row_h().to_f64() { s.top = y - (s.view() / 3.0).to_f64(); s.settle(d) }
+            }
+        }
+        .Down { x, y, clicks } => s.press(d, x, y, clicks)
+        .Drag { x, y } => {
+            if !s.moved && std.f32.abs(x - s.x) < 3.0 && std.f32.abs(y - s.y) < 3.0 { return }
+            s.moved = true
+            match s.grab {
+                .Page => { s.left -= x - s.x; s.top -= (y - s.y).to_f64() }
+                .Note => { s.note_set = true; s.note_w = std.num.min(std.num.max(s.w - x, 60.0), std.num.max(s.w - s.time_w - 120.0, 60.0)); if s.fitted { s.fit(d) } }
+                .Bar { grip } => { let (_, tall) = s.bar(); let room = s.view() - 4.0 - tall; if room > 0.0 { s.top = ((y - HEAD - 2.0 - grip) / room).to_f64() * (s.tall() - s.view().to_f64()) } }
+                .Under { grip } => { let (_, wide) = s.under(d); let room = s.room() - 4.0 - wide; if room > 0.0 { s.left = (x - s.time_w - 2.0 - grip) / room * (s.wide(d) - s.room()) } }
+                .None => {}
+            }
+            s.x = x
+            s.y = y
+            s.settle(d)
+        }
+        .Up => {
+            if s.grab == .Page && !s.moved && s.row_at(s.y) is .Some(n) {
+                let r = s.row(n)
+                s.pick = .Some(r.at)
+                s.wants.go = .Some(d.arrows[r.at.to_u64()].frame)
+            }
+            s.grab = .None
+        }
+        .Over { x: _, y } => s.over = if s.row_at(y) is .Some(n) { .Some(s.row(n).at) } else { .None }
+        .Out => s.over = .None
+        .Wheel { dx, dy } => { s.left += dx; s.top += dy.to_f64(); s.settle(d) }
+        .Menu { x, y } => { if s.row_at(y) is .Some(n) { s.pick = .Some(s.row(n).at) }; s.wants.menu = .Some((x, y)) }
+        .Key { key, mods } => s.key(d, key, mods)
+        .Focus { on } => s.focused = on
+    }
+}
+
+fn State.step(mut s: State, d: vamptap.data.Ladder, by: i32) {
+    let n = s.row_count()
+    if n == 0u64 { return }
+    let to: u64 = if s.pick is .Some(k) {
+        let r = s.row_of(k.to_u64())
+        if by < 0i32 { let m = std.num.min((-by).to_u64(), r); r - m } else { std.num.min(r + by.to_u64(), n - 1u64) }
+    } else { std.num.min((s.top / s.row_h().to_f64()).to_u64(), n - 1u64) }
+    let at = s.row(to).at
+    s.pick = .Some(at)
+    s.show(d, at.to_u64())
+    s.wants.go = .Some(d.arrows[at.to_u64()].frame)
+}
+
+fn State.press(mut s: State, d: vamptap.data.Ladder, x: f32, y: f32, clicks: u32) {
+    s.x = x
+    s.y = y
+    s.moved = false
+    s.grab = .Page
+    let (top, tall) = s.bar()
+    if x >= s.w - 12.0 && tall > 0.0 && y >= HEAD {
+        s.moved = true
+        s.grab = .Bar { grip: if y - HEAD >= top && y - HEAD < top + tall { y - HEAD - top } else { tall / 2.0 } }
+        s.hear(d, .Drag { x, y })
+        return
+    }
+    let (from, wide) = s.under(d)
+    if y >= s.h - 12.0 && wide > 0.0 && x >= s.time_w && x < s.time_w + s.room() {
+        let at = x - s.time_w
+        s.moved = true
+        s.grab = .Under { grip: if at >= from && at < from + wide { at - from } else { wide / 2.0 } }
+        s.hear(d, .Drag { x, y })
+        return
+    }
+    if std.f32.abs(x - (s.w - s.note_w)) <= 4.0 { s.grab = .Note; if clicks == 2u32 { s.note_set = false; s.fit(d); s.settle(d) }; return }
+    // The mark that opens and closes a fold.
+    if s.folded && x < 22.0 && s.row_at(y) is .Some(n) {
+        let r = s.row(n)
+        if r.n > 1u32 { s.opened.push(r.at) } else if r.head { let left: Vec<u32> = Vec.new(); for k in s.opened { if k != r.at { left.push(k) } }; s.opened = move left } else { return }
+        s.fold(d)
+        s.settle(d)
+        s.grab = .None
+    }
+}
+
+/// Upper edge and height of the thumb at the right, from under the heading.
+fn State.bar(s: State) -> (f32, f32) {
+    let view = s.view()
+    let all = s.tall()
+    if all <= view.to_f64() { return (0.0, 0.0) }
+    let tall = std.num.min(std.num.max((view.to_f64() / all).to_f32() * (view - 4.0), 28.0), view - 4.0)
+    (2.0 + (s.top / (all - view.to_f64())).to_f32() * (view - 4.0 - tall), tall)
+}
+
+/// Left edge and width of the thumb under the lanes, from where they begin.
+fn State.under(s: State, d: vamptap.data.Ladder) -> (f32, f32) {
+    let all = s.wide(d)
+    let room = s.room()
+    if all <= room + 0.5 { return (0.0, 0.0) }
+    let wide = std.num.min(std.num.max(room / all * (room - 4.0), 28.0), room - 4.0)
+    (2.0 + s.left / (all - room) * (room - 4.0 - wide), wide)
+}
+
+fn State.key(mut s: State, d: vamptap.data.Ladder, key: ui.KeyIn, mods: ui.Mods) {
+    let far: f32 = if mods.shift { 1.0 } else { 10.0 }
+    match key {
+        .Left => s.left -= far
+        .Right => s.left += far
+        .Up => if mods.cmd { s.top = 0.0 } else { s.top -= far.to_f64() }
+        .Down => if mods.cmd { s.top = s.tall() } else { s.top += far.to_f64() }
+        .PageUp => s.top -= (s.view() - s.row_h()).to_f64()
+        .PageDown | .Space => s.top += (s.view() - s.row_h()).to_f64()
+        .Home => s.hear(d, .Reset)
+        .End => s.top = s.tall()
+        .Enter => s.hear(d, .Go)
+        .Char { ch } => match ch {
+            43u32 | 61u32 => s.hear(d, .Zoom { by: 1i32 })
+            45u32 | 95u32 => s.hear(d, .Zoom { by: -1i32 })
+            48u32 | 41u32 | 114u32 | 82u32 => s.hear(d, .Reset)
+            104u32 | 72u32 => s.left -= far
+            108u32 | 76u32 => s.left += far
+            107u32 | 75u32 => s.top -= far.to_f64()
+            106u32 | 74u32 => s.top += far.to_f64()
+            103u32 | 71u32 => s.hear(d, .Go)
+            110u32 | 78u32 => s.step(d, 1i32)
+            112u32 | 80u32 => s.step(d, -1i32)
+            _ => {}
+        }
+        _ => {}
+    }
+    s.settle(d)
+}
+
+/// How far down a moment is, between the rows before and after it.
+fn State.play_y(s: State, d: vamptap.data.Ladder, t: f64) -> f64 {
+    let n = s.row_count()
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi { let m = (lo + hi) / 2u64; if (seconds_of(d.arrows[s.row(m).at.to_u64()].time).unwrap_or(0.0)) <= t { lo = m + 1u64 } else { hi = m } }
+    if lo == 0u64 { return 0.0 }
+    let a = seconds_of(d.arrows[s.row(lo - 1u64).at.to_u64()].time).unwrap_or(0.0)
+    let part: f64 = if lo < n { let z = seconds_of(d.arrows[s.row(lo).at.to_u64()].time).unwrap_or(a); if z > a { (t - a) / (z - a) } else { 0.0 } } else { 0.0 }
+    ((lo - 1u64).to_f64() + part) * s.row_h().to_f64() + (s.row_h() * 0.68).to_f64()
+}
+
+/// The time of an arrow, if it is a plain number.
+fn seconds_of(t: str) -> Option<f64> {
+    if t.len() == 0u64 || t.len() > 24u64 { return .None }
+    let whole: f64 = 0.0
+    let part: f64 = 0.0
+    let scale: f64 = 0.0
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        if c == '.' && scale == 0.0 && i > 0u64 { scale = 1.0; continue }
+        if !digit(c) { return .None }
+        if scale == 0.0 { whole = whole * 10.0 + (c - '0').to_f64() } else { scale = scale * 10.0; part = part * 10.0 + (c - '0').to_f64() }
+    }
+    .Some(whole + (if scale > 0.0 { part / scale } else { 0.0 }))
+}

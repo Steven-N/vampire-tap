@@ -1,0 +1,240 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The column at the right of the Lua debugger: Variables, Watch, Stack Trace, Breakpoints and Files, one below the other,
+// each with a line to fold it. What is open shares the height; what needs less than its share leaves the rest to the others.
+//
+// From ui/qt/lua_debugger/lua_debugger_variables.cpp, lua_debugger_watch.cpp, lua_debugger_stack.cpp,
+// lua_debugger_breakpoints.cpp, lua_debugger_files.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.lua_debugger
+
+// The numbers of the parts, as the desk counts them.
+pub const VARS: u64 = 0u64
+pub const STACK: u64 = 1u64
+pub const MARKS: u64 = 2u64
+pub const FILES: u64 = 3u64
+pub const EVAL: u64 = 4u64
+pub const WATCH: u64 = 5u64
+
+/// From top to bottom.
+priv const ORDER: [u64; 5] = [0u64, 5u64, 1u64, 2u64, 3u64]
+priv const HEAD: f32 = 30.0
+
+pub fn part_name(k: u64) -> str { match k { 0u64 => "Variables", 1u64 => "Stack Trace", 2u64 => "Breakpoints", 3u64 => "Files", 4u64 => "Evaluate", _ => "Watch" } }
+
+/// Gives each its wish while there is room, and shares evenly what is left when there is not. A wish of 0 gets nothing.
+pub fn share_out(room: f32, wants: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = [0.0f32 for _ in wants]
+    let left = vamptap.fmax(room, 0.0)
+    let open: u64 = 0u64
+    for w in wants { if w > 0.0 { open += 1u64 } }
+    let done: Vec<bool> = [w <= 0.0 for w in wants]
+    while open > 0u64 {
+        let fair = left / open.to_f64().to_f32()
+        let gave = false
+        for k in 0u64..wants.len() { if !done[k] && wants[k] <= fair { out[k] = wants[k]; left -= wants[k]; done[k] = true; open -= 1u64; gave = true } }
+        if gave { continue }
+        for k in 0u64..wants.len() { if !done[k] { out[k] = fair.floor() } }
+        break
+    }
+    out
+}
+
+/// A script or the folder it is in.
+pub struct Leaf { path: str, name: str, folder: bool, open: bool }
+
+/// The scripts, below their folders. `shut`: folders that are folded.
+pub fn leaves(files: [str], shut: [str]) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    let all: Vec<(str, str)> = [(folder_of(f), f.clone()) for f in files]
+    all.sort_by(|a, b| { if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let last: Option<str> = .None
+    for (folder, path) in all {
+        let open = !shut.any(|x| x == folder)
+        if !(last is .Some(x) && x == folder) { out.push(Leaf { path: folder.clone(), name: near(folder), folder: true, open }); last = .Some(folder.clone()) }
+        if open { out.push(Leaf { path: path.clone(), name: name_of(path), folder: false, open: false }) }
+    }
+    out
+}
+pub fn folder_of(path: str) -> str { let n = name_of(path).len(); if path.len() > n + 1u64 { path[0u64..path.len() - n - 1u64].clone() } else { "/" } }
+/// The end of a long path: that is what tells folders apart.
+priv fn near(path: str) -> str { let p = path.split("/"); if p.len() <= 3u64 { path.clone() } else { "…/${p[p.len() - 2u64]}/${p[p.len() - 1u64]}" } }
+
+/// The value of the same line at the stop before.
+priv fn older(list: [Var], key: str) -> Option<str> { for x in list { if x.key == key { return .Some(x.value.clone()) } }; .None }
+
+priv fn values(now: [Var], before: [Var], same: bool, what: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for x in now {
+        let section = x.depth == 0u32 && x.kind == "section"
+        let new = same && !section && !(older(before, x.key) is .Some(o) && o == x.value) && x.value.len() > 0u64
+        let right = if x.error.len() > 0u64 { x.error.clone() } else { x.value.replace("\n", " ") }
+        out.push(Row { left: x.name.clone(), right, end: if section { "" } else { short_kind(x.kind) }, depth: x.depth, more: x.more, open: x.open, left_ink: if section { .Soft } else { .Text }, ink: if x.error.len() > 0u64 { .Bad } else if new { .New } else { .Soft },
+            about: vamptap.window.joined(["$what ${x.name}".trim().clone(), right.clone(), x.kind.clone()]) })
+    }
+    out
+}
+/// "userdata (Tvb)" is long for so small a place, and the first word says nothing.
+priv fn short_kind(k: str) -> str { if k.starts_with("userdata (") { k[10u64..k.len() - 1u64].clone() } else { k.clone() } }
+
+pub fn State.rows_of(s: State, part: u64) -> Vec<Row> {
+    let t = s.now
+    let same = same_place(t, s.before)
+    match part {
+        0u64 => values(t.vars.view_of(), s.before.vars.view_of(), same, "")
+        5u64 => values(t.watches.view_of(), s.before.watches.view_of(), same, "Watch")
+        1u64 => [Row { left: if f.name == "?" { "(no name)" } else { f.name.clone() }, right: "${name_of(f.place)}${if f.line > 0u64 && f.script { ":${f.line}" } else { "" }}", here: f.chosen, left_ink: if f.script { .Text } else { .Faint }, about: "${f.name}, ${f.place} ${f.line}" } for f in t.stack]
+        2u64 => [Row { left: "${name_of(m.file)}:${m.line}", right: m.about(), end: m.hits_in_words(), tick: .Some(m.on), here: false, left_ink: if m.on && !m.missing { .Text } else { .Faint }, ink: if m.wrong || m.missing { .Bad } else { .Soft }, about: vamptap.window.joined(["Breakpoint ${name_of(m.file)}:${m.line}", if m.on { "active" } else { "not active" }, m.about()]) } for m in t.marks]
+        _ => [Row { left: f.name.clone(), depth: if f.folder { 0u32 } else { 1u32 }, more: f.folder, open: f.open, left_ink: if f.folder { .Soft } else { .Text }, right: if !f.folder && s.at_path(f.path) is .Some(k) && s.open[k].changed() { "unsaved" } else { "" }, about: f.path.clone() } for f in s.leaves()]
+    }
+}
+pub fn State.leaves(s: State) -> Vec<Leaf> { leaves(s.now.files.view_of(), s.shut.view_of()) }
+
+/// What an empty list says.
+priv fn State.nothing(s: State, part: u64) -> str {
+    match part {
+        0u64 => if s.now.stands() { "No variables here" } else { "Shown while a script stands still" }
+        5u64 => "Add a path, as Locals.x, or any expression"
+        1u64 => "Shown while a script stands still"
+        2u64 => "Click beside a line number to add one"
+        _ => "No scripts are loaded"
+    }
+}
+
+/// How high each list is, by the number of its part; 0 when it is folded.
+pub fn State.heights(s: State, h: f32) -> Vec<f32> {
+    let wants: Vec<f32> = [0.0f32; 6].to_vec()
+    for k in ORDER { if s.now.parts[k] { wants[k] = vamptap.max64(s.count(k), 1u64).to_f64().to_f32() * ROW + 6.0 } }
+    share_out(h - HEAD * 5.0, wants.view_of())
+}
+pub fn State.count(s: State, part: u64) -> u64 { match part { 0u64 => s.now.vars.len(), 5u64 => s.now.watches.len(), 1u64 => s.now.stack.len(), 2u64 => s.now.marks.len(), _ => s.leaves().len() } }
+
+pub enum SideAct {
+    Part { k: u64 }
+    Rows { k: u64, act: RowAct }
+    /// A button in the line of a part.
+    Press { k: u64, what: str }
+}
+
+pub fn State.draw_side(s: State, mut v: ui.View<SideAct>, w: f32, h: f32, l: vamptap.Look) {
+    let high = s.heights(h)
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        for k in ORDER {
+            let on = s.now.parts[k]
+            let name = part_name(k)
+            v.row("head-$k", ui.Box { w: .Fill, h: .Fixed(HEAD), align: .Center, gap: 4.0, style: v.style(ui.Style { bg: .Some(l.bar), pad: ui.Insets { left: 8.0, right: 8.0 } }) }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: HEAD - 1.0, w, h: 1.0 }, fill: l.line })
+                v.row("fold", ui.Box { w: .Fill, h: .Fixed(22.0), align: .Center, gap: 5.0, style: v.style(ui.Style { radius: 5.0, border_w: 1.5, border: .Some(ui.Color.clear()), pressed_border: .Some(vamptap.parts.ring(l)) }) }) { mut v =>
+                    v.on_click(.Part { k })
+                    vamptap.parts.icon(mut v, "sign", if on { .Down } else { .Right }, 14.0, l.soft)
+                    v.text("name", name, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.0, ui.FACE_SEMIBOLD) }))
+                    let n = match k { 5u64 => s.now.watched(), 2u64 => s.now.marks.len(), 3u64 => s.now.files.len(), 1u64 => s.now.stack.len(), _ => 0u64 }
+                    if n > 0u64 { v.text("count", vamptap.commas(n), v.style(ui.Style { color: .Some(l.faint), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+                }
+                v.describe(if on { ui.CHECKED } else { 0u8 }, name)
+                match k {
+                    5u64 => { vamptap.parts.sign_button(mut v, "add", "Add Watch…", .Plus, true, l, SideAct.Press { k, what: "add" }); vamptap.parts.sign_button(mut v, "clear", "Remove All Watches", .Cross, n_of(s, k) > 0u64, l, SideAct.Press { k, what: "clear" }) }
+                    2u64 => {
+                        vamptap.parts.tick(mut v, "errors", if w > 330.0 { "Break on Lua errors" } else { "On errors" }, s.now.on_error, true, l, SideAct.Press { k, what: "errors" })
+                        if n_of(s, k) > 0u64 {
+                            let any = s.now.marks.any(|m| m.on)
+                            vamptap.parts.sign_button(mut v, "all", if any { "Deactivate all breakpoints" } else { "Activate all breakpoints" }, if any { .EyeShut } else { .Eye }, true, l, SideAct.Press { k, what: "all" })
+                            vamptap.parts.sign_button(mut v, "clear", "Remove All Breakpoints", .Cross, true, l, SideAct.Press { k, what: "clear" })
+                        }
+                    }
+                    3u64 => { vamptap.parts.sign_button(mut v, "open", "Open File…", .Folder, true, l, SideAct.Press { k, what: "open" }) }
+                    _ => {}
+                }
+            }
+            if !on || high[k] < 4.0 { continue }
+            v.col("list-$k", ui.Box { w: .Fill, h: .Fixed(high[k]), pad: ui.Insets { top: 3.0, bottom: 3.0 } }) { mut v =>
+                let rows = s.rows_of(k)
+                if rows.len() == 0u64 { v.row("none", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 28.0 } }) { mut v => v.text("words", vamptap.menu.fit(mut v, s.nothing(k), vamptap.face(12.0, ui.FACE_REGULAR), w - 40.0), v.style(ui.Style { color: .Some(l.faint), font: vamptap.face(12.0, ui.FACE_REGULAR) })) } }
+                else { v.scope("rows", |move act: RowAct| -> SideAct { .Rows { k, act } }, |mut v: ui.View<RowAct>| -> () { draw_rows(mut v, "list", rows.view_of(), s.lists[k], w, high[k] - 6.0, match k { 2u64 => 0.42, 1u64 => 0.55, 3u64 => 0.75, _ => 0.36 }, k == VARS || k == WATCH, l) }) }
+            }
+        }
+        v.spacer("rest", .Fill, .Fill)
+    }
+}
+priv fn n_of(s: State, k: u64) -> u64 { if k == MARKS { s.now.marks.len() } else { s.now.watches.len() } }
+
+// ============================================================================
+// Menus
+// ============================================================================
+
+/// What a menu was opened on.
+pub enum Under { None, Var { k: u64 }, Watch { k: Option<u64> }, Stack { k: u64 }, Mark { k: Option<u64> }, File { k: u64 }, Code, Tab { k: u64 } }
+
+priv fn key(words: str, what: u32, keys: str, enabled: bool = true) -> vamptap.menu.Entry { vamptap.menu.Entry { words: words.clone(), what, key: keys.clone(), enabled } }
+
+pub fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let line = vamptap.menu.line()
+    match s.under {
+        .None => []
+        .Var { k } => {
+            let x = s.now.vars[k]
+            if x.kind == "section" { return [key(if x.open { "Fold" } else { "Unfold" }, 9u32, "")] }
+            [key("Copy Name", 0u32, ""), key("Copy Value", 1u32, "⌘C"), key("Copy Name & Value", 2u32, ""), key("Copy Path", 3u32, ""), line, key("Add Watch: “${x.key[1u64..x.key.len()]}”", 4u32, "⇧⌘W")]
+        }
+        .Watch { k } => {
+            let out: Vec<vamptap.menu.Entry> = []
+            if k is .Some(i) {
+                let x = s.now.watches[i]
+                if x.depth == 0u32 {
+                    let n = s.now.watched()
+                    out = [key("Edit Watch…", 0u32, "F2"), key("Duplicate Watch", 1u32, "⇧⌘D"), key("Copy Value", 2u32, "⇧⌘C", x.value.len() > 0u64), vamptap.menu.line(), key("Move Up", 3u32, "", x.watch > 0u64), key("Move Down", 4u32, "", x.watch + 1u64 < n), vamptap.menu.line(), key("Remove", 5u32, "⌫")]
+                } else { out = [key("Copy Value", 2u32, "⇧⌘C"), vamptap.menu.line()] }
+            }
+            out.push(key("Add Watch…", 7u32, "⇧⌘W"))
+            out.push(key("Remove All Watches…", 6u32, "⇧⌘K", s.now.watches.len() > 0u64))
+            out
+        }
+        .Stack { k } => [key("Open Source", 0u32, "↩", s.now.stack[k].script), key("Copy Location", 1u32, "⌘C")]
+        .Mark { k } => {
+            let out: Vec<vamptap.menu.Entry> = []
+            if k is .Some(i) { let m = s.now.marks[i]; out = [key("Edit…", 0u32, "F2"), key(if m.on { "Disable" } else { "Enable" }, 1u32, "Space"), key("Open Source", 2u32, "↩"), key("Reset Hit Count", 3u32, "", m.hits > 0u64), key("Remove", 4u32, "⌫"), vamptap.menu.line()] }
+            let any = s.now.marks.len() > 0u64
+            out.push(key("Activate All", 5u32, "", s.now.marks.any(|m| !m.on)))
+            out.push(key("Deactivate All", 6u32, "", s.now.marks.any(|m| m.on)))
+            out.push(key("Reset All Hit Counts", 7u32, "", s.now.marks.any(|m| m.hits > 0u64)))
+            out.push(key("Remove All Breakpoints…", 8u32, "⇧⌘F9", any))
+            out.push(vamptap.menu.line())
+            out.push(vamptap.menu.Entry { words: "Break on Lua errors", what: 9u32, mark: .Tick, on: s.now.on_error })
+            out
+        }
+        .File { k } => { let f = s.leaves()[k]; [key("Open Source", 0u32, "↩", !f.folder), key("Show in ${if std.os.target() is .MacOs { "Finder" } else { "Folder" }}", 1u32, ""), key("Copy Path", 2u32, "⌘C")] }
+        .Tab { k } => [key("Close", 0u32, "", k < s.open.len()), key("Close Others", 1u32, "", s.open.len() > 1u64), vamptap.menu.line(), key("Copy Path", 2u32, "")]
+        .Code => {
+            let c = s.open[s.on]
+            let fixed = s.fixed(s.on)
+            let some = c.pad.anchor != c.pad.caret
+            let mark = s.mark_at(c.path, c.line())
+            let word = c.word()
+            let out = [key("Undo", 0u32, "⌘Z", !fixed), key("Redo", 1u32, "⇧⌘Z", !fixed), vamptap.menu.line(), key("Cut", 2u32, "⌘X", some && !fixed), key("Copy", 3u32, "⌘C", some), key("Paste", 4u32, "⌘V", !fixed), key("Select All", 5u32, "⌘A"), vamptap.menu.line()]
+            match mark {
+                .Some(m) => { out.push(key("Edit Breakpoint…", 7u32, "")); out.push(key(if s.now.marks[m].on { "Disable Breakpoint" } else { "Enable Breakpoint" }, 8u32, "")); out.push(key("Remove Breakpoint", 6u32, "⇧⌘B")) }
+                .None => { out.push(key("Add Breakpoint", 6u32, "⇧⌘B")); out.push(key("Add Breakpoint with Condition…", 7u32, "")) }
+            }
+            out.push(key("Run to this line", 9u32, "⌘F10", s.now.stands()))
+            out.push(vamptap.menu.line())
+            out.push(key(if word.len() > 0u64 && word.len() < 60u64 { "Add Watch: “$word”" } else { "Add Watch…" }, 10u32, "⇧⌘W"))
+            out.push(key("Find…", 11u32, "⌘F"))
+            out.push(key("Go to Line…", 12u32, "⌘G"))
+            out
+        }
+    }
+}
+
+test "what is open shares the height" {
+    assert share_out(100.0, [30.0f32, 0.0, 200.0, 200.0]) == [30.0f32, 0.0, 35.0, 35.0]
+    assert share_out(500.0, [30.0f32, 0.0, 200.0]) == [30.0f32, 0.0, 200.0]
+    assert share_out(-5.0, [30.0f32]) == [0.0f32]
+}
+
+test "scripts stand below their folders" {
+    let a = leaves(["/b/two.lua", "/a/x/y/one.lua", "/b/a.lua"], ["/a/x/y"])
+    assert [(x.name.clone(), x.folder) for x in a] == [("…/x/y", true), ("/b", true), ("a.lua", false), ("two.lua", false)]
+    assert folder_of("/one.lua") == "/"
+}

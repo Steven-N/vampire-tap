@@ -1,0 +1,422 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The change of profile is that of Wireshark's ui/qt/main_application.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Settings, recent files, saved filters, profiles
+// ============================================================================
+//
+// The window knows settings as text, by the names and in the words of the files `preferences`, `recent` and
+// `recent_common`. The settings of protocols are not among them: src/gui/desk/forms.blood has those.
+
+/// All of it, after the start and after a change of profile.
+fn tell_settings(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    s.told = Map.new<str, str>()
+    tell_changed(mut c, mut s, out)?
+    tell_recent(mut c, out)?
+    tell_filters(mut c, out)?
+    tell_profiles(mut c, s, out)?
+}
+
+/// Tells the settings that are not as they were told last.
+fn tell_changed(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Setting> = []
+    let all = settings_now(mut c)?
+    for one in all {
+        if s.told.contains_str(one.name) && (s.told.get(one.name) ?? "") == one.value { continue }
+        s.told.insert(one.name.clone(), one.value.clone())
+        v.push(Setting { name: one.name.clone(), value: one.value.clone() })
+    }
+    if !v.is_empty() { tell(mut c, out, .Settings { of: move v }) }
+}
+
+priv fn settings_now(mut c: rt.Cx) -> Vec<Setting> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Setting> = []
+    for m in modules_below(mut c, 0)? {
+        if raw_at(c, c.u32(m.wrapping_add(ws.at_of.pref_module_name))) == b"protocols" { continue }
+        note_module(mut c, mut v, m)?
+        for d in modules_below(mut c, m)? { note_module(mut c, mut v, d)? }
+    }
+    note_recent(mut c, mut v)?
+    // Four that C has no name for: what packets can be grouped by, whether conversations have colours for a time, and, for the
+    // title of the window, the comment of the command line and the folder of captures that are not saved.
+    v.push(Setting { name: "aggregation.fields", value: grouping_fields(c) })
+    v.push(colours_for_a_time(mut c)?)
+    v.push(Setting { name: "capture.comment", value: text_at(c, c.commandline_get_first_capture_comment()?) })
+    v.push(Setting { name: "capture.scratch", value: text_at(c, c.capture_opts_get_temp_dir(ws.g.global_capture_opts)?) })
+    v
+}
+priv fn note_module(mut c: rt.Cx, mut v: Vec<Setting>, m: u32) needs { rt.World } fails { rt.Thrown } {
+    let front = module_name(c, m)
+    for p in list_at(c, c.u32(m.wrapping_add(ws.at_of.pref_module_prefs))) {
+        if !has_value(mut c, p)? { continue }
+        v.push(Setting { name: "$front.${text_at(c, c.prefs_get_name(p)?)}", value: value_of(mut c, p, ws.at_of.pref_current)? })
+    }
+}
+
+fn colours_for_a_time(mut c: rt.Cx) -> Setting needs { rt.World } fails { rt.Thrown } { Setting { name: "colours.temporary", value: if c.tmp_color_filters_used()? { "TRUE" } else { "FALSE" } } }
+
+/// The modules in a module, 0 for those at the top, by name.
+pub fn modules_below(mut c: rt.Cx, m: u32) -> Vec<u32> needs { rt.World } fails { rt.Thrown } {
+    let tree = if m == 0 { c.prefs_get_module_tree()? } else { c.u32(m.wrapping_add(ws.at_of.pref_module_submodules)) }
+    if tree == 0 { return [] }
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    let _ = c.prefs_modules_foreach_submodules(tree, ws.f.cb_note_module, fp)?
+    let v = list_at(c, c.u32(fp))
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    v
+}
+pub fn rt.Cx.cb_note_module(mut c: rt.Cx, module: u32, list: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(list, c.g_slist_append(c.u32(list), module)?)
+    0
+}
+/// What stands before the point in the names of its settings. Parts of "gui" have none of their own.
+pub fn module_name(c: rt.Cx, m: u32) -> str {
+    let p = c.u32(m.wrapping_add(ws.at_of.pref_module_name))
+    let up = c.u32(m.wrapping_add(ws.at_of.pref_module_parent))
+    if p == 0 && up != 0 { text_at(c, c.u32(up.wrapping_add(ws.at_of.pref_module_name))) } else { text_at(c, p) }
+}
+/// Whether a preference is one that has a line in the file.
+pub fn has_value(mut c: rt.Cx, pref: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let t = c.prefs_get_type(pref)?.to_u32()
+    t != ws.at_of.PREF_STATIC_TEXT && t != ws.at_of.PREF_UAT && t != ws.at_of.PREF_PROTO_TCP_SNDAMB_ENUM && !c.prefs_is_preference_obsolete(pref)?
+}
+pub fn value_of(mut c: rt.Cx, pref: u32, which: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = c.prefs_pref_to_str(pref, which)?
+    let t = text_at(c, p)
+    c.g_free(p)?
+    t
+}
+
+/// The library can only write the recent settings to files. So it does, to a folder that is gone right after.
+@overflow(wrap)
+priv fn note_recent(mut c: rt.Cx, mut v: Vec<Setting>) needs { rt.World } fails { rt.Thrown } {
+    let dir = give_text(mut c, "${text_at(c, c.g_get_tmp_dir()?)}/vamptap.XXXXXX")
+    if c.mkdtemp(dir) == 0 { c.free(dir); return }
+    let at = text_at(c, dir)
+    let prefix = c.application_configuration_environment_prefix()?
+    // The folder in use, which may be that of -P: the library tells it only as a part of a path.
+    let one = give_text(mut c, "x")
+    let path = c.get_persconffile_path(one, false, prefix)?
+    c.free(one)
+    let home = text_at(c, path)
+    c.g_free(path)?
+    let back = give_text(mut c, home[0..home.len() - 2].clone())
+    c.set_persconffile_dir(dir)?
+    let files: Vec<str> = []
+    let k = c.mark()
+    try {
+        let _ = c.write_recent()?
+        let _ = c.write_profile_recent()?
+        for (name, own) in [("recent_common", false), ("recent", true)] {
+            let n = give_text(mut c, name)
+            let p = c.get_persconffile_path(n, own, prefix)?
+            c.free(n)
+            files.push(text_at(c, p))
+            c.g_free(p)?
+        }
+    } catch { rt.Thrown { .. } => { c.sp = k.sp; c.cleanups.truncate(k.clean) } }
+    c.set_persconffile_dir(back)?
+    c.free(back)
+    for f in files {
+        note_lines(mut v, read_all(mut c, f))
+        let p = give_text(mut c, f)
+        let _ = c.unlink(p)
+        // The folder of the profile, if it is not the one at the top.
+        let q = p + f.len().to_u32() - 1
+        while q > p && c.u8(q) != '/' { q = q - 1 }
+        c.set_u8(q, 0)
+        if raw_at(c, p) != std.bytes.of_str(at) { let _ = c.rmdir(p) }
+        c.free(p)
+    }
+    let below = give_text(mut c, "$at/profiles")
+    let _ = c.rmdir(below)
+    c.free(below)
+    let _ = c.rmdir(dir)
+    c.free(dir)
+}
+
+priv fn note_lines(mut v: Vec<Setting>, text: Vec<u8>) {
+    for line in std.text.from_utf8_lossy(text).split("\n") {
+        if line.starts_with("#") { continue }
+        // A value may go on in the next line, which then begins with a space.
+        if line.starts_with(" ") {
+            if !v.is_empty() { let i = v.len() - 1; v[i].value = "${v[i].value} ${line.trim()}".trim().clone() }
+            continue
+        }
+        if line.ends_with(":") { v.push(Setting { name: line[0..line.len() - 1].clone(), value: "" }); continue }
+        let i = line.find(": ") ?? line.len()
+        if i == line.len() { continue }
+        let name = line[0..i].clone()
+        // These are told on their own.
+        if name == "recent.capture_file" || name == "recent.display_filter" || name.starts_with("recent.capture_filter") { continue }
+        v.push(Setting { name: move name, value: line[i + 2..line.len()].clone() })
+    }
+}
+
+/// A whole file, "" if there is none.
+@overflow(wrap)
+pub fn read_all(mut c: rt.Cx, path: str) -> Vec<u8> needs { rt.World } {
+    let p = give_text(mut c, path)
+    let how = give_text(mut c, "rb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    c.free(p)
+    let v: Vec<u8> = []
+    if f == 0 { return v }
+    let b = c.malloc(16384)
+    while true {
+        let n = c.fread(b, 1, 16384, f)
+        if n == 0 { break }
+        v.push_bytes(bytes_at(c, b, n))
+    }
+    c.free(b)
+    c.fclose(f)
+    v
+}
+
+/// The files opened before. The library writes their lines into `recent_common` with ours, but does not read them.
+/// See WorkspaceState::loadCommonState.
+fn read_files_used(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let name = give_text(mut c, "recent_common")
+    let path = c.get_persconffile_path(name, false, c.application_configuration_environment_prefix()?)?
+    c.free(name)
+    let text = std.text.from_utf8_lossy(bytes_of_file(text_at(c, path)).view_of())
+    c.g_free(path)?
+    let key = "recent.capture_file:"
+    for line in text.split("\n") {
+        if !line.starts_with(key) { continue }
+        let file = line[key.len()..line.len()].trim()
+        if file.is_empty() { continue }
+        let p = give_text(mut c, file)
+        vamptap.over.note_file(mut c, p)?
+        c.free(p)
+    }
+}
+
+/// The list of files opened before has changed.
+fn remember(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } { s.unsaved_list = true; tell_recent(mut c, out)? }
+
+@overflow(wrap)
+fn tell_recent(mut c: rt.Cx, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<RecentFile> = []
+    let st = c.enter(144)?
+    // The list has the newest last.
+    for p in list_at(c, c.u32(vamptap.over.FILES_USED)) {
+        let there = c.stat(p, st) == 0
+        v.insert(0, RecentFile { path: text_at(c, p), size: if there { c.i64(st + 96).to_u64() } else { 0u64 }, missing: !there }) ?? ()
+    }
+    c.leave(st)
+    tell(mut c, out, .Recent { of: move v })
+}
+
+@overflow(wrap)
+fn tell_filters(mut c: rt.Cx, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let last: Vec<str> = []
+    for p in list_at(c, c.u32(vamptap.over.FILTERS_USED)) { last.insert(0, text_at(c, p)) ?? () }
+    let saved = saved_filters(mut c, ws.at_of.DFILTER_LIST)?
+    let buttons: Vec<Saved> = []
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.filter_expression_iterate_expressions(ws.f.cb_note_value, fp)?
+    for f in list_at(c, c.u32(fp)) {
+        buttons.push(Saved {
+            name: text_at(c, c.u32(f + ws.at_of.filter_expression_label)), filter: text_at(c, c.u32(f + ws.at_of.filter_expression_expression))
+            comment: text_at(c, c.u32(f + ws.at_of.filter_expression_comment)), on: c.bool(f + ws.at_of.filter_expression_enabled)
+            from: button_home(mut c, c.u32(f + ws.at_of.filter_expression_label), c.u32(f + ws.at_of.filter_expression_expression))?
+        })
+    }
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    tell(mut c, out, .Filters { last: move last, saved: move saved, buttons: move buttons })
+    tell_capture_filters(mut c, out)?
+}
+
+fn tell_profiles(mut c: rt.Cx, s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    c.profile_empty_list()?
+    c.profile_init(c.application_configuration_environment_prefix()?)?
+    let names: Vec<str> = []
+    for p in list_at(c, c.profile_get_list()?) {
+        let name = text_at(c, c.u32(p.wrapping_add(ws.at_of.profile_def_name)))
+        // One that comes with Wireshark is hidden by one of the user with the same name.
+        if !names.contains(name) { names.push(move name) }
+    }
+    tell(mut c, out, .Profiles { names: move names, current: text_at(c, c.get_profile_name()?) })
+}
+
+// ---------------------------------------------------------------------------
+// Changing them
+// ---------------------------------------------------------------------------
+
+/// What a change can have an effect on: `PREF_EFFECT_*`.
+pub const EFFECT_PACKETS: u32 = 1
+pub const EFFECT_CAPTURE: u32 = 2
+pub const EFFECT_FIELDS: u32 = 8
+/// Ours: the columns of the list.
+pub const EFFECT_COLUMNS: u32 = 0x80000000
+
+fn answer_set(mut c: rt.Cx, mut s: Lib, out: Post, name: str, value: str) needs { rt.World } fails { rt.Thrown } {
+    // The window calls the columns by their `id`.
+    let text = if name == "gui.column.format" { with_formats(mut c, s, value, 1)? } else if name == "column.width" { with_formats(mut c, s, value, 0)? } else { value.clone() }
+    let why = set_one(mut c, s.room, name, text)?
+    if !why.is_empty() { tell(mut c, out, .Trouble { win: 0, title: "", text: "$name: $why" }); return }
+    let effect = changed_effect(mut c)?
+    if name == "gui.column.format" || name == "gui.column.hide" || name == "gui.column.hidden" { effect = effect | EFFECT_COLUMNS }
+    settle(mut c, mut s, out, effect)?
+}
+
+/// A list in which every other text is the `id` of a column, beginning with number `first`, with the formats instead.
+fn with_formats(mut c: rt.Cx, s: Lib, value: str, first: u64) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, value)
+    let list = c.prefs_get_string_list(p)?
+    c.free(p)
+    let o = ""
+    let i: u64 = 0
+    for at in list_at(c, list) {
+        let t = text_at(c, at)
+        if i % 2 == first { t = format_of(s, t) }
+        let quoted = t.replace("\\", "\\\\").replace("\"", "\\\"")
+        o = if i == 0 { "\"$quoted\"" } else { "$o, \"$quoted\"" }
+        i = i + 1
+    }
+    c.prefs_clear_string_list(list)?
+    o
+}
+fn format_of(s: Lib, id: str) -> str {
+    let cut = id.len()
+    let b = std.bytes.of_str(id)
+    while cut > 0 && b[cut - 1] >= '0' && b[cut - 1] <= '9' { cut = cut - 1 }
+    let name = if cut > 0 && cut < id.len() && b[cut - 1] == '#' { id[0..cut - 1].clone() } else { id.clone() }
+    if name.starts_with("%") { return name }
+    try { return s.formats.get(id)?.clone() } catch { std.NotFound { .. } => {} }
+    s.formats.get(name) ?? "%Cus:$name:0:R"
+}
+
+/// Puts one setting into the library. "" when it took it, else what is wrong.
+fn set_one(mut c: rt.Cx, room: u32, name: str, value: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, "$name:$value")
+    c.set_u32(room, 0)
+    let r = c.prefs_set_pref(p, room)?
+    let said = c.u32(room)
+    let why = text_at(c, said)
+    c.g_free(said)?
+    if r == ws.at_of.PREFS_SET_NO_SUCH_PREF || r == ws.at_of.PREFS_SET_OBSOLETE { r = c.recent_set_arg(p)?.to_u32() }
+    if r != ws.at_of.PREFS_SET_OK && keep_look(mut c, name, value)? { r = ws.at_of.PREFS_SET_OK }
+    c.free(p)
+    match r {
+        ws.at_of.PREFS_SET_OK => ""
+        ws.at_of.PREFS_SET_SYNTAX_ERR => if why.is_empty() { "The value cannot be read." } else { why }
+        _ => "There is no such setting."
+    }
+}
+
+/// The effects of all preferences that were changed since they were applied last.
+fn changed_effect(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } { effect_below(mut c, 0)? }
+/// `prefs_modules_for_all_modules` would only see the modules at the top: the protocols are below one of them.
+priv fn effect_below(mut c: rt.Cx, m: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let all = 0u32
+    for x in modules_below(mut c, m)? { all = all | c.u32(x.wrapping_add(ws.at_of.pref_module_prefs_changed_flags)) | effect_below(mut c, x)? }
+    all
+}
+
+/// Lets what was changed take effect: in the library, in the packets that were read, and in the files later on.
+@overflow(wrap)
+fn settle(mut c: rt.Cx, mut s: Lib, out: Post, effect: u32) needs { rt.World } fails { rt.Thrown } {
+    c.prefs_apply_all()?
+    radio_timeline_sync(mut c, mut s)?
+    s.menus_told = []
+    if (effect & EFFECT_CAPTURE) != 0 { c.prefs_to_capture_opts(ws.g.global_capture_opts)?; interfaces_changed(mut c, mut s, out)? }
+    c.timestamp_set_type(c.u32(ws.g.recent + ws.at_of.recent_settings_tag_gui_time_format))?
+    c.timestamp_set_precision(c.i32(ws.g.recent + ws.at_of.recent_settings_tag_gui_time_precision))?
+    c.timestamp_set_seconds_type(c.u32(ws.g.recent + ws.at_of.recent_settings_tag_gui_seconds_format))?
+    if (effect & EFFECT_COLUMNS) != 0 { renew_columns(mut c, mut s, out)? }
+    s.unsaved = true
+    if (effect & (EFFECT_PACKETS | EFFECT_FIELDS)) != 0 { look_again(mut c, mut s, out)? } else {
+        forget(mut s)
+        let fd = c.u32(CF + ws.at_of.capture_file_current_frame)
+        if s.fields.len() > 0 && fd != 0 { tell_proto_settings(mut c, mut s, out, c.u32(fd + ws.at_of.frame_data_num))? }
+    }
+    regroup(mut c, mut s, out)?
+    tell_changed(mut c, mut s, out)?
+}
+
+/// All packets go through the library again, with the filter that is set.
+fn look_again(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    s.menus_told = []
+    if state_of(c) != ws.at_of.FILE_CLOSED {
+        s.fields = []
+        c.cf_redissect_packets(CF)?
+    }
+    list_anew(mut c, mut s, out)?
+}
+
+@overflow(wrap)
+fn renew_columns(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    // The list stays sorted by its column, wherever that is now.
+    let by = if s.order is .Some((k, _)) { makings(c, k.to_u32()) } else { "" }
+    let down = if s.order is .Some((_, d)) { d } else { false }
+    c.column_register_fields()?
+    let n = c.g_list_length(c.u32(ws.g.prefs + ws.at_of.e_prefs_col_list))?
+    c.set_u32(ws.g.prefs + ws.at_of.e_prefs_num_cols, n)
+    c.col_cleanup(CF + ws.at_of.capture_file_cinfo)?
+    c.build_column_format_array(CF + ws.at_of.capture_file_cinfo, n.to_i32(), false)?
+    s.order = .None
+    for i in 0..n { if by.len() > 0 && s.order is .None && makings(c, i) == by { s.order = .Some((i.to_u16(), down)) } }
+    forget(mut s)
+    tell_columns(mut c, mut s, out)?
+}
+
+/// Writes the files, when there is nothing else to do.
+fn save_settings(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    // The first writes the lists of what was used as well.
+    if s.unsaved { c.prefs_main_write()? } else { let _ = c.write_profile_recent()?; let _ = c.write_recent()? }
+    s.unsaved = false
+    s.unsaved_list = false
+}
+
+/// Goes over to another profile.
+fn change_profile(mut c: rt.Cx, mut s: Lib, out: Post, name: str) needs { rt.World } fails { rt.Thrown } {
+    change_profile_with(mut c, mut s, out, name, true)?
+}
+
+/// Goes over to another profile; `save_recent` is false for auto-switching so the user's last profile stays in `recent_common`.
+fn change_profile_with(mut c: rt.Cx, mut s: Lib, out: Post, name: str, save_recent: bool) needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let p = give_text(mut c, name)
+    defer c.free(p)
+    if !c.profile_exists(prefix, p, false)? {
+        if !c.profile_exists(prefix, p, true)? { tell(mut c, out, .Trouble { win: 0, title: "", text: "There is no profile “$name”." }); return }
+        c.set_u32(s.room, 0)
+        if !c.copy_global_profile(prefix, p, s.room)? {
+            tell(mut c, out, .Trouble { win: 0, title: "The profile could not be copied.", text: text_at(c, c.u32(s.room)) })
+            c.g_free(c.u32(s.room))?
+        }
+    }
+    s.profile_switched = true
+    if s.unsaved || s.unsaved_list { save_settings(mut c, mut s)? } else if c.profile_exists(prefix, c.get_profile_name()?, false)? { let _ = c.write_profile_recent()? }
+    c.set_profile_name(p)?
+    c.prefs_reset(prefix, c.application_columns()?, c.application_num_columns()?.to_i32())?
+    c.proto_reenable_all()?
+    let _ = c.epan_load_settings()?
+    // What was typed with `-o` counts in every profile.
+    c.commandline_options_reapply()?
+    c.dfilter_macro_reload(prefix)?
+    if !c.recent_read_profile_static(s.room, s.room.wrapping_add(4))? { c.free(c.u32(s.room)) }
+    settle(mut c, mut s, out, EFFECT_COLUMNS | EFFECT_CAPTURE)?
+    c.set_u32(s.room, 0)
+    if !c.color_filters_reload(s.room, ws.f.cb_colour_rule, prefix)? && c.u32(s.room) != 0 {
+        tell(mut c, out, .Trouble { win: 0, title: "The colouring rules could not be read.", text: take_text(mut c, c.u32(s.room)) })
+    }
+    c.tag_rules_reload()?
+    s.unsaved = false
+    tell_settings(mut c, mut s, out)?
+    look_again(mut c, mut s, out)?
+    if save_recent { let _ = c.write_recent()? }
+    begin_names(mut c, mut s)?
+}

@@ -1,0 +1,376 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// IMSI numbers, DIS streams, and one of these streams. Ledger: D-TEL-39 to 41, D-TEL-64 to 67. Made of: Table and Graph.
+// The desk's side is src/gui/desk/imsi_dis.blood. What can be done is from Wireshark's ui/qt/imsi_list_dialog.cpp and dis_stream_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.imsi_dis
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ImsiListDialog"
+
+@derive(Copy, Eq) pub enum What { Imsi, Streams, One }
+/// Which menu is open.
+@derive(Copy, Eq) pub enum Board { Copy, Streams, Graph }
+
+pub struct State {
+    what: What
+    pane: vamptap.pane.Pane
+    menu: vamptap.menu.State
+    board: Board = .Copy
+    /// Only packets that the display filter shows.
+    only: bool = false
+    voice: Voice
+    one: One
+    trouble: str = ""
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Graph { act: vamptap.graph.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+}
+
+/// `about`: `imsi`, `dis`, or `analysis,KEY` for one of the DIS streams.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let what: What = if about.starts_with("imsi") { .Imsi } else if about.starts_with("analysis") { .One } else { .Streams }
+    let key = if about.starts_with("analysis,") { std.num.parse_u64(about[9u64..about.len()]) ?? 1u64 } else { 1u64 }
+    let p = vamptap.pane.Pane.new("rows", vamptap.window.inside())
+    p.table.copies = .Report
+    p.table.offers = vamptap.table.Offers { filter: what != .One, find: what != .One }
+    p.table.sort = [vamptap.table.Sort { column: match what { .Imsi => "first", .Streams => "start", .One => "packet" }, down: false }]
+    if what == .Imsi { p.table.wide = "protocols"; p.table.bars = ["packets"] }
+    let (title, report, w, h): (str, str, f32, f32) = match what {
+        .Imsi => ("IMSI List", "imsi", 720.0, 480.0)
+        .Streams => ("DIS Streams", "dis,streams", 1240.0, 460.0)
+        .One => ("DIS Stream Analysis", "dis,analysis,$key", 980.0, 680.0)
+    }
+    p.table.title = title.clone()
+    vamptap.windows.Opened {
+        state: State { what, pane: move p, menu: vamptap.menu.State.new(), voice: Voice {}, one: One.new(key) }
+        title, about: here.file.clone(), w, h, report
+    }
+}
+
+/// The room of the table.
+priv fn table_room(s: State, here: vamptap.windows.Here) -> ui.Rect { if s.what == .One { rooms_of(here).1 } else { vamptap.window.room(here) } }
+
+priv fn three(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 3u64) }
+
+priv fn facts(s: State) -> Vec<str> {
+    let n = s.pane.table.rows
+    let out: Vec<str> = []
+    if s.voice.plays() { let (at, all) = s.voice.at(); out.push("${three(at)} of ${three(all)} s") }
+    if s.what == .Imsi && n > 0u64 {
+        out.push(vamptap.pane.counted(n, "IMSI", "IMSIs"))
+        out.push("Double-click one to filter")
+    }
+    if s.what == .Streams && n > 0u64 { out.push(vamptap.pane.counted(n, "stream", "streams")) }
+    if s.what == .One && s.one.facts.items.len() > 0u64 {
+        out.push(if s.one.mark is .Some(at) { "Starts at ${std.text.fmt_f64_fixed_ties_even(at, 6u64)} s" } else { "Double-click the wave to start there" })
+    }
+    if s.pane.table.chosen > 1u64 { out.push("${s.pane.table.chosen} selected") }
+    out
+}
+
+/// The stream that Play is for: the selected one, or the one on show. 0 for none.
+priv fn sounding(s: State) -> u64 { if s.what == .One { if s.one.facts.items.is_empty() { 0u64 } else { s.one.key } } else { s.pane.table.current ?? 0u64 } }
+
+priv fn actions(s: State, here: vamptap.windows.Here) -> Vec<vamptap.window.Action> {
+    let any = s.pane.table.rows > 0u64
+    let some = any && s.pane.table.current is .Some(_)
+    let copy = vamptap.window.menu("copy", "Copy", any)
+    if s.what == .Imsi { return [vamptap.window.switch("only", vamptap.window.ONLY, s.only, here.filter.len() > 0u64 || s.only), vamptap.window.press("prepare", "Prepare Filter", some), move copy] }
+    let on = s.voice.plays()
+    // For another stream than the one that plays, the button begins with that one.
+    let play = vamptap.window.press("play", if s.voice.phase == .Playing && s.voice.key == sounding(s) { "Pause" } else { "Play" }, sounding(s) != 0u64)
+    let stop = vamptap.window.press("stop", "Stop", on)
+    if s.what == .One { return [vamptap.window.press("first", "Go to First Packet", sounding(s) != 0u64), move play, move stop, move copy] }
+    [vamptap.window.press("prepare", "Prepare Filter", some), move play, move stop, vamptap.window.press("analyze", "Analyze", some), move copy]
+}
+
+priv fn entries(s: State) -> Vec<vamptap.menu.Entry> { match s.board { .Copy => s.pane.copy_menu(), .Streams => s.one.menu(), .Graph => s.one.graph.menu(0u32) } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts: facts(s), trouble: if s.voice.trouble.is_empty() { s.trouble.clone() } else { s.voice.trouble.clone() }, actions: actions(s, here) }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if s.what == .One { draw_one(mut v, s, here); return }
+        if s.pane.table.rows == 0u64 {
+            vamptap.window.empty(mut v, "none", l, if !s.pane.filled && !here.file.is_empty() { "Counting …" } else { vamptap.window.none(here, if s.what == .Imsi { "IMSI" } else { "DIS streams" }, s.only) })
+            return
+        }
+        let box = vamptap.window.room(here)
+        s.pane.draw(mut v, l, box.w, box.h, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.pane.draw_menu(mut v, l, |move act| -> Act { .Table { act } })
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+priv fn tell(here: vamptap.windows.Here, verb: str, move keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } } }
+
+/// Plays from the start, pauses, or goes on.
+priv fn play(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let key = sounding(s)
+    if key == 0u64 { return [] }
+    if s.voice.plays() && s.voice.key == key { return s.voice.turn() }
+    let start = s.one.second("start")
+    let out = s.voice.wants(here, key, if s.what == .One { (s.one.mark ?? start) - start } else { 0.0 })
+    s.one.settle(s.voice)
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = table_room(s, here)
+    s.voice.trouble = ""
+    match move act {
+        .Table { act } => {
+            let twice = act is .Down { right, clicks, .. } && !right && clicks == 2u32
+            let was = s.pane.table.current
+            let out = s.pane.hear(here, box, move act)
+            // Another stream was selected: what is heard would not be the one on show.
+            if s.what == .Streams && was != s.pane.table.current { for e in s.voice.stop() { out.push(e.clone()) } }
+            if s.what == .Imsi && twice && s.pane.table.over is .Some(.Row { .. }) && s.pane.table.current is .Some(key) { out.push(tell(here, "apply.is", [key], "")) }
+            out
+        }
+        .Graph { act } => { s.one.graph.hear(move act); wants(mut s, here) }
+        .Foot { id, at } => match id {
+            "copy" => { s.board = .Copy; s.menu.open_under(at); [] }
+            "stream" => { s.board = .Streams; s.menu.open_under(at); [] }
+            "only" => {
+                s.only = !s.only
+                [.Ask { ask: .Watch { win: here.win, report: "imsi", filter: if s.only { here.filter.clone() } else { "" } } }]
+            }
+            "prepare" => {
+                let keys = s.pane.table.selection(s.pane.sheet)
+                if keys.is_empty() { [] } else { [tell(here, "prepare.is", move keys, "")] }
+            }
+            "analyze" => if s.pane.table.current is .Some(key) { [.Open { kind: .ImsiDis, about: "analysis,$key" }] } else { [] }
+            "first" => [.Go { frame: std.num.parse_u32(s.one.fact("first")) ?? 0u32, field: "" }]
+            "play" => play(mut s, here)
+            "stop" => { let out = s.voice.stop(); s.one.settle(s.voice); out }
+            _ => []
+        }
+        .Menu { act } => {
+            if s.board == .Copy { return s.pane.copied(here, box, mut s.menu, act, match s.what { .Imsi => "imsi", .Streams => "dis-streams", .One => "dis-stream" }) }
+            let .Some(k) = s.menu.hear(entries(s), act) else { return [] }
+            if s.board == .Graph { if s.one.graph.chosen(k, 0u32) is .Some(d) { s.one.graph.run(d) }; return wants(mut s, here) }
+            if k.to_u64() >= s.one.names.len() { return [] }
+            let out = s.voice.stop()
+            s.one.key = s.one.names.keys[k.to_u64()]
+            s.one.mark = .None
+            s.one.graph.run(.Reset)
+            out.push(tell(here, "stream", [], "${s.one.key}"))
+            out
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => match move body {
+            .Sheet { of } => {
+                if part == 3u16 { s.one.names = move of; return [] }
+                let first = !s.pane.filled
+                s.trouble = ""
+                s.pane.take(here, table_room(s, here), move of)
+                if first { return [s.pane.wants_focus()] }
+            }
+            .Form { of } => { s.one.facts = move of; s.one.settle(s.voice) }
+            .Graph { of } => { s.one.graph.put(0u64, move of); s.one.settle(s.voice) }
+            .Talk { of } => { return s.voice.came(of) }
+            _ => {}
+        }
+        .Text { verb, text, .. } => {
+            if s.voice.told(here, verb, text) is .Some(out) { s.one.settle(s.voice); return out }
+            return vamptap.pane.filtered(here, verb, text)
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out = s.voice.tick(here)
+    s.one.settle(s.voice)
+    out
+}
+
+/// Two subscribers, as the desk gives them.
+fn numbers() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "imsi", title: "IMSI" }, vamptap.data.Column { id: "packets", title: "Packets", unit: .Count }, vamptap.data.Column { id: "first", title: "First Frame", unit: .Real { digits: 0u8 } }
+        vamptap.data.Column { id: "last", title: "Last Frame", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "protocols", title: "Protocols" }
+    ])
+    let rows: [(str, f64, f64, f64, str); 3] = [("262011234567890", 214.0, 3.0, 18204.0, "GTPv2, PFCP"), ("310150123456789", 12.0, 88.0, 911.0, "GSM MAP"), ("460001357924680", 1.0, 1207.0, 1207.0, "S1AP, NAS-EPS")]
+    for (number, packets, first, last, protocols) in rows {
+        s.add(s.len() + 1u64)
+        s.frame.push(first.to_u32())
+        s.push_text(0u64, number)
+        s.push_num(1u64, packets)
+        s.push_num(2u64, first)
+        s.push_num(3u64, last)
+        s.push_text(4u64, protocols)
+    }
+    s
+}
+/// Two radios of a simulation.
+fn radios() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "start", title: "Start", unit: .Seconds }, vamptap.data.Column { id: "end", title: "End", unit: .Seconds }, vamptap.data.Column { id: "from", title: "Src Address" }, vamptap.data.Column { id: "sport", title: "Src Port", unit: .Real { digits: 0u8 } }
+        vamptap.data.Column { id: "to", title: "Dst Address" }, vamptap.data.Column { id: "dport", title: "Dst Port", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "radio", title: "Radio" }, vamptap.data.Column { id: "entity", title: "Entity" }
+        vamptap.data.Column { id: "signal", title: "Signal", unit: .Count }, vamptap.data.Column { id: "tx", title: "Tx", unit: .Count }, vamptap.data.Column { id: "lost", title: "Lost", unit: .Count }
+        vamptap.data.Column { id: "delta", title: "Max Delta (ms)", unit: .Real { digits: 3u8 } }, vamptap.data.Column { id: "mean", title: "Mean Jitter (ms)", unit: .Real { digits: 3u8 } }, vamptap.data.Column { id: "jitter", title: "Max Jitter (ms)", unit: .Real { digits: 3u8 } }, vamptap.data.Column { id: "trouble", title: "Pb" }
+    ])
+    for k in 0u64..2u64 {
+        s.add(k + 1u64)
+        s.frame.push(if k == 0u64 { 2u32 } else { 204u32 })
+        let one: [f64; 12] = if k == 0u64 { [0.502492, 4.7, 3000.0, 3000.0, 1.0, 0.0, 196.0, 1.0, 0.0, 78.64, 1.706, 4.973] } else { [39.5, 42.832, 3001.0, 3000.0, 5.0, 1.0, 120.0, 0.0, 47.0, 28.0, 0.001, 0.001] }
+        s.push_num(0u64, one[0])
+        s.push_num(1u64, one[1])
+        s.push_text(2u64, "10.0.0.${k + 1u64}")
+        s.push_num(3u64, one[2])
+        s.push_text(4u64, "224.1.1.1")
+        s.push_num(5u64, one[3])
+        s.push_text(6u64, "0x000${one[4].to_u32()}")
+        s.push_num(6u64, one[4])
+        s.push_text(7u64, "48/1/${k + 1u64}")
+        s.push_num(7u64, one[5])
+        for j in 0u64..6u64 { s.push_num(8u64 + j, one[6u64 + j]) }
+        s.push_text(14u64, if k == 1u64 { "X" } else { "" })
+    }
+    s
+}
+/// The first of them, as the analysis gets it: four seconds of a tone that comes and goes.
+fn analysed(mut b: vamptap.windows.Bench) {
+    let items: Vec<vamptap.data.Item> = []
+    let facts: [(str, str); 14] = [
+        ("key", "1"), ("codec", "8-bit mu-law (ITU-T G.711)"), ("duration", "4.198"), ("packets", "197"), ("signals", "196"), ("others", "1"), ("lost", "3"), ("jitter", "1.706 / 14.973"), ("delta", "21.418 / 78.640")
+        ("first", "2"), ("start", "0.502492"), ("stop", "4.7"), ("rate", "8000"), ("samples", "31360")
+    ]
+    for (id, value) in facts { items.push(vamptap.desk.fact_item(id, value)) }
+    let table = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "packet", title: "Packet", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "time", title: "Time (s)", unit: .Seconds }, vamptap.data.Column { id: "delta", title: "Delta (ms)", unit: .Real { digits: 3u8 } }
+        vamptap.data.Column { id: "jitter", title: "Jitter (ms)", unit: .Real { digits: 3u8 } }, vamptap.data.Column { id: "lost", title: "Lost", unit: .Count }, vamptap.data.Column { id: "status", title: "Status" }
+    ])
+    for k in 0u64..196u64 {
+        let late = k == 60u64
+        table.add(k + 1u64)
+        table.frame.push(2u32 + k.to_u32())
+        table.push_num(0u64, 2.0 + k.to_f64())
+        table.push_num(1u64, 0.502492 + k.to_f64() * 0.0214)
+        table.push_num(2u64, if k == 0u64 { 0.0 } else if late { 78.64 } else { 20.0 + (k % 5u64).to_f64() * 0.41 })
+        table.push_num(3u64, if late { 14.973 } else { (k % 7u64).to_f64() * 0.31 })
+        table.push_num(4u64, if late { 3.0 } else { 0.0 })
+        table.push_text(5u64, if late { "Problem" } else { "OK" })
+    }
+    let (x, y): (Vec<f64>, Vec<f64>) = ([], [])
+    for k in 0u64..3920u64 { x.push(0.502492 + k.to_f64() * 0.001); let t = k.to_f64() / 3920.0; y.push((if k % 2u64 == 0u64 { 0.8 } else { -0.8 }) * std.f64.abs(std.f64.sin(t * 21.0)) * (0.35 + 0.65 * std.f64.abs(std.f64.sin(t * 5.0 + k.to_f64() * 0.4)))) }
+    let at = 0.502492 + 60.0 * 0.0214
+    let lines: Vec<vamptap.data.Series> = [
+        vamptap.data.Series { key: 1u64, name: "Waveform", mark: .Line, ink: .Series { n: 0u8 }, x: move x, y: move y, to: [], frame: [] }
+        vamptap.data.Series { key: 2u64, name: "Jitter Spikes", mark: .Circle, ink: .Level { severity: 4u8 }, x: [at], y: [1.1], to: [], frame: [62u32] }
+        vamptap.data.Series { key: 3u64, name: "Estimated Loss", mark: .Triangle, ink: .Level { severity: 3u8 }, x: [at], y: [1.2], to: [], frame: [62u32] }
+        vamptap.data.Series { key: 4u64, name: "Problem Packets", mark: .Diamond, ink: .Series { n: 4u8 }, x: [at], y: [1.3], to: [], frame: [62u32] }
+    ]
+    let names = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Stream" }])
+    for w in ["10.0.0.1:3000 → 224.1.1.1:3000, radio 0x0001, entity 48/1/1, from 0.502492 s", "10.0.0.2:3001 → 224.1.1.1:3000, radio 0x0005, entity 48/1/2, from 39.500000 s"] { names.add(names.len() + 1u64); names.frame.push(2u32); names.push_text(0u64, w) }
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Form { of: vamptap.data.Form { title: "", items: move items, ok: "" } } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: move table } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 2u16, body: .Graph { of: vamptap.data.Graph { across: vamptap.data.Axis { title: "Capture Time (s)", unit: .Seconds }, up: vamptap.data.Axis { title: "Amplitude", unit: .Real { digits: 1u8 } }, series: move lines, note: "" } } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 3u16, body: .Sheet { of: move names } })
+}
+/// What the window asked the desk for last, and what it had the output do last.
+priv fn last(b: vamptap.windows.Bench) -> (str, str) {
+    let (asked, played) = ("", "")
+    for e in b.did {
+        if e is .Ask { ask } { asked = match ask { .Do { verb, keys, value, .. } => "$verb ${keys.len()} $value", .Watch { report, filter, .. } => "$report|$filter", _ => asked.clone() } }
+        if e is .Sound { play } { played = match play { .Open { rate, channels, .. } => "open $rate $channels", .Put { samples } => "put ${samples.len()}", .Run { on } => if on { "go" } else { "hold" }, .Close => "close", _ => "" } }
+        if e is .Filter { text, apply } { asked = "filter $apply $text" }
+        if e is .Open { about, .. } { asked = "open $about" }
+    }
+    (asked, played)
+}
+
+test "numbers of subscribers become a filter" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 10u32, filter: "gtpv2" }, .ImsiDis, "imsi")
+    assert b.asked("imsi")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: numbers() } })
+    assert b.shows("3 IMSIs") && b.shows("GTPv2, PFCP")
+    let y = vamptap.window.TITLE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * 1.5
+    b.click(60.0, y)
+    b.act("prepare")
+    assert last(b).0 == "prepare.is 1 "
+    b.told(.Text { win: b.id, verb: "prepare.is", text: "e212.assoc.imsi == \"310150123456789\"" })
+    assert last(b).0 == "filter false e212.assoc.imsi == \"310150123456789\""
+    b.act("only")
+    assert last(b).0 == "imsi|gtpv2"
+    b.act("only")
+    assert last(b).0 == "imsi|"
+}
+
+test "a radio is played, paused, stopped and looked at" {
+    let b = vamptap.windows.Bench.open(.ImsiDis, "dis")
+    assert b.asked("dis,streams")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: radios() } })
+    assert b.shows("2 streams") && b.shows("0x0005")
+    let y = vamptap.window.TITLE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * 1.5
+    b.click(60.0, y)
+    b.act("analyze")
+    assert last(b).0 == "open analysis,2"
+    b.act("play")
+    assert last(b).0 == "sound 0 2"
+    let bytes: Vec<u8> = []
+    for k in 0u32..20000u32 { bytes.push((k % 256u32).to_u8()) }
+    b.told(.Body { win: b.id, rev: 2u64, part: 1u16, body: .Talk { of: vamptap.data.Talk { bytes: move bytes, turns: [], sides: [], note: "8000" } } })
+    assert last(b).1 == "open 8000 1"
+    b.told(.Text { win: b.id, verb: "sound.open", text: "1" })
+    assert last(b).1 == "put 4000"
+    b.told(.Text { win: b.id, verb: "sound.put", text: "4000" })
+    assert last(b).1 == "go" && b.shows("0.000 of 1.250 s") && b.shows("Pause")
+    b.tick(1000000000u64)
+    b.tick(1100000000u64)
+    assert last(b).1 == "put 4000" && b.shows("0.100 of 1.250 s")
+    b.act("play")
+    assert last(b).1 == "hold" && b.shows("Play")
+    b.act("play")
+    assert last(b).1 == "go"
+    b.act("stop")
+    assert last(b).1 == "close"
+    // A codec that nobody can play.
+    b.act("play")
+    b.told(.Body { win: b.id, rev: 3u64, part: 1u16, body: .Talk { of: vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "0" } } })
+    assert b.shows("The sound of this stream cannot be decoded.")
+}
+
+test "one stream: a double click sets the start, and another one can be chosen" {
+    let b = vamptap.windows.Bench.open(.ImsiDis, "analysis,1")
+    assert b.asked("dis,analysis,1")
+    analysed(mut b)
+    assert b.shows("8-bit mu-law (ITU-T G.711)") && b.shows("1.706 / 14.973 ms") && b.shows("197 (196 signal, 1 transmitter)")
+    assert b.shows("Double-click the wave to start there")
+    b.click(500.0, 250.0)
+    b.click(500.0, 250.0)
+    assert b.shows("Starts at 2.")
+    b.act("play")
+    assert last(b).0 == "sound 0 1"
+    let bytes: Vec<u8> = []
+    for _ in 0u32..62720u32 { bytes.push(0u8) }
+    b.told(.Body { win: b.id, rev: 2u64, part: 4u16, body: .Talk { of: vamptap.data.Talk { bytes: move bytes, turns: [], sides: [], note: "8000" } } })
+    b.told(.Text { win: b.id, verb: "sound.open", text: "1" })
+    b.told(.Text { win: b.id, verb: "sound.put", text: "4000" })
+    // About half of the 3.92 seconds are left.
+    assert b.shows("0.000 of 1.") || b.shows("0.000 of 2.")
+    b.act("first")
+    assert b.went_to() is .Some(2u32)
+    b.hit(vamptap.window.inside().child("line").child("act-stream"))
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert last(b).0 == "stream 0 2" && last(b).1 == "close" && b.shows("Double-click the wave to start there")
+}

@@ -1,0 +1,9 @@
+/* cenv/include/arpa/inet.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
+#pragma once
+#include <netinet/in.h>
+in_addr_t inet_addr(const char *);
+int inet_aton(const char *, struct in_addr *);
+char *inet_ntoa(struct in_addr);
+const char *inet_ntop(int, const void *, char *, socklen_t);
+int inet_pton(int, const char *, void *);
+in_addr_t inet_network(const char *);

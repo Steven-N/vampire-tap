@@ -1,0 +1,2386 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Translated from libpcap-1.10.1/optimize.c by port/. Do not edit.
+//   Copyright (c) 1988, 1989, 1990, 1991, 1993, 1994, 1995, 1996
+//   The Regents of the University of California.  All rights reserved.
+//
+//   Redistribution and use in source and binary forms, with or without
+//   modification, are permitted provided that: (1) source code distributions
+//   retain the above copyright notice and this paragraph in its entirety, (2)
+//   distributions including binary code include the above copyright notice and
+//   this paragraph in its entirety in the documentation or other materials
+//   provided with the distribution, and (3) all advertising materials mentioning
+//   features or use of this software display the following acknowledgement:
+//   ``This product includes software developed by the University of California,
+//   Lawrence Berkeley Laboratory and its contributors.'' Neither the name of
+//   the University nor the names of its contributors may be used to endorse
+//   or promote products derived from this software without specific prior
+//   written permission.
+//   THIS SOFTWARE IS PROVIDED ``AS IS'' AND WITHOUT ANY EXPRESS OR IMPLIED
+//   WARRANTIES, INCLUDING, WITHOUT LIMITATION, THE IMPLIED WARRANTIES OF
+//   MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.
+//
+//   Optimization module for BPF code intermediate representation.
+
+namespace ws.libpcap_1_10_1_optimize
+
+const S: u32 = ws.at.libpcap_1_10_1_optimize_ro
+const D: u32 = ws.at.libpcap_1_10_1_optimize_rw
+const F: u32 = ws.at.libpcap_1_10_1_optimize_fn
+
+const PCAP_ERRBUF_SIZE: u32 = 256
+const BITS_PER_WORD: u32 = 32
+const SIZE_MAX: u32 = 4294967295
+const BPF_JMP: i32 = 5
+const BPF_RET: i32 = 6
+const NOP: i32 = -1
+const AX_ATOM: i32 = 18
+const N_ATOMS: i32 = 18
+const VAL_UNKNOWN: u32 = 0
+const BPF_K: i32 = 0
+const BPF_A: i32 = 16
+const BPF_MEMWORDS: i32 = 16
+const BPF_X: i32 = 8
+const X_ATOM: i32 = 17
+const BPF_LD: i32 = 0
+const BPF_LDX: i32 = 1
+const BPF_IND: i32 = 64
+const BPF_MEM: i32 = 96
+const BPF_ST: i32 = 2
+const BPF_STX: i32 = 3
+const BPF_ALU: i32 = 4
+const BPF_MISC: i32 = 7
+const BPF_TXA: i32 = 128
+const BPF_TAX: i32 = 0
+const BPF_ADD: i32 = 0
+const BPF_LSH: i32 = 96
+const BPF_RSH: i32 = 112
+const BPF_OR: i32 = 64
+const BPF_XOR: i32 = 160
+const BPF_MUL: i32 = 32
+const BPF_AND: i32 = 80
+const BPF_DIV: i32 = 48
+const BPF_MOD: i32 = 144
+const BPF_NEG: i32 = 128
+const BPF_JEQ: i32 = 16
+const BPF_JGT: i32 = 32
+const BPF_JGE: i32 = 48
+const BPF_JSET: i32 = 64
+const MODULUS: u32 = 213
+const BPF_IMM: i32 = 0
+const BPF_SUB: i32 = 16
+
+/// Make a copy of a BPF program and put it in the "fcode" member of
+/// a "pcap_t".
+///
+/// If we fail to allocate memory for the copy, fill in the "errbuf"
+/// member of the "pcap_t" with an error message, and return -1;
+/// otherwise, return 0.
+@overflow(wrap)
+pub fn rt.Cx.install_bpf_program(mut c: rt.Cx, p: u32, fp_: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let prog_size: u32 = 0
+    // Validate the program.
+    if c.pcap_validate_filter(c.u32(fp_ + 4), c.u32(fp_).to_i32()) == 0 {
+        c.snprintf(p + 148, 257, S, c.va(rt.NO_ARGS))  // "BPF program is not valid"
+        return -1
+    }
+    // Free up any already installed program.
+    c.pcap_freecode(p + 140)?
+    prog_size = 8 * c.u32(fp_)
+    c.set_u32(p + 140, c.u32(fp_))
+    c.set_u32(p + 144, c.malloc(prog_size))
+    if c.u32(p + 144) == 0 {
+        c.pcap_fmt_errmsg_for_errno(p + 148, 257, c.i32(c.__error()), S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+        return -1
+    }
+    c.memcpy(c.u32(p + 144), c.u32(fp_ + 4), prog_size)
+    return 0
+}
+
+/// Optimize the filter code in its dag representation.
+/// Return 0 on success, -1 on error.
+@overflow(wrap)
+pub fn rt.Cx.bpf_optimize(mut c: rt.Cx, ic: u32, errbuf: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(1120)?
+    let opt_state = fp
+    c.memset(opt_state, 0, 1120)
+    c.set_u32(opt_state + 192, errbuf)
+    c.set_i32(opt_state + 200, 0)
+    let _1 = c.mark()
+    try {
+        c.may_throw()?
+        opt_init(mut c, opt_state, ic)?
+        opt_loop(mut c, opt_state, ic, 0)?
+        opt_loop(mut c, opt_state, ic, 1)?
+        intern_blocks(mut c, opt_state, ic)
+        opt_root(mut c, ic)
+        opt_cleanup(mut c, opt_state)
+        c.leave(fp)
+        return 0
+    } catch { rt.Thrown { .. } => { c.landed(_1, opt_state)? } }
+    opt_cleanup(mut c, opt_state)
+    c.leave(fp)
+    return -1
+}
+
+/// Convert flowgraph intermediate representation to the
+/// BPF array representation.  Set *lenp to the number of instructions.
+///
+/// This routine does *NOT* leak the memory pointed to by fp.  It *must
+/// not* do free(fp) before returning fp; doing so would make no sense,
+/// as the BPF array pointed to by the return value of icode_to_fcode()
+/// must be valid - it's being returned for use in a bpf_program structure.
+///
+/// If it appears that icode_to_fcode() is leaking, the problem is that
+/// the program using pcap_compile() is failing to free the memory in
+/// the BPF program when it's done - the leak is in the program, not in
+/// the routine that happens to be allocating the memory.  (By analogy, if
+/// a program calls fopen() without ever calling fclose() on the FILE *,
+/// it will leak the FILE structure; the leak is not in fopen(), it's in
+/// the program.)  Change the program to use pcap_freecode() when it's
+/// done with the filter program.  See the pcap man page.
+@overflow(wrap)
+pub fn rt.Cx.icode_to_fcode(mut c: rt.Cx, ic: u32, root: u32, lenp: u32, errbuf: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(204)?
+    let conv_state = fp
+    let n: u32 = 0
+    let fp_: u32 = 0
+    c.set_u32(conv_state + 196, 0)
+    c.set_u32(conv_state + 192, errbuf)
+    let _1 = c.mark()
+    try {
+        c.may_throw()?
+        // Loop doing convert_code_r() until no branches remain
+        // with too-large offsets.
+        while true {
+            c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+            n = { let _2: u32 = count_stmts(mut c, ic, root); c.set_u32(lenp, _2); _2 }
+            fp_ = c.malloc(8 * n)
+            if fp_ == 0 {
+                c.snprintf(errbuf, PCAP_ERRBUF_SIZE, S + 25, c.va(rt.NO_ARGS))  // "malloc"
+                c.free(fp_)
+                c.leave(fp)
+                return 0
+            }
+            c.memset(fp_, 0, 8 * n)
+            c.set_u32(conv_state + 196, fp_)
+            c.set_u32(conv_state + 200, fp_ + n * 8)
+            c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+            if convert_code_r(mut c, conv_state, ic, root)? != 0 {
+                break
+            }
+            c.free(fp_)
+        }
+        c.leave(fp)
+        return fp_
+    } catch { rt.Thrown { .. } => { c.landed(_1, conv_state)? } }
+    c.free(c.u32(conv_state + 196))
+    c.leave(fp)
+    return 0
+}
+
+/// Allocate memory.  All allocation is done before optimization
+/// is begun.  A linear bound on the size of all data structures is computed
+/// from the total number of blocks and/or statements.
+@overflow(wrap)
+fn opt_init(mut c: rt.Cx, opt_state: u32, ic: u32) needs { rt.World } fails { rt.Thrown } {
+    let p: u32 = 0
+    let i: i32 = 0
+    let n: i32 = 0
+    let max_stmts: i32 = 0
+    let product: u32 = 0
+    let block_memsize: u32 = 0
+    let edge_memsize: u32 = 0
+    // First, count the blocks, so we can malloc an array to map
+    // block number to block.  Then, put the blocks into the array.
+    c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+    n = count_blocks(mut c, ic, c.u32(ic))
+    c.set_u32(opt_state + 208, c.calloc(n.to_u32(), 4))
+    if c.u32(opt_state + 208) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+    c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+    c.set_u32(opt_state + 204, 0)
+    number_blks_r(mut c, opt_state, ic, c.u32(ic))?
+    // This "should not happen".
+    if c.u32(opt_state + 204) == 0 {
+        opt_error(mut c, opt_state, S + 32, c.va(rt.NO_ARGS))?  // "filter has no instructions; please report this as a lib..."
+    }
+    c.set_u32(opt_state + 212, 2 * c.u32(opt_state + 204))
+    if c.u32(opt_state + 212) / 2 != c.u32(opt_state + 204) {
+        // Overflow.
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    c.set_u32(opt_state + 216, c.calloc(c.u32(opt_state + 212), 4))
+    if c.u32(opt_state + 216) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+    // The number of levels is bounded by the number of nodes.
+    c.set_u32(opt_state + 228, c.calloc(c.u32(opt_state + 204), 4))
+    if c.u32(opt_state + 228) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+    c.set_u32(opt_state + 224, c.u32(opt_state + 212) / BITS_PER_WORD + 1)
+    c.set_u32(opt_state + 220, c.u32(opt_state + 204) / BITS_PER_WORD + 1)
+    // Make sure opt_state->n_blocks * opt_state->nodewords fits
+    // in a u_int; we use it as a u_int number-of-iterations
+    // value.
+    product = c.u32(opt_state + 204) * c.u32(opt_state + 220)
+    if rt.div_u32(product, c.u32(opt_state + 204)) != c.u32(opt_state + 220) {
+        // XXX - just punt and don't try to optimize?
+        // In practice, this is unlikely to happen with
+        // a normal filter.
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    // Make sure the total memory required for that doesn't
+    // overflow.
+    block_memsize = 2 * product * 4
+    if rt.div_u32(block_memsize, product) != 8 {
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    // Make sure opt_state->n_edges * opt_state->edgewords fits
+    // in a u_int; we use it as a u_int number-of-iterations
+    // value.
+    product = c.u32(opt_state + 212) * c.u32(opt_state + 224)
+    if rt.div_u32(product, c.u32(opt_state + 212)) != c.u32(opt_state + 224) {
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    // Make sure the total memory required for that doesn't
+    // overflow.
+    edge_memsize = product * 4
+    if rt.div_u32(edge_memsize, product) != 4 {
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    // Make sure the total memory required for both of them dosn't
+    // overflow.
+    if block_memsize > SIZE_MAX - edge_memsize {
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    // XXX
+    c.set_u32(opt_state + 232, c.malloc(block_memsize + edge_memsize))
+    if c.u32(opt_state + 232) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+    p = c.u32(opt_state + 232)
+    c.set_u32(opt_state + 236, p)
+    i = 0
+    while i < n {
+        c.set_u32(c.u32(c.u32(opt_state + 208) + i.to_u32() * 4) + 104, p)
+        p += c.u32(opt_state + 220) * 4
+        i += 1
+    }
+    c.set_u32(opt_state + 240, p)
+    i = 0
+    while i < n {
+        c.set_u32(c.u32(c.u32(opt_state + 208) + i.to_u32() * 4) + 108, p)
+        p += c.u32(opt_state + 220) * 4
+        i += 1
+    }
+    c.set_u32(opt_state + 244, p)
+    i = 0
+    while i < n {
+        let b: u32 = c.u32(c.u32(opt_state + 208) + i.to_u32() * 4)
+        c.set_u32(b + 56, p)
+        p += c.u32(opt_state + 224) * 4
+        c.set_u32(b + 80, p)
+        p += c.u32(opt_state + 224) * 4
+        c.set_u32(b + 48, i.to_u32())
+        c.set_u32(c.u32(opt_state + 216) + i.to_u32() * 4, b + 48)
+        c.set_u32(b + 72, c.u32(opt_state + 204) + i.to_u32())
+        c.set_u32(c.u32(opt_state + 216) + (c.u32(opt_state + 204) + i.to_u32()) * 4, b + 72)
+        c.set_u32(b + 64, b)
+        c.set_u32(b + 88, b)
+        i += 1
+    }
+    max_stmts = 0
+    i = 0
+    while i < n {
+        max_stmts += (slength(mut c, c.u32(c.u32(c.u32(opt_state + 208) + i.to_u32() * 4) + 4)) + 1).to_i32()
+        i += 1
+    }
+    // We allocate at most 3 value numbers per statement,
+    // so this is an upper bound on the number of valnodes
+    // we'll need.
+    c.set_u32(opt_state + 1104, (3 * max_stmts).to_u32())
+    c.set_u32(opt_state + 1108, c.calloc(c.u32(opt_state + 1104), 8))
+    if c.u32(opt_state + 1108) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+    c.set_u32(opt_state + 1112, c.calloc(c.u32(opt_state + 1104), 20))
+    if c.u32(opt_state + 1112) == 0 {
+        opt_error(mut c, opt_state, S + 25, c.va(rt.NO_ARGS))?  // "malloc"
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn opt_cleanup(mut c: rt.Cx, opt_state: u32) needs { rt.World } {
+    c.free(c.u32(opt_state + 1112))
+    c.free(c.u32(opt_state + 1108))
+    c.free(c.u32(opt_state + 216))
+    c.free(c.u32(opt_state + 232))
+    c.free(c.u32(opt_state + 228))
+    c.free(c.u32(opt_state + 208))
+}
+
+/// For optimizer errors.
+@overflow(wrap)
+fn opt_error(mut c: rt.Cx, opt_state: u32, fmt: u32, va: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter_va(va, 0)?
+    let ap: u32 = 0
+    if c.u32(opt_state + 192) != 0 {
+        ap = va
+        let _ = c.vsnprintf(c.u32(opt_state + 192), PCAP_ERRBUF_SIZE, fmt, ap)
+    }
+    c.longjmp(opt_state, 1)?
+    c.leave(va - 16)
+}
+
+@overflow(wrap)
+fn intern_blocks(mut c: rt.Cx, opt_state: u32, ic: u32) needs { rt.World } {
+    let p: u32 = 0
+    let i: u32 = 0
+    let j: u32 = 0
+    let done1: i32 = 0
+    let _1: u32 = 0
+    while true {
+        // don't shadow global
+        done1 = 1
+        i = 0
+        while i < c.u32(opt_state + 204) {
+            c.set_u32(c.u32(c.u32(opt_state + 208) + i * 4) + 100, 0)
+            i += 1
+        }
+        mark_code(mut c, ic)
+        i = c.u32(opt_state + 204) - 1
+        while i != 0 {
+            i -= 1
+            if c.i32(c.u32(c.u32(opt_state + 208) + i * 4) + 24) != c.i32(ic + 4) {
+                continue
+            }
+            j = i + 1
+            while j < c.u32(opt_state + 204) {
+                if c.i32(c.u32(c.u32(opt_state + 208) + j * 4) + 24) != c.i32(ic + 4) {
+                    j += 1
+                    continue
+                }
+                if eq_blk(mut c, c.u32(c.u32(opt_state + 208) + i * 4), c.u32(c.u32(opt_state + 208) + j * 4)) != 0 {
+                    c.set_u32(c.u32(c.u32(opt_state + 208) + i * 4) + 100, if c.u32(c.u32(c.u32(opt_state + 208) + j * 4) + 100) != 0 { c.u32(c.u32(c.u32(opt_state + 208) + j * 4) + 100) } else { c.u32(c.u32(opt_state + 208) + j * 4) })
+                    break
+                }
+                j += 1
+            }
+        }
+        i = 0
+        while i < c.u32(opt_state + 204) {
+            p = c.u32(c.u32(opt_state + 208) + i * 4)
+            if c.u32(p + 60) == 0 {
+                i += 1
+                continue
+            }
+            if c.u32(c.u32(p + 60) + 100) != 0 {
+                done1 = 0
+                c.set_u32(p + 60, c.u32(c.u32(p + 60) + 100))
+            }
+            if c.u32(c.u32(p + 84) + 100) != 0 {
+                done1 = 0
+                c.set_u32(p + 84, c.u32(c.u32(p + 84) + 100))
+            }
+            i += 1
+        }
+        if done1 == 0 {
+            _1 = 1
+            continue
+        }
+        break
+    }
+}
+
+@overflow(wrap)
+fn find_inedges(mut c: rt.Cx, opt_state: u32, root: u32) needs { rt.World } {
+    let i: u32 = 0
+    let level: i32 = 0
+    let b: u32 = 0
+    i = 0
+    while i < c.u32(opt_state + 204) {
+        c.set_u32(c.u32(c.u32(opt_state + 208) + i * 4) + 112, 0)
+        i += 1
+    }
+    // Traverse the graph, adding each edge to the predecessor
+    // list of its successors.  Skip the leaves (i.e. level 0).
+    level = c.i32(root + 36)
+    while level > 0 {
+        b = c.u32(c.u32(opt_state + 228) + level.to_u32() * 4)
+        while b != 0 {
+            link_inedge(mut c, b + 48, c.u32(b + 60))
+            link_inedge(mut c, b + 72, c.u32(b + 84))
+            b = c.u32(b + 100)
+        }
+        level -= 1
+    }
+}
+
+@overflow(wrap)
+fn find_levels_r(mut c: rt.Cx, opt_state: u32, ic: u32, b: u32) needs { rt.World } {
+    let level: i32 = 0
+    if c.i32(b + 24) == c.i32(ic + 4) {
+        return
+    }
+    c.set_i32(b + 24, c.i32(ic + 4))
+    c.set_u32(b + 100, 0)
+    if c.u32(b + 60) != 0 {
+        find_levels_r(mut c, opt_state, ic, c.u32(b + 60))
+        find_levels_r(mut c, opt_state, ic, c.u32(b + 84))
+        level = (if c.i32(c.u32(b + 60) + 36) > c.i32(c.u32(b + 84) + 36) { c.i32(c.u32(b + 60) + 36) } else { c.i32(c.u32(b + 84) + 36) }) + 1
+    } else {
+        level = 0
+    }
+    c.set_i32(b + 36, level)
+    c.set_u32(b + 100, c.u32(c.u32(opt_state + 228) + level.to_u32() * 4))
+    c.set_u32(c.u32(opt_state + 228) + level.to_u32() * 4, b)
+}
+
+/// Level graph.  The levels go from 0 at the leaves to
+/// N_LEVELS at the root.  The opt_state->levels[] array points to the
+/// first node of the level list, whose elements are linked
+/// with the 'link' field of the struct block.
+@inline(always) @overflow(wrap)
+fn find_levels(mut c: rt.Cx, opt_state: u32, ic: u32) needs { rt.World } {
+    c.memset(c.u32(opt_state + 228), 0, c.u32(opt_state + 204) * 4)
+    c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+    find_levels_r(mut c, opt_state, ic, c.u32(ic))
+}
+
+/// Find dominator relationships.
+/// Assumes graph has been leveled.
+@overflow(wrap)
+fn find_dom(mut c: rt.Cx, opt_state: u32, root: u32) needs { rt.World } {
+    let i: u32 = 0
+    let level: i32 = 0
+    let b: u32 = 0
+    let x: u32 = 0
+    // Initialize sets to contain all nodes.
+    x = c.u32(opt_state + 236)
+    // In opt_init(), we've made sure the product doesn't overflow.
+    i = c.u32(opt_state + 204) * c.u32(opt_state + 220)
+    while i != 0 {
+        i -= 1
+        c.set_u32({ let _1 = x; x += 4; _1 }, 4294967295)
+    }
+    // Root starts off empty.
+    i = c.u32(opt_state + 220)
+    while i != 0 {
+        i -= 1
+        c.set_u32(c.u32(root + 104) + i * 4, 0)
+    }
+    // root->level is the highest level no found.
+    level = c.i32(root + 36)
+    while level >= 0 {
+        b = c.u32(c.u32(opt_state + 228) + level.to_u32() * 4)
+        while b != 0 {
+            c.set_u32(c.u32(b + 104) + c.u32(b) / 32 * 4, c.u32(c.u32(b + 104) + c.u32(b) / 32 * 4) | (1u32 << (c.u32(b) % 32)))
+            if c.u32(b + 60) == 0 {
+                b = c.u32(b + 100)
+                continue
+            }
+            let _x: u32 = c.u32(c.u32(b + 60) + 104)
+            let _y: u32 = c.u32(b + 104)
+            let _n: u32 = c.u32(opt_state + 220)
+            while true {
+                let _4 = { let _2 = _x; _x += 4; _2 }
+                c.set_u32(_4, c.u32(_4) & c.u32({ let _3 = _y; _y += 4; _3 }))
+                if !({ _n -= 1; _n } != 0) { break }
+            }
+            let _x_2: u32 = c.u32(c.u32(b + 84) + 104)
+            let _y_2: u32 = c.u32(b + 104)
+            let _n_2: u32 = c.u32(opt_state + 220)
+            while true {
+                let _7 = { let _5 = _x_2; _x_2 += 4; _5 }
+                c.set_u32(_7, c.u32(_7) & c.u32({ let _6 = _y_2; _y_2 += 4; _6 }))
+                if !({ _n_2 -= 1; _n_2 } != 0) { break }
+            }
+            b = c.u32(b + 100)
+        }
+        level -= 1
+    }
+}
+
+@overflow(wrap)
+fn propedom(mut c: rt.Cx, opt_state: u32, ep: u32) needs { rt.World } {
+    c.set_u32(c.u32(ep + 8) + c.u32(ep) / 32 * 4, c.u32(c.u32(ep + 8) + c.u32(ep) / 32 * 4) | (1u32 << (c.u32(ep) % 32)))
+    if c.u32(ep + 12) != 0 {
+        let _x: u32 = c.u32(c.u32(ep + 12) + 56)
+        let _y: u32 = c.u32(ep + 8)
+        let _n: u32 = c.u32(opt_state + 224)
+        while true {
+            let _3 = { let _1 = _x; _x += 4; _1 }
+            c.set_u32(_3, c.u32(_3) & c.u32({ let _2 = _y; _y += 4; _2 }))
+            if !({ _n -= 1; _n } != 0) { break }
+        }
+        let _x_2: u32 = c.u32(c.u32(ep + 12) + 80)
+        let _y_2: u32 = c.u32(ep + 8)
+        let _n_2: u32 = c.u32(opt_state + 224)
+        while true {
+            let _6 = { let _4 = _x_2; _x_2 += 4; _4 }
+            c.set_u32(_6, c.u32(_6) & c.u32({ let _5 = _y_2; _y_2 += 4; _5 }))
+            if !({ _n_2 -= 1; _n_2 } != 0) { break }
+        }
+    }
+}
+
+/// Compute edge dominators.
+/// Assumes graph has been leveled and predecessors established.
+@overflow(wrap)
+fn find_edom(mut c: rt.Cx, opt_state: u32, root: u32) needs { rt.World } {
+    let i: u32 = 0
+    let x: u32 = 0
+    let level: i32 = 0
+    let b: u32 = 0
+    x = c.u32(opt_state + 244)
+    // In opt_init(), we've made sure the product doesn't overflow.
+    i = c.u32(opt_state + 212) * c.u32(opt_state + 224)
+    while i != 0 {
+        i -= 1
+        c.set_u32(x + i * 4, 4294967295)
+    }
+    // root->level is the highest level no found.
+    c.memset(c.u32(root + 56), 0, c.u32(opt_state + 224) * 4)
+    c.memset(c.u32(root + 80), 0, c.u32(opt_state + 224) * 4)
+    level = c.i32(root + 36)
+    while level >= 0 {
+        b = c.u32(c.u32(opt_state + 228) + level.to_u32() * 4)
+        while b != 0 {
+            propedom(mut c, opt_state, b + 48)
+            propedom(mut c, opt_state, b + 72)
+            b = c.u32(b + 100)
+        }
+        level -= 1
+    }
+}
+
+/// Find the backwards transitive closure of the flow graph.  These sets
+/// are backwards in the sense that we find the set of nodes that reach
+/// a given node, not the set of nodes that can be reached by a node.
+///
+/// Assumes graph has been leveled.
+@overflow(wrap)
+fn find_closure(mut c: rt.Cx, opt_state: u32, root: u32) needs { rt.World } {
+    let level: i32 = 0
+    let b: u32 = 0
+    // Initialize sets to contain no nodes.
+    c.memset(c.u32(opt_state + 240), 0, c.u32(opt_state + 204) * c.u32(opt_state + 220) * 4)
+    // root->level is the highest level no found.
+    level = c.i32(root + 36)
+    while level >= 0 {
+        b = c.u32(c.u32(opt_state + 228) + level.to_u32() * 4)
+        while b != 0 {
+            c.set_u32(c.u32(b + 108) + c.u32(b) / 32 * 4, c.u32(c.u32(b + 108) + c.u32(b) / 32 * 4) | (1u32 << (c.u32(b) % 32)))
+            if c.u32(b + 60) == 0 {
+                b = c.u32(b + 100)
+                continue
+            }
+            let _x: u32 = c.u32(c.u32(b + 60) + 108)
+            let _y: u32 = c.u32(b + 108)
+            let _n: u32 = c.u32(opt_state + 220)
+            while true {
+                let _3 = { let _1 = _x; _x += 4; _1 }
+                c.set_u32(_3, c.u32(_3) | c.u32({ let _2 = _y; _y += 4; _2 }))
+                if !({ _n -= 1; _n } != 0) { break }
+            }
+            let _x_2: u32 = c.u32(c.u32(b + 84) + 108)
+            let _y_2: u32 = c.u32(b + 108)
+            let _n_2: u32 = c.u32(opt_state + 220)
+            while true {
+                let _6 = { let _4 = _x_2; _x_2 += 4; _4 }
+                c.set_u32(_6, c.u32(_6) | c.u32({ let _5 = _y_2; _y_2 += 4; _5 }))
+                if !({ _n_2 -= 1; _n_2 } != 0) { break }
+            }
+            b = c.u32(b + 100)
+        }
+        level -= 1
+    }
+}
+
+/// Return the register number that is used by s.
+///
+/// Returns ATOM_A if A is used, ATOM_X if X is used, AX_ATOM if both A and X
+/// are used, the scratch memory location's number if a scratch memory
+/// location is used (e.g., 0 for M[0]), or -1 if none of those are used.
+///
+/// The implementation should probably change to an array access.
+@overflow(wrap)
+fn atomuse(mut c: rt.Cx, s: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let c_: i32 = c.i32(s)
+    if c_ == NOP {
+        return -1
+    }
+    match c_ & 7 {
+        BPF_RET => {
+            return if (c_ & 24) == BPF_A { BPF_MEMWORDS } else { if (c_ & 24) == BPF_X { X_ATOM } else { -1 } }
+        }
+        BPF_LD | BPF_LDX => {
+            // As there are fewer than 2^31 memory locations,
+            // s->k should be convertible to int without problems.
+            return if (c_ & 224) == BPF_IND { X_ATOM } else { if (c_ & 224) == BPF_MEM { c.u32(s + 12).to_i32() } else { -1 } }
+        }
+        BPF_ST => {
+            return BPF_MEMWORDS
+        }
+        BPF_STX => {
+            return X_ATOM
+        }
+        BPF_JMP | BPF_ALU => {
+            if (c_ & 8) == BPF_X {
+                return AX_ATOM
+            }
+            return BPF_MEMWORDS
+        }
+        BPF_MISC => {
+            return if (c_ & 248) == BPF_TXA { X_ATOM } else { BPF_MEMWORDS }
+        }
+        _ => {}
+    }
+    c.abort()?; return 0
+    0
+}
+
+/// Return the register number that is defined by 's'.  We assume that
+/// a single stmt cannot define more than one register.  If no register
+/// is defined, return -1.
+///
+/// The implementation should probably change to an array access.
+@overflow(wrap)
+fn atomdef(mut c: rt.Cx, s: u32) -> i32 needs { rt.World } {
+    if c.i32(s) == NOP {
+        return -1
+    }
+    match c.i32(s) & 7 {
+        BPF_LD | BPF_ALU => {
+            return BPF_MEMWORDS
+        }
+        BPF_LDX => {
+            return X_ATOM
+        }
+        BPF_ST | BPF_STX => {
+            return c.u32(s + 12).to_i32()
+        }
+        BPF_MISC => {
+            return if (c.i32(s) & 248) == BPF_TAX { X_ATOM } else { BPF_MEMWORDS }
+        }
+        _ => {}
+    }
+    return -1
+}
+
+/// Compute the sets of registers used, defined, and killed by 'b'.
+///
+/// "Used" means that a statement in 'b' uses the register before any
+/// statement in 'b' defines it, i.e. it uses the value left in
+/// that register by a predecessor block of this block.
+/// "Defined" means that a statement in 'b' defines it.
+/// "Killed" means that a statement in 'b' defines it before any
+/// statement in 'b' uses it, i.e. it kills the value left in that
+/// register by a predecessor block of this block.
+@overflow(wrap)
+fn compute_local_ud(mut c: rt.Cx, b: u32) needs { rt.World } fails { rt.Thrown } {
+    let s: u32 = 0
+    let def: u32 = 0
+    let use: u32 = 0
+    let killed: u32 = 0
+    let atom: i32 = 0
+    s = c.u32(b + 4)
+    while s != 0 {
+        if c.i32(s) == NOP {
+            s = c.u32(s + 16)
+            continue
+        }
+        atom = atomuse(mut c, s)?
+        if atom >= 0 {
+            if atom == AX_ATOM {
+                if def & 131072 == 0 {
+                    use |= 131072
+                }
+                if def & 65536 == 0 {
+                    use |= 65536
+                }
+            } else {
+                if atom < N_ATOMS {
+                    if def & (1i32 << atom).to_u32() == 0 {
+                        use |= (1i32 << atom).to_u32()
+                    }
+                } else {
+                    c.abort()?; return
+                }
+            }
+        }
+        atom = atomdef(mut c, s)
+        if atom >= 0 {
+            if use & (1i32 << atom).to_u32() == 0 {
+                killed |= (1i32 << atom).to_u32()
+            }
+            def |= (1i32 << atom).to_u32()
+        }
+        s = c.u32(s + 16)
+    }
+    if (c.i32(b + 8) & 7) == BPF_JMP {
+        // XXX - what about RET?
+        atom = atomuse(mut c, b + 8)?
+        if atom >= 0 {
+            if atom == AX_ATOM {
+                if def & 131072 == 0 {
+                    use |= 131072
+                }
+                if def & 65536 == 0 {
+                    use |= 65536
+                }
+            } else {
+                if atom < N_ATOMS {
+                    if def & (1i32 << atom).to_u32() == 0 {
+                        use |= (1i32 << atom).to_u32()
+                    }
+                } else {
+                    c.abort()?; return
+                }
+            }
+        }
+    }
+    c.set_u32(b + 116, def)
+    c.set_u32(b + 120, killed)
+    c.set_u32(b + 124, use)
+}
+
+/// Assume graph is already leveled.
+@overflow(wrap)
+fn find_ud(mut c: rt.Cx, opt_state: u32, root: u32) needs { rt.World } fails { rt.Thrown } {
+    let i: i32 = 0
+    let maxlevel: i32 = 0
+    let p: u32 = 0
+    // root->level is the highest level no found;
+    // count down from there.
+    maxlevel = c.i32(root + 36)
+    i = maxlevel
+    while i >= 0 {
+        p = c.u32(c.u32(opt_state + 228) + i.to_u32() * 4)
+        while p != 0 {
+            compute_local_ud(mut c, p)?
+            c.set_u32(p + 128, 0)
+            p = c.u32(p + 100)
+        }
+        i -= 1
+    }
+    i = 1
+    while i <= maxlevel {
+        p = c.u32(c.u32(opt_state + 228) + i.to_u32() * 4)
+        while p != 0 {
+            c.set_u32(p + 128, c.u32(p + 128) | (c.u32(c.u32(p + 60) + 124) | c.u32(c.u32(p + 84) + 124)))
+            c.set_u32(p + 124, c.u32(p + 124) | (c.u32(p + 128) & ~c.u32(p + 120)))
+            p = c.u32(p + 100)
+        }
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn init_val(mut c: rt.Cx, opt_state: u32) needs { rt.World } {
+    c.set_u32(opt_state + 1100, 0)
+    c.set_u32(opt_state + 1116, c.u32(opt_state + 1112))
+    c.memset(c.u32(opt_state + 1108), 0, c.u32(opt_state + 1104) * 8)
+    let _ = c.memset(opt_state + 248, 0, 852)
+}
+
+/// Because we really don't have an IR, this stuff is a little messy.
+///
+/// This routine looks in the table of existing value number for a value
+/// with generated from an operation with the specified opcode and
+/// the specified values.  If it finds it, it returns its value number,
+/// otherwise it makes a new entry in the table and returns the
+/// value number of that entry.
+@overflow(wrap)
+fn F_(mut c: rt.Cx, opt_state: u32, code: i32, v0: u32, v1: u32) -> u32 needs { rt.World } {
+    let hash: u32 = 0
+    let val: u32 = 0
+    let p: u32 = 0
+    hash = code.to_u32() ^ (v0 << 4) ^ (v1 << 8)
+    hash = hash % MODULUS
+    p = c.u32(opt_state + hash * 4 + 248)
+    while p != 0 {
+        if c.i32(p) == code && c.u32(p + 4) == v0 && c.u32(p + 8) == v1 {
+            return c.i32(p + 12).to_u32()
+        }
+        p = c.u32(p + 16)
+    }
+    // Not found.  Allocate a new value, and assign it a new
+    // value number.
+    //
+    // opt_state->curval starts out as 0, which means VAL_UNKNOWN; we
+    // increment it before using it as the new value number, which
+    // means we never assign VAL_UNKNOWN.
+    //
+    // XXX - unless we overflow, but we probably won't have 2^32-1
+    // values; we treat 32 bits as effectively infinite.
+    val = { c.set_u32(opt_state + 1100, c.u32(opt_state + 1100) + 1); c.u32(opt_state + 1100) }
+    if (code & 224) == BPF_IMM && ((code & 7) == BPF_LD || (code & 7) == BPF_LDX) {
+        c.set_u32(c.u32(opt_state + 1108) + val * 8 + 4, v0)
+        c.set_i32(c.u32(opt_state + 1108) + val * 8, 1)
+    }
+    p = { let _1 = c.u32(opt_state + 1116); c.set_u32(opt_state + 1116, c.u32(opt_state + 1116) + 20); _1 }
+    c.set_i32(p + 12, val.to_i32())
+    c.set_i32(p, code)
+    c.set_u32(p + 4, v0)
+    c.set_u32(p + 8, v1)
+    c.set_u32(p + 16, c.u32(opt_state + hash * 4 + 248))
+    c.set_u32(opt_state + hash * 4 + 248, p)
+    return val
+}
+
+@inline(always) @overflow(wrap)
+fn vstore(mut c: rt.Cx, s: u32, valp: u32, newval: u32, alter: i32) needs { rt.World } {
+    if alter != 0 && newval != VAL_UNKNOWN && c.u32(valp) == newval {
+        c.set_i32(s, NOP)
+    } else {
+        c.set_u32(valp, newval)
+    }
+}
+
+/// Do constant-folding on binary operators.
+/// (Unary operators are handled elsewhere.)
+@overflow(wrap)
+fn fold_op(mut c: rt.Cx, opt_state: u32, s: u32, v0: u32, v1: u32) needs { rt.World } fails { rt.Thrown } {
+    let a: u32 = 0
+    let b: u32 = 0
+    a = c.u32(c.u32(opt_state + 1108) + v0 * 8 + 4)
+    b = c.u32(c.u32(opt_state + 1108) + v1 * 8 + 4)
+    match c.i32(s) & 240 {
+        BPF_ADD => {
+            a += b
+        }
+        BPF_SUB => {
+            a -= b
+        }
+        BPF_MUL => {
+            a *= b
+        }
+        BPF_DIV => {
+            if b == 0 {
+                opt_error(mut c, opt_state, S + 264, c.va(rt.NO_ARGS))?  // "division by zero"
+            }
+            a = rt.div_u32(a, b)
+        }
+        BPF_MOD => {
+            if b == 0 {
+                opt_error(mut c, opt_state, S + 281, c.va(rt.NO_ARGS))?  // "modulus by zero"
+            }
+            a = rt.rem_u32(a, b)
+        }
+        BPF_AND => {
+            a &= b
+        }
+        BPF_OR => {
+            a |= b
+        }
+        BPF_XOR => {
+            a ^= b
+        }
+        BPF_LSH => {
+            // A left shift of more than the width of the type
+            // is undefined in C; we'll just treat it as shifting
+            // all the bits out.
+            //
+            // XXX - the BPF interpreter doesn't check for this,
+            // so its behavior is dependent on the behavior of
+            // the processor on which it's running.  There are
+            // processors on which it shifts all the bits out
+            // and processors on which it does no shift.
+            if b < 32 {
+                a <<= b
+            } else {
+                a = 0
+            }
+        }
+        BPF_RSH => {
+            // A right shift of more than the width of the type
+            // is undefined in C; we'll just treat it as shifting
+            // all the bits out.
+            //
+            // XXX - the BPF interpreter doesn't check for this,
+            // so its behavior is dependent on the behavior of
+            // the processor on which it's running.  There are
+            // processors on which it shifts all the bits out
+            // and processors on which it does no shift.
+            if b < 32 {
+                a >>= b
+            } else {
+                a = 0
+            }
+        }
+        _ => {
+            c.abort()?; return
+        }
+    }
+    c.set_u32(s + 12, a)
+    c.set_i32(s, 0)
+    // XXX - optimizer loop detection.
+    c.set_i32(opt_state + 200, 1)
+    c.set_i32(opt_state + 196, 0)
+}
+
+@inline @overflow(wrap)
+fn this_op(mut c: rt.Cx, s: u32) -> u32 needs { rt.World } {
+    let s = s
+    while s != 0 && c.i32(s) == NOP {
+        s = c.u32(s + 16)
+    }
+    return s
+}
+
+@inline(always) @overflow(wrap)
+fn opt_not(mut c: rt.Cx, b: u32) needs { rt.World } {
+    let tmp: u32 = c.u32(b + 60)
+    c.set_u32(b + 60, c.u32(b + 84))
+    c.set_u32(b + 84, tmp)
+}
+
+@overflow(wrap)
+fn opt_peep(mut c: rt.Cx, opt_state: u32, b: u32) needs { rt.World } fails { rt.Thrown } {
+    let s: u32 = 0
+    let next: u32 = 0
+    let last: u32 = 0
+    let val: u32 = 0
+    s = c.u32(b + 4)
+    if s == 0 {
+        return
+    }
+    last = s
+    while true {
+        // empty
+        // empty
+        // Skip over nops.
+        s = this_op(mut c, s)
+        if s == 0 {
+            break
+        }
+        // nothing left in the block
+        // Find the next real instruction after that one
+        // (skipping nops).
+        next = this_op(mut c, c.u32(s + 16))
+        if next == 0 {
+            break
+        }
+        // no next instruction
+        last = next
+        // st  M[k]	-->	st  M[k]
+        // ldx M[k]		tax
+        if c.i32(s) == BPF_ST && c.i32(next) == 97 && c.u32(s + 12) == c.u32(next + 12) {
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+            c.set_i32(next, 7)
+        }
+        // ld  #k	-->	ldx  #k
+        // tax			txa
+        if c.i32(s) == 0 && c.i32(next) == 7 {
+            c.set_i32(s, 1)
+            c.set_i32(next, 135)
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+        }
+        // This is an ugly special case, but it happens
+        // when you say tcp[k] or udp[k] where k is a constant.
+        if c.i32(s) == 0 {
+            let add: u32 = 0
+            let tax: u32 = 0
+            let ild: u32 = 0
+            // Check that X isn't used on exit from this
+            // block (which the optimizer might cause).
+            // We know the code generator won't generate
+            // any local dependencies.
+            if c.u32(b + 128) & 131072 != 0 {
+                s = next
+                continue
+            }
+            // Check that the instruction following the ldi
+            // is an addx, or it's an ldxms with an addx
+            // following it (with 0 or more nops between the
+            // ldxms and addx).
+            if c.i32(next) != 177 {
+                add = next
+            } else {
+                add = this_op(mut c, c.u32(next + 16))
+            }
+            if add == 0 || c.i32(add) != 12 {
+                s = next
+                continue
+            }
+            // Check that a tax follows that (with 0 or more
+            // nops between them).
+            tax = this_op(mut c, c.u32(add + 16))
+            if tax == 0 || c.i32(tax) != 7 {
+                s = next
+                continue
+            }
+            // Check that an ild follows that (with 0 or more
+            // nops between them).
+            ild = this_op(mut c, c.u32(tax + 16))
+            if ild == 0 || (c.i32(ild) & 7) != BPF_LD || (c.i32(ild) & 224) != BPF_IND {
+                s = next
+                continue
+            }
+            // We want to turn this sequence:
+            //
+            // (004) ldi     #0x2		{s}
+            // (005) ldxms   [14]		{next}  -- optional
+            // (006) addx			{add}
+            // (007) tax			{tax}
+            // (008) ild     [x+0]		{ild}
+            //
+            // into this sequence:
+            //
+            // (004) nop
+            // (005) ldxms   [14]
+            // (006) nop
+            // (007) nop
+            // (008) ild     [x+2]
+            //
+            // XXX We need to check that X is not
+            // subsequently used, because we want to change
+            // what'll be in it after this sequence.
+            //
+            // We know we can eliminate the accumulator
+            // modifications earlier in the sequence since
+            // it is defined by the last stmt of this sequence
+            // (i.e., the last statement of the sequence loads
+            // a value into the accumulator, so we can eliminate
+            // earlier operations on the accumulator).
+            c.set_u32(ild + 12, c.u32(ild + 12) + c.u32(s + 12))
+            c.set_i32(s, NOP)
+            c.set_i32(add, NOP)
+            c.set_i32(tax, NOP)
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+        }
+        s = next
+    }
+    // If the comparison at the end of a block is an equality
+    // comparison against a constant, and nobody uses the value
+    // we leave in the A register at the end of a block, and
+    // the operation preceding the comparison is an arithmetic
+    // operation, we can sometime optimize it away.
+    if c.i32(b + 8) == 21 && c.u32(b + 128) & 65536 == 0 {
+        // We can optimize away certain subtractions of the
+        // X register.
+        if c.i32(last) == 28 {
+            val = c.u32(b + 204)
+            if c.i32(c.u32(opt_state + 1108) + val * 8) != 0 {
+                // If we have a subtract to do a comparison,
+                // and the X register is a known constant,
+                // we can merge this value into the
+                // comparison:
+                //
+                // sub x  ->	nop
+                // jeq #y	jeq #(x+y)
+                c.set_u32(b + 20, c.u32(b + 20) + c.u32(c.u32(opt_state + 1108) + val * 8 + 4))
+                c.set_i32(last, NOP)
+                // XXX - optimizer loop detection.
+                c.set_i32(opt_state + 200, 1)
+                c.set_i32(opt_state + 196, 0)
+            } else {
+                if c.u32(b + 20) == 0 {
+                    // If the X register isn't a constant,
+                    // and the comparison in the test is
+                    // against 0, we can compare with the
+                    // X register, instead:
+                    //
+                    // sub x  ->	nop
+                    // jeq #0	jeq x
+                    c.set_i32(last, NOP)
+                    c.set_i32(b + 8, 29)
+                    // XXX - optimizer loop detection.
+                    c.set_i32(opt_state + 200, 1)
+                    c.set_i32(opt_state + 196, 0)
+                }
+            }
+        } else {
+            // Likewise, a constant subtract can be simplified:
+            //
+            // sub #x ->	nop
+            // jeq #y ->	jeq #(x+y)
+            if c.i32(last) == 20 {
+                c.set_i32(last, NOP)
+                c.set_u32(b + 20, c.u32(b + 20) + c.u32(last + 12))
+                // XXX - optimizer loop detection.
+                c.set_i32(opt_state + 200, 1)
+                c.set_i32(opt_state + 196, 0)
+            } else {
+                // And, similarly, a constant AND can be simplified
+                // if we're testing against 0, i.e.:
+                //
+                // and #k	nop
+                // jeq #0  ->	jset #k
+                if c.i32(last) == 84 && c.u32(b + 20) == 0 {
+                    c.set_u32(b + 20, c.u32(last + 12))
+                    c.set_i32(b + 8, 69)
+                    c.set_i32(last, NOP)
+                    // XXX - optimizer loop detection.
+                    c.set_i32(opt_state + 200, 1)
+                    c.set_i32(opt_state + 196, 0)
+                    opt_not(mut c, b)
+                }
+            }
+        }
+    }
+    // jset #0        ->   never
+    // jset #ffffffff ->   always
+    if c.i32(b + 8) == 69 {
+        if c.u32(b + 20) == 0 {
+            c.set_u32(b + 60, c.u32(b + 84))
+        }
+        if c.u32(b + 20) == 4294967295 {
+            c.set_u32(b + 84, c.u32(b + 60))
+        }
+    }
+    // If we're comparing against the index register, and the index
+    // register is a known constant, we can just compare against that
+    // constant.
+    val = c.u32(b + 204)
+    if c.i32(c.u32(opt_state + 1108) + val * 8) != 0 && (c.i32(b + 8) & 8) == BPF_X {
+        let v: u32 = c.u32(c.u32(opt_state + 1108) + val * 8 + 4)
+        c.set_i32(b + 8, c.i32(b + 8) & (-9))
+        c.set_u32(b + 20, v)
+    }
+    // If the accumulator is a known constant, we can compute the
+    // comparison result.
+    val = c.u32(b + 200)
+    if c.i32(c.u32(opt_state + 1108) + val * 8) != 0 && (c.i32(b + 8) & 8) == BPF_K {
+        let v_2: u32 = c.u32(c.u32(opt_state + 1108) + val * 8 + 4)
+        match c.i32(b + 8) & 240 {
+            BPF_JEQ => {
+                v_2 = rt.int(v_2 == c.u32(b + 20)).to_u32()
+            }
+            BPF_JGT => {
+                v_2 = rt.int(v_2 > c.u32(b + 20)).to_u32()
+            }
+            BPF_JGE => {
+                v_2 = rt.int(v_2 >= c.u32(b + 20)).to_u32()
+            }
+            BPF_JSET => {
+                v_2 &= c.u32(b + 20)
+            }
+            _ => {
+                c.abort()?; return
+            }
+        }
+        if c.u32(b + 84) != c.u32(b + 60) {
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+        }
+        if v_2 != 0 {
+            c.set_u32(b + 84, c.u32(b + 60))
+        } else {
+            c.set_u32(b + 60, c.u32(b + 84))
+        }
+    }
+}
+
+/// Compute the symbolic value of expression of 's', and update
+/// anything it defines in the value table 'val'.  If 'alter' is true,
+/// do various optimizations.  This code would be cleaner if symbolic
+/// evaluation and code transformations weren't folded together.
+@overflow(wrap)
+fn opt_stmt(mut c: rt.Cx, opt_state: u32, s: u32, val: u32, alter: i32) needs { rt.World } fails { rt.Thrown } {
+    let op: i32 = 0
+    let v: u32 = 0
+    match c.i32(s) {
+        32i32 | 40i32 | 48i32 => {
+            v = F_(mut c, opt_state, c.i32(s), c.u32(s + 12), 0)
+            vstore(mut c, s, val + 64, v, alter)
+        }
+        64i32 | 72i32 | 80i32 => {
+            v = c.u32(val + 68)
+            if alter != 0 && c.i32(c.u32(opt_state + 1108) + v * 8) != 0 {
+                c.set_i32(s, 32 | (c.i32(s) & 24))
+                c.set_u32(s + 12, c.u32(s + 12) + c.u32(c.u32(opt_state + 1108) + v * 8 + 4))
+                v = F_(mut c, opt_state, c.i32(s), c.u32(s + 12), 0)
+                // XXX - optimizer loop detection.
+                c.set_i32(opt_state + 200, 1)
+                c.set_i32(opt_state + 196, 0)
+            } else {
+                v = F_(mut c, opt_state, c.i32(s), c.u32(s + 12), v)
+            }
+            vstore(mut c, s, val + 64, v, alter)
+        }
+        128i32 => {
+            v = F_(mut c, opt_state, c.i32(s), 0, 0)
+            vstore(mut c, s, val + 64, v, alter)
+        }
+        0i32 => {
+            v = F_(mut c, opt_state, 0, c.u32(s + 12), 0)
+            vstore(mut c, s, val + 64, v, alter)
+        }
+        1i32 => {
+            v = F_(mut c, opt_state, 0, c.u32(s + 12), 0)
+            vstore(mut c, s, val + 68, v, alter)
+        }
+        177i32 => {
+            v = F_(mut c, opt_state, c.i32(s), c.u32(s + 12), 0)
+            vstore(mut c, s, val + 68, v, alter)
+        }
+        132i32 => {
+            if alter != 0 && c.i32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8) != 0 {
+                c.set_i32(s, 0)
+                // Do this negation as unsigned arithmetic; that's
+                // what modern BPF engines do, and it guarantees
+                // that all possible values can be negated.  (Yeah,
+                // negating 0x80000000, the minimum signed 32-bit
+                // two's-complement value, results in 0x80000000,
+                // so it's still negative, but we *should* be doing
+                // all unsigned arithmetic here, to match what
+                // modern BPF engines do.)
+                //
+                // Express it as 0U - (unsigned value) so that we
+                // don't get compiler warnings about negating an
+                // unsigned value and don't get UBSan warnings
+                // about the result of negating 0x80000000 being
+                // undefined.
+                c.set_u32(s + 12, 0 - c.u32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8 + 4))
+                c.set_u32(val + 64, F_(mut c, opt_state, 0, c.u32(s + 12), 0))
+            } else {
+                c.set_u32(val + 64, F_(mut c, opt_state, c.i32(s), c.u32(val + 64), 0))
+            }
+        }
+        4i32 | 20i32 | 36i32 | 52i32 | 148i32 | 84i32 | 68i32 | 164i32 | 100i32 | 116i32 => {
+            while true {
+                op = c.i32(s) & 240
+                if alter != 0 {
+                    if c.u32(s + 12) == 0 {
+                        // Optimize operations where the constant
+                        // is zero.
+                        //
+                        // Don't optimize away "sub #0"
+                        // as it may be needed later to
+                        // fixup the generated math code.
+                        //
+                        // Fail if we're dividing by zero or taking
+                        // a modulus by zero.
+                        if op == BPF_ADD || op == BPF_LSH || op == BPF_RSH || op == BPF_OR || op == BPF_XOR {
+                            c.set_i32(s, NOP)
+                            break
+                        }
+                        if op == BPF_MUL || op == BPF_AND {
+                            c.set_i32(s, 0)
+                            c.set_u32(val + 64, F_(mut c, opt_state, 0, c.u32(s + 12), 0))
+                            break
+                        }
+                        if op == BPF_DIV {
+                            opt_error(mut c, opt_state, S + 264, c.va(rt.NO_ARGS))?  // "division by zero"
+                        }
+                        if op == BPF_MOD {
+                            opt_error(mut c, opt_state, S + 281, c.va(rt.NO_ARGS))?  // "modulus by zero"
+                        }
+                    }
+                    if c.i32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8) != 0 {
+                        fold_op(mut c, opt_state, s, c.u32(val + 64), F_(mut c, opt_state, 0, c.u32(s + 12), 0))?
+                        c.set_u32(val + 64, F_(mut c, opt_state, 0, c.u32(s + 12), 0))
+                        break
+                    }
+                }
+                c.set_u32(val + 64, F_(mut c, opt_state, c.i32(s), c.u32(val + 64), F_(mut c, opt_state, 0, c.u32(s + 12), 0)))
+                break
+            }
+        }
+        12i32 | 28i32 | 44i32 | 60i32 | 156i32 | 92i32 | 76i32 | 172i32 | 108i32 | 124i32 => {
+            while true {
+                op = c.i32(s) & 240
+                if alter != 0 && c.i32(c.u32(opt_state + 1108) + c.u32(val + 68) * 8) != 0 {
+                    if c.i32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8) != 0 {
+                        fold_op(mut c, opt_state, s, c.u32(val + 64), c.u32(val + 68))?
+                        c.set_u32(val + 64, F_(mut c, opt_state, 0, c.u32(s + 12), 0))
+                    } else {
+                        c.set_i32(s, 4 | op)
+                        c.set_u32(s + 12, c.u32(c.u32(opt_state + 1108) + c.u32(val + 68) * 8 + 4))
+                        if (op == BPF_LSH || op == BPF_RSH) && c.u32(s + 12) > 31 {
+                            opt_error(mut c, opt_state, S + 297, c.va(rt.NO_ARGS))?  // "shift by more than 31 bits"
+                        }
+                        // XXX - optimizer loop detection.
+                        c.set_i32(opt_state + 200, 1)
+                        c.set_i32(opt_state + 196, 0)
+                        c.set_u32(val + 64, F_(mut c, opt_state, c.i32(s), c.u32(val + 64), F_(mut c, opt_state, 0, c.u32(s + 12), 0)))
+                    }
+                    break
+                }
+                // Check if we're doing something to an accumulator
+                // that is 0, and simplify.  This may not seem like
+                // much of a simplification but it could open up further
+                // optimizations.
+                // XXX We could also check for mul by 1, etc.
+                if alter != 0 && c.i32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8) != 0 && c.u32(c.u32(opt_state + 1108) + c.u32(val + 64) * 8 + 4) == 0 {
+                    if op == BPF_ADD || op == BPF_OR || op == BPF_XOR {
+                        c.set_i32(s, 135)
+                        vstore(mut c, s, val + 64, c.u32(val + 68), alter)
+                        break
+                    } else {
+                        if op == BPF_MUL || op == BPF_DIV || op == BPF_MOD || op == BPF_AND || op == BPF_LSH || op == BPF_RSH {
+                            c.set_i32(s, 0)
+                            c.set_u32(s + 12, 0)
+                            vstore(mut c, s, val + 64, F_(mut c, opt_state, 0, c.u32(s + 12), 0), alter)
+                            break
+                        } else {
+                            if op == BPF_NEG {
+                                c.set_i32(s, NOP)
+                                break
+                            }
+                        }
+                    }
+                }
+                c.set_u32(val + 64, F_(mut c, opt_state, c.i32(s), c.u32(val + 64), c.u32(val + 68)))
+                break
+            }
+        }
+        135i32 => {
+            vstore(mut c, s, val + 64, c.u32(val + 68), alter)
+        }
+        96i32 => {
+            v = c.u32(val + c.u32(s + 12) * 4)
+            if alter != 0 && c.i32(c.u32(opt_state + 1108) + v * 8) != 0 {
+                c.set_i32(s, 0)
+                c.set_u32(s + 12, c.u32(c.u32(opt_state + 1108) + v * 8 + 4))
+                // XXX - optimizer loop detection.
+                c.set_i32(opt_state + 200, 1)
+                c.set_i32(opt_state + 196, 0)
+            }
+            vstore(mut c, s, val + 64, v, alter)
+        }
+        7i32 => {
+            vstore(mut c, s, val + 68, c.u32(val + 64), alter)
+        }
+        97i32 => {
+            v = c.u32(val + c.u32(s + 12) * 4)
+            if alter != 0 && c.i32(c.u32(opt_state + 1108) + v * 8) != 0 {
+                c.set_i32(s, 1)
+                c.set_u32(s + 12, c.u32(c.u32(opt_state + 1108) + v * 8 + 4))
+                // XXX - optimizer loop detection.
+                c.set_i32(opt_state + 200, 1)
+                c.set_i32(opt_state + 196, 0)
+            }
+            vstore(mut c, s, val + 68, v, alter)
+        }
+        BPF_ST => {
+            vstore(mut c, s, val + c.u32(s + 12) * 4, c.u32(val + 64), alter)
+        }
+        BPF_STX => {
+            vstore(mut c, s, val + c.u32(s + 12) * 4, c.u32(val + 68), alter)
+        }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn deadstmt(mut c: rt.Cx, opt_state: u32, s: u32, last: u32) needs { rt.World } fails { rt.Thrown } {
+    let atom: i32 = atomuse(mut c, s)?
+    if atom >= 0 {
+        if atom == AX_ATOM {
+            c.set_u32(last + 68, 0)
+            c.set_u32(last + 64, 0)
+        } else {
+            c.set_u32(last + atom.to_u32() * 4, 0)
+        }
+    }
+    atom = atomdef(mut c, s)
+    if atom >= 0 {
+        if c.u32(last + atom.to_u32() * 4) != 0 {
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+            c.set_i32(c.u32(last + atom.to_u32() * 4), NOP)
+        }
+        c.set_u32(last + atom.to_u32() * 4, s)
+    }
+}
+
+@overflow(wrap)
+fn opt_deadstores(mut c: rt.Cx, opt_state: u32, b: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(72)?
+    let last = fp
+    let s: u32 = 0
+    let atom: i32 = 0
+    c.memset(last, 0, 72)
+    s = c.u32(b + 4)
+    while s != 0 {
+        deadstmt(mut c, opt_state, s, last)?
+        s = c.u32(s + 16)
+    }
+    deadstmt(mut c, opt_state, b + 8, last)?
+    atom = 0
+    while atom < N_ATOMS {
+        if c.u32(last + atom.to_u32() * 4) != 0 && c.u32(b + 128) & (1i32 << atom).to_u32() == 0 {
+            c.set_i32(c.u32(last + atom.to_u32() * 4), NOP)
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+        }
+        atom += 1
+    }
+    c.leave(fp)
+}
+
+@overflow(wrap)
+fn opt_blk(mut c: rt.Cx, opt_state: u32, b: u32, do_stmts: i32) needs { rt.World } fails { rt.Thrown } {
+    let s: u32 = 0
+    let p: u32 = 0
+    let i: i32 = 0
+    let aval: u32 = 0
+    let xval: u32 = 0
+    // Initialize the atom values.
+    p = c.u32(b + 112)
+    if p == 0 {
+        // We have no predecessors, so everything is undefined
+        // upon entry to this block.
+        let _ = c.memset(b + 136, 0, 72)
+    } else {
+        // Inherit values from our predecessors.
+        //
+        // First, get the values from the predecessor along the
+        // first edge leading to this node.
+        c.memcpy(b + 136, c.u32(p + 16) + 136, 72)
+        // Now look at all the other nodes leading to this node.
+        // If, for the predecessor along that edge, a register
+        // has a different value from the one we have (i.e.,
+        // control paths are merging, and the merging paths
+        // assign different values to that register), give the
+        // register the undefined value of 0.
+        while ({ p = c.u32(p + 20); p } != 0) {
+            i = 0
+            while i < N_ATOMS {
+                if c.u32(b + i.to_u32() * 4 + 136) != c.u32(c.u32(p + 16) + i.to_u32() * 4 + 136) {
+                    c.set_u32(b + i.to_u32() * 4 + 136, 0)
+                }
+                i += 1
+            }
+        }
+    }
+    aval = c.u32(b + 200)
+    xval = c.u32(b + 204)
+    s = c.u32(b + 4)
+    while s != 0 {
+        opt_stmt(mut c, opt_state, s, b + 136, do_stmts)?
+        s = c.u32(s + 16)
+    }
+    // This is a special case: if we don't use anything from this
+    // block, and we load the accumulator or index register with a
+    // value that is already there, or if this block is a return,
+    // eliminate all the statements.
+    //
+    // XXX - what if it does a store?  Presumably that falls under
+    // the heading of "if we don't use anything from this block",
+    // i.e., if we use any memory location set to a different
+    // value by this block, then we use something from this block.
+    //
+    // XXX - why does it matter whether we use anything from this
+    // block?  If the accumulator or index register doesn't change
+    // its value, isn't that OK even if we use that value?
+    //
+    // XXX - if we load the accumulator with a different value,
+    // and the block ends with a conditional branch, we obviously
+    // can't eliminate it, as the branch depends on that value.
+    // For the index register, the conditional branch only depends
+    // on the index register value if the test is against the index
+    // register value rather than a constant; if nothing uses the
+    // value we put into the index register, and we're not testing
+    // against the index register's value, and there aren't any
+    // other problems that would keep us from eliminating this
+    // block, can we eliminate it?
+    if do_stmts != 0 && ((c.u32(b + 128) == 0 && aval != VAL_UNKNOWN && c.u32(b + 200) == aval && xval != VAL_UNKNOWN && c.u32(b + 204) == xval) || (c.i32(b + 8) & 7) == BPF_RET) {
+        if c.u32(b + 4) != 0 {
+            c.set_u32(b + 4, 0)
+            // XXX - optimizer loop detection.
+            c.set_i32(opt_state + 200, 1)
+            c.set_i32(opt_state + 196, 0)
+        }
+    } else {
+        opt_peep(mut c, opt_state, b)?
+        opt_deadstores(mut c, opt_state, b)?
+    }
+    // Set up values for branch optimizer.
+    if (c.i32(b + 8) & 8) == BPF_K {
+        c.set_i32(b + 132, F_(mut c, opt_state, 0, c.u32(b + 20), 0).to_i32())
+    } else {
+        c.set_i32(b + 132, c.u32(b + 204).to_i32())
+    }
+    c.set_i32(b + 52, c.i32(b + 8))
+    c.set_i32(b + 76, -c.i32(b + 8))
+}
+
+/// Return true if any register that is used on exit from 'succ', has
+/// an exit value that is different from the corresponding exit value
+/// from 'b'.
+@overflow(wrap)
+fn use_conflict(mut c: rt.Cx, b: u32, succ: u32) -> i32 needs { rt.World } {
+    let atom: i32 = 0
+    let use: u32 = c.u32(succ + 128)
+    if use == 0 {
+        return 0
+    }
+    atom = 0
+    while atom < N_ATOMS {
+        if use & (1i32 << atom).to_u32() != 0 {
+            if c.u32(b + atom.to_u32() * 4 + 136) != c.u32(succ + atom.to_u32() * 4 + 136) {
+                return 1
+            }
+        }
+        atom += 1
+    }
+    return 0
+}
+
+/// Given a block that is the successor of an edge, and an edge that
+/// dominates that edge, return either a pointer to a child of that
+/// block (a block to which that block jumps) if that block is a
+/// candidate to replace the successor of the latter edge or NULL
+/// if neither of the children of the first block are candidates.
+@overflow(wrap)
+fn fold_edge(mut c: rt.Cx, child: u32, ep: u32) -> u32 needs { rt.World } {
+    let sense: i32 = 0
+    let aval0: u32 = 0
+    let aval1: u32 = 0
+    let oval0: u32 = 0
+    let oval1: u32 = 0
+    let code: i32 = c.i32(ep + 4)
+    if code < 0 {
+        // This edge is a "branch if false" edge.
+        code = -code
+        sense = 0
+    } else {
+        // This edge is a "branch if true" edge.
+        sense = 1
+    }
+    // If the opcode for the branch at the end of the block we
+    // were handed isn't the same as the opcode for the branch
+    // to which the edge we were handed corresponds, the tests
+    // for those branches aren't testing the same conditions,
+    // so the blocks to which the first block branches aren't
+    // candidates to replace the successor of the edge.
+    if c.i32(child + 8) != code {
+        return 0
+    }
+    aval0 = c.u32(child + 200)
+    oval0 = c.i32(child + 132).to_u32()
+    aval1 = c.u32(c.u32(ep + 16) + 200)
+    oval1 = c.i32(c.u32(ep + 16) + 132).to_u32()
+    // If the A register value on exit from the successor block
+    // isn't the same as the A register value on exit from the
+    // predecessor of the edge, the blocks to which the first
+    // block branches aren't candidates to replace the successor
+    // of the edge.
+    if aval0 != aval1 {
+        return 0
+    }
+    if oval0 == oval1 {
+        // The operands of the branch instructions are
+        // identical, so the branches are testing the
+        // same condition, and the result is true if a true
+        // branch was taken to get here, otherwise false.
+        return if sense != 0 { c.u32(child + 60) } else { c.u32(child + 84) }
+    }
+    if sense != 0 && code == 21 {
+        // At this point, we only know the comparison if we
+        // came down the true branch, and it was an equality
+        // comparison with a constant.
+        //
+        // I.e., if we came down the true branch, and the branch
+        // was an equality comparison with a constant, we know the
+        // accumulator contains that constant.  If we came down
+        // the false branch, or the comparison wasn't with a
+        // constant, we don't know what was in the accumulator.
+        //
+        // We rely on the fact that distinct constants have distinct
+        // value numbers.
+        return c.u32(child + 84)
+    }
+    return 0
+}
+
+/// If we can make this edge go directly to a child of the edge's current
+/// successor, do so.
+@overflow(wrap)
+fn opt_j(mut c: rt.Cx, opt_state: u32, ep: u32) needs { rt.World } {
+    let i: u32 = 0
+    let k: u32 = 0
+    let target: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            // Does this edge go to a block where, if the test
+            // at the end of it succeeds, it goes to a block
+            // that's a leaf node of the DAG, i.e. a return
+            // statement?
+            // If so, there's nothing to optimize.
+            if c.u32(c.u32(ep + 12) + 60) == 0 {
+                return
+            }
+            // Does this edge go to a block that goes, in turn, to
+            // the same block regardless of whether the test at the
+            // end succeeds or fails?
+            if c.u32(c.u32(ep + 12) + 60) == c.u32(c.u32(ep + 12) + 84) {
+                // Common branch targets can be eliminated, provided
+                // there is no data dependency.
+                //
+                // Check whether any register used on exit from the
+                // block to which the successor of this edge goes
+                // has a value at that point that's different from
+                // the value it has on exit from the predecessor of
+                // this edge.  If not, the predecessor of this edge
+                // can just go to the block to which the successor
+                // of this edge goes, bypassing the successor of this
+                // edge, as the successor of this edge isn't doing
+                // any calculations whose results are different
+                // from what the blocks before it did and isn't
+                // doing any tests the results of which matter.
+                if use_conflict(mut c, c.u32(ep + 16), c.u32(c.u32(ep + 12) + 60)) == 0 {
+                    // No, there isn't.
+                    // Make this edge go to the block to
+                    // which the successor of that edge
+                    // goes.
+                    //
+                    // XXX - optimizer loop detection.
+                    c.set_i32(opt_state + 200, 1)
+                    c.set_i32(opt_state + 196, 0)
+                    c.set_u32(ep + 12, c.u32(c.u32(ep + 12) + 60))
+                }
+            }
+        }
+        // For each edge dominator that matches the successor of this
+        // edge, promote the edge successor to the its grandchild.
+        //
+        // XXX We violate the set abstraction here in favor a reasonably
+        // efficient loop.
+        i = 0
+        while i < c.u32(opt_state + 224) {
+            // i'th word in the bitset of dominators
+            let x: u32 = c.u32(c.u32(ep + 8) + i * 4)
+            while x != 0 {
+                // Find the next dominator in that word and mark it as found
+                k = rt.ctz32(x).to_u32()
+                x &= ~(1u32 << k)
+                k += i * BITS_PER_WORD
+                target = fold_edge(mut c, c.u32(ep + 12), c.u32(c.u32(opt_state + 216) + k * 4))
+                // We have a candidate to replace the successor
+                // of ep.
+                //
+                // Check that there is no data dependency between
+                // nodes that will be violated if we move the edge;
+                // i.e., if any register used on exit from the
+                // candidate has a value at that point different
+                // from the value it has when we exit the
+                // predecessor of that edge, there's a data
+                // dependency that will be violated.
+                if target != 0 && use_conflict(mut c, c.u32(ep + 16), target) == 0 {
+                    // It's safe to replace the successor of
+                    // ep; do so, and note that we've made
+                    // at least one change.
+                    //
+                    // XXX - this is one of the operations that
+                    // happens when the optimizer gets into
+                    // one of those infinite loops.
+                    c.set_i32(opt_state + 196, 0)
+                    c.set_u32(ep + 12, target)
+                    if c.u32(target + 60) != 0 {
+                        // Start over unless we hit a leaf.
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    return
+                }
+            }
+            if _2 != 0 { break }
+            i += 1
+        }
+        if _2 == 1 { break }
+        if _2 == 2 { _2 = 0; continue }
+        break
+    }
+}
+
+/// XXX - is this, and and_pullup(), what's described in section 6.1.2
+/// "Predicate Assertion Propagation" in the BPF+ paper?
+///
+/// Note that this looks at block dominators, not edge dominators.
+/// Don't think so.
+///
+/// "A or B" compiles into
+///
+/// A
+/// t / \ f
+/// /   B
+/// / t / \ f
+/// \   /
+/// \ /
+/// X
+@overflow(wrap)
+fn or_pullup(mut c: rt.Cx, opt_state: u32, b: u32) needs { rt.World } {
+    let val: u32 = 0
+    let at_top: i32 = 0
+    let pull: u32 = 0
+    let diffp: u32 = 0
+    let samep: u32 = 0
+    let ep: u32 = c.u32(b + 112)
+    if ep == 0 {
+        return
+    }
+    // Make sure each predecessor loads the same value.
+    // XXX why?
+    val = c.u32(c.u32(ep + 16) + 200)
+    ep = c.u32(ep + 20)
+    while ep != 0 {
+        if val != c.u32(c.u32(ep + 16) + 200) {
+            return
+        }
+        ep = c.u32(ep + 20)
+    }
+    // For the first edge in the list of edges coming into this block,
+    // see whether the predecessor of that edge comes here via a true
+    // branch or a false branch.
+    if c.u32(c.u32(c.u32(b + 112) + 16) + 60) == b {
+        diffp = c.u32(c.u32(b + 112) + 16) + 60
+    } else {
+        // jt
+        diffp = c.u32(c.u32(b + 112) + 16) + 84
+    }
+    // jf
+    // diffp is a pointer to a pointer to the block.
+    //
+    // Go down the false chain looking as far as you can,
+    // making sure that each jump-compare is doing the
+    // same as the original block.
+    //
+    // If you reach the bottom before you reach a
+    // different jump-compare, just exit.  There's nothing
+    // to do here.  XXX - no, this version is checking for
+    // the value leaving the block; that's from the BPF+
+    // pullup routine.
+    at_top = 1
+    while true {
+        // Done if that's not going anywhere XXX
+        if c.u32(diffp) == 0 {
+            return
+        }
+        // Done if that predecessor blah blah blah isn't
+        // going the same place we're going XXX
+        //
+        // Does the true edge of this block point to the same
+        // location as the true edge of b?
+        if c.u32(c.u32(diffp) + 60) != c.u32(b + 60) {
+            return
+        }
+        // Done if this node isn't a dominator of that
+        // node blah blah blah XXX
+        //
+        // Does b dominate diffp?
+        if c.u32(c.u32(c.u32(diffp) + 104) + c.u32(b) / 32 * 4) & (1u32 << (c.u32(b) % 32)) == 0 {
+            return
+        }
+        // Break out of the loop if that node's value of A
+        // isn't the value of A above XXX
+        if c.u32(c.u32(diffp) + 200) != val {
+            break
+        }
+        // Get the JF for that node XXX
+        // Go down the false path.
+        diffp = c.u32(diffp) + 84
+        at_top = 0
+    }
+    // Now that we've found a different jump-compare in a chain
+    // below b, search further down until we find another
+    // jump-compare that looks at the original value.  This
+    // jump-compare should get pulled up.  XXX again we're
+    // comparing values not jump-compares.
+    samep = c.u32(diffp) + 84
+    while true {
+        // Done if that's not going anywhere XXX
+        if c.u32(samep) == 0 {
+            return
+        }
+        // Done if that predecessor blah blah blah isn't
+        // going the same place we're going XXX
+        if c.u32(c.u32(samep) + 60) != c.u32(b + 60) {
+            return
+        }
+        // Done if this node isn't a dominator of that
+        // node blah blah blah XXX
+        //
+        // Does b dominate samep?
+        if c.u32(c.u32(c.u32(samep) + 104) + c.u32(b) / 32 * 4) & (1u32 << (c.u32(b) % 32)) == 0 {
+            return
+        }
+        // Break out of the loop if that node's value of A
+        // is the value of A above XXX
+        if c.u32(c.u32(samep) + 200) == val {
+            break
+        }
+        // XXX Need to check that there are no data dependencies
+        // between dp0 and dp1.  Currently, the code generator
+        // will not produce such dependencies.
+        samep = c.u32(samep) + 84
+    }
+    // XXX This doesn't cover everything.
+    // Pull up the node.
+    pull = c.u32(samep)
+    c.set_u32(samep, c.u32(pull + 84))
+    c.set_u32(pull + 84, c.u32(diffp))
+    // At the top of the chain, each predecessor needs to point at the
+    // pulled up node.  Inside the chain, there is only one predecessor
+    // to worry about.
+    if at_top != 0 {
+        ep = c.u32(b + 112)
+        while ep != 0 {
+            if c.u32(c.u32(ep + 16) + 60) == b {
+                c.set_u32(c.u32(ep + 16) + 60, pull)
+            } else {
+                c.set_u32(c.u32(ep + 16) + 84, pull)
+            }
+            ep = c.u32(ep + 20)
+        }
+    } else {
+        c.set_u32(diffp, pull)
+    }
+    // XXX - this is one of the operations that happens when the
+    // optimizer gets into one of those infinite loops.
+    c.set_i32(opt_state + 196, 0)
+}
+
+@overflow(wrap)
+fn and_pullup(mut c: rt.Cx, opt_state: u32, b: u32) needs { rt.World } {
+    let val: u32 = 0
+    let at_top: i32 = 0
+    let pull: u32 = 0
+    let diffp: u32 = 0
+    let samep: u32 = 0
+    let ep: u32 = c.u32(b + 112)
+    if ep == 0 {
+        return
+    }
+    // Make sure each predecessor loads the same value.
+    val = c.u32(c.u32(ep + 16) + 200)
+    ep = c.u32(ep + 20)
+    while ep != 0 {
+        if val != c.u32(c.u32(ep + 16) + 200) {
+            return
+        }
+        ep = c.u32(ep + 20)
+    }
+    if c.u32(c.u32(c.u32(b + 112) + 16) + 60) == b {
+        diffp = c.u32(c.u32(b + 112) + 16) + 60
+    } else {
+        diffp = c.u32(c.u32(b + 112) + 16) + 84
+    }
+    at_top = 1
+    while true {
+        if c.u32(diffp) == 0 {
+            return
+        }
+        if c.u32(c.u32(diffp) + 84) != c.u32(b + 84) {
+            return
+        }
+        if c.u32(c.u32(c.u32(diffp) + 104) + c.u32(b) / 32 * 4) & (1u32 << (c.u32(b) % 32)) == 0 {
+            return
+        }
+        if c.u32(c.u32(diffp) + 200) != val {
+            break
+        }
+        diffp = c.u32(diffp) + 60
+        at_top = 0
+    }
+    samep = c.u32(diffp) + 60
+    while true {
+        if c.u32(samep) == 0 {
+            return
+        }
+        if c.u32(c.u32(samep) + 84) != c.u32(b + 84) {
+            return
+        }
+        if c.u32(c.u32(c.u32(samep) + 104) + c.u32(b) / 32 * 4) & (1u32 << (c.u32(b) % 32)) == 0 {
+            return
+        }
+        if c.u32(c.u32(samep) + 200) == val {
+            break
+        }
+        // XXX Need to check that there are no data dependencies
+        // between diffp and samep.  Currently, the code generator
+        // will not produce such dependencies.
+        samep = c.u32(samep) + 60
+    }
+    // XXX This doesn't cover everything.
+    // Pull up the node.
+    pull = c.u32(samep)
+    c.set_u32(samep, c.u32(pull + 60))
+    c.set_u32(pull + 60, c.u32(diffp))
+    // At the top of the chain, each predecessor needs to point at the
+    // pulled up node.  Inside the chain, there is only one predecessor
+    // to worry about.
+    if at_top != 0 {
+        ep = c.u32(b + 112)
+        while ep != 0 {
+            if c.u32(c.u32(ep + 16) + 60) == b {
+                c.set_u32(c.u32(ep + 16) + 60, pull)
+            } else {
+                c.set_u32(c.u32(ep + 16) + 84, pull)
+            }
+            ep = c.u32(ep + 20)
+        }
+    } else {
+        c.set_u32(diffp, pull)
+    }
+    // XXX - this is one of the operations that happens when the
+    // optimizer gets into one of those infinite loops.
+    c.set_i32(opt_state + 196, 0)
+}
+
+@overflow(wrap)
+fn opt_blks(mut c: rt.Cx, opt_state: u32, ic: u32, do_stmts: i32) needs { rt.World } fails { rt.Thrown } {
+    let i: i32 = 0
+    let maxlevel: i32 = 0
+    let p: u32 = 0
+    init_val(mut c, opt_state)
+    maxlevel = c.i32(c.u32(ic) + 36)
+    find_inedges(mut c, opt_state, c.u32(ic))
+    i = maxlevel
+    while i >= 0 {
+        p = c.u32(c.u32(opt_state + 228) + i.to_u32() * 4)
+        while p != 0 {
+            opt_blk(mut c, opt_state, p, do_stmts)?
+            p = c.u32(p + 100)
+        }
+        i -= 1
+    }
+    if do_stmts != 0 {
+        // No point trying to move branches; it can't possibly
+        // make a difference at this point.
+        //
+        // XXX - this might be after we detect a loop where
+        // we were just looping infinitely moving branches
+        // in such a fashion that we went through two or more
+        // versions of the machine code, eventually returning
+        // to the first version.  (We're really not doing a
+        // full loop detection, we're just testing for two
+        // passes in a row where where we do nothing but
+        // move branches.)
+        return
+    }
+    // Is this what the BPF+ paper describes in sections 6.1.1,
+    // 6.1.2, and 6.1.3?
+    i = 1
+    while i <= maxlevel {
+        p = c.u32(c.u32(opt_state + 228) + i.to_u32() * 4)
+        while p != 0 {
+            opt_j(mut c, opt_state, p + 48)
+            opt_j(mut c, opt_state, p + 72)
+            p = c.u32(p + 100)
+        }
+        i += 1
+    }
+    find_inedges(mut c, opt_state, c.u32(ic))
+    i = 1
+    while i <= maxlevel {
+        p = c.u32(c.u32(opt_state + 228) + i.to_u32() * 4)
+        while p != 0 {
+            or_pullup(mut c, opt_state, p)
+            and_pullup(mut c, opt_state, p)
+            p = c.u32(p + 100)
+        }
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn link_inedge(mut c: rt.Cx, parent: u32, child: u32) needs { rt.World } {
+    c.set_u32(parent + 20, c.u32(child + 112))
+    c.set_u32(child + 112, parent)
+}
+
+@overflow(wrap)
+fn opt_root(mut c: rt.Cx, b: u32) needs { rt.World } {
+    let tmp: u32 = 0
+    let s: u32 = c.u32(c.u32(b) + 4)
+    c.set_u32(c.u32(b) + 4, 0)
+    while (c.i32(c.u32(b) + 8) & 7) == BPF_JMP && c.u32(c.u32(b) + 60) == c.u32(c.u32(b) + 84) {
+        c.set_u32(b, c.u32(c.u32(b) + 60))
+    }
+    tmp = c.u32(c.u32(b) + 4)
+    if tmp != 0 {
+        c.sappend(s, tmp)
+    }
+    c.set_u32(c.u32(b) + 4, s)
+    // If the root node is a return, then there is no
+    // point executing any statements (since the bpf machine
+    // has no side effects).
+    if (c.i32(c.u32(b) + 8) & 7) == BPF_RET {
+        c.set_u32(c.u32(b) + 4, 0)
+    }
+}
+
+@overflow(wrap)
+fn opt_loop(mut c: rt.Cx, opt_state: u32, ic: u32, do_stmts: i32) needs { rt.World } fails { rt.Thrown } {
+    // XXX - optimizer loop detection.
+    let loop_count: i32 = 0
+    while true {
+        c.set_i32(opt_state + 196, 1)
+        // XXX - optimizer loop detection.
+        c.set_i32(opt_state + 200, 0)
+        find_levels(mut c, opt_state, ic)
+        find_dom(mut c, opt_state, c.u32(ic))
+        find_closure(mut c, opt_state, c.u32(ic))
+        find_ud(mut c, opt_state, c.u32(ic))?
+        find_edom(mut c, opt_state, c.u32(ic))
+        opt_blks(mut c, opt_state, ic, do_stmts)?
+        // Was anything done in this optimizer pass?
+        if c.i32(opt_state + 196) != 0 {
+            // No, so we've reached a fixed point.
+            // We're done.
+            break
+        }
+        // XXX - was anything done other than branch movement
+        // in this pass?
+        if c.i32(opt_state + 200) != 0 {
+            // Yes.  Clear any loop-detection counter;
+            // we're making some form of progress (assuming
+            // we can't get into a cycle doing *other*
+            // optimizations...).
+            loop_count = 0
+        } else {
+            // No - increment the counter, and quit if
+            // it's up to 100.
+            loop_count += 1
+            if loop_count >= 100 {
+                // We've done nothing but branch movement
+                // for 100 passes; we're probably
+                // in a cycle and will never reach a
+                // fixed point.
+                //
+                // XXX - yes, we really need a non-
+                // heuristic way of detecting a cycle.
+                c.set_i32(opt_state + 196, 1)
+                break
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn make_marks(mut c: rt.Cx, ic: u32, p: u32) needs { rt.World } {
+    if c.i32(p + 24) != c.i32(ic + 4) {
+        c.set_i32(p + 24, c.i32(ic + 4))
+        if (c.i32(p + 8) & 7) != BPF_RET {
+            make_marks(mut c, ic, c.u32(p + 60))
+            make_marks(mut c, ic, c.u32(p + 84))
+        }
+    }
+}
+
+/// Mark code array such that isMarked(ic->cur_mark, i) is true
+/// only for nodes that are alive.
+@inline(always) @overflow(wrap)
+fn mark_code(mut c: rt.Cx, ic: u32) needs { rt.World } {
+    c.set_i32(ic + 4, c.i32(ic + 4) + 1)
+    make_marks(mut c, ic, c.u32(ic))
+}
+
+/// True iff the two stmt lists load the same value from the packet into
+/// the accumulator.
+@overflow(wrap)
+fn eq_slist(mut c: rt.Cx, x: u32, y: u32) -> i32 needs { rt.World } {
+    let x = x
+    let y = y
+    while true {
+        while x != 0 && c.i32(x) == NOP {
+            x = c.u32(x + 16)
+        }
+        while y != 0 && c.i32(y) == NOP {
+            y = c.u32(y + 16)
+        }
+        if x == 0 {
+            return rt.int(y == 0)
+        }
+        if y == 0 {
+            return rt.int(x == 0)
+        }
+        if c.i32(x) != c.i32(y) || c.u32(x + 12) != c.u32(y + 12) {
+            return 0
+        }
+        x = c.u32(x + 16)
+        y = c.u32(y + 16)
+    }
+    0
+}
+
+@inline(always) @overflow(wrap)
+fn eq_blk(mut c: rt.Cx, b0: u32, b1: u32) -> i32 needs { rt.World } {
+    if c.i32(b0 + 8) == c.i32(b1 + 8) && c.u32(b0 + 20) == c.u32(b1 + 20) && c.u32(b0 + 60) == c.u32(b1 + 60) && c.u32(b0 + 84) == c.u32(b1 + 84) {
+        return eq_slist(mut c, c.u32(b0 + 4), c.u32(b1 + 4))
+    }
+    return 0
+}
+
+/// Return the number of stmts in 's'.
+@overflow(wrap)
+fn slength(mut c: rt.Cx, s: u32) -> u32 needs { rt.World } {
+    let s = s
+    let n: u32 = 0
+    while s != 0 {
+        if c.i32(s) != NOP {
+            n += 1
+        }
+        s = c.u32(s + 16)
+    }
+    return n
+}
+
+/// Return the number of nodes reachable by 'p'.
+/// All nodes should be initially unmarked.
+@overflow(wrap)
+fn count_blocks(mut c: rt.Cx, ic: u32, p: u32) -> i32 needs { rt.World } {
+    if p == 0 || c.i32(p + 24) == c.i32(ic + 4) {
+        return 0
+    }
+    c.set_i32(p + 24, c.i32(ic + 4))
+    return count_blocks(mut c, ic, c.u32(p + 60)) + count_blocks(mut c, ic, c.u32(p + 84)) + 1
+}
+
+/// Do a depth first search on the flow graph, numbering the
+/// the basic blocks, and entering them into the 'blocks' array.`
+@overflow(wrap)
+fn number_blks_r(mut c: rt.Cx, opt_state: u32, ic: u32, p: u32) needs { rt.World } fails { rt.Thrown } {
+    let n: u32 = 0
+    if p == 0 || c.i32(p + 24) == c.i32(ic + 4) {
+        return
+    }
+    c.set_i32(p + 24, c.i32(ic + 4))
+    n = { let _1 = c.u32(opt_state + 204); c.set_u32(opt_state + 204, c.u32(opt_state + 204) + 1); _1 }
+    if c.u32(opt_state + 204) == 0 {
+        // Overflow.
+        opt_error(mut c, opt_state, S + 98, c.va(rt.NO_ARGS))?  // "filter is too complex to optimize"
+    }
+    c.set_u32(p, n)
+    c.set_u32(c.u32(opt_state + 208) + n * 4, p)
+    number_blks_r(mut c, opt_state, ic, c.u32(p + 60))?
+    number_blks_r(mut c, opt_state, ic, c.u32(p + 84))?
+}
+
+/// Return the number of stmts in the flowgraph reachable by 'p'.
+/// The nodes should be unmarked before calling.
+///
+/// Note that "stmts" means "instructions", and that this includes
+///
+/// side-effect statements in 'p' (slength(p->stmts));
+///
+/// statements in the true branch from 'p' (count_stmts(JT(p)));
+///
+/// statements in the false branch from 'p' (count_stmts(JF(p)));
+///
+/// the conditional jump itself (1);
+///
+/// an extra long jump if the true branch requires it (p->longjt);
+///
+/// an extra long jump if the false branch requires it (p->longjf).
+@overflow(wrap)
+fn count_stmts(mut c: rt.Cx, ic: u32, p: u32) -> u32 needs { rt.World } {
+    let n: u32 = 0
+    if p == 0 || c.i32(p + 24) == c.i32(ic + 4) {
+        return 0
+    }
+    c.set_i32(p + 24, c.i32(ic + 4))
+    n = count_stmts(mut c, ic, c.u32(p + 60)) + count_stmts(mut c, ic, c.u32(p + 84))
+    return slength(mut c, c.u32(p + 4)) + n + 1 + c.u32(p + 28) + c.u32(p + 32)
+}
+
+/// For iconv_to_fconv() errors.
+@overflow(wrap)
+fn conv_error(mut c: rt.Cx, conv_state: u32, fmt: u32, va: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter_va(va, 0)?
+    let ap: u32 = va
+    c.vsnprintf(c.u32(conv_state + 192), PCAP_ERRBUF_SIZE, fmt, ap)
+    c.longjmp(conv_state, 1)?
+    c.leave(va - 16)
+}
+
+/// Returns true if successful.  Returns false if a branch has
+/// an offset that is too large.  If so, we have marked that
+/// branch so that on a subsequent iteration, it will be treated
+/// properly.
+@overflow(wrap)
+fn convert_code_r(mut c: rt.Cx, conv_state: u32, ic: u32, p: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(41)?
+    let ljerr = fp
+    let dst: u32 = 0
+    let src: u32 = 0
+    let slen: u32 = 0
+    let off: u32 = 0
+    let offset: u32 = 0
+    if p == 0 || c.i32(p + 24) == c.i32(ic + 4) {
+        c.leave(fp)
+        return 1
+    }
+    c.set_i32(p + 24, c.i32(ic + 4))
+    if convert_code_r(mut c, conv_state, ic, c.u32(p + 84))? == 0 {
+        c.leave(fp)
+        return 0
+    }
+    if convert_code_r(mut c, conv_state, ic, c.u32(p + 60))? == 0 {
+        c.leave(fp)
+        return 0
+    }
+    slen = slength(mut c, c.u32(p + 4))
+    dst = { c.set_u32(conv_state + 200, c.u32(conv_state + 200) - (slen + 1 + c.u32(p + 28) + c.u32(p + 32)) * 8); c.u32(conv_state + 200) }
+    // inflate length by any extra jumps
+    c.set_i32(p + 40, (dst - c.u32(conv_state + 196)).to_i32() / 8)
+    // generate offset[] for convenience
+    if slen != 0 {
+        offset = c.calloc(slen, 4)
+        if offset == 0 {
+            conv_error(mut c, conv_state, S + 132, c.va(rt.NO_ARGS))?  // "not enough core"
+        }
+    }
+    // NOTREACHED
+    src = c.u32(p + 4)
+    off = 0
+    while off < slen && src != 0 {
+        c.set_u32(offset + off * 4, src)
+        src = c.u32(src + 16)
+        off += 1
+    }
+    off = 0
+    src = c.u32(p + 4)
+    let _2: u32 = 0
+    while src != 0 {
+        let i: u32 = 0
+        let jt: i32 = 0
+        let jf: i32 = 0
+        let _1: u32 = 0
+        while true {
+            if _1 <= 0 {
+                if c.i32(src) == NOP {
+                    _2 = 2
+                    break
+                }
+                c.set_u16(dst, c.i32(src).to_u16())
+                c.set_u32(dst + 4, c.u32(src + 12))
+                // fill block-local relative jump
+                if (c.i32(src) & 7) != BPF_JMP || c.i32(src) == 5 {
+                    // NOTREACHED
+                    _1 = 1
+                    continue
+                }
+                if off == slen - 2 {
+                    // ???
+                    _1 = 1
+                    continue
+                }
+                c.copy_to(ljerr, S + 148, 41)
+                if c.u32(src + 4) == 0 || c.u32(src + 8) == 0 {
+                    c.free(offset)
+                    conv_error(mut c, conv_state, ljerr, c.va([(S + 189).to_u64(), off.to_u64()]))?  // "no jmp destination"
+                }
+                // NOTREACHED
+                jt = { jf = 0; jf }
+                i = 0
+                while i < slen {
+                    if c.u32(offset + i * 4) == c.u32(src + 4) {
+                        if jt != 0 {
+                            c.free(offset)
+                            conv_error(mut c, conv_state, ljerr, c.va([(S + 208).to_u64(), off.to_u64()]))?  // "multiple matches"
+                        }
+                        // NOTREACHED
+                        if i - off - 1 >= 256 {
+                            c.free(offset)
+                            conv_error(mut c, conv_state, ljerr, c.va([(S + 225).to_u64(), off.to_u64()]))?  // "out-of-range jump"
+                        }
+                        // NOTREACHED
+                        c.set_u8(dst + 2, (i - off - 1).to_u8())
+                        jt += 1
+                    }
+                    if c.u32(offset + i * 4) == c.u32(src + 8) {
+                        if jf != 0 {
+                            c.free(offset)
+                            conv_error(mut c, conv_state, ljerr, c.va([(S + 208).to_u64(), off.to_u64()]))?  // "multiple matches"
+                        }
+                        // NOTREACHED
+                        if i - off - 1 >= 256 {
+                            c.free(offset)
+                            conv_error(mut c, conv_state, ljerr, c.va([(S + 225).to_u64(), off.to_u64()]))?  // "out-of-range jump"
+                        }
+                        // NOTREACHED
+                        c.set_u8(dst + 3, (i - off - 1).to_u8())
+                        jf += 1
+                    }
+                    i += 1
+                }
+                if jt == 0 || jf == 0 {
+                    c.free(offset)
+                    conv_error(mut c, conv_state, ljerr, c.va([(S + 243).to_u64(), off.to_u64()]))?  // "no destination found"
+                }
+            }
+            // NOTREACHED
+            dst += 8
+            off += 1
+            break
+        }
+        if _2 == 1 { break }
+        if _2 == 2 { _2 = 0; src = c.u32(src + 16); continue }
+        src = c.u32(src + 16)
+    }
+    if offset != 0 {
+        c.free(offset)
+    }
+    c.set_u16(dst, c.i32(p + 8).to_u16())
+    c.set_u32(dst + 4, c.u32(p + 20))
+    if c.u32(p + 60) != 0 {
+        // number of extra jumps inserted
+        let extrajmps: u8 = 0
+        off = c.i32(c.u32(p + 60) + 40).to_u32() - (c.i32(p + 40).to_u32() + slen) - 1
+        if off >= 256 {
+            // offset too large for branch, must add a jump
+            if c.u32(p + 28) == 0 {
+                // mark this instruction and retry
+                c.set_u32(p + 28, c.u32(p + 28) + 1)
+                c.leave(fp)
+                return 0
+            }
+            c.set_u8(dst + 2, extrajmps)
+            extrajmps += 1
+            c.set_u16(dst + extrajmps.to_u32() * 8, 5)
+            c.set_u32(dst + extrajmps.to_u32() * 8 + 4, off - extrajmps.to_u32())
+        } else {
+            c.set_u8(dst + 2, off.to_u8())
+        }
+        off = c.i32(c.u32(p + 84) + 40).to_u32() - (c.i32(p + 40).to_u32() + slen) - 1
+        if off >= 256 {
+            // offset too large for branch, must add a jump
+            if c.u32(p + 32) == 0 {
+                // mark this instruction and retry
+                c.set_u32(p + 32, c.u32(p + 32) + 1)
+                c.leave(fp)
+                return 0
+            }
+            // branch if F to following jump
+            // if two jumps are inserted, F goes to second one
+            c.set_u8(dst + 3, extrajmps)
+            extrajmps += 1
+            c.set_u16(dst + extrajmps.to_u32() * 8, 5)
+            c.set_u32(dst + extrajmps.to_u32() * 8 + 4, off - extrajmps.to_u32())
+        } else {
+            c.set_u8(dst + 3, off.to_u8())
+        }
+    }
+    c.leave(fp)
+    return 1
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

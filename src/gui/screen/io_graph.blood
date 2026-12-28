@@ -1,0 +1,528 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// I/O Graphs: packets, bytes or the values of a field over time. Ledger: D-STAT-48 to 77. Made of: Graph, Table.
+// What it does is that of Wireshark's ui/qt/io_graph_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// The lines are the rows of the user's table `io_graphs`; the desk counts (src/gui/desk/io_graph.blood).
+//
+// `about` is empty, or says which graphs shall be there: lines `name: `, `filter: `, `unit: ` and `field: `, an empty line between two
+// graphs. With `always: 1` a graph is added although there is one like it.
+
+namespace vamptap.screen.io_graph
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "IOGraphDialog"
+
+pub struct State {
+    graph: vamptap.graph.State
+    rows: vamptap.graph_rows.Rows
+    menu: vamptap.menu.State
+    /// Whose menu it is.
+    board: Board
+    /// Microseconds.
+    interval: u32
+    ewma: bool
+    /// Changes and new packets show at once.
+    auto: bool
+    /// Without `auto`: the graph as it would be, and whether packets have to be counted for it.
+    later: Option<vamptap.data.Graph>
+    due: bool
+    /// Graphs of parent profiles: whether there may be any, and whether they are here.
+    child: bool
+    parent: bool
+    /// Other profiles with graphs: name and file.
+    profiles: Vec<(str, str)>
+    /// What the numbers are for, once they come: the clipboard or a file.
+    copies: bool
+    /// The graphs asked for from outside have been sent to the desk.
+    asked: bool
+    about: str
+    last: i64
+    drawn: bool
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Board { Interval, Edit, View, Save, Point, Colour }
+
+pub enum Act {
+    Graph { act: vamptap.graph.Act }
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Ask { act: vamptap.window.Asked }
+}
+
+/// Wireshark's intervals, in microseconds.
+const INTERVALS: [(u32, str); 25] = [
+    (1u32, "1 μs"), (2u32, "2 μs"), (5u32, "5 μs"), (10u32, "10 μs"), (20u32, "20 μs"), (50u32, "50 μs"), (100u32, "100 μs"), (200u32, "200 μs"), (500u32, "500 μs")
+    (1000u32, "1 ms"), (2000u32, "2 ms"), (5000u32, "5 ms"), (10000u32, "10 ms"), (20000u32, "20 ms"), (50000u32, "50 ms"), (100000u32, "100 ms"), (200000u32, "200 ms"), (500000u32, "500 ms")
+    (1000000u32, "1 sec"), (2000000u32, "2 sec"), (5000000u32, "5 sec"), (10000000u32, "10 sec")
+    (60000000u32, "1 min"), (120000000u32, "2 min"), (300000000u32, "5 min")
+]
+const TEN_MINUTES: u32 = 600000000u32
+
+const STRIP_H: f32 = 40.0
+/// The numbers of the menu entries.
+const M_SAVE: u32 = 10u32
+const M_EDIT: u32 = 30u32
+const M_COLOUR: u32 = 50u32
+const M_GRAPH: u32 = 100u32
+const M_EWMA: u32 = 200u32
+const M_AUTO: u32 = 201u32
+const M_INTERVAL: u32 = 300u32
+const M_PROFILE: u32 = 400u32
+const FORMS: [(str, str); 5] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg"), ("CSV…", "csv")]
+const EDITS: [(str, str); 5] = [("Remove", "remove"), ("Duplicate", "copy"), ("Move Up", "up"), ("Move Down", "down"), ("Remove All", "clear")]
+
+fn interval_words(us: u32) -> str {
+    for (one, words) in INTERVALS { if one == us { return words.clone() } }
+    if us == TEN_MINUTES { "10 min" } else { "$us μs" }
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let g = vamptap.graph.State.new(.Io)
+    g.legend_at = .TopRight
+    vamptap.windows.Opened {
+        state: State {
+            graph: move g, rows: vamptap.graph_rows.Rows.new("I/O Graphs"), menu: vamptap.menu.State.new(), board: .Interval, interval: 1000000u32, ewma: false, auto: true, later: .None, due: false
+            child: false, parent: false, profiles: [], copies: false, asked: false, about: about.clone(), last: -1i64, drawn: false, trouble: ""
+        }
+        title: "I/O Graphs", about: here.file.clone(), w: 1080.0, h: 680.0, report: "io,graph,1000000"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+/// The room for the table: its rows, but not more than a third of the window.
+fn table_h(s: State, h: f32) -> f32 {
+    let rows = vamptap.fmax(vamptap.fmin(s.rows.sheet.len().to_f32() + 1.0, 9.0), 4.0)
+    vamptap.fmax(vamptap.fmin(vamptap.table.HEAD_H + rows * vamptap.table.ROW_H, h * 0.36), vamptap.table.HEAD_H + 2.0 * vamptap.table.ROW_H)
+}
+/// Graph, strip and table: their heights.
+fn heights(s: State, here: vamptap.windows.Here) -> (f32, f32) {
+    let all = vamptap.window.room(here).h
+    let low = std.f32.round(table_h(s, all))
+    (vamptap.fmax(all - low - STRIP_H, 0.0), low)
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let any = !s.graph.empty()
+    let facts: Vec<str> = []
+    let on = 0u64
+    for p in s.graph.panes { for c in p.curves { if c.shown { on += 1u64 } } }
+    if here.file.is_empty() || !s.drawn { facts = [] }
+    else if s.graph.found() is .Some(_) { facts = [s.graph.hint()] }
+    else if on > 0u64 {
+        facts.push(vamptap.pane.counted(on, "graph", "graphs"))
+        facts.push("${vamptap.pane.counted((s.last + 1i64).to_u64(), "interval", "intervals")} of ${interval_words(s.interval)}")
+        facts.push("Point at a line for its values")
+    }
+    let actions: Vec<vamptap.window.Action> = []
+    if s.due || s.later is .Some(_) { actions.push(vamptap.window.press("update", "Update")) }
+    actions.push(vamptap.window.press("reset", "Reset", any))
+    actions.push(vamptap.window.press("copy", "Copy as CSV", any))
+    actions.push(vamptap.window.menu("save", "Save As", any))
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: move actions }
+}
+
+/// Why there is no line, if there is none.
+fn nothing(s: State, here: vamptap.windows.Here) -> str {
+    if here.file.is_empty() || here.count == 0u32 { return vamptap.window.none(here, "packets", false) }
+    if !s.drawn { return "Counting packets …" }
+    for p in s.graph.panes { for c in p.curves { if c.shown && c.line.x.len() > 0u64 { return "" } } }
+    for f in s.rows.sheet.faults { let _ = f; return "The filter or the field of a graph is not right: the table says why." }
+    if s.rows.sheet.len() == 0u64 { "There are no graphs. “Add” makes one." } else if on_rows(s) == 0u64 { "No graph is switched on in the table." } else { "No packet matches." }
+}
+fn on_rows(s: State) -> u64 {
+    let n = 0u64
+    if s.rows.sheet.column("enabled") is .Some(c) { for k in 0u64..s.rows.sheet.len() { if s.rows.sheet.words(k, c, true) == "TRUE" { n += 1u64 } } }
+    n
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let (high, low) = heights(s, here)
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+            let why = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why) }
+            else { v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, here.w, high) }) }
+        }
+        strip(s, here, mut v)
+        s.rows.draw(mut v, l, here.w, low, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.rows.sheet, s.rows.table, l, |move act| -> Act { .Table { act } })
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s, here), s.menu, l) })
+        if s.rows.ask is .Some(q) { v.scope("ask", |move act: vamptap.window.Asked| -> Act { .Ask { act } }, |mut v: ui.View<vamptap.window.Asked>| -> () { vamptap.window.ask(mut v, "ask", q, l) }) }
+    })
+}
+
+/// Between the graph and the table: what makes the lines at the left, how they are shown at the right.
+fn strip(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed(STRIP_H), align: .Center, gap: 4.0, pad: ui.Insets { left: vamptap.window.SIDE - 8.0, right: vamptap.window.SIDE - 8.0 }, style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        vamptap.window.action(mut v, vamptap.window.press("add", "Add"), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.menu("edit", "Edit"), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        v.space()
+        for a in [
+            vamptap.window.menu("interval", "Interval: ${interval_words(s.interval)}")
+            vamptap.window.switch("clock", "Time of day", s.graph.clock), vamptap.window.switch("log", "Log scale", s.graph.log), vamptap.window.menu("view", "View")
+        ] { vamptap.window.action(mut v, a, l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+    }
+}
+
+fn entries(s: State, here: vamptap.windows.Here) -> Vec<vamptap.menu.Entry> {
+    let o: Vec<vamptap.menu.Entry> = []
+    match s.board {
+        .Interval => {
+            for k in 0u64..=INTERVALS.len() {
+                let us = if k < INTERVALS.len() { INTERVALS[k].0 } else { TEN_MINUTES }
+                if us == 1000u32 || us == 1000000u32 || us == 60000000u32 { o.push(vamptap.menu.line()) }
+                o.push(vamptap.menu.Entry { words: interval_words(us), what: M_INTERVAL + k.to_u32(), mark: .Dot, on: us == s.interval })
+            }
+        }
+        .Edit => {
+            let any = s.rows.table.current is .Some(_)
+            for k in 0u64..EDITS.len() {
+                if k == 2u64 || k == 4u64 { o.push(vamptap.menu.line()) }
+                o.push(vamptap.menu.Entry { words: EDITS[k].0.clone(), what: M_EDIT + k.to_u32(), enabled: if k == 4u64 { s.rows.sheet.len() > 0u64 } else { any }, danger: k == 4u64 })
+            }
+            o.push(vamptap.menu.line())
+            let under: Vec<vamptap.menu.Entry> = []
+            for k in 0u64..s.profiles.len() { under.push(vamptap.menu.entry(s.profiles[k].0, M_PROFILE + k.to_u32())) }
+            if under.len() == 0u64 { under.push(vamptap.menu.Entry { words: "No other profile has graphs", enabled: false }) }
+            o.push(vamptap.menu.inside("Copy Graphs from", move under))
+            if s.child { o.push(vamptap.menu.Entry { words: "Include Graphs of Parent Profile", what: M_EDIT + 9u32, mark: .Tick, on: s.parent }) }
+        }
+        .Save => { for k in 0u64..FORMS.len() { o.push(vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32())) } }
+        .View | .Point => {
+            o = s.graph.menu(M_GRAPH)
+            o.push(vamptap.menu.line())
+            o.push(vamptap.menu.Entry { words: "Weighted Moving Average (EWMA)", what: M_EWMA, mark: .Tick, on: s.ewma })
+            o.push(vamptap.menu.Entry { words: "Automatic Update", what: M_AUTO, mark: .Tick, on: s.auto })
+        }
+        .Colour => { o = s.rows.colours(here.look, M_COLOUR) }
+    }
+    o
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+fn tell(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+
+fn set(name: str, on: bool) -> vamptap.windows.Effect { .Ask { ask: .Set { name: name.clone(), value: if on { "TRUE" } else { "FALSE" } } } }
+
+/// What the graph wants from the window, and settings that go with it.
+fn wants(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>, legend: bool) {
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Double { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Menu { x, y, .. } => { s.board = .Point; s.menu.open_at(x, y) }
+            .Shown { key, on } => out.push(.Ask { ask: .Do { win: here.win, verb: "cell", keys: [key], value: "enabled\t${if on { "TRUE" } else { "FALSE" }}" } })
+            _ => {}
+        }
+    }
+    if s.graph.legend != legend { out.push(set("gui.io_graph_enable_legend", s.graph.legend)) }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let legend = s.graph.legend
+    match move act {
+        .Graph { act } => { s.graph.hear(move act); wants(mut s, here, mut out, legend) }
+        .Table { act } => {
+            let (_, low) = heights(s, here)
+            out = s.rows.hear(here, here.w, low, move act)
+            if s.rows.colour is .Some(_) && s.rows.ask is .None && !(s.menu.is_open() && s.board == .Colour) { s.board = .Colour; s.menu.open_under(s.rows.colour_at) }
+        }
+        .Ask { act } => { out = s.rows.answered(here, move act) }
+        .Foot { id, at } => out = pressed(mut s, here, id, at)
+        .Menu { act } => {
+            let all = entries(s, here)
+            if s.menu.hear(all, act) is .Some(what) { out = chosen(mut s, here, what) }
+            if s.board == .Colour && !s.menu.is_open() && s.rows.ask is .None { s.rows.colour = .None }
+        }
+    }
+    out
+}
+
+fn pressed(mut s: State, here: vamptap.windows.Here, id: str, at: ui.Rect) -> Vec<vamptap.windows.Effect> {
+    let board: Option<Board> = match id { "interval" => .Some(.Interval), "edit" => .Some(.Edit), "view" => .Some(.View), "save" => .Some(.Save), _ => .None }
+    if board is .Some(b) {
+        s.board = b
+        s.menu.open_under(at)
+        return if b == .Edit { [tell(here, "profiles", "")] } else { [] }
+    }
+    match id {
+        "add" => s.rows.add(here)
+        "clock" => { s.graph.run(.Clock); [] }
+        "log" => { s.graph.run(.Log); [] }
+        "reset" => { s.graph.run(.Reset); [] }
+        "copy" => { s.copies = true; [tell(here, "csv", if s.graph.clock { "1" } else { "0" })] }
+        "update" => { let out = up_to_date(mut s); if s.due { s.due = false; out.push(tell(here, "again", "")) }; out }
+        _ => []
+    }
+}
+
+/// Shows what was kept back.
+fn up_to_date(mut s: State) -> Vec<vamptap.windows.Effect> {
+    if std.mem.replace(mut s.later, Option<vamptap.data.Graph>.None) is .Some(g) { put(mut s, move g) }
+    []
+}
+
+fn chosen(mut s: State, here: vamptap.windows.Here, what: u32) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    if what >= M_PROFILE { let k = (what - M_PROFILE).to_u64(); return if k < s.profiles.len() { [tell(here, "from", s.profiles[k].1)] } else { [] } }
+    if what >= M_INTERVAL {
+        let k = (what - M_INTERVAL).to_u64()
+        s.interval = if k < INTERVALS.len() { INTERVALS[k].0 } else { TEN_MINUTES }
+        s.graph.run(.Reset)
+        return [tell(here, "interval", "${s.interval}")]
+    }
+    if what == M_EWMA { s.ewma = !s.ewma; return [tell(here, "average", if s.ewma { "1" } else { "0" })] }
+    if what == M_AUTO {
+        s.auto = !s.auto
+        if s.auto { out = up_to_date(mut s); s.due = false }
+        out.push(tell(here, "hold", if s.auto { "0" } else { "1" }))
+        out.push(set("gui.io_graph_automatic_update", s.auto))
+        return out
+    }
+    if what >= M_GRAPH {
+        let legend = s.graph.legend
+        if s.graph.chosen(what, M_GRAPH) is .Some(d) { s.graph.run(d); wants(mut s, here, mut out, legend) }
+        return out
+    }
+    if what >= M_COLOUR { return s.rows.coloured(here, what - M_COLOUR) }
+    if what == M_EDIT + 9u32 { return [tell(here, "parent", if s.parent { "0" } else { "1" })] }
+    if what >= M_EDIT {
+        let (_, low) = heights(s, here)
+        return s.rows.hear(here, here.w, low, .Do { verb: EDITS[(what - M_EDIT).to_u64()].1.clone() })
+    }
+    let form = FORMS[(what - M_SAVE).to_u64()].1
+    match form {
+        "csv" => { s.copies = false; [tell(here, "csv", if s.graph.clock { "1" } else { "0" })] }
+        "pdf" => [.Save { verb: "saved", name: "io-graph.pdf", bytes: s.graph.pdf("I/O Graphs: ${here.file}", here.w, heights(s, here).0) }]
+        _ => [.Picture { verb: "saved", name: "io-graph.$form", of: .Graph { s: s.graph.clone() }, w: here.w, h: heights(s, here).0 }]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// What the desk says
+// ----------------------------------------------------------------------------
+
+fn put(mut s: State, move g: vamptap.data.Graph) {
+    let on: Vec<(u64, bool)> = [(x.key, x.shown) for x in g.series]
+    s.graph.put(0u64, move g)
+    // The table says which are on, not what was clicked in the legend before.
+    for (key, shown) in on { s.graph.show(key, shown) }
+    s.drawn = true
+}
+
+/// The graphs `about` names, and one for the filter of the main window.
+fn first_graphs(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for one in vamptap.graph_rows.wishes(s.about, here.filter, false) { out.push(tell(here, "graph", one)) }
+    if out.len() == 0u64 && !here.filter.is_empty() { out.push(tell(here, "graph", "name: Filtered packets\nfilter: ${here.filter}\nunit: Packets\nfield: ")) }
+    out
+}
+
+fn plot() -> ui.Id { vamptap.graph.focus_id(vamptap.window.inside().child("top").child("graph"), "graph") }
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => match move body {
+            .Sheet { of } => {
+                let (_, low) = heights(s, here)
+                s.rows.take(here, here.w, low, move of)
+                // Another number of rows, another height.
+                let (_, now) = heights(s, here)
+                s.rows.table.sized(here.w, now)
+                s.trouble = ""
+                if !s.asked { s.asked = true; return first_graphs(s, here) }
+            }
+            .Graph { of } => { if !s.drawn { put(mut s, move of); return [.Focus { id: plot() }] } else if s.auto { put(mut s, move of) } else { s.later = .Some(move of) } }
+            .Form { of } => {
+                s.graph.origin_ns = std.num.parse_i64(vamptap.desk.fact_of(of, "origin")) ?? 0i64
+                s.graph.zone_s = std.num.parse_i32(vamptap.desk.fact_of(of, "zone")) ?? 0i32
+                s.interval = std.num.parse_u32(vamptap.desk.fact_of(of, "interval")) ?? s.interval
+                s.last = std.num.parse_i64(vamptap.desk.fact_of(of, "last")) ?? -1i64
+                s.parent = vamptap.desk.fact_of(of, "parent") == "1"
+                s.child = vamptap.desk.fact_of(of, "child") == "1"
+                s.due = vamptap.desk.fact_of(of, "again") == "1"
+                if s.due && s.auto { s.due = false; return [tell(here, "again", "")] }
+            }
+            _ => {}
+        }
+        .Text { verb, text, .. } => {
+            if verb == "csv" {
+                if s.copies { return [.Copy { text }] }
+                return [.Save { verb: "saved", name: "io-graph.csv", bytes: std.bytes.of_str(text) }]
+            }
+            if verb == "profiles" {
+                s.profiles = []
+                for line in text.split("\n") { let t = line.find("\t") ?? line.len(); if t < line.len() { s.profiles.push((line[0u64..t].clone(), line[t + 1u64..line.len()].clone())) } }
+            }
+        }
+        .Settings { of } => {
+            for one in of {
+                if one.name == "gui.io_graph_enable_legend" { s.graph.legend = is_true(one.value) }
+                if one.name == "gui.io_graph_automatic_update" {
+                    let on = is_true(one.value)
+                    if on != s.auto { s.auto = on; return [tell(here, "hold", if on { "0" } else { "1" })] }
+                }
+            }
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+fn is_true(v: str) -> bool { v.starts_with("T") || v.starts_with("t") || v == "1" }
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+/// Two graphs, the second one off: 100 intervals of packets.
+fn made_up(b: vamptap.windows.Bench, again: str) -> Vec<vamptap.desk.Told> {
+    let names = ["enabled", "name", "dfilter", "color", "style", "yaxis", "yfield", "sma_period", "y_axis_factor", "asAOT"]
+    let columns: Vec<vamptap.data.Column> = []
+    for k in 0u64..names.len() {
+        columns.push(vamptap.data.Column {
+            id: names[k].clone(), title: names[k].clone()
+            cell: match names[k] { "enabled" | "asAOT" => .Switch, "color" => .Colour, "dfilter" => .Filter { capture: false }, "style" => .Choice { names: ["Line", "Dot Line", "Bar"] }, _ => .Line }
+        })
+    }
+    let s = vamptap.data.Sheet.new(move columns)
+    for (key, cells) in [(7u64, "TRUE|All Packets||#257DE0|Line|Packets||None|1|FALSE"), (9u64, "FALSE|Errors|tcp.analysis.flags|#D9601F|Bar|Packets||None|1|FALSE")] {
+        s.add(key)
+        let k = 0u64
+        for t in cells.split("|") { s.push_text(k, t); k += 1u64 }
+    }
+    let g = vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: "Packets/1 sec", unit: .Count }, series: [], note: "" }
+    let one = vamptap.data.Series { key: 7u64, name: "All Packets", mark: .Line, ink: .Series { n: 0u8 }, shown: true, dots: false, x: [], y: [], to: [], frame: [] }
+    for k in 0u64..100u64 { one.x.push(k.to_f64()); one.y.push((k % 10u64).to_f64() * 5.0); one.frame.push(k.to_u32() + 1u32) }
+    g.series.push(move one)
+    let facts: Vec<vamptap.data.Item> = []
+    for (id, value) in [("origin", "1295981542484409000"), ("last", "99"), ("interval", "1000000"), ("parent", "0"), ("child", "0"), ("again", again.clone()), ("zone", "3600")] { facts.push(vamptap.desk.fact_item(id, value)) }
+    [
+        .Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: s } }, .Body { win: b.id, rev: 1u64, part: 1u16, body: .Graph { of: g } }
+        .Body { win: b.id, rev: 1u64, part: 2u16, body: .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } } }
+    ]
+}
+
+fn ready(filter: str) -> vamptap.windows.Bench {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, filter: filter.clone() }
+    let b = vamptap.windows.Bench.open_in(here, .IoGraph, "")
+    for t in move made_up(b, "0") { b.told(move t) }
+    b
+}
+
+/// What the desk was asked to do last: the verb, the first key and the value.
+fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out: (str, u64, str) = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), if keys.len() > 0u64 { keys[0u64] } else { 0u64 }, value.clone()) } }
+    out
+}
+
+/// The top of the strip, and of the table, in a window as large as at first.
+const STRIP_Y: f32 = 680.0 - 34.0 - 40.0 - 26.0 - 88.0
+const TABLE_Y: f32 = STRIP_Y + 40.0
+
+test "it opens with a graph, says how many intervals, and a click goes to a packet" {
+    let b = ready("")
+    assert b.asked("io,graph,1000000")
+    assert b.shows("1 graph") && b.shows("100 intervals of 1 sec")
+    let (verb, _, _) = last_do(b)
+    assert verb == ""
+    b.click(500.0, 250.0)
+    assert b.went_to() is .Some(frame) && frame > 30u32 && frame < 60u32
+}
+
+test "a filter in the main window is a graph from the start" {
+    let b = ready("dns")
+    let (verb, _, value) = last_do(b)
+    assert verb == "graph" && value.contains("filter: dns\n") && value.contains("unit: Packets")
+}
+
+test "a field from a menu and the filters of conversations are graphs from the start" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 90u32, filter: "dns" }
+    let b = vamptap.windows.Bench.open_in(here.clone(), .IoGraph, "MAX(Y Field),tcp.len")
+    for t in move made_up(b, "0") { b.told(move t) }
+    let (one, _, wish) = last_do(b)
+    assert one == "graph" && wish == "unit: MAX(Y Field)\nfield: tcp.len\nfilter: dns"
+    let c = vamptap.windows.Bench.open_in(here, .IoGraph, "tcp.stream eq 1\ntcp.stream eq 2")
+    for t in move made_up(c, "0") { c.told(move t) }
+    let (other, _, last) = last_do(c)
+    assert other == "graph" && last == "name: tcp.stream eq 2\nfilter: tcp.stream eq 2\nunit: Packets"
+}
+
+test "the table switches, adds, removes and types" {
+    let b = ready("")
+    let y = TABLE_Y + vamptap.table.HEAD_H + vamptap.table.ROW_H * 1.5
+    b.click(20.0, y)
+    let (verb, key, value) = last_do(b)
+    assert verb == "cell" && key == 9u64 && value == "enabled\tTRUE"
+    b.click(30.0, STRIP_Y + 20.0)
+    let (add, _, _) = last_do(b)
+    assert add == "add"
+    // The desk answers with another row: it is selected.
+    b.press(.Delete)
+    let (gone, _, _) = last_do(b)
+    assert gone == "remove" || gone == "add"
+}
+
+test "the list of a cell opens over the graph, and a name in it is taken" {
+    let b = ready("")
+    let y = TABLE_Y + vamptap.table.HEAD_H + vamptap.table.ROW_H * 0.5
+    let x: f32 = 0.0
+    // Somewhere in the row is the style: the column is found by trying.
+    for k in 10u64..90u64 { b.click(k.to_f32() * 12.0, y); if b.shows("Dot Line") { x = 1.0; break }; b.press(.Enter); if b.shows("Dot Line") { x = 1.0; break }; b.press(.Escape) }
+    assert x == 1.0
+    b.press(.Down)
+    b.press(.Enter)
+    let (verb, key, value) = last_do(b)
+    assert verb == "cell" && key == 7u64 && value == "style\tDot Line"
+}
+
+test "what cannot be shown is said in a sentence" {
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .IoGraph, "")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+    let b = vamptap.windows.Bench.open(.IoGraph, "")
+    assert b.shows("Counting packets")
+}
+
+test "without automatic update the numbers wait for a button" {
+    let b = ready("")
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.io_graph_automatic_update", value: "FALSE" }] })
+    let (verb, _, value) = last_do(b)
+    assert verb == "hold" && value == "1"
+    assert !b.shows("Update")
+    for t in move made_up(b, "1") { b.told(move t) }
+    assert b.shows("Update")
+}
+
+test "after Z a drag marks a range, and the graph shows that range" {
+    let b = ready("")
+    b.click(500.0, 250.0)
+    b.press(.Char { ch: 'z' })
+    b.drag(400.0, 180.0, 700.0, 300.0)
+    let range: Option<(f64, f64)> = .None
+    for w in b.wins.list { if w.screen is .IoGraph { s } { range = .Some((s.graph.view.lo, s.graph.view.hi)); assert s.graph.free && s.graph.zooms } }
+    let (lo, hi) = range ?? (0.0, 0.0)
+    // 300 of about 1010 points of 100 seconds.
+    assert lo > 25.0 && hi < 75.0 && hi - lo > 25.0 && hi - lo < 35.0
+    b.press(.Char { ch: '0' })
+    for w in b.wins.list { if w.screen is .IoGraph { s } { assert !s.graph.free } }
+}

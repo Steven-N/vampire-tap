@@ -1,0 +1,172 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's capture/sync_pipe_read.c by port/. Do not edit.
+//   sync_pipe_read.c
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.capture_sync_pipe_read
+
+const S: u32 = ws.at.capture_sync_pipe_read_ro
+const D: u32 = ws.at.capture_sync_pipe_read_rw
+const F: u32 = ws.at.capture_sync_pipe_read_fn
+
+const G_IO_STATUS_ERROR: u32 = 0
+const SSIZE_MAX: u32 = 2147483647
+
+@inline(always) @overflow(wrap)
+fn pntohu8(mut c: rt.Cx, p: u32) -> u8 needs { rt.World } {
+    return (c.u8(p).to_i32() << 0).to_u8()
+}
+
+@inline(always) @overflow(wrap)
+fn pntohu24(mut c: rt.Cx, p: u32) -> u32 needs { rt.World } {
+    return rt.swap32(c.u32(p)) >> 8u32
+}
+
+/// convert header values (indicator and 3-byte length)
+@overflow(wrap)
+pub fn rt.Cx.sync_pipe_convert_header(mut c: rt.Cx, header: u32, indicator: u32, block_len: u32) needs { rt.World } {
+    // convert header values
+    c.set_i8(indicator, pntohu8(mut c, header).to_i8())
+    c.set_u32(block_len, pntohu24(mut c, header + 1))
+}
+
+/// read a message from the sending pipe in the standard format
+/// (1-byte message indicator, 3-byte message length (excluding length
+/// and indicator field), and the rest is the message)
+@overflow(wrap)
+pub fn rt.Cx.sync_pipe_read_block(mut c: rt.Cx, pipe_io: u32, indicator: u32, len: u32, msg: u32, err_msg: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    let required = fp
+    let header = fp + 4
+    let bytes_read = fp + 8
+    let err = fp + 12
+    let len = len
+    let newly: i32 = 0
+    // read header (indicator and 3-byte length)
+    newly = pipe_read_bytes(mut c, pipe_io, header, 4, err_msg)?
+    if newly != 4 {
+        if newly == -1 {
+            // Error; *err_msg has been set.
+            c.leave(fp)
+            return -1
+        }
+        if newly == 0 {
+            // Immediate EOF; if the capture child exits normally, this
+            // is an "I'm done" indication, so don't report it as an
+            // error.
+            c.leave(fp)
+            return 0
+        }
+        // Short read, but not an immediate EOF.
+        c.set_u32(err_msg, c.wmem_strdup_printf(0, S, c.va([newly.to_u64()]))?)  // "Premature EOF reading from sync pipe: got only %zd bytes"
+        c.leave(fp)
+        return -1
+    }
+    // convert header values
+    c.sync_pipe_convert_header(header, indicator, required)
+    // only indicator with no value?
+    if c.u32(required) == 0 {
+        c.leave(fp)
+        return 4
+    }
+    // does the data fit into the given buffer?
+    if c.u32(required) > len {
+        c.set_u32(err, 0)
+        // we have a problem here, try to read some more bytes from the pipe to debug where the problem really is
+        if c.g_io_channel_read_chars(pipe_io, msg, len, bytes_read, err)? == G_IO_STATUS_ERROR {
+            if c.u32(err) != 0 {
+                // error
+                c.g_clear_error(err)?
+            }
+        }
+        c.set_u32(err_msg, c.wmem_strdup_printf(0, S + 57, c.va([c.i8(indicator).to_i32().to_u64(), c.u32(required).to_u64(), len.to_u64(), msg.to_u64()]))?)  // "Message %c from dumpcap with length %d > buffer size %d..."
+        c.leave(fp)
+        return -1
+    }
+    len = c.u32(required)
+    // read the actual block data
+    newly = pipe_read_bytes(mut c, pipe_io, msg, c.u32(required), err_msg)?
+    if newly == -1 {
+        // Error; *err_msg has been set.
+        c.leave(fp)
+        return -1
+    }
+    // newly is guaranteed to be >= 0 at this point, as pipe_read_bytes()
+    // either returns -1 on an error, a positive value <= required on
+    // a short read, or required on a non-short read.
+    if newly.to_u32() != c.u32(required) {
+        c.set_u32(err_msg, c.wmem_strdup_printf(0, S + 134, c.va([msg.to_u64()]))?)  // "Unknown message from dumpcap reading data, try to show ..."
+        c.leave(fp)
+        return -1
+    }
+    // XXX If message is "2part", the msg probably won't be sent to debug log correctly
+    c.set_u32(err_msg, 0)
+    c.leave(fp)
+    return newly + 4
+}
+
+/// (blocks until enough bytes read or an error occurs)
+@overflow(wrap)
+fn pipe_read_bytes(mut c: rt.Cx, pipe_io: u32, bytes: u32, required: u32, msg: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let err = fp
+    let newly = fp + 4
+    let required = required
+    c.set_u32(err, 0)
+    let offset: u32 = 0
+    // This should never happen, as "required" should be no greater than 2^24.
+    //
+    // XXX - 64-bit Haiku defines ssize_t as an signed long int but defines
+    // SSIZE_MAX as a signed long long int; they're the same width, but
+    // gcc warns of a type mismatch between %zd and signed long long int.
+    // We cast SSIZE_MAX to (ssize_t) to squelch the warning.
+    if required > SSIZE_MAX {
+        c.set_u32(msg, c.wmem_strdup_printf(0, S + 208, c.va([required.to_u64(), 2147483647u64]))?)  // "Error reading from sync pipe: bytes to read %zu > %zd"
+        c.leave(fp)
+        return -1
+    }
+    while required != 0 {
+        if c.g_io_channel_read_chars(pipe_io, bytes + offset, required, newly, err)? == G_IO_STATUS_ERROR {
+            if c.u32(err) != 0 {
+                c.set_u32(msg, c.wmem_strdup_printf(0, S + 262, c.va([c.u32(c.u32(err) + 8).to_u64()]))?)  // "Error reading from sync pipe: %s"
+                c.g_clear_error(err)?
+            } else {
+                c.set_u32(msg, c.wmem_strdup_printf(0, S + 295, c.va(rt.NO_ARGS))?)  // "Error reading from sync pipe: unknown error"
+            }
+            c.leave(fp)
+            return -1
+        }
+        if c.u32(newly) == 0 {
+            // EOF
+            c.set_u32(msg, 0)
+            // offset is, at this point, known to be less than the value of
+            // required passed to us, which is guaranteed to fit in an ssize_t.
+            let _r: i32 = offset.to_i32()
+            c.leave(fp)
+            return _r
+        }
+        required -= c.u32(newly)
+        offset += c.u32(newly)
+    }
+    // offset is, at this point, known to be equal to the value of
+    // required passed to us, which is guaranteed to fit in an ssize_t.
+    c.set_u32(msg, 0)
+    let _r: i32 = offset.to_i32()
+    c.leave(fp)
+    return _r
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

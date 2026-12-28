@@ -1,0 +1,324 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The whole program without a screen: `vamptap --script STEPS [the usual command line]`
+// ============================================================================
+//
+// Runs the same loop as the window, takes one step after the other from a file, and waits after each until the library
+// has nothing left to do. For tests/window.sh and for pictures. One step in a line:
+//
+//     size 1320 860                  of the main window: only as the first step. `size 1320 860 2x` makes pictures twice as large
+//     light, dark, theme NAME, zoom N   how it looks, for this run only: nothing is kept
+//     filter TEXT, go N, field NAME  a display filter, a packet, a field in its details
+//     still                          made-up times, so that two pictures can be compared
+//     key cmd+shift+f                a key, with Enter, Escape, Up, Down, Left, Right, Tab, Home, End, PageUp, PageDown
+//     type TEXT                      letters, for whatever has the keyboard
+//     click X Y, double X Y, right X Y, middle X Y, drag X Y X Y, wheel X Y DOWN, move X Y
+//     click WORDS                    presses what carries these words: `click Copy`. The same for double and right
+//     menu WORDS                     an entry of the menu that is open, or MENU/WORDS for one in a menu of it
+//     line TEXT                      a click on the first line of the details, not folded away, that begins with this
+//     run WORDS                      a command by the words of the menu: `run Next Packet`, or with its place, where words are used
+//                                    twice: `run Statistics/HTTP/Packet Counter`, `@bytes/Show bytes as octal` too. An entry that is off is not run, and says so
+//     ok                             reads the messages that are shown, if there are any
+//     wait MS                        for something that comes by itself, as in a capture
+//     choose PATH                    the answer to the next window for a file
+//     win NAME                       the steps below are for the window with this title; `win` alone for the main one
+//     shot FILE.png                  a picture of that window
+//     print rows | details | bytes | bar | foot | windows | copied | copied-as | fields | menu | menu-tree | title | interfaces | places
+//     print state | columns | slip   what is selected and marked; the headings; the line over the list
+//     print menus                    all entries of the menu bar: + or -, x for a tick, the place, the words, the key
+//     print text | faults            the words on that window; what the toolkit finds wrong with its layout
+//     print page                     the page of the web that was asked for last
+//     time                           how long the last step took until everything was still
+
+pub struct Plan { steps: Vec<str>, at: u64, win: u32, since: u64, took: u64, still: u32, until: u64 = 0u64 }
+
+pub fn read_plan(path: str) -> Option<Plan> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => { return .None } }
+    let steps: Vec<str> = []
+    for x in std.text.from_utf8_lossy(raw.view_of()).split("\n") { if x.trim().len() > 0u64 && !x.starts_with("#") { steps.push(x.clone()) } }
+    .Some(plan_of(move steps))
+}
+
+pub fn plan_of(move steps: Vec<str>) -> Plan { Plan { steps, at: 0u64, win: 0u32, since: std.perf.now_ns(), took: 0u64, still: 0u32 } }
+
+/// How long a step may take.
+priv const PATIENCE: u64 = 120000000000u64
+
+/// Hears the library, and does the next step when everything is still. True at the end.
+pub fn play(mut r: ui.app.Runner<u32, Event>, mut f: Front, mut desk: vamptap.desk.Desk, mut h: Hands, mut plan: Option<Plan>) -> bool needs { vamptap.desk.DeskSys, ui.WindowHost, ui.desktop.Host, audio.Host, vamptap.native.Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let had = std.mem.replace(mut plan, Option<Plan>.None)
+    if move had is .Some(had) {
+        let p = move had
+        r.wake_now()
+        let any = false
+        while desk.hear() is .Some(t) { h.heard(t); f.told(move t); any = true }
+        if any { f.settle(); r.invalidate_all(); p.still = 0u32 }
+        carry_out(mut r, mut f, mut desk, mut h)
+        if std.perf.now_ns() < p.until { desk.wait(5); plan = .Some(move p); return false }
+        let late = std.perf.now_ns() - p.since > PATIENCE
+        if late { std.sys.Stdio.eprintln("vamptap: the library did not answer in time.") }
+        if (h.busy && !late) || p.still < 3u32 { if h.busy && !any { desk.wait(5) }; if !h.busy { p.still += 1u32 }; plan = .Some(move p); return false }
+        if p.took == 0u64 { p.took = std.perf.now_ns() - p.since }
+        if p.at >= p.steps.len() { return true }
+        let step = p.steps[p.at].clone()
+        p.at += 1u64
+        if step.trim() == "time" { say_line("${p.took / 1000000u64} ms"); plan = .Some(move p); return false }
+        p.since = std.perf.now_ns()
+        p.took = 0u64
+        p.still = 0u32
+        h.busy = h.busy && !late
+        do_step(mut r, mut f, mut p, mut h, step)
+        r.invalidate_all()
+        plan = .Some(move p)
+        return false
+    }
+    true
+}
+
+priv fn do_step(mut r: ui.app.Runner<u32, Event>, mut f: Front, mut p: Plan, mut h: Hands, step: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cut = step.find(" ") ?? step.len()
+    let verb = step[0u64..cut]
+    let rest = if cut < step.len() { step[(cut + 1u64)..step.len()].clone() } else { "" }
+    let n = [(number(x.trim()) ?? 0u64).to_f64().to_f32() for x in rest.split(" ")]
+    match verb {
+        "size" => {}
+        "key" => {
+            let (key, mods) = key_of(rest)
+            if key is .Some(k) { put_in(mut r, mut f, p.win, .Key { key: k, mods }) } else { std.sys.Stdio.eprintln("vamptap: no such key: $rest") }
+        }
+        "type" => { put_in(mut r, mut f, p.win, .Commit { text: rest }) }
+        "menu" => {
+            if in_menu(f.built.entries[..], "", rest) is .Some((what, on)) {
+                if !on { say_line("off: $rest") } else { let run = f.built.runs[what.to_u64()].clone(); f.menu.close(); f.hear(.Run { win: p.win, run }) }
+            } else { std.sys.Stdio.eprintln("vamptap: not in the menu: $rest") }
+        }
+        "middle" => { if n.len() >= 2u64 { put_in(mut r, mut f, p.win, .Move { x: n[0u64], y: n[1u64] }); if f.app.over is .Some(row) { f.hear(.Main { act: .TurnMark { row } }) } } }
+        "line" => {
+            let s = f.app
+            let k: u64 = 0u64
+            while k < s.lines.len() && !s.tree.text(s.lines[k].to_u64()).starts_with(rest) { k += 1u64 }
+            if k < s.lines.len() { f.hear(.Main { act: .Line { shown: k, toggle: false, x: 200.0, y: 0.0 } }) } else { std.sys.Stdio.eprintln("vamptap: no line $rest") }
+        }
+        "click" | "double" | "right" => {
+            if rest.len() > 0u64 && !(number(rest[0u64..(rest.find(" ") ?? rest.len())]) is .Some(_)) {
+                let at: Option<(f32, f32)> = .None
+                if r.find_slot(p.win) is .Some(slot) { if move r.take_slot(slot) is .Some(lw) { at = place_of(lw.session.scene, rest); r.restore_slot(slot, move lw) } }
+                n = if at is .Some((x, y)) { [x, y] } else { std.sys.Stdio.eprintln("vamptap: no such words: $rest"); [] }
+            }
+            if n.len() >= 2u64 {
+                put_in(mut r, mut f, p.win, .Move { x: n[0u64], y: n[1u64] })
+                if verb == "right" { put_right(mut r, mut f, p.win, n[0u64], n[1u64]) } else { for _ in 0u64..(if verb == "double" { 2u64 } else { 1u64 }) { put_in(mut r, mut f, p.win, .Down { x: n[0u64], y: n[1u64] }); put_in(mut r, mut f, p.win, .Up { x: n[0u64], y: n[1u64] }) } }
+            }
+        }
+        "move" => { if n.len() >= 2u64 { put_in(mut r, mut f, p.win, .Move { x: n[0u64], y: n[1u64] }) } }
+        "drag" => { if n.len() >= 4u64 {
+            put_in(mut r, mut f, p.win, .Move { x: n[0u64], y: n[1u64] })
+            put_in(mut r, mut f, p.win, .Down { x: n[0u64], y: n[1u64] })
+            for k in 1u64..9u64 { let t = pt(k) / 8.0; put_in(mut r, mut f, p.win, .Move { x: n[0u64] + (n[2u64] - n[0u64]) * t, y: n[1u64] + (n[3u64] - n[1u64]) * t }) }
+            put_in(mut r, mut f, p.win, .Up { x: n[2u64], y: n[3u64] })
+        } }
+        "wheel" => { if n.len() >= 3u64 { put_in(mut r, mut f, p.win, .Wheel { x: n[0u64], y: n[1u64], dy: if rest.contains("-") { 0.0 - (number(rest[((rest.find("-") ?? 0u64) + 1u64)..rest.len()].trim()) ?? 0u64).to_f64().to_f32() } else { n[2u64] } }) } }
+        "run" => {
+            let done = false
+            let facts = f.facts_now()
+            for c in vamptap.commands.COMMANDS[..] {
+                if done || !(c.words == rest && !c.at.starts_with("@") || rest.contains("/") && "${c.at}/${c.words}" == rest) { continue }
+                done = true
+                if !facts.allows(c.when) { say_line("off: $rest (${c.when.why()})"); continue }
+                f.hear(.Run { win: p.win, run: c.run.clone() })
+            }
+            for x in f.live_now() { if !done && x.words == rest { done = true; if x.enabled { f.hear(.Run { win: p.win, run: x.run.clone() }) } else { say_line("off: $rest") } } }
+            if !done { std.sys.Stdio.eprintln("vamptap: no such command: $rest") }
+        }
+        "light" | "dark" => { f.app.dark = verb == "dark"; f.app.wear() }
+        "theme" => { f.app.theme = vamptap.theme.named(rest); f.app.wear() }
+        "zoom" => { f.app.zoom = (number(rest) ?? 0u64).to_i32(); f.app.wear() }
+        "filter" => { f.app.use_filter(bytes_in(f.book), rest) }
+        "go" => { f.app.told(bytes_in(f.book), .Go { frame: (number(rest) ?? 0u64).to_u32(), field: "" }) }
+        "field" => { if f.app.pick_at(f.app.row) is .Some(i) { f.app.told(bytes_in(f.book), .Go { frame: i.to_u32() + 1u32, field: rest }) } }
+        "still" => { f.app.load_ns = 84000000u64; f.app.info.load_ms = 84u32; if f.app.filter_ns > 0u64 { f.app.filter_ns = 1200000u64 } }
+        "wait" => { p.until = std.perf.now_ns() + (number(rest.trim()) ?? 0u64) * 1000000u64 }
+        "ok" => { if f.after is .Alert { f.unread = []; put_in(mut r, mut f, 0u32, .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }) } }
+        "choose" => { h.choice = rest }
+        "drop" => { f.take_files(rest.split(", "), true) }
+        "win" => {
+            p.win = 0u32
+            if rest.len() > 0u64 {
+                for w in f.wins.list { if w.title.contains(rest) || w.kind.name() == rest { p.win = w.id } }
+                if p.win == 0u32 { std.sys.Stdio.eprintln("vamptap: no window $rest") }
+            }
+        }
+        "shot" => { let good = false; let _ = r.with_window(p.win, |mut sh: ui.Window| -> () { good = sh.screenshot(rest) }); if !good { std.sys.Stdio.eprintln("vamptap: no picture $rest") } }
+        "print" => {
+            if rest == "text" || rest == "faults" {
+                let .Some(slot) = r.find_slot(p.win) else { return }
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    for line in if rest == "text" { words_on(lw.session.scene) } else { faults_on(lw.session.scene, f.app.look.dark) } { say_line(line) }
+                }
+            } else { for line in f.reads(h, rest) { say_line(line) } }
+        }
+        _ => { std.sys.Stdio.eprintln("vamptap: no such step: $step") }
+    }
+}
+
+/// Gives a window something the user did, the way the toolkit does it.
+pub fn put_in(mut r: ui.app.Runner<u32, Event>, mut f: Front, win: u32, move ev: ui.Input, button: ui.Button = .Left) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(slot) = r.find_slot(win) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        let mods = if ev is .Key { mods, .. } { mods } else { ui.Mods {} }
+        let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut lw.session.scene, ev, 0u64, ui.engine.InputMeta { button, mods, time_ns: std.perf.now_ns() })
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { f.draw(win, mut lw.session.scene.draft); pump = drv.after_draw(mut lw.session.scene) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut lw.session.scene)
+                    f.hear(move msg)
+                    ui.dispatch_commit(mut lw.session.scene, move sink)
+                    pump = .Draw
+                }
+            }
+        }
+    }
+}
+
+/// The entry of an open menu with these words, and whether it can be used.
+priv fn in_menu(list: [vamptap.menu.Entry], front: str, words: str) -> Option<(u32, bool)> {
+    for e in list {
+        if e.under.len() == 0u64 { if "$front${e.words}" == words { return .Some((e.what, e.enabled)) } }
+        else if words.starts_with("$front${e.words}/") { if in_menu(e.under[..], "$front${e.words}/", words) is .Some(x) { return .Some(x) } }
+    }
+    .None
+}
+priv fn menu_said(list: [vamptap.menu.Entry], front: str, mut out: Vec<str>) {
+    for e in list {
+        if e.kind is .Line { continue }
+        out.push("$front${if e.enabled { " " } else { "-" }}${if e.mark is .None { "" } else if e.on { "x " } else { "o " }}${e.words}${if e.key.len() > 0u64 { "\t${e.key}" } else { "" }}")
+        menu_said(e.under[..], "$front    ", mut out)
+    }
+}
+
+/// The other button.
+priv fn put_right(mut r: ui.app.Runner<u32, Event>, mut f: Front, win: u32, x: f32, y: f32) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    put_in(mut r, mut f, win, .Down { x, y }, .Right)
+    put_in(mut r, mut f, win, .Up { x, y }, .Right)
+}
+
+priv fn key_of(text: str) -> (Option<ui.KeyIn>, ui.Mods) {
+    let mods = ui.Mods {}
+    let last = ""
+    for part in text.split("+") {
+        match part.trim() { "cmd" => { mods.cmd = true }, "shift" => { mods.shift = true }, "opt" => { mods.opt = true }, "ctrl" => { mods.ctrl = true }, x => { last = x.clone() } }
+    }
+    let key: Option<ui.KeyIn> = match last {
+        "Enter" => .Some(.Enter), "Escape" => .Some(.Escape), "Up" => .Some(.Up), "Down" => .Some(.Down), "Left" => .Some(.Left), "Right" => .Some(.Right), "Tab" => .Some(.Tab)
+        "Home" => .Some(.Home), "End" => .Some(.End), "PageUp" => .Some(.PageUp), "PageDown" => .Some(.PageDown), "Backspace" => .Some(.Backspace), "Delete" => .Some(.Delete)
+        x => { let out: Option<ui.KeyIn> = .None; for c in x.chars() { out = .Some(.Char { ch: c }) }; out }
+    }
+    (key, mods)
+}
+
+/// What can be read in the window, as text.
+pub fn Front.reads(f: Front, h: Hands, what: str) -> Vec<str> {
+    let s = f.app
+    let d = bytes_in(f.book)
+    let out: Vec<str> = []
+    match what {
+        "rows" => {
+            let (a, b) = s.rows_seen()
+            for k in a..b {
+                let i = s.picks[k].to_u64()
+                let cells: Vec<str> = []
+                for c in s.cols { if c.shown { cells.push(s.cell(d, i, c)) } }
+                out.push("${if k == s.row { ">" } else if s.kept.contains(s.picks[k]) { " " } else { "~" }}${std.text.join(cells, "\t")}")
+            }
+        }
+        "details" => { for k in 0u64..s.tree.nodes.len() { if !s.tree.nodes[k].hidden { out.push("${std.text.repeat("    ", s.tree.nodes[k].depth.to_u64())}${s.tree.text(k)}") } } }
+        "bytes" => { out.push(bytes_as(s.raw(d), .Hex)) }
+        "colours" => {
+            // Of the rows on the screen: the number, and the colours of its rules.
+            for k in 0u64..min64(f.app.picks.len(), 20u64) {
+                let line = "${f.app.picks[k] + 1u32}"
+                if f.app.kept.lookup(f.app.picks[k]) is .Some(x) { for i in x.inks { if i is .Exact { fg, bg } { line = "$line ${hex6(fg)}/${hex6(bg)}" } } }
+                out.push(line)
+            }
+        }
+        "bar" => {
+            out.push("${s.name}: ${s.counted()}")
+            out.push("filter [${s.typed()}] ${s.find.shown()} ${s.find.verdict.why}; used [${s.used}]; ${if s.lib { "library" } else { "ours" }}${if s.own_live { ", live" } else { "" }}")
+            if s.trouble.len() > 0u64 { out.push("trouble: ${s.trouble}") }
+            if s.word.len() > 0u64 { out.push("word: ${s.word}") }
+            if f.question is .Some(q) { out.push("question: ${q.title} ${q.text}") }
+        }
+        "foot" => { for x in s.foot_words() { out.push(x.clone()) } }
+        "windows" => { for w in f.wins.list { out.push("${w.id} ${w.kind.name()} [${w.about}] ${w.title} ${w.line}") } }
+        "title" => { out.push(s.title()) }
+        "interfaces" => {
+            for k in 0u64..s.interfaces.len() {
+                let i = s.interfaces[k]
+                out.push("${i.name}\t${i.title}\t${i.kind}\t${std.text.join(i.addresses, " ")}${if i.hidden { "\thidden" } else { "" }}${if i.extcap { "\textcap" } else { "" }}\t${if k < s.traffic.len() { s.traffic[k].len() } else { 0u64 }} counts")
+            }
+            if s.interfaces_note.len() > 0u64 { out.push("note: ${s.interfaces_note}") }
+        }
+        "places" => {
+            let p = s.bar_places()
+            out.push("field ${p.field.to_f64().to_u64()} ${p.field_w.to_f64().to_u64()}; plus ${p.plus.to_f64().to_u64()}; signs ${p.signs.to_f64().to_u64()}")
+            for x in p.pills { out.push("${x.words} ${(x.x + x.w / 2.0).to_f64().to_u64()}") }
+        }
+        "copied" => { out.push(h.copied.clone()) }
+        "copied-as" => { out.push(h.copied_as.clone()) }
+        "page" => { out.push(h.page.clone()) }
+        "state" => { said_state(f, mut out) }
+        "columns" => { for c in s.cols { out.push("${if c.shown { "x" } else { "-" }} ${c.id}|${c.title}|${c.width}|${c.align}|${c.form}${if c.custom { "|X" } else { "" }}${if c.frozen { "|frozen" } else { "" }}") } }
+        "slip" => { if s.slip is .Some((_, x)) { said_slip(x, mut out) } else { out.push("no slip") } }
+        "menu-tree" => { menu_said(f.built.entries[..], "", mut out) }
+        "menus" => { let m = vamptap.menus.main_menu(f.facts_now(), f.live_now()); out = entries_of(m.entries, "") }
+        "fields" => { for k in 0u64..s.tree.nodes.len() { out.push(s.tree.field(k).clone()) } }
+        "menu" => { for e in f.built.entries { out.push("${if e.enabled { " " } else { "-" }}${e.words}") } }
+        _ => { out.push("nothing called $what") }
+    }
+    out
+}
+
+priv fn numbers_said(of: [u64]) -> str { let t = "${of.len()}:"; for k in 0u64..min64(of.len(), 20u64) { t = "$t ${of[k] + 1u64}" }; t }
+priv fn marks_said(m: Marks, total: u64) -> str { let list: Vec<u64> = []; for k in 0u64..total { if m.has(k) { list.push(k) } }; numbers_said(list[..]) }
+
+/// What is selected and marked: packets by their numbers.
+priv fn said_state(f: Front, mut out: Vec<str>) {
+    let s = f.app
+    let selected: Vec<u64> = []
+    for x in s.picked.spans { for k in x.a..x.b { if k < s.picks.len() { selected.push(s.picks[k].to_u64()) } } }
+    out.push("packet ${if s.pick_at(s.row) is .Some(i) { "${i + 1u64}" } else { "none" }}; selected ${numbers_said(selected[..])}; shown ${s.picks.len()} of ${s.total}; sorted ${if s.order is .Some((by, down)) { "$by${if down { " down" } else { " up" }}" } else { "no" }}")
+    out.push("marked ${marks_said(s.marked, s.total)}; ignored ${marks_said(s.ignored, s.total)}; references ${marks_said(s.refs, s.total)}; pinned ${numbers_said([x.to_u64() for x in s.pins][..])}")
+    let (a, b) = s.chosen_bytes()
+    out.push("line ${if s.line is .Some(k) && k.to_u64() < s.tree.nodes.len() { "[${s.tree.text(k.to_u64())}] ${f.field_name()}" } else { "none" }}; bytes $a..$b of ${if s.source < s.sources.len() { s.sources[s.source].name } else { "none" }}; filter [${f.field_filter()}]")
+    out.push("trail ${s.trail_at} of ${s.trail.len()}; word [${s.word}]; foot [${f.said}]; pane ${s.pane}; found ${s.hits_in.len()}${if s.found_at is .Some(k) { " at $k" } else { "" }}")
+}
+
+/// The line over the list, part by part.
+priv fn said_slip(x: vamptap.slip.Slip, mut out: Vec<str>) {
+    for p in x.parts {
+        let off = if p.enabled { "" } else { " (off)" }
+        out.push(match p.kind {
+            .Words => p.words.clone()
+            .Field => "${p.id}: [${p.text.value}]${if p.bad { " wrong" } else { "" }}$off"
+            .Choice => "${p.id}: ${if p.at.to_u64() < p.names.len() { p.names[p.at.to_u64()] } else { "?" }} of ${std.text.join(p.names, ", ")}$off"
+            .Ticks => { let t = "${p.id}:"; for k in 0u64..p.names.len() { t = "$t ${if p.on[k] { "x" } else { "-" }} ${p.names[k]}${if k < p.can.len() && !p.can[k] { " (off)" } else { "" }}," }; "$t$off" }
+            .Press => "<${p.words}>$off"
+        })
+    }
+    if x.note.len() > 0u64 { out.push("note: ${x.note}") }
+    if x.fault.len() > 0u64 { out.push("fault: ${x.fault}") }
+}
+
+priv fn say_line(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { _ => {} } }
+
+priv fn hex6(v: u32) -> str { let o = ""; for k in 0u32..6u32 { let d = (v >> ((5u32 - k) * 4u32)) & 15u32; o = "$o${"0123456789abcdef"[d.to_u64()..(d.to_u64() + 1u64)]}" }; o }

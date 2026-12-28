@@ -1,0 +1,359 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Points in, triangles out. Nothing here knows a window: a line is made ready once, when it arrives,
+// and after that a frame costs what is on the screen and not what is in the file.
+
+namespace vamptap.mesh
+
+// ============================================================================
+// A line, ready to be looked at from any distance
+// ============================================================================
+
+@derive(Copy)
+pub struct Range { lo: f64, hi: f64 }
+
+pub fn Range.size(r: Range) -> f64 { r.hi - r.lo }
+pub fn Range.none() -> Range { Range { lo: 1.0e300, hi: -1.0e300 } }
+pub fn Range.empty(r: Range) -> bool { !(r.hi >= r.lo) }
+pub fn Range.with(r: Range, v: f64) -> Range { Range { lo: if v < r.lo { v } else { r.lo }, hi: if v > r.hi { v } else { r.hi } } }
+pub fn Range.and(a: Range, b: Range) -> Range { if b.empty() { a } else { a.with(b.lo).with(b.hi) } }
+
+/// How many points or blocks one block of the next level holds.
+priv const FAN: u64 = 16
+
+/// Points in the order of x, and the lowest and highest y of every 16, 256, 4096 … of them.
+pub struct Line {
+    x: Vec<f64>
+    y: Vec<f64>
+    /// The other end of a span, or where a bar stands. Empty if there is none.
+    to: Vec<f64>
+    frame: Vec<u32>
+    priv lows: Vec<Vec<f64>>
+    priv highs: Vec<Vec<f64>>
+    across: Range
+    up: Range
+    /// The smallest y above zero: where a logarithmic axis can begin.
+    least: f64
+    /// The smallest distance between two neighbours in x, 0 if there is none.
+    step: f64
+}
+
+pub fn Line.len(l: Line) -> u64 { l.x.len() }
+
+/// Puts the points in order if they are not, and measures them.
+pub fn Line.of(move x: Vec<f64>, move y: Vec<f64>, move to: Vec<f64>, move frame: Vec<u32>) -> Line {
+    let n = std.num.min(x.len(), y.len())
+    x.truncate(n)
+    y.truncate(n)
+    if to.len() != n { to.clear() }
+    if frame.len() != n { frame.clear() }
+    if !in_order(x.view_of()) {
+        let order: Vec<u32> = Vec.with_capacity(n)
+        for i in 0u64..n { if x[i] == x[i] { order.push(i.to_u32()) } }
+        let keys = x.view_of()
+        // Points with one x stay in the order they came in.
+        order.sort_by({ (a: u32, b: u32) -> Ordering =>
+            let p = keys[a.to_u64()]
+            let q = keys[b.to_u64()]
+            if p < q { .Less } else if p > q { .Greater } else { a.cmp(b) }
+        })
+        x = [x[i.to_u64()] for i in order]
+        y = [y[i.to_u64()] for i in order]
+        if to.len() > 0u64 { to = [to[i.to_u64()] for i in order] }
+        if frame.len() > 0u64 { frame = [frame[i.to_u64()] for i in order] }
+        n = order.len()
+    }
+    let l = Line { x, y, to, frame, lows: Vec.new(), highs: Vec.new(), across: Range.none(), up: Range.none(), least: 0.0, step: 0.0 }
+    l.measure()
+    l
+}
+
+pub fn Line.none() -> Line { Line.of(Vec.new(), Vec.new(), Vec.new(), Vec.new()) }
+
+/// Reads all points once more. Needed after `to` was changed.
+pub fn Line.measure(mut l: Line) {
+    let n = l.x.len()
+    l.lows.clear()
+    l.highs.clear()
+    l.across = Range.none()
+    l.up = Range.none()
+    l.least = 0.0
+    l.step = 0.0
+    if n == 0u64 { return }
+    l.across = Range { lo: l.x[0u64], hi: l.x[n - 1u64] }
+    let near: f64 = 1.0e300
+    {
+        let x = l.x.view_of()
+        for i in 1u64..n {
+            let d = x[i] - x[i - 1u64]
+            if d < near && d > 0.0 { near = d }
+        }
+    }
+    if near < 1.0e300 { l.step = near }
+    let blocks = (n + FAN - 1u64) / FAN
+    let lo: Vec<f64> = Vec.with_capacity(blocks)
+    let hi: Vec<f64> = Vec.with_capacity(blocks)
+    let least: f64 = 1.0e300
+    {
+        let y = l.y.view_of()
+        let to = if l.to.len() == n { l.to.view_of() } else { y }
+        let i: u64 = 0u64
+        while i < n {
+            let end = std.num.min(i + FAN, n)
+            let a: f64 = 1.0e300
+            let b: f64 = -1.0e300
+            while i < end {
+                let v = y[i]
+                let w = to[i]
+                if v < a { a = v }
+                if v > b { b = v }
+                if w < a { a = w }
+                if w > b { b = w }
+                if v < least && v > 0.0 { least = v }
+                i += 1u64
+            }
+            lo.push(a)
+            hi.push(b)
+        }
+    }
+    if least < 1.0e300 { l.least = least }
+    while lo.len() > 1u64 {
+        let m = lo.len()
+        let up_lo: Vec<f64> = Vec.with_capacity(m / FAN + 1u64)
+        let up_hi: Vec<f64> = Vec.with_capacity(m / FAN + 1u64)
+        let i: u64 = 0u64
+        while i < m {
+            let end = std.num.min(i + FAN, m)
+            let a: f64 = 1.0e300
+            let b: f64 = -1.0e300
+            while i < end {
+                if lo[i] < a { a = lo[i] }
+                if hi[i] > b { b = hi[i] }
+                i += 1u64
+            }
+            up_lo.push(a)
+            up_hi.push(b)
+        }
+        l.lows.push(std.mem.replace(mut lo, move up_lo))
+        l.highs.push(std.mem.replace(mut hi, move up_hi))
+    }
+    l.up = Range { lo: lo[0u64], hi: hi[0u64] }
+    l.lows.push(move lo)
+    l.highs.push(move hi)
+}
+
+priv fn in_order(x: [f64]) -> bool {
+    if x.len > 0u64 && x[0u64] != x[0u64] { return false }
+    for i in 1u64..x.len { if !(x[i] >= x[i - 1u64]) { return false } }
+    true
+}
+
+/// The lowest and the highest of the points `from..end`, their other ends included.
+pub fn Line.extremes(l: Line, from: u64, end: u64) -> Range {
+    let r = Range.none()
+    let n = l.x.len()
+    let a = std.num.min(from, n)
+    let b = std.num.min(end, n)
+    if a >= b { return r }
+    let lo = l.y.view_of()
+    let hi = if l.to.len() == n { l.to.view_of() } else { lo }
+    let both = l.to.len() == n
+    // The points at both ends that do not fill a block.
+    while a < b && a % FAN != 0u64 { r = r.with(lo[a]); if both { r = r.with(hi[a]) }; a += 1u64 }
+    while a < b && b % FAN != 0u64 { b -= 1u64; r = r.with(lo[b]); if both { r = r.with(hi[b]) } }
+    let level: u64 = 0u64
+    while a < b {
+        a /= FAN
+        b /= FAN
+        let ls = l.lows[level].view_of()
+        let hs = l.highs[level].view_of()
+        let last = level + 1u64 == l.lows.len()
+        while a < b && (last || a % FAN != 0u64) { r = r.with(ls[a]).with(hs[a]); a += 1u64 }
+        while a < b && b % FAN != 0u64 { b -= 1u64; r = r.with(ls[b]).with(hs[b]) }
+        level += 1u64
+    }
+    r
+}
+
+/// The first point at `v` or after it, searched from `from` on.
+pub fn Line.first_at(l: Line, v: f64, from: u64) -> u64 {
+    let x = l.x.view_of()
+    let lo = from
+    // Steps that grow, because the next column is usually near.
+    let step: u64 = 1u64
+    while lo + step < x.len && x[lo + step] < v { lo += step; step *= 2u64 }
+    let hi = std.num.min(lo + step, x.len)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if x[mid] < v { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// The same, for one who has a good guess: the columns of a line that ticks evenly are all equally long.
+fn Line.first_near(l: Line, v: f64, from: u64, guess: u64) -> u64 {
+    let x = l.x.view_of()
+    if guess <= from || guess >= x.len || x[guess] >= v {
+        if guess <= from || guess > x.len || x.len == 0u64 { return l.first_at(v, from) }
+        // Back from the guess, in steps that grow.
+        let hi = std.num.min(guess, x.len - 1u64)
+        if x[hi] < v { return x.len }
+        let step: u64 = 1u64
+        while hi >= from + step && x[hi - step] >= v { hi -= step; step *= 2u64 }
+        let lo = if hi >= from + step { hi - step } else { from }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if x[mid] < v { lo = mid + 1u64 } else { hi = mid }
+        }
+        return lo
+    }
+    l.first_at(v, guess)
+}
+
+/// Cuts a line into columns of `wide` on the axis at the bottom, which belong to the values and not to the window.
+/// Of columns with very many points the ends are moved to the next prepared block. That is less than a hundredth of
+/// a column, and no single point has to be read.
+@derive(Copy)
+struct Columns { wide: f64, grain: u64, last: u64 }
+
+fn Columns.of(points: u64, columns: f64, wide: f64) -> Columns {
+    let each = (points.to_f64() / std.num.max(columns, 1.0)).to_u64()
+    let grain: u64 = 1u64
+    while each >= grain * FAN * 100u64 / 16u64 { grain *= FAN }
+    Columns { wide, grain, last: each }
+}
+
+/// Where the column that begins with the point `i` ends, and its number.
+fn Columns.end(mut c: Columns, l: Line, i: u64, end: u64) -> (u64, f64) {
+    let k = std.f64.floor(l.x[i] / c.wide)
+    let j = std.num.max(l.first_near((k + 1.0) * c.wide, i, i + c.last), i + 1u64)
+    if c.grain > 1u64 { j = (j + c.grain - 1u64) / c.grain * c.grain }
+    if j > end { j = end }
+    c.last = j - i
+    (j, k)
+}
+
+/// The point nearest to `v`, if there are any.
+pub fn Line.nearest(l: Line, v: f64) -> Option<u64> {
+    let n = l.x.len()
+    if n == 0u64 { return .None }
+    let i = l.first_at(v, 0u64)
+    if i == n { return .Some(n - 1u64) }
+    if i > 0u64 && v - l.x[i - 1u64] <= l.x[i] - v {
+        // The first of several at one place.
+        return .Some(l.first_at(l.x[i - 1u64], 0u64))
+    }
+    .Some(i)
+}
+
+// ============================================================================
+// From values to points on the screen
+// ============================================================================
+
+/// Who smooths the edges. The Mac's shader does it for every edge that is not marked as sharp; on Linux a
+/// triangle has hard edges, so there each line gets a rim that fades to nothing.
+@derive(Copy, Eq)
+pub enum Edge { Host, Rim }
+
+pub fn edge_here() -> Edge { if std.os.target() is .MacOs { .Host } else { .Rim } }
+
+/// What is seen of both axes, and how large that is on the screen.
+@derive(Copy)
+pub struct Frame { x: Range, y: Range, log: bool = false, w: f64, h: f64, edge: Edge = .Host }
+
+@derive(Copy)
+pub struct Map { x0: f64, sx: f64, y0: f64, sy: f64, log: bool, h: f64 }
+
+pub fn Frame.map(f: Frame) -> Map {
+    let y = if f.log { Range { lo: log_of(f.y.lo), hi: log_of(f.y.hi) } } else { f.y }
+    let dx = f.x.size()
+    let dy = y.size()
+    Map { x0: f.x.lo, sx: if dx > 0.0 { f.w / dx } else { 0.0 }, y0: y.lo, sy: if dy > 0.0 { f.h / dy } else { 0.0 }, log: f.log, h: f.h }
+}
+
+/// Values at or under zero have no place on a logarithmic axis. They go far below it.
+@inline
+pub fn log_of(v: f64) -> f64 { if v > 0.0 { std.f64.log10(v) } else { -330.0 } }
+
+@inline
+pub fn Map.px(m: Map, x: f64) -> f64 { (x - m.x0) * m.sx }
+
+@inline
+pub fn Map.py(m: Map, y: f64) -> f64 { m.h - ((if m.log { log_of(y) } else { y }) - m.y0) * m.sy }
+
+// ============================================================================
+// Triangles
+// ============================================================================
+
+
+/// What is drawn: triangles for lines, small rounded boxes for dots. The buffers are used again for the next line.
+pub struct Mesh {
+    /// Where the picture begins in the node it is drawn in.
+    left: f64
+    top: f64
+    tris: Vec<ui.engine.TriInst>
+    dots: Vec<ui.PaintRect>
+    px: Vec<f64>
+    lo: Vec<f64>
+    hi: Vec<f64>
+}
+
+pub fn Mesh.new() -> Mesh { Mesh.at(0.0, 0.0) }
+pub fn Mesh.at(left: f64, top: f64) -> Mesh { Mesh { left, top, tris: Vec.new(), dots: Vec.new(), px: Vec.new(), lo: Vec.new(), hi: Vec.new() } }
+pub fn Mesh.clear(mut m: Mesh) { m.tris.clear(); m.dots.clear() }
+
+priv const ALL_SHARP: u32 = 56u32
+
+@derive(Copy)
+priv struct Ink { full: simd<f16, 4>, none: simd<f16, 4> }
+
+fn Ink.of(c: ui.Color) -> Ink {
+    Ink { full: ui.engine.tri_solid(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, c, 1.0, ui.engine.NO_CLIP, 0u32).ink_a, none: ui.engine.tri_solid(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, c, 0.0, ui.engine.NO_CLIP, 0u32).ink_a }
+}
+
+@derive(Copy)
+priv struct Spot { x: f64, y: f64 }
+
+@inline
+fn Mesh.v2(m: Mesh, p: Spot) -> simd<f32, 2> { std.simd.f32x2.from_array([(m.left + p.x).to_f32(), (m.top + p.y).to_f32()]) }
+
+@inline
+fn Mesh.tri(mut m: Mesh, a: Spot, b: Spot, c: Spot, ia: simd<f16, 4>, ib: simd<f16, 4>, ic: simd<f16, 4>, sharp: u32) {
+    let one = ui.engine.TriInst { a: m.v2(a), b: m.v2(b), c: m.v2(c), ink_a: ia, ink_b: ib, ink_c: ic, meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, sharp, 0u32, 0u32]) }
+    m.tris.push(one)
+}
+
+/// A piece of a line: `a`-`b` is one side, `c`-`d` the other, both in the direction of the line.
+fn Mesh.piece(mut m: Mesh, a: Spot, b: Spot, c: Spot, d: Spot, ink: Ink, edge: Edge) {
+    match edge {
+        .Host => {
+            m.tri(a, b, c, ink.full, ink.full, ink.full, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            m.tri(b, d, c, ink.full, ink.full, ink.full, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        }
+        .Rim => {
+            m.tri(a, b, c, ink.full, ink.full, ink.full, ALL_SHARP)
+            m.tri(b, d, c, ink.full, ink.full, ink.full, ALL_SHARP)
+            m.rim(a, b, c, d, ink)
+            m.rim(c, d, a, b, ink)
+        }
+    }
+}
+
+/// The half-clear edge at the side `a`-`b`, away from `c`-`d`.
+fn Mesh.rim(mut m: Mesh, a: Spot, b: Spot, c: Spot, d: Spot, ink: Ink) {
+    let p = away(a, c)
+    let q = away(b, d)
+    m.tri(a, b, p, ink.full, ink.full, ink.none, ALL_SHARP)
+    m.tri(b, q, p, ink.full, ink.none, ink.none, ALL_SHARP)
+}
+
+priv const RIM: f64 = 0.7
+
+priv fn away(p: Spot, from: Spot) -> Spot {
+    let dx = p.x - from.x
+    let dy = p.y - from.y
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d < 1.0e-6 { p } else { Spot { x: p.x + dx / d * RIM, y: p.y + dy / d * RIM } }
+}
+

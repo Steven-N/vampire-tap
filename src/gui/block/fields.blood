@@ -1,0 +1,199 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A tree with very many rows that comes in pieces and is searched as it stands: all protocols with their fields, or the dissector tables.
+//
+//     let f = vamptap.fields.Tree.new("Fields")
+//     f.take(piece)                 a piece from the desk: true if the next one is to be asked for (`Ask.Do "more"`)
+//     f.look("tcp.port")            what is looked for, an expression as in Wireshark; f.look_in("name") in one column only
+//     f.step()                      a part of a slow search, once a frame as long as `f.slow()`
+//     f.sheets[f.on]               the sheet that `f.table` shows
+//
+// Letters and digits alone are found by the table itself, at once. An expression has to be tried on each cell of each row, which
+// takes too long for one frame. `sheets[1]` is then what it found: these rows, those above them, and folded those below them.
+
+namespace vamptap.fields
+
+/// So many rows are tried in a frame.
+priv const STEP: u64 = 12000
+
+pub struct Tree {
+    /// All of it, and the part that an expression found.
+    sheets: Vec<vamptap.data.Sheet>
+    /// Which of the two is on show.
+    on: u64
+    table: vamptap.table.Table
+    word: str
+    /// The only column looked in, or empty.
+    place: str
+    /// The search is not an expression that can be read: why.
+    bad: str
+    scan: Option<vamptap.Pattern>
+    marks: Vec<u8>
+    /// Rows found.
+    found: u64
+    /// Protocols that have come, and how many there are.
+    come: u64
+    tops: u64
+    done: bool
+}
+
+pub fn Tree.new(title: str) -> Tree {
+    let t = vamptap.table.Table.new()
+    t.title = title.clone()
+    t.shows_word = false
+    t.open_to = .Some(0u8)
+    t.empty = "Nothing matches."
+    Tree { sheets: [vamptap.data.Sheet.new([]), vamptap.data.Sheet.new([])], on: 0u64, table: move t, word: "", place: "", bad: "", scan: .None, marks: [], found: 0u64, come: 0u64, tops: 0u64, done: false }
+}
+
+/// A search is going on, for `step`.
+pub fn Tree.slow(f: Tree) -> bool { f.scan is .Some(_) }
+
+/// Puts a piece behind what is there. Its note is `first count total`; without one it is all there is.
+pub fn Tree.take(mut f: Tree, move piece: vamptap.data.Sheet) -> bool {
+    let note: Vec<u64> = []
+    for w in piece.note.split(" ") { note.push(try { std.num.parse_u64(w)? } catch { _ => 0u64 }) }
+    let first = note.len() < 3u64 || note[0] == 0u64
+    if first {
+        f.sheets[0] = move piece
+        f.search_in()
+    } else {
+        for r in 0u64..piece.len() {
+            f.sheets[0].add_at(piece.keys[r], piece.depth[r])
+            for c in 0u64..f.sheets[0].columns.len() { put(mut f.sheets[0].cells[c], piece.bytes(r, c)) }
+        }
+    }
+    f.come = if note.len() == 3u64 { note[0] + note[1] } else { f.sheets[0].len() }
+    f.tops = if note.len() == 3u64 { note[2] } else { f.come }
+    f.done = f.come >= f.tops
+    // A search that is going on comes to the new rows by itself.
+    if f.slow() { return !f.done }
+    if f.on == 1u64 { f.start() } else { f.table.fill(f.sheets[0]) }
+    !f.done
+}
+
+/// Fields that have come: rows that are not at the top.
+pub fn Tree.fields(f: Tree) -> u64 { if f.sheets[0].len() > f.come { f.sheets[0].len() - f.come } else { 0u64 } }
+
+priv fn is_plain(word: str) -> bool {
+    for b in std.bytes.of_str(word) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 || b == 32u8) { return false }
+    }
+    true
+}
+
+/// Looks for something else.
+pub fn Tree.look(mut f: Tree, word: str) {
+    if word == f.word { return }
+    f.word = word.clone()
+    f.start()
+}
+
+/// Looks in one column only, or with "" in all.
+pub fn Tree.look_in(mut f: Tree, column: str) {
+    if f.place == column { return }
+    f.place = column.clone()
+    f.search_in()
+    if f.word.len() > 0u64 { f.table.find = ""; f.start() }
+}
+
+/// The type is not looked at, as in Wireshark.
+priv fn Tree.search_in(mut f: Tree) {
+    f.table.find_in = []
+    for c in f.sheets[0].columns { if c.id == f.place || (f.place.is_empty() && c.id != "type") { f.table.find_in.push(c.id.clone()) } }
+    f.table.hay = vamptap.table.Hay.none()
+}
+
+priv fn Tree.start(mut f: Tree) {
+    f.bad = ""
+    f.scan = .None
+    f.marks = []
+    f.found = 0u64
+    if !is_plain(f.word) {
+        match vamptap.read_pattern(std.bytes.of_str(f.word)) { .Ok(p) => { f.scan = .Some(move p) }, .Err(why) => { f.bad = why } }
+        // What was found before stays until this is through.
+        return
+    }
+    f.whole()
+    let word = f.word.clone()
+    let _ = f.table.hear(mut f.sheets[0], .Find { text: word })
+    f.found = if f.word.is_empty() { 0u64 } else { f.table.found }
+}
+
+/// Shows the whole sheet again.
+priv fn Tree.whole(mut f: Tree) {
+    if f.on == 0u64 { return }
+    f.on = 0u64
+    f.sheets[1] = vamptap.data.Sheet.new([])
+    f.table.open_to = .Some(0u8)
+    f.table.open_now = .None
+    f.table.turned.clear()
+    f.table.fill(f.sheets[0])
+}
+
+/// Tries the next rows. True when the search is through.
+pub fn Tree.step(mut f: Tree) -> bool {
+    let .Some(p) = f.scan else { return true }
+    let at = f.marks.len()
+    let to = if f.sheets[0].len() < at + STEP { f.sheets[0].len() } else { at + STEP }
+    for r in at..to {
+        let hit = false
+        for c in 0u64..f.sheets[0].columns.len() {
+            if !f.table.find_in.contains(f.sheets[0].columns[c].id) { continue }
+            if p.finds(f.sheets[0].bytes(r, c)) { hit = true; break }
+        }
+        if hit { f.found += 1u64 }
+        f.marks.push(if hit { vamptap.table.HIT } else { 0u8 })
+    }
+    if to < f.sheets[0].len() || !f.done { return false }
+    f.scan = .None
+    f.part_of()
+    true
+}
+
+/// The rows found, with those above and below them.
+priv fn Tree.part_of(mut f: Tree) {
+    vamptap.table.spread(f.sheets[0], mut f.marks)
+    let out = vamptap.data.Sheet.new(f.sheets[0].columns.clone())
+    f.table.turned.clear()
+    for r in 0u64..f.sheets[0].len() {
+        if f.marks[r] == 0u8 { continue }
+        out.add_at(f.sheets[0].keys[r], f.sheets[0].depth[r])
+        for c in 0u64..f.sheets[0].columns.len() { put(mut out.cells[c], f.sheets[0].bytes(r, c)) }
+        if f.marks[r] & vamptap.table.ABOVE_HIT != 0u8 { let _ = f.table.turned.insert(f.sheets[0].keys[r]) }
+    }
+    f.sheets[1] = move out
+    f.on = 1u64
+    f.table.find = ""
+    f.table.open_to = .Some(0u8)
+    f.table.open_now = .Some(0u8)
+    f.table.top = 0.0
+    f.table.fill(f.sheets[1])
+}
+
+/// Hands something on to the table. Letters typed there, and Escape, change what is looked for: `word` is then not what stands in the
+/// field of the window any longer, which takes it over with `follow`.
+pub fn Tree.hear(mut f: Tree, move act: vamptap.table.Act) -> Vec<vamptap.table.Wish> {
+    let was = f.table.find.clone()
+    let out = f.table.hear(mut f.sheets[f.on], move act)
+    if f.table.find != was {
+        f.word = f.table.find.clone()
+        if f.on == 1u64 { f.table.find = ""; f.start() } else { f.found = if f.word.is_empty() { 0u64 } else { f.table.found } }
+    }
+    out
+}
+
+/// Writes what is looked for into the field of the window.
+pub fn Tree.follow(f: Tree, mut field: ui.TextField) { if field.value != f.word { field = ui.TextField {}; field.set(f.word) } }
+
+priv fn put(mut c: vamptap.data.Cells, text: [u8]) { c.text.push_bytes(text); c.ends.push(c.text.len().to_u32()) }
+
+/// Draws the table in its room.
+pub fn draw<Msg>(mut v: ui.View<Msg>, f: Tree, w: f32, h: f32, l: vamptap.Look, send: |move vamptap.table.Act| -> Msg) {
+    if f.table.w != w || f.table.h != h {
+        let t = f.table.clone()
+        t.sized(w, h)
+        vamptap.table.draw(mut v, "rows", f.sheets[f.on], t, l, send)
+    } else { vamptap.table.draw(mut v, "rows", f.sheets[f.on], f.table, l, send) }
+}

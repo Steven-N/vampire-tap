@@ -1,0 +1,260 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/mplog.c by port/. Do not edit.
+//   mplog.c
+//
+//   File format support for Micropross mplog files
+//   Copyright (c) 2016 by Martin Kaiser <martin@kaiser.cx>
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.wiretap_mplog
+
+const S: u32 = ws.at.wiretap_mplog_ro
+const D: u32 = ws.at.wiretap_mplog_rw
+const F: u32 = ws.at.wiretap_mplog_fn
+
+const WTAP_ERR_SHORT_READ: i32 = -12
+const WTAP_OPEN_ERROR: i32 = -1
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const WTAP_ENCAP_ISO14443: i32 = 177
+const WTAP_TSPREC_NSEC: i32 = 9
+const SEEK_SET: i32 = 0
+const WTAP_OPEN_MINE: i32 = 1
+const TYPE_UNKNOWN: u8 = 255
+const PKT_BUF_LEN: u32 = 4100
+const ISO14443_PSEUDO_HDR_LEN: i32 = 4
+const ISO14443_PSEUDO_HDR_LEN_u32: u32 = 4
+const ISO14443_MAX_PKT_LEN: i32 = 4096
+const TYPE_UNKNOWN_i32: i32 = 255
+const TYPE_PCD_PICC_A: i32 = 112
+const TYPE_PICC_PCD_A: i32 = 113
+const TYPE_PCD_PICC_B: i32 = 114
+const TYPE_PICC_PCD_B: i32 = 115
+const SEEK_CUR: i32 = 1
+const ISO14443_PSEUDO_HDR_VER: u8 = 0
+const ISO14443_PSEUDO_HDR_PCD_TO_PICC: u8 = 254
+const ISO14443_PSEUDO_HDR_PICC_TO_PCD: u8 = 255
+const WTAP_BLOCK_PACKET: u32 = 5
+const mplog_file_type_subtype: u32 = D + 0
+const mplog_blocks_supported: u32 = S + 72
+const mplog_info: u32 = S + 8
+const fn_mplog_read: u32 = F + 0
+const fn_mplog_seek_read: u32 = F + 1
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_increase_length(mut c: rt.Cx, buffer: u32, bytes: u32) needs { rt.World } {
+    c.set_u32(buffer + 12, c.u32(buffer + 12) + bytes)
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_start_ptr(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer) + c.u32(buffer + 8)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.mplog_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(6)?
+    let magic = fp
+    let ok: bool = c.wtap_read_bytes(c.u32(wth), magic, 6, err, err_info)?
+    if !ok {
+        if c.i32(err) != WTAP_ERR_SHORT_READ {
+            c.leave(fp)
+            return WTAP_OPEN_ERROR
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    if c.memcmp(magic, S, 6) != 0 {
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE  // "MPCSII"
+    }
+    c.set_i32(wth + 92, WTAP_ENCAP_ISO14443)
+    c.set_u32(wth + 16, 0)
+    c.set_i32(wth + 96, WTAP_TSPREC_NSEC)
+    c.set_u32(wth + 68, 0)
+    c.set_u32(wth + 76, fn_mplog_read)
+    c.set_u32(wth + 80, fn_mplog_seek_read)
+    c.set_i32(wth + 12, c.i32(mplog_file_type_subtype))
+    // skip the file header
+    if -1 == c.file_seek(c.u32(wth), 128, SEEK_SET, err)? {
+        c.leave(fp)
+        return WTAP_OPEN_ERROR
+    }
+    c.set_i32(err, 0)
+    // Add an IDB; we don't know how many interfaces were
+    // involved, so we just say one interface, about which
+    // we only know the link-layer type, snapshot length,
+    // and time stamp resolution.
+    c.wtap_add_generated_idb(wth)?
+    c.leave(fp)
+    return WTAP_OPEN_MINE
+}
+
+@inline(always) @overflow(wrap)
+fn phtonu16(mut c: rt.Cx, p: u32, v: u16) needs { rt.World } {
+    c.set_u8(p, (v.to_i32() >> 8).to_u8())
+    c.set_u8(p + 1, (v.to_i32() >> 0).to_u8())
+}
+
+@inline(always) @overflow(wrap)
+fn pletohu48(mut c: rt.Cx, p: u32) -> u64 needs { rt.World } {
+    return c.u64(p) & 281474976710655u64
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_mplog(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(mplog_file_type_subtype, c.wtap_register_file_type_subtype(mplog_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 88, c.i32(mplog_file_type_subtype))?  // "MPLOG"
+}
+
+/// read the next packet, starting at the current position of fh
+/// as we know very little about the file format, our approach is rather simple:
+/// - we read block-by-block until a known block-type is found
+/// - this block's type is the type of the next packet
+/// - this block's timestamp will become the packet's timestamp
+/// - the data byte will be our packet's first byte
+/// - we carry on reading blocks and add the data bytes
+/// of all blocks of "our" type
+/// - if a different well-known block type is found, this is the end of
+/// our packet, we go back one block so that this block can be picked
+/// up as the start of the next packet
+/// - if two blocks of our packet's block type are more than 200us apart,
+/// we treat this as a packet boundary as described above
+@overflow(wrap)
+fn mplog_read_packet(mut c: rt.Cx, wth: u32, fh: u32, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let block = fp
+    let p: u32 = 0
+    let start_p: u32 = 0
+    // the last block of a known type
+    let last_ctr: u64 = 0
+    // the current block
+    // the entire block
+    let data: u8 = 0
+    let type_: u8 = 0
+    // its data and block type bytes
+    let ctr: u64 = 0
+    // its timestamp counter
+    // the packet we're assembling
+    let pkt_bytes: i32 = 0
+    let pkt_type: u8 = TYPE_UNKNOWN
+    // the timestamp of the packet's first block,
+    // this will become the packet's timestamp
+    let pkt_ctr: u64 = 0
+    c.ws_buffer_assure_space(rec + 232, PKT_BUF_LEN)?
+    p = ws_buffer_start_ptr(mut c, rec + 232)
+    start_p = p
+    // leave space for the iso14443 pseudo header
+    // we can't create it until we've seen the entire packet
+    p += 4
+    ws_buffer_increase_length(mut c, rec + 232, ISO14443_PSEUDO_HDR_LEN_u32)
+    while true {
+        if !c.wtap_read_bytes_or_eof(fh, block, 8, err, err_info)? {
+            // If we've already read some data, if this failed with an EOF,
+            // so that *err is 0, it's a short read.
+            if pkt_bytes != 0 {
+                if c.i32(err) == 0 {
+                    c.set_i32(err, WTAP_ERR_SHORT_READ)
+                }
+            }
+            break
+        }
+        data = c.u8(block)
+        type_ = c.u8(block + 1)
+        ctr = pletohu48(mut c, block + 2)
+        if pkt_type.to_i32() == TYPE_UNKNOWN_i32 {
+            if type_.to_i32() == TYPE_PCD_PICC_A || type_.to_i32() == TYPE_PICC_PCD_A || type_.to_i32() == TYPE_PCD_PICC_B || type_.to_i32() == TYPE_PICC_PCD_B {
+                pkt_type = type_
+                pkt_ctr = ctr
+            }
+        }
+        if type_.to_i32() == pkt_type.to_i32() {
+            if last_ctr != 0 {
+                // if the distance to the last byte of the
+                // same type is larger than 200us, this is very likely the
+                // first byte of a new packet -> go back one block and exit
+                // ctr and last_ctr are in units of 10ns
+                // at 106kbit/s, it takes approx 75us to send one byte
+                if ctr - last_ctr > 20000 {
+                    if c.file_seek(fh, -8, SEEK_CUR, err)? == -1 {
+                        c.leave(fp)
+                        return false
+                    }
+                    break
+                }
+            }
+            c.set_u8({ let _1 = p; p += 1; _1 }, data)
+            pkt_bytes += 1
+            last_ctr = ctr
+        } else {
+            if type_.to_i32() == TYPE_PCD_PICC_A || type_.to_i32() == TYPE_PICC_PCD_A || type_.to_i32() == TYPE_PCD_PICC_B || type_.to_i32() == TYPE_PICC_PCD_B {
+                if c.file_seek(fh, -8, SEEK_CUR, err)? == -1 {
+                    c.leave(fp)
+                    return false
+                }
+                break
+            }
+        }
+        if !(pkt_bytes < ISO14443_MAX_PKT_LEN) { break }
+    }
+    if pkt_type.to_i32() == TYPE_UNKNOWN_i32 {
+        c.leave(fp)
+        return false
+    }
+    ws_buffer_increase_length(mut c, rec + 232, pkt_bytes.to_u32())
+    c.set_u8(start_p, ISO14443_PSEUDO_HDR_VER)
+    if pkt_type.to_i32() == TYPE_PCD_PICC_A || pkt_type.to_i32() == TYPE_PCD_PICC_B {
+        c.set_u8(start_p + 1, ISO14443_PSEUDO_HDR_PCD_TO_PICC)
+    } else {
+        c.set_u8(start_p + 1, ISO14443_PSEUDO_HDR_PICC_TO_PCD)
+    }
+    phtonu16(mut c, start_p + 2, pkt_bytes.to_u16())
+    c.wtap_setup_packet_rec(rec, c.i32(wth + 92))
+    c.set_u32(rec + 208, c.wtap_block_create(WTAP_BLOCK_PACKET)?)
+    c.set_u32(rec + 4, 3)
+    c.set_i64(rec + 16, (pkt_ctr * 10 / 1000000000).to_i64())
+    c.set_i32(rec + 24, (pkt_ctr * 10 % 1000000000).to_i32())
+    c.set_u32(rec + 40, (ISO14443_PSEUDO_HDR_LEN + pkt_bytes).to_u32())
+    c.set_u32(rec + 44, c.u32(rec + 40))
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+fn mplog_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_i64(data_offset, c.file_tell(c.u32(wth)))
+    return mplog_read_packet(mut c, wth, c.u32(wth), rec, err, err_info)?
+}
+
+@overflow(wrap)
+fn mplog_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if -1 == c.file_seek(c.u32(wth + 4), seek_off, SEEK_SET, err)? {
+        return false
+    }
+    if !mplog_read_packet(mut c, wth, c.u32(wth + 4), rec, err, err_info)? {
+        // Even if we got an immediate EOF, that's an error.
+        if c.i32(err) == 0 {
+            c.set_i32(err, WTAP_ERR_SHORT_READ)
+        }
+        return false
+    }
+    return true
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => rt.int(mplog_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        1u32 => rt.int(mplog_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        _ => c.bad_call()?
+    }
+}

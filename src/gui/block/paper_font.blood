@@ -1,0 +1,234 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.paper
+
+// ============================================================================
+// Reading a TrueType font, and cutting it down to the letters that were used
+// ============================================================================
+
+/// A font from a file. `read_font` checks every table it needs, so that later a letter can be asked for without a fault.
+pub struct TrueType {
+    data: Vec<u8>
+    tables: Vec<Table>
+    /// Units in the height of the font.
+    per_em: u32
+    glyphs: u32
+    /// How many glyphs have a width of their own; the rest share the last.
+    wide: u32
+    long: bool
+    rise: i32
+    fall: i32
+    /// The part of `cmap` that is used, and its format.
+    map: u64
+    kind: u32
+    /// The glyphs that were used, with the character each stands for.
+    used: Vec<(u32, u32)>
+    seen: Vec<bool>
+}
+
+@derive(Copy) priv struct Table { tag: u32, at: u64, len: u64 }
+
+@inline priv fn u16_at(b: [u8], at: u64) -> u32 { if at + 2u64 > b.len() { 0u32 } else { (b[at].to_u32() << 8u32) | b[at + 1u64].to_u32() } }
+@inline priv fn u32_at(b: [u8], at: u64) -> u32 { (u16_at(b, at) << 16u32) | u16_at(b, at + 2u64) }
+priv fn i16_at(b: [u8], at: u64) -> i32 { let v = u16_at(b, at); if v >= 0x8000u32 { v.to_i32() - 0x10000i32 } else { v.to_i32() } }
+
+priv const CMAP: u32 = 0x636D6170u32
+priv const GLYF: u32 = 0x676C7966u32
+priv const HEAD: u32 = 0x68656164u32
+priv const HHEA: u32 = 0x68686561u32
+priv const HMTX: u32 = 0x686D7478u32
+priv const LOCA: u32 = 0x6C6F6361u32
+priv const MAXP: u32 = 0x6D617870u32
+priv const CVT: u32 = 0x63767420u32
+priv const FPGM: u32 = 0x6670676Du32
+priv const PREP: u32 = 0x70726570u32
+
+/// Reads a `.ttf`, or the first font of a `.ttc`. The error says why it can not be used.
+pub fn read_font(move data: Vec<u8>, index: u64 = 0u64) -> Result<TrueType, str> {
+    let b = data.view_of()
+    if b.len() < 12u64 { return .Err("The file is too short for a font.") }
+    let at: u64 = 0u64
+    if u32_at(b, 0u64) == 0x74746366u32 {
+        if index >= u32_at(b, 8u64).to_u64() { return .Err("The file has no such font.") }
+        at = u32_at(b, 12u64 + index * 4u64).to_u64()
+    }
+    let sort = u32_at(b, at)
+    if sort != 0x00010000u32 && sort != 0x74727565u32 { return .Err("This is not a TrueType font.") }
+    let tables: Vec<Table> = Vec.new()
+    for k in 0u64..u16_at(b, at + 4u64).to_u64() {
+        let e = at + 12u64 + k * 16u64
+        let t = Table { tag: u32_at(b, e), at: u32_at(b, e + 8u64).to_u64(), len: u32_at(b, e + 12u64).to_u64() }
+        if t.at <= b.len() && t.len <= b.len() - t.at { tables.push(t) }
+    }
+    for tag in [CMAP, GLYF, HEAD, HHEA, HMTX, LOCA, MAXP] { if table_of(tables, tag).len == 0u64 { return .Err("The font has no outlines that can be put into a PDF.") } }
+    let head = table_of(tables, HEAD).at
+    let hhea = table_of(tables, HHEA).at
+    let glyphs = u16_at(b, table_of(tables, MAXP).at + 4u64)
+    let per_em = u16_at(b, head + 18u64)
+    let wide = u16_at(b, hhea + 34u64)
+    let long = u16_at(b, head + 50u64) != 0u32
+    if per_em < 16u32 || glyphs == 0u32 || wide == 0u32 || wide > glyphs { return .Err("The font is damaged.") }
+    if table_of(tables, HMTX).len < wide.to_u64() * 4u64 || table_of(tables, LOCA).len < (glyphs.to_u64() + 1u64) * (if long { 4u64 } else { 2u64 }) { return .Err("The font is damaged.") }
+    // The map for all of Unicode if there is one, or the one for its first plane.
+    let cmap = table_of(tables, CMAP).at
+    let map: u64 = 0u64
+    let kind: u32 = 0u32
+    for k in 0u64..u16_at(b, cmap + 2u64).to_u64() {
+        let e = cmap + 4u64 + k * 8u64
+        let platform = u16_at(b, e)
+        let coding = u16_at(b, e + 2u64)
+        let m = cmap + u32_at(b, e + 4u64).to_u64()
+        let form = u16_at(b, m)
+        let unicode = platform == 0u32 || (platform == 3u32 && (coding == 1u32 || coding == 10u32))
+        if unicode && (form == 12u32 || (form == 4u32 && kind != 12u32)) { map = m; kind = form }
+    }
+    if kind == 0u32 { return .Err("The font has no table of characters that can be read.") }
+    let rise = i16_at(b, hhea + 4u64)
+    let fall = i16_at(b, hhea + 6u64)
+    .Ok(TrueType { data: move data, tables: move tables, per_em, glyphs, wide, long, rise, fall, map, kind, used: Vec.new(), seen: Vec.filled(glyphs.to_u64(), false) })
+}
+
+priv fn table_of(tables: [Table], tag: u32) -> Table { for t in tables { if t.tag == tag { return t } }; Table { tag, at: 0u64, len: 0u64 } }
+
+/// The glyph of a character, 0 if the font has none.
+pub fn TrueType.glyph(f: TrueType, ch: u32) -> u32 {
+    let b = f.data.view_of()
+    let g: u32 = 0u32
+    if f.kind == 12u32 {
+        let lo: u64 = 0u64
+        let hi = u32_at(b, f.map + 12u64).to_u64()
+        while lo < hi {
+            let m = (lo + hi) / 2u64
+            let e = f.map + 16u64 + m * 12u64
+            if ch < u32_at(b, e) { hi = m } else if ch > u32_at(b, e + 4u64) { lo = m + 1u64 } else { g = u32_at(b, e + 8u64) + (ch - u32_at(b, e)); break }
+        }
+    } else if ch < 0x10000u32 {
+        let n = u16_at(b, f.map + 6u64).to_u64() / 2u64
+        let ends = f.map + 14u64
+        let lo: u64 = 0u64
+        let hi = n
+        while lo < hi { let m = (lo + hi) / 2u64; if u16_at(b, ends + m * 2u64) < ch { lo = m + 1u64 } else { hi = m } }
+        if lo < n {
+            let start = u16_at(b, ends + n * 2u64 + 2u64 + lo * 2u64)
+            if ch >= start {
+                let delta = u16_at(b, ends + n * 4u64 + 2u64 + lo * 2u64)
+                let at = ends + n * 6u64 + 2u64 + lo * 2u64
+                let offset = u16_at(b, at)
+                g = if offset == 0u32 { ch + delta } else { let v = u16_at(b, at + offset.to_u64() + (ch - start).to_u64() * 2u64); if v == 0u32 { 0u32 } else { v + delta } }
+                g = g & 0xFFFFu32
+            }
+        }
+    }
+    if g < f.glyphs { g } else { 0u32 }
+}
+
+/// How far a glyph goes, in thousandths of the size.
+pub fn TrueType.advance(f: TrueType, g: u32) -> f32 {
+    let at = table_of(f.tables, HMTX).at + std.num.min(g, f.wide - 1u32).to_u64() * 4u64
+    (u16_at(f.data.view_of(), at).to_f64() * 1000.0 / f.per_em.to_f64()).to_f32()
+}
+
+/// Notes that a glyph is needed.
+fn TrueType.use_glyph(mut f: TrueType, g: u32, ch: u32) { if !f.seen[g.to_u64()] { f.seen[g.to_u64()] = true; f.used.push((g, ch)) } }
+
+/// Where the outline of a glyph is, from the start of `glyf`.
+fn TrueType.place(f: TrueType, g: u32) -> (u64, u64) {
+    let b = f.data.view_of()
+    let loca = table_of(f.tables, LOCA).at
+    let k = g.to_u64()
+    let (a, z) = if f.long { (u32_at(b, loca + k * 4u64).to_u64(), u32_at(b, loca + k * 4u64 + 4u64).to_u64()) } else { (u16_at(b, loca + k * 2u64).to_u64() * 2u64, u16_at(b, loca + k * 2u64 + 2u64).to_u64() * 2u64) }
+    let len = table_of(f.tables, GLYF).len
+    if a >= z || z > len { (0u64, 0u64) } else { (a, z) }
+}
+
+/// The font with only the outlines that were used. The numbers of the glyphs stay, so nothing else has to change.
+fn TrueType.cut(f: TrueType) -> Vec<u8> {
+    let b = f.data.view_of()
+    let keep = f.seen.clone()
+    keep[0u64] = true
+    // A letter may be made of others: é is e and ´.
+    let todo: Vec<u32> = [0u32]
+    for (g, _) in f.used { todo.push(g) }
+    let glyf = table_of(f.tables, GLYF).at
+    while todo.len() > 0u64 {
+        let g = todo[todo.len() - 1u64]
+        todo.truncate(todo.len() - 1u64)
+        let (a, z) = f.place(g)
+        if z < a + 10u64 || i16_at(b, glyf + a) >= 0i32 { continue }
+        let k = glyf + a + 10u64
+        while k + 4u64 <= glyf + z {
+            let flags = u16_at(b, k)
+            let part = u16_at(b, k + 2u64)
+            if part < f.glyphs && !keep[part.to_u64()] { keep[part.to_u64()] = true; todo.push(part) }
+            if flags & 0x20u32 == 0u32 { break }
+            k += 4u64 + (if flags & 1u32 != 0u32 { 4u64 } else { 2u64 }) + (if flags & 8u32 != 0u32 { 2u64 } else if flags & 0x40u32 != 0u32 { 4u64 } else if flags & 0x80u32 != 0u32 { 8u64 } else { 0u64 })
+        }
+    }
+    let outlines = std.bytes.Bytes.new()
+    let places = std.bytes.Bytes.new()
+    let widths = std.bytes.Bytes.new()
+    let hmtx = table_of(f.tables, HMTX).at
+    for g in 0u64..f.glyphs.to_u64() {
+        put32(mut places, outlines.len().to_u32())
+        if keep[g] {
+            let (a, z) = f.place(g.to_u32())
+            outlines.push_bytes(b[(glyf + a)..(glyf + z)])
+            while outlines.len() % 4u64 != 0u64 { outlines.push_byte(0u8) }
+        }
+        // Widths that nobody asks for are 0, which packs well.
+        if g < f.wide.to_u64() { if keep[g] || g + 1u64 == f.wide.to_u64() { widths.push_bytes(b[(hmtx + g * 4u64)..(hmtx + g * 4u64 + 4u64)]) } else { put32(mut widths, 0u32) } }
+        else { let at = hmtx + f.wide.to_u64() * 4u64 + (g - f.wide.to_u64()) * 2u64; put16(mut widths, if keep[g] { u16_at(b, at) } else { 0u32 }) }
+    }
+    put32(mut places, outlines.len().to_u32())
+
+    let head = std.bytes.Bytes.new()
+    let h = table_of(f.tables, HEAD)
+    head.push_bytes(b[h.at..(h.at + h.len)])
+    let parts: Vec<(u32, Vec<u8>)> = Vec.new()
+    for tag in [CVT, FPGM] { let t = table_of(f.tables, tag); if t.len > 0u64 { parts.push((tag, b[t.at..(t.at + t.len)].to_vec())) } }
+    parts.push((GLYF, outlines.into_vec()))
+    // Places are always written in the long form, and the sum over the file is left out.
+    let head2 = head.into_vec()
+    if head2.len() >= 54u64 { for k in 8u64..12u64 { head2[k] = 0u8 }; head2[50u64] = 0u8; head2[51u64] = 1u8 }
+    parts.push((HEAD, move head2))
+    let t = table_of(f.tables, HHEA)
+    parts.push((HHEA, b[t.at..(t.at + t.len)].to_vec()))
+    parts.push((HMTX, widths.into_vec()))
+    parts.push((LOCA, places.into_vec()))
+    let t = table_of(f.tables, MAXP)
+    parts.push((MAXP, b[t.at..(t.at + t.len)].to_vec()))
+    let t = table_of(f.tables, PREP)
+    if t.len > 0u64 { parts.push((PREP, b[t.at..(t.at + t.len)].to_vec())) }
+
+    let o = std.bytes.Bytes.new()
+    let n = parts.len().to_u32()
+    let power: u32 = 1u32
+    let log: u32 = 0u32
+    while power * 2u32 <= n { power = power * 2u32; log += 1u32 }
+    put32(mut o, 0x00010000u32)
+    put16(mut o, n)
+    put16(mut o, power * 16u32)
+    put16(mut o, log)
+    put16(mut o, (n - power) * 16u32)
+    let at = 12u64 + parts.len() * 16u64
+    for k in 0u64..parts.len() {
+        put32(mut o, parts[k].0)
+        put32(mut o, sum_of(parts[k].1.view_of()))
+        put32(mut o, at.to_u32())
+        put32(mut o, parts[k].1.len().to_u32())
+        at += (parts[k].1.len() + 3u64) / 4u64 * 4u64
+    }
+    for k in 0u64..parts.len() { o.push_bytes(parts[k].1.view_of()); while o.len() % 4u64 != 0u64 { o.push_byte(0u8) } }
+    o.into_vec()
+}
+
+priv fn sum_of(b: [u8]) -> u32 {
+    let s: u64 = 0u64
+    let k: u64 = 0u64
+    while k < b.len() { let v: u64 = 0u64; for i in 0u64..4u64 { v = (v << 8u64) | (if k + i < b.len() { b[k + i].to_u64() } else { 0u64 }) }; s = (s + v) & 0xFFFFFFFFu64; k += 4u64 }
+    s.to_u32()
+}
+
+priv fn put16(mut o: std.bytes.Bytes, v: u32) { o.push_byte(((v >> 8u32) & 255u32).to_u8()); o.push_byte((v & 255u32).to_u8()) }
+priv fn put32(mut o: std.bytes.Bytes, v: u32) { put16(mut o, v >> 16u32); put16(mut o, v & 0xFFFFu32) }

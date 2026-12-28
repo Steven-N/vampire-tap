@@ -1,0 +1,535 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Everything behind the windows: the main one, the others, and what is asked of the library
+// ============================================================================
+//
+// Knows nothing of real windows. What only the loop can do (window.blood) is left in `jobs`, and what the library is
+// asked, in `asks`. So all of it can run without a screen.
+
+/// What the windows of the program send. The main window has the number 0.
+pub enum Event {
+    Main { act: Act }
+    Screen { id: u32, act: vamptap.windows.Act }
+    Run { win: u32, run: vamptap.commands.Run }
+    /// The menu that lies over the main window, and the question.
+    Menu { act: vamptap.menu.Act }
+    Finder { act: vamptap.finder.Act }
+    Asked { act: vamptap.window.Asked }
+    /// The red button.
+    Shut { id: u32 }
+    /// The library has something to say.
+    Bell
+    Tick
+    Wake
+}
+
+pub enum Chore {
+    Copy { text: str }
+    /// Something that is not a text, by its name on the clipboard (`public.html`), and the text for those that want one.
+    CopyAs { kind: str, data: Vec<u8>, text: str }
+    /// A PNG picture onto the clipboard.
+    CopyPicture { win: u32, bytes: Vec<u8> }
+    Paste { win: u32, verb: str }
+    Focus { win: u32, id: ui.Id }
+    /// The system's window for choosing a file.
+    Choose { win: u32, verb: str, save: bool, name: str, folder: bool }
+    Write { win: u32, verb: str, name: str, bytes: Vec<u8> }
+    Picture { win: u32, verb: str, name: str, of: vamptap.windows.Shot, w: f32, h: f32 }
+    Pixels { win: u32, verb: str, rgba: Vec<u8>, w: u32, h: u32 }
+    /// The packet diagram, into a file or onto the clipboard.
+    Diagram { save: bool }
+    /// The window is closed: its pictures can go.
+    Gone { win: u32 }
+    Page { url: str }
+    Reveal { path: str }
+    Sound { win: u32, play: vamptap.windows.Play }
+    Raise { win: u32 }
+    /// Widths of columns from what is in them.
+    Fit { cols: Vec<u64> }
+    /// Gives up what the library is doing, and what waits.
+    Stop
+}
+
+/// What waits for the answer to a question.
+pub enum After { Nothing, Quit, Close, Open { path: str }, OpenAsk { ask: vamptap.desk.Ask }, Several { paths: Vec<str> }, Reload { as_type: u32 }, Run { run: vamptap.commands.Run }, Alert, Rights }
+
+/// Waiting for a capture to stop or a file to finish saving before carrying on.
+pub enum SaveWait { Nothing, Stop { then: After }, Save { then: After }, SaveAs { then: After } }
+
+pub struct Front {
+    app: App
+    wins: vamptap.windows.Windows
+    book: Vec<std.ReadMap>
+    asks: Vec<vamptap.desk.Ask>
+    jobs: Vec<Chore>
+    menu: vamptap.menu.State
+    finder: vamptap.finder.Finder
+    /// The first page is shown, and the library counts on the interfaces.
+    home: bool
+    built: vamptap.menus.Built
+    question: Option<vamptap.window.Question>
+    /// What everybody must read: shown together, at once or after the question that is open.
+    unread: Vec<(str, str)>
+    /// The sizes of the windows as they were seen last.
+    sizes: Vec<Kept>
+    /// The library was asked whether the program has rights that it should not have.
+    asked_rights: bool
+    after: After
+    saving: SaveWait
+    /// What the menus go by, and the rows that are only known while running.
+    facts: vamptap.commands.Facts
+    live: Vec<vamptap.commands.Found>
+    /// Something happened that the menus may show.
+    fresh: bool
+    /// The window that was used last.
+    ahead: u32
+    heard: u64
+    now_ns: u64
+    /// The message in the foot, and since when.
+    said: str
+    said_ns: u64
+    /// The program ends.
+    over: bool
+    was_live: bool
+}
+
+priv const MESSAGE_NS: u64 = 9000000000
+
+pub fn Front.new(dark: bool) -> Front {
+    Front {
+        app: App.new(dark), wins: vamptap.windows.Windows.new(), book: Vec.new(), asks: [], jobs: [], menu: vamptap.menu.State.new(), finder: vamptap.finder.Finder.new(), home: false
+        built: vamptap.menus.Built { entries: [], runs: [] }, question: .None, unread: [], sizes: [], asked_rights: false, after: .Nothing, saving: .Nothing, facts: vamptap.commands.Facts {}, live: [], fresh: true
+        ahead: 0u32, heard: 0u64, now_ns: 0u64, said: "", said_ns: 0u64, over: false, was_live: false
+    }
+}
+
+/// What the other windows see of this one.
+pub fn Front.here(f: Front) -> vamptap.windows.Here {
+    let s = f.app
+    let picked: Vec<u32> = []
+    if f.wins.list.len() > 0u64 { for x in s.picked.spans { for k in x.a..min64(x.b, s.picks.len()) { picked.push(s.picks[k] + 1u32) } } }
+    vamptap.windows.Here {
+        look: s.look.clone(), main_w: s.w, main_h: s.h, file: if s.open { s.name.clone() } else { "" }, count: s.total.to_u32(), shown: s.picks.len().to_u32(), filter: s.used.clone()
+        frame: if s.pick_at(s.row) is .Some(i) { i.to_u32() + 1u32 } else { 0u32 }, picked, heard: f.heard, now_ns: f.now_ns
+    }
+}
+
+/// Messages in the foot go after nine seconds, as Wireshark's do. Without a file they stay: the first page says why there is none.
+pub fn Front.pass(mut f: Front) -> bool {
+    let s = f.app
+    let now = if s.trouble.len() > 0u64 { s.trouble.clone() } else { s.word.clone() }
+    if now.len() == 0u64 || !s.open { f.said = ""; return false }
+    if f.said != now { f.said = move now; f.said_ns = f.now_ns; return false }
+    if f.now_ns < f.said_ns + MESSAGE_NS { return false }
+    f.app.trouble = ""
+    f.app.word = ""
+    f.said = ""
+    true
+}
+
+/// Opens a file: with our own reader at once, if it can, and with the library.
+pub fn Front.open_file(mut f: Front, path: str, as_type: u32 = 0u32) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.look_at(path)
+    f.jobs.push(.Stop)
+    f.app.waits = true
+    f.asks.push(.Open { path: path.clone(), as_type })
+}
+
+/// Shows a file as far as our own reader can.
+pub fn Front.look_at(mut f: Front, path: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let had = f.app.path.clone()
+    open_file(mut f.app, mut f.book, path)
+    if f.app.path == path && f.app.cap is .Some(_) { return }
+    if f.app.desk || f.app.waits {
+        // The library may well know it.
+        let _ = had
+        close_book(std.mem.replace(mut f.book, []))
+        f.app.reset()
+        f.app.path = path.clone()
+        f.app.name = base_name(path)
+    }
+}
+
+pub fn Front.hear(mut f: Front, move msg: Event) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match move msg {
+        .Main { act } => {
+            f.ahead = 0u32
+            if act is .Slip { .. } { if move act is .Slip { act: a } { f.hear_slip(move a) }; f.settle(); return }
+            let was_auto = f.app.view.auto_scroll
+            f.fresh = f.fresh || !(act is .Over { .. } || act is .OverByte { .. } || act is .Point { .. } || act is .ScrollList { .. })
+            f.app.hear(bytes_in(f.book), move act)
+            if f.app.view.auto_scroll != was_auto { f.fresh = true }
+        }
+        .Screen { id, act } => {
+            f.ahead = id
+            f.lend_books()
+            let out = f.wins.hear(f.here(), id, move act)
+            f.return_books()
+            for e in move out { f.effect(id, move e) }
+        }
+        .Run { win, run } => { f.ahead = win; f.run(move run) }
+        .Finder { act } => { if f.finder.hear(move act) is .Some(run) { f.run(move run) }; if !f.finder.open { f.back_to_work() } }
+        .Menu { act } => { if f.menu.hear(f.built.entries[..], act) is .Some(what) { let run = f.built.runs[what.to_u64()].clone(); f.run(move run) }; if !f.menu.is_open() { f.back_to_work() } }
+        .Asked { act } => { f.answered(move act) }
+        .Shut { id } => { f.shut(id) }
+        .Tick => {
+            f.lend_books()
+            let out = f.wins.tick(f.here())
+            f.return_books()
+            for x in move out { let (id, e) = move x; f.effect(id, move e) }
+        }
+        .Bell | .Wake => {}
+    }
+    f.settle()
+}
+
+priv fn Front.lend_books(mut f: Front) { f.wins.books = std.mem.replace(mut f.app.books, vamptap.windows.no_books()) }
+priv fn Front.return_books(mut f: Front) { f.app.books = std.mem.replace(mut f.wins.books, vamptap.windows.no_books()) }
+
+/// Carries on until nothing is left that can be done here.
+pub fn Front.settle(mut f: Front) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if (f.app.desk && !f.app.open) != f.home { f.home = !f.home; f.main_do(if f.home { "interfaces.again" } else { "interfaces.rest" }, "") }
+    for _ in 0u64..20u64 {
+        let more = false
+        for run in move std.mem.replace(mut f.app.todo, []) { more = true; f.run(move run) }
+        if std.mem.replace(mut f.app.want_open, Option<str>.None) is .Some(path) { more = true; if path.len() == 0u64 { f.run(.Open) } else { f.leave(.Open { path }) } }
+        if f.app.buttons_changed { f.app.buttons_changed = false; f.say_buttons() }
+        if f.app.want_halt { f.app.want_halt = false; more = true; f.jobs.push(.Stop) }
+        if f.app.want_dialog { f.app.want_dialog = false; more = true; f.run(.Open) }
+        if std.mem.replace(mut f.app.want_copy, Option<str>.None) is .Some(text) { f.jobs.push(.Copy { text }) }
+        if f.app.want_paste { f.app.want_paste = false; f.jobs.push(.Paste { win: 0u32, verb: "filter" }) }
+        if std.mem.replace(mut f.app.want_focus, Option<u8>.None) is .Some(pane) { f.jobs.push(.Focus { win: 0u32, id: f.app.pane_id(pane) }) }
+        if f.app.want_fit.len() > 0u64 { f.jobs.push(.Fit { cols: std.mem.replace(mut f.app.want_fit, []) }) }
+        if std.mem.replace(mut f.app.want_page, Option<str>.None) is .Some(url) { f.jobs.push(.Page { url }) }
+        if std.mem.replace(mut f.app.want_frame, Option<u32>.None) is .Some(n) { f.app.say(if n.to_u64() > f.app.total { "There is no packet number $n." } else if f.app.view.aggregate && f.app.groups > 0u32 { "Packet $n is in a group. Its row shows the last packet of the group." } else { "Packet number $n isn't displayed." }) }
+        if f.app.want_packet { f.app.want_packet = false; more = true; let n = f.here().frame; if n > 0u32 { f.run(.Window { kind: .PacketWindow, about: "$n" }) } }
+        if std.mem.replace(mut f.app.want_menu, Option<(MenuOf, f32, f32)>.None) is .Some((of, x, y)) { f.open_menu(of, x, y) }
+        if std.mem.replace(mut f.app.want_slip, Option<SlipOf>.None) is .Some(of) { more = true; f.open_slip(of) }
+        if !more { break }
+    }
+    f.app.needs()
+    f.app.find_follows()
+    for a in move std.mem.replace(mut f.app.asks, []) { f.asks.push(move a) }
+    if f.fresh { f.fresh = false; f.facts = f.facts_now(); f.live = f.live_now() }
+}
+
+/// What the library says, for the main window, the others, or both.
+pub fn Front.told(mut f: Front, move t: vamptap.desk.Told) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.fresh = true
+    let to: u32 = match t { .Lines { win, .. } | .Packet { win, .. } | .Body { win, .. } | .Text { win, .. } | .Trouble { win, .. } | .Verdict { win, .. } | .Values { win, .. } | .Counts { win, .. } => win, _ => 0u32 }
+    if to != 0u32 {
+        let next: Option<After> = if t is .Text { verb, .. } && verb == "open.save-as" && f.saving is .SaveAs { .. } {
+            match std.mem.replace(mut f.saving, SaveWait.Nothing) { .SaveAs { then } => .Some(move then), _ => .None }
+        } else { .None }
+        f.tell_windows(move t)
+        if move next is .Some(what) { f.go_on(move what) }
+        return
+    }
+    if t is .Settings { of: list } {
+        f.wins.know_places(list)
+        if !f.asked_rights { f.asked_rights = true; if !said_no(list, "privs.warn_if_elevated") { f.asks.push(.Do { win: 0u32, verb: "rights", keys: [], value: "" }) } }
+    }
+    match t {
+        .Quit => { f.over = true; return }
+        .Open { report } => { if window_of(report) is .Some((kind, about)) { f.open_window(kind, about) }; return }
+        .FullScreen => { f.app.want_full = true; return }
+        .Text { verb, text, .. } => { f.heard_text(verb, text); return }
+        .Shown { filter, .. } => { f.tell_windows(.Shown { picks: [], filter: filter.clone() }) }
+        .File { .. } | .Settings { .. } | .Columns { .. } | .Interfaces { .. } | .Filters { .. } | .CaptureFilters { .. } | .Profiles { .. } | .Recent { .. } | .Traffic { .. } => { f.tell_windows(t.clone()) }
+        .Facts { of } => {
+            f.tell_windows(t.clone())
+            if of.live && !f.was_live {
+                f.app.view.auto_scroll = f.app.auto_scroll_pref
+                if f.app.show_info { f.open_window(.Capture, "info") }
+            }
+            f.was_live = of.live
+            if !of.live && f.saving is .Stop { .. } {
+                if std.mem.replace(mut f.saving, SaveWait.Nothing) is .Stop { then } {
+                    f.app.info = of.clone()
+                    if of.unsaved { f.save_then(move then) } else { f.go_on(move then) }
+                }
+            }
+        }
+        .Trouble { title, text, .. } => {
+            if f.saving is .Save { .. } { f.saving = .Nothing }
+            if title.len() > 0u64 { f.app.gave_up(); f.alert(title, text); return }
+        }
+        _ => {}
+    }
+    f.app.told(bytes_in(f.book), move t)
+    if f.app.cap is .None && f.book.len() > 0u64 { close_book(std.mem.replace(mut f.book, [])) }
+}
+
+priv fn Front.tell_windows(mut f: Front, move t: vamptap.desk.Told) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.lend_books()
+    let out = f.wins.told(f.here(), move t)
+    f.return_books()
+    for x in move out { let (id, e) = move x; f.effect(id, move e) }
+}
+
+/// An answer for one window that comes from the loop: a file was chosen, text was pasted.
+pub fn Front.say_to(mut f: Front, win: u32, verb: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.fresh = true
+    if win == 0u32 { f.heard_text(verb, text) } else { f.tell_windows(.Text { win, verb: verb.clone(), text: text.clone() }) }
+}
+
+/// Something that everybody must read. Several together are one question, as in Wireshark (ui/qt/simple_dialog.cpp).
+pub fn Front.alert(mut f: Front, title: str, text: str) {
+    f.unread.push((title.clone(), text.clone()))
+    if f.question is .None || f.after is .Alert { f.show_unread() }
+}
+
+priv fn Front.show_unread(mut f: Front) {
+    let n = f.unread.len()
+    if n == 0u64 { return }
+    let (title, text) = f.unread[0u64].clone()
+    if n > 1u64 {
+        let parts: Vec<str> = []
+        for k in 0u64..min64(n, 5u64) { let (a, b) = f.unread[k].clone(); parts.push(if b.len() > 0u64 { "$a\n$b" } else { a }) }
+        if n > 5u64 { parts.push("… and ${n - 5u64} more") }
+        title = "Multiple problems found"
+        text = std.text.join(parts, "\n\n")
+    }
+    f.question = .Some(vamptap.window.Question { title, text, answers: [vamptap.window.agree("ok", "OK")] })
+    f.after = .Alert
+}
+
+/// Before a file goes away: asks if something in it would be lost.
+pub fn Front.leave(mut f: Front, move what: After) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if what is .Quit { let all: Vec<u32> = [w.id for w in f.wins.list]; for id in all { if f.stays(id) { return } } }
+    if f.app.info.unsaved && f.app.ask_unsaved && f.app.desk {
+        let why: vamptap.window.Before = match what { .Quit => .Quit, .Open { .. } | .OpenAsk { .. } | .Several { .. } => .Open, .Reload { .. } => .Reload, .Run { run } => before_run(run) ?? .Import, _ => .Close }
+        f.question = .Some(vamptap.window.unsaved(f.app.name, f.app.info.scratch, f.app.info.live, why))
+        f.after = move what
+        return
+    }
+    f.go_on(move what)
+}
+
+priv fn Front.go_on(mut f: Front, move what: After) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match move what {
+        .Quit => { f.over = true }
+        .Close => {
+            f.app.reset()
+            f.app.path = ""
+            f.app.name = ""
+            close_book(std.mem.replace(mut f.book, []))
+            f.jobs.push(.Stop)
+            f.asks.push(.Close)
+        }
+        .Open { path } => { f.open_file(path) }
+        .OpenAsk { ask } => { f.send_ask(move ask) }
+        .Several { paths } => { f.app.say("Merging ${paths.len()} files…"); f.asks.push(.Do { win: 0u32, verb: "open.several", keys: [], value: std.text.join(paths, "\n") }) }
+        .Reload { as_type } => { if as_type == 0u32 { f.asks.push(.Reload) } else { let path = f.app.path.clone(); f.open_file(path, as_type) } }
+        .Run { run } => { f.run_now(move run) }
+        .Nothing | .Alert | .Rights => {}
+    }
+}
+
+priv fn Front.answered(mut f: Front, move act: vamptap.window.Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let had = std.mem.replace(mut f.question, Option<vamptap.window.Question>.None)
+    if move had is .Some(q) {
+        let now = move q
+        let given = now.hear(move act)
+        if given is .None { f.question = .Some(move now); return }
+        let g = given ?? vamptap.window.Given { id: "", text: "", ticked: false }
+        let what = std.mem.replace(mut f.after, After.Nothing)
+        if what is .Alert { f.unread = [] }
+        if what is .Rights && g.ticked { f.change("privs.warn_if_elevated", "FALSE") }
+        match g.id {
+            "discard" => {
+                if f.app.info.live && !(what is .Run { run: .Restart }) { f.main_do("capture.stop", "") }
+                f.go_on(move what)
+            }
+            "save" => {
+                if f.app.info.live {
+                    f.saving = .Stop { then: move what }
+                    f.main_do("capture.stop", "")
+                } else {
+                    f.save_then(move what)
+                }
+            }
+            _ => {}
+        }
+        if f.question is .None { f.show_unread() }
+        if f.question is .None { f.back_to_work() }
+    }
+}
+
+priv fn Front.save_then(mut f: Front, move what: After) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if f.app.info.scratch {
+        f.saving = .SaveAs { then: move what }
+        f.open_window(.Open, "save-as")
+    } else {
+        f.saving = .Save { then: move what }
+        f.asks.push(.Do { win: 0u32, verb: "open.save", keys: [], value: "" })
+    }
+}
+
+/// The keyboard goes back to the pane that had it, after a menu or a question.
+priv fn Front.back_to_work(mut f: Front) {
+    if f.app.slip is .None && f.app.want_focus is .None { f.app.want_focus = .Some(f.app.pane) }
+}
+
+/// A window with something unsaved asks first.
+priv fn Front.stays(mut f: Front, id: u32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let here = f.here()
+    let out = f.wins.may_go(here, id)
+    if out.len() == 0u64 { return false }
+    for x in move out { let (_, e) = move x; f.effect(id, move e) }
+    f.jobs.push(.Raise { win: id })
+    f.fresh = true
+    true
+}
+
+/// A window is closed by its red button, or by ⌘W.
+pub fn Front.shut(mut f: Front, id: u32) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if id == 0u32 { f.leave(.Quit); return }
+    if f.stays(id) { return }
+    if f.wins.at(id) is .Some(k) && f.wins.list[k].kind == .Open && f.saving is .SaveAs { .. } { f.saving = .Nothing }
+    for e in move f.wins.close(id) { f.effect(id, move e) }
+    f.jobs.push(.Gone { win: id })
+    if f.ahead == id { f.ahead = 0u32 }
+    f.fresh = true
+}
+
+pub fn Front.open_window(mut f: Front, kind: vamptap.windows.Kind, about: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if kind is .Capture { f.app.give_sieve(); for a in move std.mem.replace(mut f.app.asks, []) { f.asks.push(move a) } }
+    let had = f.wins.last
+    let (id, out) = f.wins.open(f.here(), kind, about)
+    if id <= had { f.jobs.push(.Raise { win: id }) }
+    f.ahead = id
+    f.fresh = true
+    for e in move out { f.effect(id, move e) }
+}
+
+/// A command for the main window, whichever window asked for it.
+priv fn Front.do_if_allowed(mut f: Front, c: vamptap.commands.Command) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if !f.facts_now().allows(c.when) { return }
+    f.ahead = 0u32
+    f.run(c.run.clone())
+}
+
+/// Does what a window wants done.
+pub fn Front.effect(mut f: Front, id: u32, move e: vamptap.windows.Effect) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match move e {
+        .Ask { ask } => { f.pass_on(move ask) }
+        .Open { kind, about } => { f.open_window(kind, about) }
+        .Close => { f.shut(id) }
+        .Copy { text } => { f.jobs.push(.Copy { text }) }
+        .CopyPicture { bytes } => { f.jobs.push(.CopyPicture { win: id, bytes: move bytes }) }
+        .Paste { verb } => { f.jobs.push(.Paste { win: id, verb }) }
+        .Run { id } => { if vamptap.commands.find(id) is .Some(c) { f.do_if_allowed(c) } }
+        .Do { run } => { if vamptap.commands.doing(run) is .Some(c) { f.do_if_allowed(c) } }
+        .Go { frame, field } => { f.app.told(bytes_in(f.book), .Go { frame, field }) }
+        .Filter { text, apply } => { if apply { f.app.use_filter(bytes_in(f.book), text) } else { f.app.write_filter(bytes_in(f.book), text) } }
+        .Choose { verb, save, name, folder } => { f.jobs.push(.Choose { win: id, verb, save, name, folder }) }
+        .Save { verb, name, bytes } => { f.jobs.push(.Write { win: id, verb, name, bytes: move bytes }) }
+        .Picture { verb, name, of, w, h } => { f.jobs.push(.Picture { win: id, verb, name, of: move of, w, h }) }
+        .Pixels { verb, rgba, w, h } => { f.jobs.push(.Pixels { win: id, verb, rgba: move rgba, w, h }) }
+        .Page { url } => { f.jobs.push(.Page { url }) }
+        .Reveal { path } => { f.jobs.push(.Reveal { path }) }
+        .Sound { play } => { f.jobs.push(.Sound { win: id, play: move play }) }
+        .Focus { id: node } => { f.jobs.push(.Focus { win: id, id: node }) }
+        .Title { .. } | .Tick { .. } => {}
+    }
+}
+
+/// Questions of the windows go through here, because some of them change the main window at once.
+priv fn Front.pass_on(mut f: Front, move ask: vamptap.desk.Ask) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let opens = match ask { .Open { .. } => true, .Do { verb, .. } => verb == "open.file", _ => false }
+    if opens && f.app.info.unsaved && f.app.ask_unsaved && f.app.desk { f.leave(.OpenAsk { ask: move ask }); return }
+    f.send_ask(move ask)
+}
+
+priv fn Front.send_ask(mut f: Front, move ask: vamptap.desk.Ask) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match ask {
+        .Open { path, .. } => { f.look_at(path); f.app.waits = true; f.jobs.push(.Stop) }
+        .Do { verb, value, .. } => {
+            if verb == "open.file" {
+                let path = line_of(value, "path")
+                if path.len() > 0u64 && line_of(value, "filter").len() == 0u64 { f.look_at(path); f.app.waits = true }
+            }
+        }
+        _ => {}
+    }
+    f.asks.push(move ask)
+}
+
+/// The value behind `name: ` in lines of such pairs.
+pub fn line_of(text: str, name: str) -> str {
+    for line in text.split("\n") { if line.starts_with("$name: ") { return line[(name.len() + 2u64)..line.len()].clone() } }
+    ""
+}
+
+/// An answer to something the main window asked for.
+priv fn Front.heard_text(mut f: Front, verb: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match verb {
+        "open" => { if text.len() > 0u64 { f.leave(.Open { path: text.clone() }) } }
+        "open.save" => { if std.mem.replace(mut f.saving, SaveWait.Nothing) is .Save { then } { f.go_on(move then) } }
+        "filter" => { if !f.app.open { f.app.sieve.paste(f.app.books.capture, text); f.app.sieve_wants(); return }; f.app.find.paste(f.app.books.display, text); f.app.apply(bytes_in(f.book)); f.app.wants_of_field(bytes_in(f.book)) }
+        "extcap.needed" => { f.open_window(.Extcap, "$text,start") }
+        "file-set.next" | "file-set.previous" => { if text.len() > 0u64 { f.leave(.Open { path: text.clone() }) } else { f.app.say("There is no other file in this set.") } }
+        "rights" => { f.warn_of_rights(text) }
+        "filter.as" => { f.jobs.push(.Copy { text: text.clone() }) }
+        "copy" => { f.jobs.push(.Copy { text: text.clone() }) }
+        "columns.more" => { f.app.know_columns(text); f.fresh = true }
+        "column.check" => { f.app.column_checked(text); f.app.slip_judged("button", "filter", text) }
+        "column.there" => { f.app.say(text.clone()) }
+        "column.new" => { f.app.new_column = number(text) }
+        "setting.check" => { f.app.slip_judged("setting", "value", text) }
+        "setting.path" => { f.app.setting_path(text) }
+        "settings.menu" => { f.app.know_settings(text) }
+        "settings.lines" => { f.app.know_lines(text) }
+        "names.known" => { f.app.name_known(text) }
+        "packet.encoding" => { f.app.frame_ebcdic = text == "EBCDIC" }
+        "order.had" => {
+            if text.len() == 0u64 { f.app.order = .None }
+            else {
+                let parts = [x.clone() for x in text.split(" ")]
+                let col = number(parts[0u64]) ?? 9999u64
+                let down = parts.len() > 1u64 && parts[1u64] == "1"
+                let found: Option<(str, bool)> = .None
+                for c in f.app.cols { if c.cell == col { found = .Some((c.id.clone(), down)); break } }
+                f.app.order = found
+            }
+        }
+        "radio.timeline" => { f.app.know_radio(text); f.fresh = true }
+        "find.check" | "find.count" | "find.inside" => { f.app.find_heard(verb, text) }
+        "copy.html" => { let cut = text.find("\0") ?? text.len(); f.jobs.push(.CopyAs { kind: "public.html", data: bytes_from(text[0u64..cut]), text: text[min64(cut + 1u64, text.len())..text.len()].clone() }) }
+        "debugger.stands" => { f.app.stands = text == "1"; if f.app.stands { f.open_window(.LuaDebugger, "") }; f.fresh = true }
+        "themes.own" => { f.app.own_theme_came(text); f.fresh = true }
+        "lua.menus" => { f.app.lua = lua_entries_in(text); f.fresh = true }
+        "lua.filter" => { f.app.find.paste(f.app.books.display, text); f.app.wants_of_field(bytes_in(f.book)) }
+        "lua.browse" => { f.jobs.push(.Page { url: text.clone() }) }
+        _ => {}
+    }
+}
+
+/// What a window shows depends on this: when it changes, the others are drawn again.
+pub fn Front.looks(f: Front) -> str { if f.wins.list.len() == 0u64 { "" } else { "${f.app.row}/${f.app.picks.len()}/${f.app.total}/${f.app.used}/${f.app.picked.count()}/${f.app.look.dark}/${f.app.zoom}" } }
+
+/// The main window has a new size, or was scrolled by it: rows may be missing.
+pub fn Front.settle_view(mut f: Front) { f.app.needs(); for a in move std.mem.replace(mut f.app.asks, []) { f.asks.push(move a) } }
+
+pub fn Front.window_sized(mut f: Front, id: u32, w: f32, h: f32) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if f.wins.at(id) is .Some(k) && f.wins.list[k].w == w && f.wins.list[k].h == h { return }
+    f.lend_books()
+    let out = f.wins.sized(f.here(), id, w, h)
+    f.return_books()
+    for x in move out { let (of, e) = move x; f.effect(of, move e) }
+}
+
+/// Something for one window that carries no number of its own.
+pub fn Front.tell_one(mut f: Front, id: u32, move t: vamptap.desk.Told) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.lend_books()
+    let out = f.wins.tell_one(f.here(), id, move t)
+    f.return_books()
+    for x in move out { let (of, e) = move x; f.effect(of, move e) }
+}
+
+pub fn Front.finish(move f: Front) needs { std.sys.Stdio } { let Front { book, .. } = move f; close_book(move book) }

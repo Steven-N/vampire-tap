@@ -1,0 +1,136 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The menu bar of a Mac, from the same data as the menu in the window. The system's side is src/native/menu_mac.m, and why
+// it is made this way is in docs/ui/DESIGN.md, section 11.
+//
+//   let bar = vamptap.menu_bar.Bar.new()
+//   while let run = bar.taken() …            at the top of every turn of the loop, until it gives nothing: what was chosen
+//   bar.show(facts, live)                    at the end of a turn. It sends only what is different from the last time
+//
+//   vamptap.menu_bar.here()                  whether this system has a menu bar. Without one the button for the menu stands in
+//                                            the bar of the window, and both calls above do nothing
+//
+// A choice must do nothing while a question is open in the window: look at that before running it.
+
+namespace vamptap.menu_bar
+
+/// See src/native/menu_mac.m. The last three are for the tests.
+pub extern service MenuHost {
+    fn set(at: u32, text: [u8]) -> i32 = "vamptap_menu_set"
+    fn states(at: u32, of: [u8]) = "vamptap_menu_states"
+    fn taken() -> u32 = "vamptap_menu_taken"
+    fn tell(mut to: [u8]) -> u64 = "vamptap_menu_tell"
+    fn choose(at: u32, entry: u32) -> i32 = "vamptap_menu_choose"
+    fn key(ch: u32, mods: u32) -> i32 = "vamptap_menu_key"
+}
+
+pub fn here() -> bool { std.os.target() is .MacOs }
+
+/// One menu as it is sent: its text, a byte for what each entry can and has, and what each does.
+pub struct Sheet { text: str, states: Vec<u8>, runs: Vec<vamptap.commands.Run> }
+
+pub struct Bar {
+    sent: Vec<Sheet> = []
+    facts: vamptap.commands.Facts = vamptap.commands.Facts {}
+    live: Vec<vamptap.commands.Found> = []
+}
+
+pub fn Bar.new() -> Bar { Bar {} }
+
+/// All twelve: first what goes into the App menu, then the eleven menus of commands.blood.
+pub fn sheets(facts: vamptap.commands.Facts, live: Vec<vamptap.commands.Found>) -> Vec<Sheet> {
+    let out: Vec<Sheet> = [app_sheet(facts)]
+    for name in vamptap.commands.BAR { out.push(sheet(name, vamptap.menus.bar_menu(name, facts, live))) }
+    out
+}
+
+pub fn Bar.show(mut b: Bar, facts: vamptap.commands.Facts, live: Vec<vamptap.commands.Found>) needs { MenuHost } {
+    if !here() { return }
+    if b.sent.len() > 0u64 && b.facts == facts && b.live == live { return }
+    let now = sheets(facts, live)
+    for k in 0u64..now.len() {
+        let same = k < b.sent.len() && b.sent[k].text == now[k].text
+        if !same { let _ = MenuHost.set(k.to_u32(), std.bytes.of_str(now[k].text)) }
+        if !same || b.sent[k].states != now[k].states { MenuHost.states(k.to_u32(), now[k].states.view_of()) }
+    }
+    b.sent = move now
+    b.facts = facts.clone()
+    b.live = live.clone()
+}
+
+pub fn Bar.taken(mut b: Bar) -> Option<vamptap.commands.Run> needs { MenuHost } {
+    let what = MenuHost.taken()
+    if what == 0u32 { return .None }
+    let menu = ((what - 1u32) >> 16u32).to_u64()
+    let entry = ((what - 1u32) & 0xFFFFu32).to_u64()
+    if menu < b.sent.len() && entry < b.sent[menu].runs.len() { .Some(b.sent[menu].runs[entry].clone()) } else { .None }
+}
+
+// ============================================================================
+// A menu as text
+// ============================================================================
+
+/// Where a Mac has these: in the App menu. Quit is the system's own there.
+priv fn in_app(run: vamptap.commands.Run) -> bool {
+    match run {
+        .Quit => true
+        .Window { kind, .. } => kind == .Preferences || kind == .About
+        _ => false
+    }
+}
+
+priv fn app_sheet(facts: vamptap.commands.Facts) -> Sheet {
+    let s = Sheet { text: "Vampire Tap", states: [], runs: [] }
+    for kind in [vamptap.windows.Kind.About, vamptap.windows.Kind.Preferences] {
+        if vamptap.commands.doing(.Window { kind, about: "" }) is .Some(c) {
+            if s.runs.len() > 0u64 { s.text = "${s.text}\n0\t-\t\t\t" }
+            // The key every Mac program has for this. Wireshark's own, ⇧⌘P, works as well.
+            s.text = "${s.text}\n${row(0u32, "e", if kind == .Preferences { "⌘," } else { "" }, "", c.words)}"
+            s.states.push(if facts.allows(c.when) { 1u8 } else { 0u8 })
+            s.runs.push(c.run.clone())
+        }
+    }
+    s
+}
+
+priv fn row(depth: u32, kind: str, key: str, colour: str, words: str) -> str { "$depth\t$kind\t$key\t$colour\t${std.text.join([p.clone() for p in std.text.join([p.clone() for p in words.split("\t")], " ").split("\n")], " ")}" }
+
+pub fn sheet(name: str, b: vamptap.menus.Built) -> Sheet {
+    let lines: Vec<str> = [name.clone()]
+    let s = Sheet { text: "", states: [], runs: [] }
+    put(mut lines, mut s, name, b.entries.view_of(), b.runs.view_of(), 0u32)
+    s.text = std.text.join(lines, "\n")
+    s
+}
+
+priv fn put(mut lines: Vec<str>, mut s: Sheet, name: str, list: [vamptap.menu.Entry], runs: [vamptap.commands.Run], depth: u32) {
+    let line = false
+    let any = false
+    for e in list {
+        if e.kind is .Line { line = any; continue }
+        let own = e.kind is .Entry && e.under.len() == 0u64
+        let run = if own { runs[e.what.to_u64()].clone() } else { vamptap.commands.Run.Nothing }
+        if own && in_app(run) { continue }
+        if line { lines.push("$depth\t-\t\t\t"); line = false }
+        any = true
+        if e.kind is .Heading { lines.push(row(depth, "h", "", "", e.words)); continue }
+        if e.under.len() > 0u64 {
+            // Above it stands the system's own Copy.
+            lines.push(row(depth, "m", "", "", if name == "Edit" && depth == 0u32 && e.words == "Copy" { "Copy from Packet" } else { e.words }))
+            put(mut lines, mut s, name, e.under.view_of(), runs, depth + 1u32)
+            continue
+        }
+        if run is .FullScreen { lines.push(row(depth, "f", e.key, "", e.words)); continue }
+        lines.push(row(depth, "e", e.key, if vamptap.menus.colour_of(run) is .Some(rgb) { hex(rgb) } else { "" }, e.words))
+        s.states.push((if e.enabled { 1u8 } else { 0u8 }) + (if e.on && !(e.mark is .None) { 2u8 } else { 0u8 }))
+        s.runs.push(run)
+    }
+}
+
+priv fn hex(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for k in 0u32..6u32 { let d = ((v >> (20u32 - k * 4u32)) & 15u32).to_u64(); out = "$out${digits[d..d + 1u64]}" }
+    out
+}

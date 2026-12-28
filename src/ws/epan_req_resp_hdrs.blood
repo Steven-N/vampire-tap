@@ -1,0 +1,410 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's epan/req_resp_hdrs.c by port/. Do not edit.
+//   req_resp_hdrs.c
+//   Routines handling protocols with a request/response line, headers,
+//   a blank line, and an optional body.
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.epan_req_resp_hdrs
+
+const S: u32 = ws.at.epan_req_resp_hdrs_ro
+const D: u32 = ws.at.epan_req_resp_hdrs_rw
+const F: u32 = ws.at.epan_req_resp_hdrs_fn
+
+const DESEGMENT_ONE_MORE_SEGMENT: u32 = 268435455
+const ENC_STR_HEX: u32 = 33554432
+const ENC_ASCII: u32 = 0
+const DESEGMENT_UNTIL_FIN: u32 = 268435454
+
+/// Optionally do reassembly of the request/response line, headers, and body.
+@overflow(wrap)
+pub fn rt.Cx.req_resp_hdrs_do_reassembly(mut c: rt.Cx, tvb: u32, offset: i32, pinfo: u32, desegment_headers: bool, desegment_body: bool, desegment_until_fin: bool, last_chunk_offset: u32, streaming_subdissector_table: u32, streaming_chunk_handle: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(24)?
+    let next_offset = fp
+    let linelen = fp + 4
+    let content_length = fp + 8
+    let chunk_size = fp + 12
+    let chunk_offset = fp + 16
+    let chunk_end = fp + 20
+    c.set_u32(next_offset, offset.to_u32())
+    let next_offset_sav: u32 = 0
+    let length_remaining: u32 = 0
+    let reported_length_remaining: u32 = 0
+    let header_val: u32 = 0
+    let content_length_found: bool = false
+    let content_type_found: bool = false
+    let chunked_encoding: bool = false
+    let line: u32 = 0
+    let content_type: u32 = 0
+    let streaming_handle: u32 = 0
+    let streaming_chunk_mode: bool = false
+    if !((streaming_subdissector_table != 0 && streaming_chunk_handle != 0) || (streaming_subdissector_table == 0 && streaming_chunk_handle == 0)) { c.proto_report_dissector_bug(S, c.va([(S + 34).to_u64(), 50u64, (S + 55).to_u64(), (S + 202).to_u64()]))?; return false }  // "%s:%u: failed assertion \"%s\" (%s)", "epan/req_resp_hdrs.c", "(streaming_subdissector_table && streaming_chunk_handle...", "The streaming_subdissector_table and streaming_chunk_ha..."
+    // Check whether the first line is the beginning of a chunk.
+    // If it is the beginning of a chunk, we assume we are working
+    // in streaming chunk mode. The headers of HTTP request or response
+    // and at least one chunk should have been dissected in the previous
+    // packets and now we are processing subsequent chunks.
+    if desegment_body && streaming_subdissector_table != 0 && starts_with_chunk_size(mut c, tvb, offset, pinfo)? {
+        streaming_chunk_mode = true
+    }
+    // Do header desegmentation if we've been told to.
+    //
+    // RFC 2616 defines HTTP messages as being either of the
+    // Request or the Response type
+    // (HTTP-message = Request | Response).
+    // Request and Response are defined as:
+    // Request = Request-Line
+    // (( general-header
+    // | request-header
+    // | entity-header ) CRLF)
+    // CRLF
+    // [ message-body ]
+    // Response = Status-Line
+    // (( general-header
+    // | response-header
+    // | entity-header ) CRLF)
+    // CRLF
+    // [ message-body ]
+    // that's why we can always assume two consecutive line
+    // endings (we allow CR, LF, or CRLF, as some clients
+    // or servers might not use a full CRLF) to mark the end
+    // of the headers.  The worst thing that would happen
+    // otherwise would be the packet not being desegmented
+    // or being interpreted as only headers.
+    //
+    // RFC 2326 says RTSP works the same way; RFC 3261 says SIP
+    // works the same way.
+    // If header desegmentation is activated, check that all
+    // headers are in this tvbuff (search for an empty line
+    // marking end of headers) or request one more byte (we
+    // don't know how many bytes we'll need, so we just ask
+    // for one).
+    //
+    // If tvb starts with chunk size, then we just ignore headers parsing.
+    if !streaming_chunk_mode && desegment_headers && c.u16(pinfo + 232) != 0 {
+        while true {
+            next_offset_sav = c.u32(next_offset)
+            reported_length_remaining = c.tvb_reported_length_remaining(tvb, c.u32(next_offset))?
+            // Request one more byte if there're no
+            // bytes left in the reported data (if there're
+            // bytes left in the reported data, but not in
+            // the available data, requesting more bytes
+            // won't help, as those bytes weren't captured).
+            if reported_length_remaining < 1 {
+                c.set_i32(pinfo + 236, offset)
+                c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                c.leave(fp)
+                return false
+            }
+            length_remaining = c.tvb_captured_length_remaining(tvb, c.u32(next_offset))?
+            // Request one more byte if we cannot find a header
+            // (i.e. a line end). If the buffer is truncated, we
+            // cannot desegment and will just take the whole buffer
+            // if we don't find a line end.
+            if !c.tvb_find_line_end_remaining(tvb, c.u32(next_offset), linelen, next_offset)? && length_remaining >= reported_length_remaining {
+                // Not enough data; ask for one more
+                // byte.
+                c.set_i32(pinfo + 236, offset)
+                c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                c.leave(fp)
+                return false
+            }
+            if c.u32(linelen) == 0 {
+                // We found the end of the headers.
+                break
+            }
+            // Is this a Content-Length or Transfer-Encoding
+            // header?  If not, it either means that we are in
+            // a different header line, or that we are
+            // at the end of the headers, or that there
+            // isn't enough data; the two latter cases
+            // have already been handled above.
+            if desegment_body {
+                // Optimization to avoid fetching the whole (potentially very long)
+                // line and doing expensive string comparisons if the first
+                // character doesn't match. Shaves about 20% off the load time of
+                // one of my sample files that's HTTP-alike.
+                let first_byte: u8 = c.tvb_get_uint8(tvb, next_offset_sav)?
+                if !(first_byte.to_i32() == 99 || first_byte.to_i32() == 67 || first_byte.to_i32() == 116 || first_byte.to_i32() == 84) {
+                    continue
+                }
+                // Check if we've found Content-Length.
+                line = c.tvb_get_string_enc(c.u32(pinfo + 292), tvb, next_offset_sav, c.u32(linelen), 2)?
+                if c.g_ascii_strncasecmp(line, S + 305, 15)? == 0 {
+                    // SSTP sets 2^64 as length, but does not really have such a  // "Content-Length:"
+                    // large payload. Since the current tvb APIs are limited to
+                    // 2^31-1 bytes, ignore large values we cannot handle.
+                    header_val = c.g_strchomp(c.g_strchug(line + 15)?)?
+                    if c.ws_strtoi32(header_val, 0, content_length)? && c.i32(content_length) >= 0 {
+                        content_length_found = true
+                    }
+                } else {
+                    if c.g_ascii_strncasecmp(line, S + 321, 13)? == 0 {
+                        content_type_found = true  // "Content-Type:"
+                        content_type = line + 13
+                        while c.i8(content_type).to_i32() == 32 {
+                            content_type += 1
+                        }
+                        c.g_strchomp(content_type)?
+                        if streaming_subdissector_table != 0 {
+                            streaming_handle = c.dissector_get_string_handle(streaming_subdissector_table, content_type)?
+                        }
+                    } else {
+                        if c.g_ascii_strncasecmp(line, S + 335, 18)? == 0 {
+                            // Find out if this Transfer-Encoding is  // "Transfer-Encoding:"
+                            // chunked.  It should be, since the
+                            // other types aren't really used, but
+                            // RFC 7230 defines some.
+                            // (RFC 3261 says "chunked" MUST NOT be
+                            // used for SIP, and RFCs 2326 and 7826
+                            // say the same for RTSP, but handle it
+                            // anyway.)
+                            let p: u32 = 0
+                            let len: u32 = 0
+                            header_val = line + 18
+                            p = header_val
+                            len = c.strlen(header_val)
+                            // Skip white space
+                            while p < header_val + len && (c.i8(p).to_i32() == 32 || c.i8(p).to_i32() == 9) {
+                                p += 1
+                            }
+                            if p <= header_val + len {
+                                if c.g_ascii_strncasecmp(p, S + 354, 7)? == 0 {
+                                    // Don't bother looking  // "chunked"
+                                    // for extensions;
+                                    // since we don't
+                                    // understand them,
+                                    // they should be
+                                    // ignored.
+                                    chunked_encoding = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if streaming_chunk_mode {
+        // the tvb starts with chunk size without HTTP headers
+        chunked_encoding = true
+    } else {
+        if desegment_body && chunked_encoding && streaming_handle != 0 && streaming_chunk_handle != 0 {
+            streaming_chunk_mode = true
+            c.set_u32(streaming_chunk_handle, streaming_handle)
+        }
+    }
+    // The above loop ends when we reached the end of the headers, so
+    // there should be content_length bytes after the 4 terminating bytes
+    // and next_offset points to after the end of the headers.
+    //
+    // XXX: If desegment_headers is false but desegment_body is true,
+    // then for HTTP Responses we will always set to DESEGMENT_UNTIL_FIN,
+    // which is probably not what we want.
+    if desegment_body {
+        if chunked_encoding {
+            // This data is chunked, so we need to keep pulling
+            // data until we reach the end of the stream, or a
+            // zero sized chunk.
+            //
+            // But if streaming_chunk_mode is true,
+            // we will just pull one more chunk if the end of
+            // this tvb is in middle of a chunk. Because we want
+            // to dissect chunks with subdissector as soon as
+            // possible.
+            //
+            // XXX
+            // This doesn't bother with trailing headers; I don't
+            // think they are really used, and we'd have to use
+            // is_http_request_or_reply() to determine if it was
+            // a trailing header, or the start of a new response.
+            let done_chunking: bool = false
+            if last_chunk_offset != 0 && c.i32(last_chunk_offset) != 0 {
+                c.set_u32(next_offset, (offset + c.i32(last_chunk_offset)).to_u32())
+            }
+            while !done_chunking {
+                c.set_u32(chunk_size, 0)
+                c.set_u32(chunk_offset, 0)
+                reported_length_remaining = c.tvb_reported_length_remaining(tvb, c.u32(next_offset))?
+                if reported_length_remaining == 0 && streaming_chunk_mode {
+                    c.leave(fp)
+                    return true
+                }
+                if reported_length_remaining < 1 {
+                    c.set_i32(pinfo + 236, offset)
+                    c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                    c.leave(fp)
+                    return false
+                }
+                length_remaining = c.tvb_captured_length_remaining(tvb, c.u32(next_offset))?
+                if !c.tvb_find_line_end_remaining(tvb, c.u32(next_offset), linelen, chunk_offset)? && length_remaining >= reported_length_remaining {
+                    c.set_i32(pinfo + 236, offset)
+                    c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                    c.leave(fp)
+                    return false
+                }
+                // We have a line with the chunk size in it.
+                // Save off the offset so we can skip this work next time.
+                // Use a relative offset, because we might call this
+                // with a different offset with a reassembled tvb.
+                if last_chunk_offset != 0 {
+                    c.set_i32(last_chunk_offset, (c.u32(next_offset) - offset.to_u32()).to_i32())
+                }
+                if !c.tvb_get_string_uint(tvb, c.u32(next_offset), c.u32(linelen), ENC_STR_HEX, chunk_size, chunk_end)? {
+                    // We couldn't get the chunk size,
+                    // so stop trying.
+                    c.leave(fp)
+                    return true
+                }
+                if c.u32(chunk_size) > 2147483648 {
+                    // Chunk size is unreasonable.
+                    // XXX What /is/ reasonable?
+                    c.leave(fp)
+                    return true
+                }
+                if c.u32(chunk_size) == 0 {
+                    // This is the last chunk.  Let's pull in the
+                    // trailing CRLF.
+                    if !c.tvb_find_line_end_remaining(tvb, c.u32(chunk_offset), linelen, chunk_offset)? && length_remaining >= reported_length_remaining {
+                        c.set_i32(pinfo + 236, offset)
+                        c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                        c.leave(fp)
+                        return false
+                    }
+                    c.set_i32(pinfo + 236, c.u32(chunk_offset).to_i32())
+                    c.set_u32(pinfo + 240, 0)
+                    done_chunking = true
+                } else {
+                    // Skip to the next chunk if we
+                    // already have it
+                    if reported_length_remaining > c.u32(chunk_size) {
+                        c.set_u32(next_offset, c.u32(chunk_offset) + c.u32(chunk_size) + 2)
+                    } else {
+                        // Fetch this chunk, plus the
+                        // trailing CRLF.
+                        if streaming_chunk_mode {
+                            let size_remaining: u32 = c.u32(chunk_size) + c.u32(linelen) + 4 - reported_length_remaining
+                            if size_remaining == 0 {
+                                c.leave(fp)
+                                return true
+                            } else {
+                                c.set_i32(pinfo + 236, offset)
+                                c.set_u32(pinfo + 240, size_remaining)
+                                c.leave(fp)
+                                return false
+                            }
+                        } else {
+                            c.set_i32(pinfo + 236, offset)
+                            c.set_u32(pinfo + 240, DESEGMENT_ONE_MORE_SEGMENT)
+                            c.leave(fp)
+                            return false
+                        }
+                    }
+                }
+            }
+        } else {
+            if content_length_found {
+                if c.i32(content_length) >= 131072 {
+                    // MS-RPCH stipulate that the content-length must be between 128K and 2G
+                    let tmp: u32 = 0
+                    if content_type_found && c.strncmp(content_type, S + 362, 15) == 0 {
+                        // It looks like a RPC_IN_DATA request or a RPC_OUT_DATA response  // "application/rpc"
+                        // in which the content-length is meaningless
+                        c.leave(fp)
+                        return true
+                    }
+                    // Following sizeof will return the length of the string + \0 we need to not count it
+                    tmp = c.tvb_get_string_enc(c.u32(pinfo + 292), tvb, 0, 12, ENC_ASCII)?
+                    if c.strncmp(tmp, S + 378, 11) == 0 || c.strncmp(tmp, S + 390, 12) == 0 {
+                        c.leave(fp)
+                        return true  // "RPC_IN_DATA", "RPC_OUT_DATA"
+                    }
+                }
+                // next_offset has been set to the end of the headers
+                if !c.tvb_bytes_exist(tvb, c.u32(next_offset), c.i32(content_length))? {
+                    length_remaining = c.tvb_captured_length_remaining(tvb, c.u32(next_offset))?
+                    reported_length_remaining = c.tvb_reported_length_remaining(tvb, c.u32(next_offset))?
+                    if length_remaining < reported_length_remaining {
+                        // It's a waste of time asking for more
+                        // data, because that data wasn't captured.
+                        c.leave(fp)
+                        return true
+                    }
+                    c.set_i32(pinfo + 236, offset)
+                    c.set_u32(pinfo + 240, c.i32(content_length).to_u32() - length_remaining)
+                    c.leave(fp)
+                    return false
+                }
+            } else {
+                if desegment_until_fin && c.u16(pinfo + 232) != 0 {
+                    // No Content-Length nor Transfer-Encoding headers are
+                    // found. For HTTP requests, there is definitely no
+                    // body (case 6 of RFC 7230, Section 3.3.3.). For HTTP
+                    // responses, the message body length runs until the end
+                    // of the connection (case 7).
+                    //
+                    // Protocols like RTSP treat absence of Content-Length
+                    // as 0, so do not request more segments either.
+                    length_remaining = c.tvb_captured_length_remaining(tvb, c.u32(next_offset))?
+                    reported_length_remaining = c.tvb_reported_length_remaining(tvb, c.u32(next_offset))?
+                    if length_remaining < reported_length_remaining {
+                        // It's a waste of time asking for more
+                        // data, because that data wasn't captured.
+                        c.leave(fp)
+                        return true
+                    }
+                    c.set_i32(pinfo + 236, offset)
+                    c.set_u32(pinfo + 240, DESEGMENT_UNTIL_FIN)
+                    c.leave(fp)
+                    return false
+                }
+            }
+        }
+    }
+    // No further desegmentation needed.
+    c.leave(fp)
+    return true
+}
+
+@inline @overflow(wrap)
+fn starts_with_chunk_size(mut c: rt.Cx, tvb: u32, offset: i32, pinfo: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let chunk_size = fp
+    let linelen = fp + 4
+    c.set_u32(chunk_size, 0)
+    if !c.tvb_find_line_end_remaining(tvb, offset.to_u32(), linelen, 0)? {
+        c.leave(fp)
+        return false
+    }
+    let chunk_string: u32 = c.tvb_get_string_enc(c.u32(pinfo + 292), tvb, offset.to_u32(), c.u32(linelen), ENC_ASCII)?
+    let c_: u32 = chunk_string
+    if ({ c_ = c.strpbrk(c_, S + 403); c_ } != 0) {
+        c.set_i8(c_, 0)  // "; \t"
+    }
+    if !c.ws_hexstrtou32(chunk_string, 0, chunk_size)? {
+        c.leave(fp)
+        return false
+    } else {
+        if c.u32(chunk_size) > 2147483648 {
+            c.leave(fp)
+            return false
+        }
+    }
+    c.leave(fp)
+    return true
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

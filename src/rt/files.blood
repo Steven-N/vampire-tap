@@ -1,0 +1,511 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Files and directories: fcntl.h, unistd.h, sys/stat.h, dirent.h, sys/mman.h
+// ============================================================================
+
+priv const O_APPEND: i32 = 0x8
+priv const O_CREAT: i32 = 0x200
+priv const O_TRUNC: i32 = 0x400
+priv const O_EXCL: i32 = 0x800
+priv const O_DIRECTORY: i32 = 0x100000
+priv const O_CLOEXEC: i32 = 0x1000000
+
+priv const S_IFMT: u32 = 0o170000
+priv const S_IFDIR: u32 = 0o040000
+priv const S_IFREG: u32 = 0o100000
+priv const S_IFLNK: u32 = 0o120000
+
+/// The directory that `chdir` chose, or 0. The program itself never moves: the host has no call
+/// for it, and other machines would move along.
+priv const CWD: u32 = 0x1174
+priv const UMASK: u32 = 0x1178
+
+/// A path from memory, as the system wants it.
+priv fn host_path(c: Cx, p: u32) -> Vec<u8> {
+    let s = text(c, p)
+    let v: Vec<u8> = []
+    if c.u32(CWD) != 0 && s.len() > 0 && s[0] != '/' {
+        v.push_bytes(text(c, c.u32(CWD)))
+        v.push('/')
+    }
+    v.push_bytes(s)
+    v
+}
+
+/// The answer of `Os` as C gives it: -1 and errno, or the number itself.
+@inline priv fn answer(mut c: Cx, r: i32) -> i32 {
+    if r >= 0 { return r }
+    c.set_errno(0i32.wrapping_sub(r))
+    -1
+}
+@inline priv fn answer_long(mut c: Cx, r: i64) -> i64 {
+    if r >= 0 { return r }
+    failed(mut c, r)
+    -1
+}
+
+priv fn open_path(mut c: Cx, path: u32, flags: i32, mode: u32) -> i32 needs { Os } {
+    if path == 0 { c.set_errno(EFAULT); return -1 }
+    answer(mut c, Os.open(host_path(c, path), flags, mode & ~c.u32(UMASK)))
+}
+
+pub fn Cx.open(mut c: Cx, path: u32, flags: i32, va: u32) -> i32 needs { Os } {
+    open_path(mut c, path, flags, if (flags & O_CREAT) != 0 { c.u32(va) & 0o7777 } else { 0u32 })
+}
+pub fn Cx.openat(mut c: Cx, dir: i32, path: u32, flags: i32, va: u32) -> i32 needs { Os } {
+    if dir != -2 && c.u8(path) != '/' { c.set_errno(ENOTSUP); return -1 }
+    c.open(path, flags, va)
+}
+pub fn Cx.creat(mut c: Cx, path: u32, mode: u16) -> i32 needs { Os } { open_path(mut c, path, 1i32 | O_CREAT | O_TRUNC, mode.to_u32()) }
+pub fn Cx.close(mut c: Cx, fd: i32) -> i32 needs { Os } { answer(mut c, Os.close(fd)) }
+
+@overflow(wrap) pub fn Cx.pread(mut c: Cx, fd: i32, to: u32, n: u32, at: i64) -> i32 needs { Os } {
+    if n != 0 && !writable(mut c, to, n) { c.set_errno(EFAULT); return -1 }
+    let from = if n == 0 { 0u64 } else { to.to_u64() }
+    let r = Os.read_at(fd, mut c.m[from..from + n.to_u64()], at)
+    answer_long(mut c, r).to_i32()
+}
+@overflow(wrap) pub fn Cx.write(mut c: Cx, fd: i32, from: u32, n: u32) -> i32 needs { Os } {
+    if !readable(mut c, from, n) { c.set_errno(EFAULT); return -1 }
+    let i = from.to_u64()
+    answer_long(mut c, Os.write(fd, c.m[i..i + n.to_u64()])).to_i32()
+}
+@overflow(wrap) pub fn Cx.pwrite(mut c: Cx, fd: i32, from: u32, n: u32, at: i64) -> i32 needs { Os } {
+    if !readable(mut c, from, n) { c.set_errno(EFAULT); return -1 }
+    let i = from.to_u64()
+    answer_long(mut c, Os.write_at(fd, c.m[i..i + n.to_u64()], at)).to_i32()
+}
+@overflow(wrap) pub fn Cx.writev(mut c: Cx, fd: i32, parts: u32, count: i32) -> i32 needs { Os } {
+    if count <= 0 || count > 1024 { c.set_errno(EINVAL); return -1 }
+    let sum: i32 = 0
+    for k in 0u32..count.to_u32() {
+        let n = c.i32(parts + k * 8 + 4)
+        let r = c.write(fd, c.u32(parts + k * 8), n.to_u32())
+        if r < 0 { return if sum > 0 { sum } else { -1 } }
+        sum = sum + r
+        if r < n { break }
+    }
+    sum
+}
+pub fn Cx.lseek(mut c: Cx, fd: i32, at: i64, whence: i32) -> i64 needs { Os } { answer_long(mut c, Os.seek(fd, at, whence)) }
+pub fn Cx.fsync(mut c: Cx, fd: i32) -> i32 needs { Os } { answer(mut c, Os.sync(fd)) }
+pub fn Cx.sync(mut c: Cx) {}
+pub fn Cx.ftruncate(mut c: Cx, fd: i32, size: i64) -> i32 needs { Os } { answer(mut c, Os.truncate(fd, size)) }
+pub fn Cx.truncate(mut c: Cx, path: u32, size: i64) -> i32 needs { Os } {
+    let fd = open_path(mut c, path, 1, 0)
+    if fd < 0 { return -1 }
+    let r = c.ftruncate(fd, size)
+    let _ = Os.close(fd)
+    r
+}
+pub fn Cx.dup(mut c: Cx, fd: i32) -> i32 needs { Os } { answer(mut c, Os.duplicate(fd, 0)) }
+pub fn Cx.dup2(mut c: Cx, fd: i32, to: i32) -> i32 needs { Os } {
+    if Os.flags(fd) < 0 || to < 0 { c.set_errno(EBADF); return -1 }
+    if fd == to { return fd }
+    let _ = Os.close(to)
+    answer(mut c, Os.duplicate(fd, to))
+}
+pub fn Cx.fcntl(mut c: Cx, fd: i32, what: i32, va: u32) -> i32 needs { Os } {
+    match what {
+        0i32 | 67i32 => answer(mut c, Os.duplicate(fd, c.i32(va)))
+        1i32 => answer(mut c, Os.close_on_exec(fd, -1))
+        2i32 => answer(mut c, Os.close_on_exec(fd, c.i32(va) & 1))
+        4i32 => answer(mut c, Os.set_flags(fd, c.i32(va)))
+        // Locks: nothing to do for them.
+        7i32 | 8i32 | 9i32 | 51i32 => if Os.flags(fd) < 0 { c.set_errno(EBADF); -1 } else { 0 }
+        3i32 => answer(mut c, Os.flags(fd))
+        _ => { c.set_errno(EINVAL); -1 }
+    }
+}
+pub fn Cx.isatty(mut c: Cx, fd: i32) -> i32 needs { Os } {
+    if Os.is_tty(fd) { return 1 }
+    c.set_errno(if Os.flags(fd) < 0 { EBADF } else { ENOTTY })
+    0
+}
+pub fn Cx.flock(mut c: Cx, fd: i32, what: i32) -> i32 { 0 }
+
+// ---------------------------------------------------------------------------
+// stat
+// ---------------------------------------------------------------------------
+
+priv fn no_info() -> FileInfo { FileInfo { atime: (0, 0), mtime: (0, 0), ctime: (0, 0), birth: (0, 0) } }
+
+/// A `struct stat`, 144 bytes.
+@overflow(wrap) priv fn put_stat(mut c: Cx, p: u32, s: FileInfo) {
+    fill(mut c, p, 0, 144)
+    c.set_u32(p, s.dev)
+    c.set_u16(p + 4, s.mode)
+    c.set_u16(p + 6, s.nlink)
+    c.set_u64(p + 8, s.ino)
+    c.set_u32(p + 16, s.uid)
+    c.set_u32(p + 20, s.gid)
+    c.set_u32(p + 24, s.rdev)
+    let at = p + 32
+    for t in [s.atime, s.mtime, s.ctime, s.birth] {
+        c.set_i64(at, t.0)
+        c.set_i32(at + 8, t.1.to_i32())
+        at = at + 16
+    }
+    c.set_i64(p + 96, s.size)
+    c.set_i64(p + 104, s.blocks)
+    c.set_u32(p + 112, s.blksize)
+}
+priv fn stat_path(mut c: Cx, path: u32, to: u32, follow: bool) -> i32 needs { Os } {
+    if path == 0 { c.set_errno(EFAULT); return -1 }
+    let s = no_info()
+    let r = answer(mut c, Os.stat(host_path(c, path), follow, mut s))
+    if r == 0 { put_stat(mut c, to, s) }
+    r
+}
+pub fn Cx.stat(mut c: Cx, path: u32, to: u32) -> i32 needs { Os } { stat_path(mut c, path, to, true) }
+pub fn Cx.lstat(mut c: Cx, path: u32, to: u32) -> i32 needs { Os } { stat_path(mut c, path, to, false) }
+pub fn Cx.fstat(mut c: Cx, fd: i32, to: u32) -> i32 needs { Os } {
+    let s = no_info()
+    let r = answer(mut c, Os.stat_open(fd, mut s))
+    if r == 0 { put_stat(mut c, to, s) }
+    r
+}
+
+/// 1 to run, 2 to write, 4 to read.
+pub fn Cx.access(mut c: Cx, path: u32, want: i32) -> i32 needs { Os } {
+    let name = host_path(c, path)
+    let s = no_info()
+    let r = Os.stat(name, true, mut s)
+    if r < 0 { return answer(mut c, r) }
+    let mode = s.mode.to_u32()
+    let uid = Os.uid()
+    let may = if uid == 0 { if (mode & 0o111) != 0 || (mode & S_IFMT) == S_IFDIR { 7u32 } else { 6u32 } }
+        else if uid == s.uid { mode >> 6 }
+        // Which groups this user is in is not known here.
+        else { mode | (mode >> 3) }
+    if (want.to_u32() & 7 & ~may) != 0 { c.set_errno(EACCES); return -1 }
+    0
+}
+pub fn Cx.faccessat(mut c: Cx, dir: i32, path: u32, want: i32, flags: i32) -> i32 needs { Os } {
+    if dir != -2 && c.u8(path) != '/' { c.set_errno(ENOTSUP); return -1 }
+    c.access(path, want)
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+pub fn Cx.unlink(mut c: Cx, path: u32) -> i32 needs { Os } { answer(mut c, Os.unlink(host_path(c, path))) }
+pub fn Cx.rmdir(mut c: Cx, path: u32) -> i32 needs { Os } { answer(mut c, Os.rmdir(host_path(c, path))) }
+pub fn Cx.remove(mut c: Cx, path: u32) -> i32 needs { Os } {
+    let name = host_path(c, path)
+    let s = no_info()
+    let r = Os.stat(name, false, mut s)
+    if r < 0 { return answer(mut c, r) }
+    answer(mut c, if (s.mode.to_u32() & S_IFMT) == S_IFDIR { Os.rmdir(name) } else { Os.unlink(name) })
+}
+pub fn Cx.rename(mut c: Cx, from: u32, to: u32) -> i32 needs { Os } { answer(mut c, Os.rename(host_path(c, from), host_path(c, to))) }
+pub fn Cx.mkdir(mut c: Cx, path: u32, mode: u16) -> i32 needs { Os } { answer(mut c, Os.mkdir(host_path(c, path), mode.to_u32() & ~c.u32(UMASK))) }
+pub fn Cx.link(mut c: Cx, from: u32, to: u32) -> i32 needs { Os } { answer(mut c, Os.link(host_path(c, from), host_path(c, to))) }
+pub fn Cx.symlink(mut c: Cx, what: u32, path: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    v.push_bytes(text(c, what))
+    answer(mut c, Os.symlink(v, host_path(c, path)))
+}
+@overflow(wrap) pub fn Cx.readlink(mut c: Cx, path: u32, to: u32, n: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    if answer(mut c, Os.read_link(host_path(c, path), mut v)) < 0 { return -1 }
+    let k = std.num.min(v.len(), n.to_u64())
+    put_bytes(mut c, to, v[0..k])
+    k.to_i32()
+}
+pub fn Cx.chmod(mut c: Cx, path: u32, mode: u16) -> i32 needs { Os } { answer(mut c, Os.chmod(host_path(c, path), mode.to_u32())) }
+/// Only the path version can really do it.
+pub fn Cx.fchmod(mut c: Cx, fd: i32, mode: u16) -> i32 { 0 }
+pub fn Cx.chown(mut c: Cx, path: u32, uid: u32, gid: u32) -> i32 { c.set_errno(EPERM); -1 }
+pub fn Cx.fchown(mut c: Cx, fd: i32, uid: u32, gid: u32) -> i32 { c.set_errno(EPERM); -1 }
+/// Works on top of the mask that the program itself has.
+pub fn Cx.umask(mut c: Cx, mask: u16) -> u16 {
+    let old = c.u32(UMASK)
+    c.set_u32(UMASK, mask.to_u32() & 0o777)
+    old.to_u16()
+}
+pub fn Cx.mkfifo(mut c: Cx, path: u32, mode: u16) -> i32 needs { Os } { answer(mut c, Os.mkfifo(host_path(c, path), mode.to_u32() & ~c.u32(UMASK) & 0o777)) }
+pub fn Cx.mknod(mut c: Cx, path: u32, mode: u16, dev: i32) -> i32 { c.set_errno(EPERM); -1 }
+
+/// Two times of 16 bytes, seconds and then parts of a second.
+@overflow(wrap) priv fn set_times(mut c: Cx, path: u32, times: u32, unit: i64) -> i32 needs { Os } {
+    let now = Os.now()
+    let (a, b) = if times == 0 { (now, now) } else {
+        (c.i64(times) * 1000000000 + c.i32(times + 8).to_i64() * unit, c.i64(times + 16) * 1000000000 + c.i32(times + 24).to_i64() * unit)
+    }
+    answer(mut c, Os.set_times(host_path(c, path), a, b))
+}
+pub fn Cx.utimes(mut c: Cx, path: u32, times: u32) -> i32 needs { Os } { set_times(mut c, path, times, 1000) }
+pub fn Cx.utimensat(mut c: Cx, dir: i32, path: u32, times: u32, flags: i32) -> i32 needs { Os } { set_times(mut c, path, times, 1) }
+@overflow(wrap) pub fn Cx.utime(mut c: Cx, path: u32, times: u32) -> i32 needs { Os } {
+    if times == 0 { return set_times(mut c, path, 0, 0) }
+    answer(mut c, Os.set_times(host_path(c, path), c.i64(times) * 1000000000, c.i64(times + 8) * 1000000000))
+}
+pub fn Cx.futimens(mut c: Cx, fd: i32, times: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+pub fn Cx.futimes(mut c: Cx, fd: i32, times: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+
+pub fn Cx.chdir(mut c: Cx, path: u32) -> i32 needs { Os } {
+    let name = host_path(c, path)
+    let s = no_info()
+    let r = Os.stat(name, true, mut s)
+    if r < 0 { return answer(mut c, r) }
+    if (s.mode.to_u32() & S_IFMT) != S_IFDIR { c.set_errno(ENOTDIR); return -1 }
+    let real: Vec<u8> = []
+    let r = real_path(name, mut real)
+    if r != 0 { return answer(mut c, r) }
+    let p = new_text(mut c, real)
+    c.free(c.u32(CWD))
+    c.set_u32(CWD, p)
+    0
+}
+pub fn Cx.fchdir(mut c: Cx, fd: i32) -> i32 { c.set_errno(ENOSYS); -1 }
+@overflow(wrap) pub fn Cx.getcwd(mut c: Cx, to: u32, n: u32) -> u32 needs { Os } {
+    let v: Vec<u8> = []
+    if c.u32(CWD) != 0 { v.push_bytes(text(c, c.u32(CWD))) } else { v = Os.cwd() }
+    v.push(0)
+    if to == 0 { return new_text(mut c, v[0..v.len() - 1]) }
+    if n == 0 { c.set_errno(EINVAL); return 0 }
+    if v.len() > n.to_u64() { c.set_errno(ERANGE); return 0 }
+    put_bytes(mut c, to, v)
+    to
+}
+
+/// The path without links and dots, in `done`. All of it has to be there. Returns 0 or the error
+/// with a minus; then `done` ends with the part that is missing.
+priv fn real_path(path: Vec<u8>, mut done: Vec<u8>) -> i32 needs { Os } {
+    let rest = path.clone()
+    done = if rest.len() > 0 && rest[0] == '/' { [] } else { Os.cwd() }
+    if done.len() == 1 { done.clear() }
+    let i = 0u64
+    let links = 0i32
+    while i < rest.len() {
+        while i < rest.len() && rest[i] == '/' { i = i + 1 }
+        let end = std.bytes.find_byte(rest, i, rest.len(), '/')
+        let part: Vec<u8> = []
+        part.push_bytes(rest[i..end])
+        i = end
+        if part.len() == 0 || (part.len() == 1 && part[0] == '.') { continue }
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' {
+            while done.len() > 0 && done[done.len() - 1] != '/' { done.truncate(done.len() - 1) }
+            if done.len() > 0 { done.truncate(done.len() - 1) }
+            continue
+        }
+        let before = done.len()
+        done.push('/')
+        done.push_bytes(part)
+        let s = no_info()
+        let r = Os.stat(done, false, mut s)
+        if r < 0 { return r }
+        if (s.mode.to_u32() & S_IFMT) != S_IFLNK { continue }
+        links = links + 1
+        if links > 32 { return 0i32 - ELOOP }
+        let next: Vec<u8> = []
+        let r = Os.read_link(done, mut next)
+        if r < 0 { return r }
+        if next.len() > 0 && next[0] == '/' { done.clear() } else { done.truncate(before) }
+        next.push_bytes(rest[i..rest.len()])
+        rest = next
+        i = 0
+    }
+    if done.len() == 0 { done.push('/') }
+    0
+}
+@overflow(wrap) pub fn Cx.realpath(mut c: Cx, path: u32, to: u32) -> u32 needs { Os } {
+    if path == 0 { c.set_errno(EINVAL); return 0 }
+    if c.u8(path) == 0 { c.set_errno(ENOENT); return 0 }
+    let done: Vec<u8> = []
+    let r = real_path(host_path(c, path), mut done)
+    if r != 0 { return no_path(mut c, 0i32.wrapping_sub(r), done, to) }
+    if to == 0 { return new_text(mut c, done) }
+    done.push(0)
+    put_bytes(mut c, to, done)
+    to
+}
+/// macOS leaves in the buffer how far it came.
+priv fn no_path(mut c: Cx, code: i32, done: [u8], to: u32) -> u32 {
+    if to != 0 { put_bytes(mut c, to, done); c.set_u8(to.wrapping_add(done.len().to_u32()), 0) }
+    c.set_errno(code)
+    0
+}
+
+pub fn Cx.pathconf(mut c: Cx, path: u32, what: i32) -> i32 { limit_of(mut c, what) }
+pub fn Cx.fpathconf(mut c: Cx, fd: i32, what: i32) -> i32 { limit_of(mut c, what) }
+priv fn limit_of(mut c: Cx, what: i32) -> i32 {
+    match what {
+        4i32 => 255
+        5i32 => 1024
+        6i32 => 512
+        _ => { c.set_errno(EINVAL); -1 }
+    }
+}
+/// How full the disk is, nobody here has to know.
+pub fn Cx.statvfs(mut c: Cx, path: u32, to: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+
+// ---------------------------------------------------------------------------
+// Directories
+// ---------------------------------------------------------------------------
+//
+// A DIR holds the whole list of names: where it is (0 before it is read), its end, where the next name is, how many were
+// given out, then the `struct dirent` that `readdir` fills in, and the path. The names are read when the first is asked
+// for, as the system does it: what was deleted between opening and reading is not there.
+
+const DIR_PATH: u32 = 1064
+
+pub fn Cx.opendir(mut c: Cx, path: u32) -> u32 needs { Os } {
+    let v: Vec<u8> = []
+    let name = host_path(c, path)
+    if name.len() == 0 { c.set_errno(ENOENT); return 0 }
+    if answer(mut c, Os.list(name, mut v)) < 0 { return 0 }
+    let d = c.calloc(1, DIR_PATH + 4)
+    let p = new_text(mut c, name)
+    if d == 0 || p == 0 { c.free(d); c.free(p); return 0 }
+    c.set_u32(d.wrapping_add(DIR_PATH), p)
+    d
+}
+/// Reads the names. A folder that is gone by now has none.
+priv fn read_names(mut c: Cx, d: u32) needs { Os } {
+    let v: Vec<u8> = []
+    v.push_bytes([4u8, '.', 0, 4, '.', '.', 0])
+    if Os.list(text(c, c.u32(d.wrapping_add(DIR_PATH))), mut v) < 0 { v.clear() }
+    let p = c.malloc(v.len().to_u32().wrapping_add(1))
+    if p == 0 { return }
+    put_bytes(mut c, p, v)
+    c.set_u32(d, p)
+    c.set_u32(d.wrapping_add(4), p.wrapping_add(v.len().to_u32()))
+    c.set_u32(d.wrapping_add(8), p)
+}
+pub fn Cx.fdopendir(mut c: Cx, fd: i32) -> u32 { c.set_errno(ENOSYS); 0 }
+@overflow(wrap) pub fn Cx.readdir(mut c: Cx, d: u32) -> u32 needs { Os } {
+    if d == 0 { return 0 }
+    if c.u32(d) == 0 { read_names(mut c, d) }
+    let p = c.u32(d + 8)
+    if p >= c.u32(d + 4) { return 0 }
+    let n = text_len(c, p + 1)
+    let k = c.u32(d + 12) + 1
+    let e = d + 16
+    c.set_u32(d + 8, p + n + 2)
+    c.set_u32(d + 12, k)
+    c.set_u64(e, k.to_u64())
+    c.set_u64(e + 8, k.to_u64())
+    c.set_u16(e + 16, (21 + n + 4).to_u16() & 0xfffc)
+    c.set_u16(e + 18, n.to_u16())
+    c.set_u8(e + 20, c.u8(p))
+    copy(mut c, e + 21, p + 1, std.num.min(n, 1022) + 1)
+    e
+}
+/// The folder is read again.
+@overflow(wrap) pub fn Cx.rewinddir(mut c: Cx, d: u32) { c.free(c.u32(d)); for k in 0..4u32 { c.set_u32(d + k * 4, 0) } }
+pub fn Cx.closedir(mut c: Cx, d: u32) -> i32 {
+    if d == 0 { c.set_errno(EFAULT); return -1 }
+    c.free(c.u32(d))
+    c.free(c.u32(d.wrapping_add(DIR_PATH)))
+    c.free(d)
+    0
+}
+pub fn Cx.dirfd(mut c: Cx, d: u32) -> i32 { c.set_errno(ENOTSUP); -1 }
+
+// ---------------------------------------------------------------------------
+// Temporary files
+// ---------------------------------------------------------------------------
+
+/// Fills the row of X's that ends `after` bytes before the end with random letters, and tries again
+/// for as long as something is there already. `kind`: 0 a file, 1 a directory, 2 only the name.
+@overflow(wrap) priv fn make_temp(mut c: Cx, name: u32, after: i32, kind: i32) -> i32 needs { Os } {
+    let end = text_end(c, name) - after.to_u32()
+    let start = end
+    while start > name && c.u8(start - 1) == 'X' { start = start - 1 }
+    if after < 0 || end < name { c.set_errno(EINVAL); return -1 }
+    let r: [u8; 32] = [0u8; 32]
+    let letters = std.bytes.of_str("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    for _ in 0..1000 {
+        Os.random(mut r)
+        for p in start..end { c.set_u8(p, letters[(r[((p - start) % 32).to_u64()] % 62).to_u64()]) }
+        let path = host_path(c, name)
+        let got = if kind == 0 { Os.open(path, 2i32 | O_CREAT | O_EXCL, 0o600) }
+            else if kind == 1 { Os.mkdir(path, 0o700) }
+            else {
+                let s = no_info()
+                let r = Os.stat(path, false, mut s)
+                if r == 0 { 0 - EEXIST } else if r == 0 - ENOENT { 0 } else { r }
+            }
+        if got >= 0 { return got }
+        if got != 0 - EEXIST || start == end { return answer(mut c, got) }
+    }
+    c.set_errno(EEXIST)
+    -1
+}
+pub fn Cx.mkstemp(mut c: Cx, name: u32) -> i32 needs { Os } { make_temp(mut c, name, 0, 0) }
+pub fn Cx.mkstemps(mut c: Cx, name: u32, after: i32) -> i32 needs { Os } { make_temp(mut c, name, after, 0) }
+pub fn Cx.mkdtemp(mut c: Cx, name: u32) -> u32 needs { Os } { if make_temp(mut c, name, 0, 1) < 0 { 0 } else { name } }
+pub fn Cx.mktemp(mut c: Cx, name: u32) -> u32 needs { Os } { if make_temp(mut c, name, 0, 2) < 0 { 0 } else { name } }
+
+/// A new name in the directory for temporary files.
+priv fn temp_name(mut c: Cx, dir: u32, start: [u8]) -> u32 needs { Os } {
+    let v: Vec<u8> = []
+    let from_env = c.getenv(put_word(mut c, std.bytes.of_str("TMPDIR")))
+    if from_env != 0 && c.u8(from_env) != 0 { v.push_bytes(text(c, from_env)) }
+    else if dir != 0 { v.push_bytes(text(c, dir)) }
+    else { v.push_bytes(std.bytes.of_str("/tmp")) }
+    if v.len() == 0 || v[v.len() - 1] != '/' { v.push('/') }
+    v.push_bytes(start)
+    v.push_bytes(std.bytes.of_str("XXXXXX"))
+    new_text(mut c, v)
+}
+/// A short word of our own as C text; the next one takes its place.
+priv fn put_word(mut c: Cx, w: [u8]) -> u32 {
+    put_bytes(mut c, DIGITS + 64, w)
+    c.set_u8(DIGITS + 64 + w.len().to_u32(), 0)
+    DIGITS + 64
+}
+pub fn Cx.tmpfile(mut c: Cx) -> u32 needs { Os } {
+    let name = temp_name(mut c, 0, std.bytes.of_str("tmp."))
+    let fd = c.mkstemp(name)
+    if fd >= 0 { let _ = Os.unlink(host_path(c, name)) }
+    c.free(name)
+    if fd < 0 { 0 } else { stream_on(mut c, fd, F_READ | F_WRITE, 0) }
+}
+pub fn Cx.tempnam(mut c: Cx, dir: u32, start: u32) -> u32 needs { Os } {
+    let v: Vec<u8> = []
+    if start != 0 { v.push_bytes(text(c, start)) } else { v.push_bytes(std.bytes.of_str("tmp.")) }
+    c.mktemp(temp_name(mut c, dir, v))
+}
+priv const TMPNAM: u32 = 0x4800
+pub fn Cx.tmpnam(mut c: Cx, to: u32) -> u32 needs { Os } {
+    let to = if to == 0 { TMPNAM } else { to }
+    put_bytes(mut c, to, std.bytes.of_str("/var/tmp/tmp.0.XXXXXX\0"))
+    c.mktemp(to)
+}
+
+// ---------------------------------------------------------------------------
+// mmap: a copy of the file
+// ---------------------------------------------------------------------------
+
+/// Only what copies can do: files to read, private changes, and plain memory.
+@overflow(wrap) pub fn Cx.mmap(mut c: Cx, want: u32, n: u32, may: i32, flags: i32, fd: i32, at: i64) -> u32 needs { Os } {
+    let plain = (flags & 0x1000) != 0
+    if n == 0 || (!plain && (flags & 1) != 0 && (may & 2) != 0) { c.set_errno(EINVAL); return 0xffffffff }
+    let p = c.memalign(4096, n)
+    if p == 0 { c.set_errno(ENOMEM); return 0xffffffff }
+    let got: u32 = 0
+    while !plain && got < n {
+        let r = c.pread(fd, p + got, n - got, at + got.to_i64())
+        if r < 0 { c.free(p); return 0xffffffff }
+        if r == 0 { break }
+        got = got + r.to_u32()
+    }
+    fill(mut c, p + got, 0, n - got)
+    p
+}
+/// Gives all of it back at once.
+pub fn Cx.munmap(mut c: Cx, p: u32, n: u32) -> i32 { c.free(p); 0 }
+pub fn Cx.mprotect(mut c: Cx, p: u32, n: u32, may: i32) -> i32 { 0 }
+pub fn Cx.msync(mut c: Cx, p: u32, n: u32, flags: i32) -> i32 { 0 }
+pub fn Cx.mlock(mut c: Cx, p: u32, n: u32) -> i32 { 0 }
+pub fn Cx.munlock(mut c: Cx, p: u32, n: u32) -> i32 { 0 }
+pub fn Cx.madvise(mut c: Cx, p: u32, n: u32, what: i32) -> i32 { 0 }
+pub fn Cx.posix_madvise(mut c: Cx, p: u32, n: u32, what: i32) -> i32 { 0 }

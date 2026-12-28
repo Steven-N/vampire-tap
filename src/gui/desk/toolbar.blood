@@ -1,0 +1,500 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Interface toolbars: buttons and fields that an external capture program (extcap) brings along, to steer it while it captures.
+// Ledger: C-EXT-05, M-TB-05, M-TB-06.
+//
+// The program describes its toolbar as an answer to `--extcap-interfaces`; the library reads that and says so here. While it
+// captures, both sides talk through two pipes: the program sets values, changes lists, switches things off, writes to its log
+// and shows messages; the window sends what the user changes. Everything is kept for each interface of the toolbar on its own.
+//
+// The toolbars live here, not in the window. It is told how they look now (`Told.Toolbars`), and says what was done to them:
+//     toolbar.face   [toolbar], the name of another interface
+//     toolbar.set    [toolbar, place], the text of a field, 0 or 1, or the place in a list
+//     toolbar.typed  [toolbar, place], the text of a field that is not sent yet
+//     toolbar.press  [toolbar, place]
+//
+// Ported from Wireshark: ui/qt/interface_toolbar.cpp, ui/qt/widgets/interface_toolbar_lineedit.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+struct Band {
+    title: str
+    help: str
+    /// The interfaces it is for, and what is known of each.
+    names: Vec<str>
+    sides: Vec<BandSide> = []
+    knobs: Vec<BandKnob> = []
+    /// Those that are in the list of interfaces, and the one that is shown.
+    faces: Vec<str> = []
+    face: str = ""
+}
+struct BandKnob {
+    num: i32
+    kind: KnobKind
+    label: str
+    tip: str
+    hint: str
+    rule: str
+    needed: bool
+    first: Vec<u8> = []
+    list: Vec<BandEntry> = []
+    /// What is chosen in the list that is shown, and what stands in the field.
+    at: u32 = 0
+    typed: str = ""
+    bad: bool = false
+    turn: u32 = 0
+}
+struct BandEntry { value: Vec<u8>, words: str }
+struct BandSide {
+    /// Where the library takes what is sent to the program; 0 when it does not capture.
+    queue: u32 = 0
+    of: Vec<BandValue> = []
+}
+/// What an interface has for one thing in the toolbar.
+struct BandValue {
+    value: Vec<u8> = []
+    /// Changed by the user: it is sent when a capture starts.
+    changed: bool = false
+    off: bool = false
+    list: Vec<BandEntry> = []
+    log: Vec<u8> = []
+    /// The window with the log: C's, and its place in the list of such windows.
+    window: u32 = 0
+    place: u32 = 0
+}
+
+const CONTROL_READY: u32 = 0
+const CONTROL_SET: u32 = 1
+const CONTROL_ADD: u32 = 2
+const CONTROL_REMOVE: u32 = 3
+const CONTROL_ON: u32 = 4
+const CONTROL_OFF: u32 = 5
+const CONTROL_STATUS: u32 = 6
+const CONTROL_INFO: u32 = 7
+const CONTROL_WARNING: u32 = 8
+const CONTROL_ERROR: u32 = 9
+/// C's SP_TOOLBAR_CTRL.
+const CONTROL_LETTER: u8 = 'T'
+
+// ---------------------------------------------------------------------------
+// Which toolbars there are
+// ---------------------------------------------------------------------------
+
+/// The library has read a toolbar, or drops one. It keeps them; only where they are is noted.
+@overflow(wrap)
+pub fn rt.Cx.cb_toolbar_new(mut c: rt.Cx, toolbar: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 || toolbar == 0 { return }
+    c.g_ptr_array_add(c.u32(at + TOOLBARS), toolbar)?
+    c.set_u32(at + TOOLBARS_NEW, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_toolbar_gone(mut c: rt.Cx, title: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    let all = array_at(c, c.u32(at + TOOLBARS))
+    for i in 0..all.len() {
+        if raw_at(c, c.u32(all[i] + ws.at_of._iface_toolbar_menu_title)) != raw_at(c, title) { continue }
+        let _ = c.g_ptr_array_remove_index(c.u32(at + TOOLBARS), i.to_u32())?
+        break
+    }
+    c.set_u32(at + TOOLBARS_NEW, 1)
+}
+
+/// Tells the window how the toolbars look, if that is not what it knows. Follows the list of interfaces.
+@overflow(wrap)
+fn tell_toolbars(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at != 0 && c.u32(at + TOOLBARS_NEW) != 0 {
+        c.set_u32(at + TOOLBARS_NEW, 0)
+        close_logs(mut c, mut s)?
+        s.live.bands = []
+        for p in array_at(c, c.u32(at + TOOLBARS)) { s.live.bands.push(band_at(c, p)) }
+        s.live.bands.sort_by(|a, b| a.title.lower().cmp(b.title.lower()))
+        for b in 0..s.live.bands.len() { for k in 0..s.live.bands[b].knobs.len() { check_knob(mut c, mut s.live.bands[b].knobs[k])? } }
+    }
+    if s.live.bands.is_empty() && s.live.bars.is_empty() { return }
+    let show_hidden = c.bool(ws.g.prefs + ws.at_of.e_prefs_gui_interfaces_show_hidden)
+    let known = [device_name(c, d) for d in devices(c) if show_hidden || !c.bool(d + ws.at_of.interface_t_hidden)]
+    for b in 0..s.live.bands.len() {
+        let faces = [n.clone() for n in known if s.live.bands[b].names.contains(n)]
+        let has = faces.contains(s.live.bands[b].face)
+        let first = if faces.is_empty() { "" } else { faces[0].clone() }
+        s.live.bands[b].faces = move faces
+        if !has { show_face(mut c, mut s.live.bands[b], first)? }
+    }
+    let now_ = [band_seen(x) for x in s.live.bands]
+    if now_ == s.live.bars { return }
+    s.live.bars = [band_seen(x) for x in s.live.bands]
+    tell(mut c, out, .Toolbars { of: move now_ })
+}
+
+/// Reads C's `iface_toolbar`.
+@overflow(wrap)
+priv fn band_at(c: rt.Cx, p: u32) -> Band {
+    let b = Band { title: text_at(c, c.u32(p + ws.at_of._iface_toolbar_menu_title)), help: text_at(c, c.u32(p + ws.at_of._iface_toolbar_help)), names: [text_at(c, x) for x in list_at(c, c.u32(p + ws.at_of._iface_toolbar_ifnames))] }
+    // Wireshark never starts anything on this computer from here.
+    if b.help.starts_with("file:") { b.help = "" }
+    for x in list_at(c, c.u32(p + ws.at_of._iface_toolbar_controls)) {
+        let num = c.i32(x + ws.at_of._iface_toolbar_control_num)
+        let known = false
+        for k in b.knobs { if k.num == num { known = true } }
+        if known { continue }
+        let role = c.u32(x + ws.at_of._iface_toolbar_control_ctrl_role)
+        let type_ = c.u32(x + ws.at_of._iface_toolbar_control_ctrl_type)
+        let kind: KnobKind = if type_ == ws.at_of.INTERFACE_TYPE_BOOLEAN { .Tick } else if type_ == ws.at_of.INTERFACE_TYPE_SELECTOR { .Choice } else if type_ == ws.at_of.INTERFACE_TYPE_STRING { .Line } else if type_ != ws.at_of.INTERFACE_TYPE_BUTTON { continue } else if role == ws.at_of.INTERFACE_ROLE_HELP { .Help } else if role == ws.at_of.INTERFACE_ROLE_LOGGER { .Log } else if role == ws.at_of.INTERFACE_ROLE_RESTORE { .Restore } else { .Button }
+        let k = BandKnob {
+            num, kind, label: text_at(c, c.u32(x + ws.at_of._iface_toolbar_control_display)), tip: text_at(c, c.u32(x + ws.at_of._iface_toolbar_control_tooltip)), hint: text_at(c, c.u32(x + ws.at_of._iface_toolbar_control_placeholder))
+            rule: text_at(c, c.u32(x + ws.at_of._iface_toolbar_control_validation)), needed: c.bool(x + ws.at_of._iface_toolbar_control_is_required)
+        }
+        match kind {
+            .Tick => { if c.bool(x + ws.at_of._iface_toolbar_control_default_value) { k.first = [1u8] } }
+            .Button => { k.first = std.bytes.of_str(k.label) }
+            .Line => { k.first = raw_at(c, c.u32(x + ws.at_of._iface_toolbar_control_default_value)).to_vec() }
+            .Choice => {
+                for v in list_at(c, c.u32(x + ws.at_of._iface_toolbar_control_values)) {
+                    let value = raw_at(c, c.u32(v + ws.at_of._iface_toolbar_value_value)).to_vec()
+                    if value.is_empty() { continue }
+                    let words = text_at(c, c.u32(v + ws.at_of._iface_toolbar_value_display))
+                    if c.bool(v + ws.at_of._iface_toolbar_value_is_default) { k.first = value.clone() }
+                    k.list.push(BandEntry { words: if words.is_empty() { std.text.from_utf8_lossy(value) } else { words }, value: move value })
+                }
+            }
+            _ => {}
+        }
+        b.knobs.push(move k)
+    }
+    for _ in b.names { b.sides.push(BandSide { of: [band_value_first(k) for k in b.knobs] }) }
+    for k in 0..b.knobs.len() { show_knob(mut b.knobs[k], band_value_first(b.knobs[k])) }
+    b
+}
+priv fn band_value_first(k: BandKnob) -> BandValue { BandValue { value: k.first.clone(), list: [BandEntry { value: e.value.clone(), words: e.words.clone() } for e in k.list] } }
+
+priv fn band_seen(b: Band) -> Toolbar {
+    let i = band_side_at(b, b.face)
+    let knobs: Vec<Knob> = []
+    for n in 0..b.knobs.len() {
+        let k = b.knobs[n]
+        // Without a page to show, the button is not there.
+        if k.kind == .Help && b.help.is_empty() { continue }
+        let runs = i < b.sides.len() && b.sides[i].queue != 0
+        let on = if k.kind == .Help { true } else if i == b.sides.len() { false } else {
+            match k.kind { .Button => runs && !b.sides[i].of[n].off, .Restore => !runs, .Log => true, _ => !b.sides[i].of[n].off }
+        }
+        let v: [u8] = if i < b.sides.len() { b.sides[i].of[n].value.view_of() } else { k.first.view_of() }
+        knobs.push(Knob {
+            kind: k.kind, label: if k.kind == .Button { std.text.from_utf8_lossy(v) } else { k.label.clone() }, tip: k.tip.clone(), hint: k.hint.clone(), value: k.typed.clone()
+            ticked: v.len() > 0 && v[0] != 0u8, names: if i < b.sides.len() { [e.words.clone() for e in b.sides[i].of[n].list] } else { [e.words.clone() for e in k.list] }, at: k.at, on, bad: k.bad, turn: k.turn
+        })
+    }
+    Toolbar { title: b.title.clone(), help: b.help.clone(), faces: b.faces.clone(), face: b.face.clone(), knobs: move knobs }
+}
+
+/// The place of an interface among those of the toolbar; behind the last if it is not one of them.
+priv fn band_side_at(b: Band, name: str) -> u64 { for i in 0..b.names.len() { if b.names[i] == name { return i } }; b.names.len() }
+
+/// The place of what the window counts: a Help button that is not shown is not among those.
+priv fn band_knob_at(b: Band, k: u64) -> u64 {
+    let n = 0u64
+    for i in 0..b.knobs.len() {
+        if b.knobs[i].kind == .Help && b.help.is_empty() { continue }
+        if n == k { return i }
+        n = n + 1
+    }
+    b.knobs.len()
+}
+
+// ---------------------------------------------------------------------------
+// What is shown
+// ---------------------------------------------------------------------------
+
+/// Shows another interface.
+priv fn show_face(mut c: rt.Cx, mut b: Band, name: str) needs { rt.World } fails { rt.Thrown } {
+    b.face = name.clone()
+    let i = band_side_at(b, name)
+    if i == b.sides.len() { return }
+    for k in 0..b.knobs.len() { show_knob(mut b.knobs[k], b.sides[i].of[k]); check_knob(mut c, mut b.knobs[k])? }
+}
+priv fn show_knob(mut k: BandKnob, v: BandValue) {
+    match k.kind {
+        .Choice => { k.at = band_entry(v.list, v.value) ?? 0u32 }
+        .Line => { k.typed = std.text.from_utf8_lossy(v.value); k.turn = k.turn + 1 }
+        _ => {}
+    }
+}
+priv fn band_entry(list: Vec<BandEntry>, value: Vec<u8>) -> Option<u32> { for i in 0..list.len() { if list[i].value == value { return .Some(i.to_u32()) } }; .None }
+
+/// Whether the text in a field may be sent: InterfaceToolbarLineEdit::isValid.
+priv fn check_knob(mut c: rt.Cx, mut k: BandKnob) needs { rt.World } fails { rt.Thrown } {
+    if k.kind != .Line { return }
+    k.bad = k.needed && k.typed.is_empty()
+    if k.rule.is_empty() || k.typed.is_empty() { return }
+    let rule = give_text(mut c, k.rule)
+    let text = give_text(mut c, k.typed)
+    let r = c.g_regex_new(rule, 0, 0, 0)?
+    k.bad = r == 0 || c.g_regex_match(r, text, 0, 0)? == 0
+    if r != 0 { c.g_regex_unref(r)? }
+    c.free(text)
+    c.free(rule)
+}
+
+// ---------------------------------------------------------------------------
+// While a capture runs
+// ---------------------------------------------------------------------------
+
+/// The capture has started: the programs hear what was changed before, and that somebody listens.
+@overflow(wrap)
+fn toolbars_start(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if s.live.bands.is_empty() { return }
+    let list = c.u32(OPTS + ws.at_of.capture_options_ifaces)
+    for b in 0..s.live.bands.len() {
+        let first = ""
+        let shown = false
+        for n in 0..c.u32(list + 4) {
+            let o = c.u32(list) + n * ws.at_of.size_interface_options
+            let name = text_at(c, c.u32(o + ws.at_of.interface_options_name))
+            let i = band_side_at(s.live.bands[b], name)
+            if i == s.live.bands[b].sides.len() { continue }
+            if first.is_empty() { first = name.clone() }
+            if name == s.live.bands[b].face { shown = true }
+            let q = c.u32(o + ws.at_of.interface_options_extcap_control_out_q)
+            if s.live.bands[b].sides[i].queue != 0 || q == 0 { continue }
+            s.live.bands[b].sides[i].queue = c.g_async_queue_ref(q)?
+            for k in 0..s.live.bands[b].knobs.len() {
+                let kind = s.live.bands[b].knobs[k].kind
+                if s.live.bands[b].sides[i].of[k].changed && (kind == .Tick || kind == .Choice || kind == .Line) {
+                    send_control(mut c, q, s.live.bands[b].knobs[k].num, CONTROL_SET, s.live.bands[b].sides[i].of[k].value)?
+                }
+            }
+            send_control(mut c, q, 0, CONTROL_READY, b"")?
+        }
+        if !shown && !first.is_empty() { show_face(mut c, mut s.live.bands[b], first)? }
+    }
+    tell_toolbars(mut c, mut s, out)?
+}
+
+/// The capture is over.
+fn toolbars_stop(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    for b in 0..s.live.bands.len() { for i in 0..s.live.bands[b].sides.len() {
+        let q = std.mem.replace(mut s.live.bands[b].sides[i].queue, 0)
+        if q != 0 { c.g_async_queue_unref(q)? }
+        for k in 0..s.live.bands[b].knobs.len() {
+            s.live.bands[b].sides[i].of[k].off = false
+            if s.live.bands[b].knobs[k].kind == .Button { s.live.bands[b].sides[i].of[k].value = s.live.bands[b].knobs[k].first.clone() }
+        }
+    } }
+}
+
+/// What the programs said since the last time.
+@overflow(wrap)
+fn toolbars_hear(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if s.live.bands.is_empty() { return }
+    let queue = s.live.block + ws.at_of.capture_session_toolbar_queue
+    let any = false
+    while true {
+        c.g_mutex_lock(s.live.block + ws.at_of.capture_session_toolbar_mutex)?
+        let m = c.g_queue_pop_head(queue)?
+        c.g_mutex_unlock(s.live.block + ws.at_of.capture_session_toolbar_mutex)?
+        if m == 0 { break }
+        any = true
+        let name = text_at(c, c.u32(m + ws.at_of._iface_toolbar_message_t_ifname))
+        let num = c.i32(m + ws.at_of._iface_toolbar_message_t_ifnum)
+        let command = c.u32(m + ws.at_of._iface_toolbar_message_t_command)
+        let fp = c.enter(16)?
+        let p = c.g_bytes_get_data(c.u32(m + ws.at_of._iface_toolbar_message_t_payload), fp)?
+        let payload = bytes_at(c, p, c.u32(fp)).to_vec()
+        c.leave(fp)
+        c.iface_toolbar_message_free(m)?
+        for b in 0..s.live.bands.len() {
+            let i = band_side_at(s.live.bands[b], name)
+            if i < s.live.bands[b].sides.len() { control_came(mut c, mut s.live.bands[b], out, i, num, command, payload)?; break }
+        }
+    }
+    if any { tell_toolbars(mut c, mut s, out)?; after_library(mut c, mut s, out)? }
+}
+
+priv fn control_came(mut c: rt.Cx, mut b: Band, out: Post, i: u64, num: i32, command: u32, payload: Vec<u8>) needs { rt.World } fails { rt.Thrown } {
+    if command >= CONTROL_STATUS {
+        if command == CONTROL_STATUS { tell(mut c, out, .Trouble { win: 0, title: "", text: std.text.from_utf8_lossy(payload) }); return }
+        if command > CONTROL_ERROR { return }
+        let of = if command == CONTROL_INFO { ws.at_of.ESD_TYPE_INFO } else if command == CONTROL_WARNING { ws.at_of.ESD_TYPE_WARN } else { ws.at_of.ESD_TYPE_ERROR }
+        let how = give_text(mut c, "%s")
+        let text = give_bytes(mut c, payload)
+        let fp = c.enter(16)?
+        c.set_u32(fp, text)
+        let _ = c.simple_dialog(of, 1, how, fp)
+        c.leave(fp)
+        c.free(text)
+        c.free(how)
+        return
+    }
+    let k = 0u64
+    while k < b.knobs.len() && b.knobs[k].num != num { k = k + 1 }
+    if k == b.knobs.len() { return }
+    let kind = b.knobs[k].kind
+    let shown = b.names[i] == b.face
+    match command {
+        CONTROL_ON | CONTROL_OFF => { if kind != .Help && kind != .Log && kind != .Restore { b.sides[i].of[k].off = command == CONTROL_OFF } }
+        CONTROL_SET => {
+            if kind == .Log { write_log(mut c, mut b.sides[i].of[k], payload, true)?; return }
+            if kind == .Help || kind == .Restore { return }
+            if b.sides[i].of[k].value != payload { b.sides[i].of[k].changed = false }
+            if kind == .Choice {
+                // Something that is not in the list is not chosen.
+                let .Some(at) = band_entry(b.sides[i].of[k].list, payload) else { return }
+                if shown { b.knobs[k].at = at }
+            }
+            b.sides[i].of[k].value = payload.clone()
+            if shown && kind == .Line { show_knob(mut b.knobs[k], b.sides[i].of[k]); check_knob(mut c, mut b.knobs[k])? }
+        }
+        CONTROL_ADD => {
+            if kind == .Log { write_log(mut c, mut b.sides[i].of[k], payload, false)?; return }
+            if kind != .Choice { return }
+            let cut = std.bytes.find_byte(payload, 0, payload.len(), 0u8)
+            let value = payload[0..cut].to_vec()
+            let rest = if cut < payload.len() { payload[cut + 1..payload.len()].to_vec() } else { value.clone() }
+            let words = std.text.from_utf8_lossy(rest[0..std.bytes.find_byte(rest, 0, rest.len(), 0u8)])
+            if band_entry(b.sides[i].of[k].list, value) is .Some(at) { b.sides[i].of[k].list[at.to_u64()].words = words } else { b.sides[i].of[k].list.push(BandEntry { value, words }) }
+        }
+        CONTROL_REMOVE => {
+            if kind != .Choice { return }
+            if payload.is_empty() {
+                b.sides[i].of[k].value = []
+                b.sides[i].of[k].list = []
+                if shown { b.knobs[k].at = 0 }
+                return
+            }
+            let .Some(at) = band_entry(b.sides[i].of[k].list, payload) else { return }
+            let _ = try b.sides[i].of[k].list.remove(at.to_u64())
+            if !shown { return }
+            // The one that takes its place is chosen, or the last.
+            let left = b.sides[i].of[k].list.len().to_u32()
+            if b.knobs[k].at > at || (b.knobs[k].at == at && at == left && left > 0) { b.knobs[k].at = b.knobs[k].at - 1 }
+        }
+        _ => {}
+    }
+}
+
+/// Sends one message to a program: a letter, the length in three bytes, the number of the control, the command, and what goes with it.
+@overflow(wrap)
+priv fn send_control(mut c: rt.Cx, queue: u32, num: i32, command: u32, payload: [u8]) needs { rt.World } fails { rt.Thrown } {
+    if queue == 0 || payload.len() > 65535 { return }
+    let n = payload.len().to_u32() + 2
+    let b: Vec<u8> = [CONTROL_LETTER, (n >> 16).to_u8(), ((n >> 8) & 0xFF).to_u8(), (n & 0xFF).to_u8(), (num.to_u32() & 0xFF).to_u8(), command.to_u8()]
+    b.push_bytes(payload)
+    let p = give_bytes(mut c, b.view_of())
+    let g = c.g_bytes_new(p, n + 4)?
+    c.free(p)
+    c.g_async_queue_push(queue, g)?
+    c.g_main_context_wakeup(0)?
+}
+
+// ---------------------------------------------------------------------------
+// The log
+// ---------------------------------------------------------------------------
+
+/// Whether the window of a log is still open.
+priv fn log_open(mut c: rt.Cx, v: BandValue) -> bool needs { rt.World } fails { rt.Thrown } {
+    if v.window == 0 { return false }
+    let all = array_at(c, c.u32(lua_notes(mut c)?.wrapping_add(LUA_WINDOWS)))
+    v.place.to_u64() < all.len() && all[v.place.to_u64()] == v.window && c.u32(v.window.wrapping_add(LW_GONE)) == 0
+}
+
+priv fn write_log(mut c: rt.Cx, mut v: BandValue, text: Vec<u8>, anew: bool) needs { rt.World } fails { rt.Thrown } {
+    if anew { v.log = [] }
+    v.log.push_bytes(text)
+    if !log_open(mut c, v)? { return }
+    let p = give_bytes(mut c, text)
+    if anew { c.cb_lua_set_text(v.window, p)? } else { c.cb_lua_append(v.window, p)? }
+    c.free(p)
+}
+
+/// Opens the window, which is the one that Lua has for texts.
+priv fn show_log(mut c: rt.Cx, mut v: BandValue, title: str) needs { rt.World } fails { rt.Thrown } {
+    if log_open(mut c, v)? { return }
+    let t = give_text(mut c, title)
+    v.window = c.cb_lua_new_window(0, t)?
+    c.free(t)
+    v.place = array_at(c, c.u32(lua_notes(mut c)?.wrapping_add(LUA_WINDOWS))).len().to_u32() - 1
+    let p = give_bytes(mut c, v.log)
+    c.cb_lua_set_text(v.window, p)?
+    c.free(p)
+}
+
+priv fn close_logs(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    for b in s.live.bands { for side in b.sides { for v in side.of { if log_open(mut c, v)? { c.cb_lua_destroy(v.window)? } } } }
+}
+
+// ---------------------------------------------------------------------------
+// What the user does
+// ---------------------------------------------------------------------------
+
+fn toolbar_act(mut c: rt.Cx, mut s: Lib, out: Post, _win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    if keys.is_empty() || keys[0] >= s.live.bands.len() { return }
+    let b = keys[0]
+    if verb == "toolbar.face" {
+        if s.live.bands[b].faces.contains(value) { show_face(mut c, mut s.live.bands[b], value)? }
+        tell_toolbars(mut c, mut s, out)?
+        return
+    }
+    let i = band_side_at(s.live.bands[b], s.live.bands[b].face)
+    let k = if keys.len() > 1 { band_knob_at(s.live.bands[b], keys[1]) } else { s.live.bands[b].knobs.len() }
+    if i == s.live.bands[b].sides.len() || k == s.live.bands[b].knobs.len() { return }
+    let kind = s.live.bands[b].knobs[k].kind
+    let num = s.live.bands[b].knobs[k].num
+    let q = s.live.bands[b].sides[i].queue
+    match verb {
+        "toolbar.typed" => { if kind == .Line { s.live.bands[b].knobs[k].typed = value.clone(); check_knob(mut c, mut s.live.bands[b].knobs[k])? } }
+        "toolbar.set" => {
+            let payload: Vec<u8> = match kind {
+                .Tick => [if value == "1" { 1u8 } else { 0u8 }]
+                .Choice => {
+                    let at = std.num.parse_u64(value) ?? 0xFFFFFFFFu64
+                    if at >= s.live.bands[b].sides[i].of[k].list.len() { return }
+                    s.live.bands[b].knobs[k].at = at.to_u32()
+                    s.live.bands[b].sides[i].of[k].list[at].value.clone()
+                }
+                .Line => {
+                    s.live.bands[b].knobs[k].typed = value.clone()
+                    check_knob(mut c, mut s.live.bands[b].knobs[k])?
+                    if s.live.bands[b].knobs[k].bad { tell_toolbars(mut c, mut s, out)?; return }
+                    std.bytes.of_str(value)
+                }
+                _ => { return }
+            }
+            send_control(mut c, q, num, CONTROL_SET, payload)?
+            s.live.bands[b].sides[i].of[k].value = move payload
+            s.live.bands[b].sides[i].of[k].changed = true
+        }
+        "toolbar.press" => {
+            match kind {
+                .Button => { send_control(mut c, q, num, CONTROL_SET, b"")? }
+                .Log => { let title = "${s.live.bands[b].face} ${s.live.bands[b].knobs[k].label}"; show_log(mut c, mut s.live.bands[b].sides[i].of[k], title)? }
+                .Restore => { if q == 0 { restore_first(mut c, mut s.live.bands[b], i)? } }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    tell_toolbars(mut c, mut s, out)?
+}
+
+/// InterfaceToolbar::onRestoreButtonClicked
+priv fn restore_first(mut c: rt.Cx, mut b: Band, i: u64) needs { rt.World } fails { rt.Thrown } {
+    for k in 0..b.knobs.len() {
+        match b.knobs[k].kind {
+            .Tick | .Choice | .Line | .Button => {
+                let first = band_value_first(b.knobs[k])
+                b.sides[i].of[k].value = first.value.clone()
+                b.sides[i].of[k].list = move first.list
+                b.sides[i].of[k].changed = false
+            }
+            .Log => { write_log(mut c, mut b.sides[i].of[k], [], true)? }
+            _ => {}
+        }
+    }
+    let name = b.names[i].clone()
+    show_face(mut c, mut b, name)?
+}

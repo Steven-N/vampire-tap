@@ -1,0 +1,796 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/procmon.c by port/. Do not edit.
+//   procmon.c
+//
+//   Implements reading of MS Procmon files
+//   Used a lot of information from https://github.com/eronnen/procmon-parser
+//
+//   Wiretap Library
+//   Copyright (c) 1998 by Gilbert Ramirez <gram@alumni.rice.edu>
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.wiretap_procmon
+
+const S: u32 = ws.at.wiretap_procmon_ro
+const D: u32 = ws.at.wiretap_procmon_rw
+const F: u32 = ws.at.wiretap_procmon_fn
+
+const WTAP_ERR_SHORT_READ: i32 = -12
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const MAX_PROCMON_EVENTS: u32 = 50000000
+const WTAP_ERR_BAD_FILE: i32 = -13
+const WTAP_OPEN_ERROR: i32 = -1
+const SEEK_SET: i32 = 0
+const SEEK_CUR: i32 = 1
+const MAX_PROCMON_STRINGS: u32 = 1000000
+const MAX_PROCMON_PROCESSES: u32 = 500000
+const WTAP_ENCAP_PROCMON: i32 = 227
+const WTAP_TSPREC_SEC: i32 = 0
+const WTAP_OPEN_MINE: i32 = 1
+const MAX_PROCMON_STRING_LENGTH: u32 = 8192
+const WTAP_BLOCK_FT_SPECIFIC_EVENT: u32 = 7
+const WTAP_HAS_CAP_LEN: u32 = 2
+const WTAP_TSPREC_NSEC: i32 = 9
+const WTAP_HAS_TS: u32 = 1
+const MAX_PROCMON_EVENT_SIZE: u64 = 262144
+const COMMON_EVENT_STRUCT_SIZE: u32 = 52
+const procmon_file_type_subtype: u32 = D + 0
+const procmon_magic: u32 = S + 0
+const ft_specific_event_block_options_supported: u32 = S + 260
+const procmon_blocks_supported: u32 = S + 228
+const procmon_info: u32 = S + 160
+const fn_compare_offset_refs: u32 = F + 0
+const fn_procmon_read: u32 = F + 1
+const fn_procmon_seek_read: u32 = F + 2
+const fn_procmon_close: u32 = F + 3
+
+@inline(always) @overflow(wrap)
+fn g_strdup_inline(mut c: rt.Cx, str_: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    return c.g_strdup(str_)?
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_length(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer + 12) - c.u32(buffer + 8)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.procmon_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(240)?
+    let event_offset = fp
+    let num_strings = fp + 4
+    let num_processes = fp + 8
+    let cur_raw_process = fp + 16
+    let num_modules = fp + 112
+    let cur_raw_module = fp + 120
+    let cur_raw_module_2 = fp + 184
+    let file_info: u32 = c.g_malloc0_n(1, 984)?
+    let header: u32 = file_info
+    // First, try to read the procmon header.
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), header, 936, err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            //
+            // We're reading this as part of an open, so
+            // the file is too short to be a procmon file.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    if c.memcmp(header, procmon_magic, 4) != 0 {
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    if c.u32(header + 564) > MAX_PROCMON_EVENTS {
+        // If we need to read more events and the file is uncompressed, we could
+        // use g_mapped_file_new instead.
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 4, c.va([c.u32(header + 564).to_u64(), 50000000u64]))?)  // "Too many events: %u (max %u)"
+        // This frees up file_info, into which header points, so free it
+        // after using header
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_ERROR
+    }
+    // Read the event offsets array, which we use in procmon_read(). It's not clear
+    // if we really need this; in a test capture here the offsets in the array were
+    // identical to the file positions we end up with if we just read sequentially.
+    if c.file_seek(c.u32(wth), c.u64(header + 584).to_i64(), SEEK_SET, err)? == -1 {
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    c.set_u32(file_info + 936, c.g_malloc_n(c.u32(header + 564), 4)?)
+    let idx: u32 = 0
+    while idx < c.u32(header + 564) {
+        // Each offset entry is a uint32_t offset followed by a uint8_t maybe-flags
+        if !c.wtap_read_bytes_or_eof(c.u32(wth), event_offset, 4, err, err_info)? {
+            file_info_cleanup(mut c, file_info)?
+            if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+                // Short read or EOF.
+                c.set_i32(err, 0)
+                c.g_free(c.u32(err_info))?
+                c.set_u32(err_info, 0)
+            }
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        if c.file_seek(c.u32(wth), 1, SEEK_CUR, err)? == -1 {
+            file_info_cleanup(mut c, file_info)?
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        c.set_u32(c.u32(file_info + 936) + idx * 4, c.u32(event_offset))
+        idx += 1
+    }
+    if c.file_seek(c.u32(wth), c.u64(header + 600).to_i64(), SEEK_SET, err)? == -1 {
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), num_strings, 4, err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    c.set_u32(num_strings, c.u32(num_strings))
+    if c.u32(num_strings) > MAX_PROCMON_STRINGS {
+        c.set_u32(num_strings, MAX_PROCMON_STRINGS)
+    }
+    // Strings aren't necessarily contiguous (or even in order?)
+    let str_offsets: u32 = c.g_malloc_n(c.u32(num_strings), 4)?
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), str_offsets, 4 * c.u32(num_strings), err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.g_free(str_offsets)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    // Several entries can point to the same string. Read each string
+    // only once, and have all the entries that point to it share it,
+    // rather than letting a small file make us spend a lot of memory and
+    // time on many copies of one long string. Read the strings in the
+    // order of their offsets, which also means we only seek forward, and
+    // reject a string that starts within the previous one, so that the
+    // strings we store take up no more memory than the file does (give
+    // or take conversion to UTF-8).
+    let str_refs: u32 = c.g_malloc_n(c.u32(num_strings), 8)?
+    let idx_2: u32 = 0
+    while idx_2 < c.u32(num_strings) {
+        c.set_u32(str_refs + idx_2 * 8, c.u32(str_offsets + idx_2 * 4))
+        c.set_u32(str_refs + idx_2 * 8 + 4, idx_2)
+        idx_2 += 1
+    }
+    c.g_free(str_offsets)?
+    c.qsort(str_refs, c.u32(num_strings), 8, fn_compare_offset_refs)?
+    c.set_u32(file_info + 952, c.g_string_chunk_new(65536)?)
+    c.set_u32(file_info + 960, c.u32(num_strings))
+    c.set_u32(file_info + 956, c.g_malloc0_n(c.u32(num_strings), 4)?)
+    let str_buf: u32 = c.g_malloc_n(8192, 2)?
+    let cur_str: u32 = 0
+    let str_end: u64 = 0
+    // Relative offset of the end of the previous string
+    let ref: u32 = 0
+    while ref < c.u32(num_strings) {
+        let idx_3: u32 = c.u32(str_refs + ref * 8 + 4)
+        let str_offset: u32 = c.u32(str_refs + ref * 8)
+        if cur_str != 0 && str_offset == c.u32(str_refs + (ref - 1) * 8) {
+            c.set_u32(c.u32(file_info + 956) + idx_3 * 4, cur_str)
+            ref += 1
+            continue
+        }
+        if str_offset.to_u64() < str_end {
+            // XXX - It seems unlikely that real procmon files would ever use a
+            // clever scheme of having a string stored within another string of
+            // which it is a suffix. It's hard to allow that without being
+            // vulnerable to amplification.
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, c.wmem_strdup_printf(0, S + 33, c.va([idx_3.to_u64(), str_offset.to_u64()]))?)  // "procmon: string %u at offset %u overlaps the previous s..."
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(str_refs)?
+            c.g_free(str_buf)?
+            c.leave(fp)
+            return WTAP_OPEN_ERROR
+        }
+        if c.file_seek(c.u32(wth), (c.u64(header + 600) + str_offset.to_u64()).to_i64(), SEEK_SET, err)? == -1 {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(str_refs)?
+            c.g_free(str_buf)?
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        let utf8_str: u32 = procmon_read_string(mut c, c.u32(wth), str_buf, err, err_info)?
+        if utf8_str == 0 {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(str_refs)?
+            c.g_free(str_buf)?
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        // procmon_read_string() skips any part of the string it doesn't read.
+        str_end = c.file_tell(c.u32(wth)).to_u64() - c.u64(header + 600)
+        cur_str = c.g_string_chunk_insert(c.u32(file_info + 952), utf8_str)?
+        c.g_free(utf8_str)?
+        c.set_u32(c.u32(file_info + 956) + idx_3 * 4, cur_str)
+        ref += 1
+    }
+    c.g_free(str_refs)?
+    c.g_free(str_buf)?
+    if c.file_seek(c.u32(wth), c.u64(header + 592).to_i64(), SEEK_SET, err)? == -1 {
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), num_processes, 4, err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    c.set_u32(num_processes, c.u32(num_processes))
+    if c.u32(num_processes) > MAX_PROCMON_PROCESSES {
+        c.set_u32(num_processes, MAX_PROCMON_PROCESSES)
+    }
+    let process_indices: u32 = c.g_malloc_n(c.u32(num_processes), 4)?
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), process_indices, 4 * c.u32(num_processes), err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        c.g_free(process_indices)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    let max_process_index: u32 = 0
+    let idx_4: u32 = 0
+    while idx_4 < c.u32(num_processes) {
+        c.set_u32(process_indices + idx_4 * 4, c.u32(process_indices + idx_4 * 4))
+        max_process_index = if max_process_index > c.u32(process_indices + idx_4 * 4) { max_process_index } else { c.u32(process_indices + idx_4 * 4) }
+        idx_4 += 1
+    }
+    c.g_free(process_indices)?
+    if max_process_index > 1000000 {
+        max_process_index = 1000000
+    }
+    c.set_u32(file_info + 964, c.g_malloc_n(max_process_index + 1, 4)?)
+    // Try to make invalid entries obvious.
+    c.memset(c.u32(file_info + 964), 255, 4 * (max_process_index + 1))
+    c.set_u32(file_info + 968, max_process_index + 1)
+    let proc_offsets: u32 = c.g_malloc_n(c.u32(num_processes), 4)?
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), proc_offsets, 4 * c.u32(num_processes), err, err_info)? {
+        file_info_cleanup(mut c, file_info)?
+        c.g_free(proc_offsets)?
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    // As with the strings, several entries could point to the same
+    // process, or to processes that overlap, and each process can have
+    // many modules, so a small file could make us use a lot of memory
+    // on copies of the same modules. Read the processes in the order of
+    // their offsets, and reject a process that starts within the
+    // previous one, so that the processes and modules we store take up
+    // no more memory than the file does.
+    //
+    // An entry that points to the same process as the previous one
+    // would have the same process index, and only one entry with a
+    // given process index can be found through the process index map,
+    // so skip it, leaving the entry empty.
+    let proc_refs: u32 = c.g_malloc_n(c.u32(num_processes), 8)?
+    let idx_5: u32 = 0
+    while idx_5 < c.u32(num_processes) {
+        c.set_u32(proc_refs + idx_5 * 8, c.u32(proc_offsets + idx_5 * 4))
+        c.set_u32(proc_refs + idx_5 * 8 + 4, idx_5)
+        idx_5 += 1
+    }
+    c.g_free(proc_offsets)?
+    c.qsort(proc_refs, c.u32(num_processes), 8, fn_compare_offset_refs)?
+    c.set_u32(file_info + 972, c.g_malloc0_n(c.u32(num_processes), 104)?)
+    c.set_u32(file_info + 976, c.u32(num_processes))
+    let proc_end: u64 = 0
+    // Relative offset of the end of the previous process
+    let ref_2: u32 = 0
+    while ref_2 < c.u32(num_processes) {
+        let idx_6: u32 = c.u32(proc_refs + ref_2 * 8 + 4)
+        let proc_offset: u32 = c.u32(proc_refs + ref_2 * 8)
+        if ref_2 > 0 && proc_offset == c.u32(proc_refs + (ref_2 - 1) * 8) {
+            ref_2 += 1
+            continue
+        }
+        if proc_offset.to_u64() < proc_end {
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, c.wmem_strdup_printf(0, S + 94, c.va([idx_6.to_u64(), proc_offset.to_u64()]))?)  // "procmon: process %u at offset %u overlaps the previous ..."
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(proc_refs)?
+            c.leave(fp)
+            return WTAP_OPEN_ERROR
+        }
+        if c.file_seek(c.u32(wth), (c.u64(header + 592) + proc_offset.to_u64()).to_i64(), SEEK_SET, err)? == -1 {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(proc_refs)?
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        if !c.wtap_read_bytes_or_eof(c.u32(wth), cur_raw_process, 96, err, err_info)? {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(proc_refs)?
+            if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+                // Short read or EOF.
+                c.set_i32(err, 0)
+                c.g_free(c.u32(err_info))?
+                c.set_u32(err_info, 0)
+            }
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        let process_index: u32 = c.u32(cur_raw_process)
+        if process_index <= max_process_index {
+            c.set_u32(c.u32(file_info + 964) + process_index * 4, idx_6)
+        }
+        let cur_process: u32 = c.u32(file_info + 972) + idx_6 * 104
+        c.set_u64(cur_raw_process + 32, c.u64(cur_raw_process + 32))
+        c.set_u64(cur_raw_process + 40, c.u64(cur_raw_process + 40))
+        let filetime: u64 = c.u64(cur_raw_process + 32)
+        c.filetime_to_nstime(cur_process, filetime)
+        filetime = c.u64(cur_raw_process + 40)
+        c.filetime_to_nstime(cur_process + 16, filetime)
+        c.set_u32(cur_process + 40, c.u32(cur_raw_process + 4))
+        c.set_u32(cur_process + 44, c.u32(cur_raw_process + 8))
+        c.set_u32(cur_process + 48, if c.u32(cur_raw_process + 12) > max_process_index { c.u32(cur_raw_process + 12) } else { max_process_index })
+        c.set_u64(cur_process + 32, c.u64(cur_raw_process + 16))
+        c.set_u32(cur_process + 52, c.u32(cur_raw_process + 24))
+        c.set_bits(cur_process + 96, 1, 0, 1, rt.int(c.u32(cur_raw_process + 48) != 0).to_u64())
+        c.set_bits(cur_process + 96, 1, 1, 1, rt.int(c.u32(cur_raw_process + 52) != 0).to_u64())
+        c.set_u32(cur_process + 56, procmon_string(mut c, file_info, c.u32(cur_raw_process + 56)))
+        c.set_u32(cur_process + 60, procmon_string(mut c, file_info, c.u32(cur_raw_process + 60)))
+        c.set_u32(cur_process + 64, procmon_string(mut c, file_info, c.u32(cur_raw_process + 64)))
+        c.set_u32(cur_process + 68, procmon_string(mut c, file_info, c.u32(cur_raw_process + 68)))
+        c.set_u32(cur_process + 72, procmon_string(mut c, file_info, c.u32(cur_raw_process + 72)))
+        c.set_u32(cur_process + 76, procmon_string(mut c, file_info, c.u32(cur_raw_process + 76)))
+        c.set_u32(cur_process + 80, procmon_string(mut c, file_info, c.u32(cur_raw_process + 80)))
+        c.set_u32(cur_process + 84, procmon_string(mut c, file_info, c.u32(cur_raw_process + 84)))
+        if (c.file_seek(c.u32(wth), (if c.u32(header + 8) != 0 { 8i32 } else { 4 }).to_i64(), SEEK_CUR, err)? == -1) {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(proc_refs)?
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        if !c.wtap_read_bytes_or_eof(c.u32(wth), num_modules, 4, err, err_info)? {
+            file_info_cleanup(mut c, file_info)?
+            c.g_free(proc_refs)?
+            if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+                // Short read or EOF.
+                c.set_i32(err, 0)
+                c.g_free(c.u32(err_info))?
+                c.set_u32(err_info, 0)
+            }
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        c.set_u32(cur_process + 92, if c.u32(num_modules) < 1000 { c.u32(num_modules) } else { 1000 })
+        if c.u32(cur_process + 92) > 0 {
+            c.set_u32(cur_process + 88, c.g_malloc_n(c.u32(cur_process + 92), 48)?)
+            let mod_idx: u32 = 0
+            while mod_idx < c.u32(cur_process + 92) {
+                if c.bits(cur_process + 96, 1, 1, 1) != 0 {
+                    if !c.wtap_read_bytes_or_eof(c.u32(wth), cur_raw_module, 64, err, err_info)? {
+                        file_info_cleanup(mut c, file_info)?
+                        c.g_free(proc_refs)?
+                        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+                            // Short read or EOF.
+                            c.set_i32(err, 0)
+                            c.g_free(c.u32(err_info))?
+                            c.set_u32(err_info, 0)
+                        }
+                        c.leave(fp)
+                        return WTAP_OPEN_NOT_MINE
+                    }
+                    let cur_module: u32 = c.u32(cur_process + 88) + mod_idx * 48
+                    c.set_u64(cur_module + 16, c.u64(cur_raw_module + 8))
+                    c.set_u32(cur_module + 24, c.u32(cur_raw_module + 16))
+                    c.set_u32(cur_module + 28, procmon_string(mut c, file_info, c.u32(cur_raw_module + 20)))
+                    c.set_u32(cur_module + 32, procmon_string(mut c, file_info, c.u32(cur_raw_module + 24)))
+                    c.set_u32(cur_module + 36, procmon_string(mut c, file_info, c.u32(cur_raw_module + 28)))
+                    c.set_u32(cur_module + 40, procmon_string(mut c, file_info, c.u32(cur_raw_module + 32)))
+                } else {
+                    // filetime = GUINT64_FROM_LE(cur_raw_module.timestamp);
+                    // filetime_to_nstime(&cur_module->timestamp, filetime);
+                    if !c.wtap_read_bytes_or_eof(c.u32(wth), cur_raw_module_2, 56, err, err_info)? {
+                        file_info_cleanup(mut c, file_info)?
+                        c.g_free(proc_refs)?
+                        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+                            // Short read or EOF.
+                            c.set_i32(err, 0)
+                            c.g_free(c.u32(err_info))?
+                            c.set_u32(err_info, 0)
+                        }
+                        c.leave(fp)
+                        return WTAP_OPEN_NOT_MINE
+                    }
+                    let cur_module_2: u32 = c.u32(cur_process + 88) + mod_idx * 48
+                    c.set_u64(cur_module_2 + 16, c.u32(cur_raw_module_2 + 4).to_u64())
+                    c.set_u32(cur_module_2 + 24, c.u32(cur_raw_module_2 + 8))
+                    c.set_u32(cur_module_2 + 28, procmon_string(mut c, file_info, c.u32(cur_raw_module_2 + 12)))
+                    c.set_u32(cur_module_2 + 32, procmon_string(mut c, file_info, c.u32(cur_raw_module_2 + 16)))
+                    c.set_u32(cur_module_2 + 36, procmon_string(mut c, file_info, c.u32(cur_raw_module_2 + 20)))
+                    c.set_u32(cur_module_2 + 40, procmon_string(mut c, file_info, c.u32(cur_raw_module_2 + 24)))
+                }
+                mod_idx += 1
+            }
+        } else {
+            // filetime = GUINT64_FROM_LE(cur_raw_module.timestamp);
+            // filetime_to_nstime(&cur_module->timestamp, filetime);
+            c.set_u32(cur_process + 88, 0)
+        }
+        proc_end = c.file_tell(c.u32(wth)).to_u64() - c.u64(header + 592)
+        ref_2 += 1
+    }
+    c.g_free(proc_refs)?
+    if c.file_seek(c.u32(wth), c.u64(header + 576).to_i64(), SEEK_SET, err)? == -1 {
+        file_info_cleanup(mut c, file_info)?
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    c.set_u32(wth + 44, c.g_array_new(0, 0, 4)?)
+    c.set_u32(wth + 68, file_info)
+    c.set_i32(wth + 12, c.i32(procmon_file_type_subtype))
+    c.set_i32(wth + 92, WTAP_ENCAP_PROCMON)
+    c.set_u32(wth + 16, 0)
+    c.set_i32(wth + 96, WTAP_TSPREC_SEC)
+    c.set_u32(wth + 76, fn_procmon_read)
+    c.set_u32(wth + 80, fn_procmon_seek_read)
+    c.set_u32(wth + 88, fn_procmon_close)
+    c.leave(fp)
+    return WTAP_OPEN_MINE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_procmon(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(procmon_file_type_subtype, c.wtap_register_file_type_subtype(procmon_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 300, c.i32(procmon_file_type_subtype))?  // "Procmon"
+}
+
+@overflow(wrap)
+fn file_info_cleanup(mut c: rt.Cx, file_info: u32) needs { rt.World } fails { rt.Thrown } {
+    c.g_free(c.u32(file_info + 936))?
+    if c.u32(file_info + 952) != 0 {
+        c.g_string_chunk_free(c.u32(file_info + 952))?
+    }
+    c.g_free(c.u32(file_info + 956))?
+    c.g_free(c.u32(file_info + 964))?
+    if c.u32(file_info + 972) != 0 {
+        let idx: u32 = 0
+        while idx < c.u32(file_info + 976) {
+            c.g_free(c.u32(c.u32(file_info + 972) + idx * 104 + 88))?
+            idx += 1
+        }
+        c.g_free(c.u32(file_info + 972))?
+    }
+    c.g_free(file_info)?
+}
+
+@overflow(wrap)
+fn compare_offset_refs(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } {
+    let ref_a: u32 = a
+    let ref_b: u32 = b
+    if c.u32(ref_a) != c.u32(ref_b) {
+        return if c.u32(ref_a) < c.u32(ref_b) { -1i32 } else { 1 }
+    }
+    return 0
+}
+
+@inline(always) @overflow(wrap)
+fn procmon_string(mut c: rt.Cx, file_info: u32, str_index: u32) -> u32 needs { rt.World } {
+    if str_index >= c.u32(file_info + 960) {
+        return S + 335  // "<unknown>"
+    }
+    return c.u32(c.u32(file_info + 956) + str_index * 4)
+}
+
+@overflow(wrap)
+fn procmon_read_string(mut c: rt.Cx, fh: u32, str_buf: u32, err: u32, err_info: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let cur_str_size = fp
+    if !c.wtap_read_bytes_or_eof(fh, cur_str_size, 4, err, err_info)? {
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return 0
+    }
+    c.set_u32(cur_str_size, c.u32(cur_str_size))
+    if c.u32(cur_str_size) > MAX_PROCMON_STRING_LENGTH {
+        if c.file_seek(fh, (c.u32(cur_str_size) - MAX_PROCMON_STRING_LENGTH).to_i64(), SEEK_CUR, err)? == -1 {
+            c.leave(fp)
+            return 0
+        }
+        c.set_u32(cur_str_size, MAX_PROCMON_STRING_LENGTH)
+    }
+    if !c.wtap_read_bytes_or_eof(fh, str_buf, c.u32(cur_str_size), err, err_info)? {
+        if c.i32(err) == 0 || c.i32(err) == WTAP_ERR_SHORT_READ {
+            // Short read or EOF.
+            c.set_i32(err, 0)
+            c.g_free(c.u32(err_info))?
+            c.set_u32(err_info, 0)
+        }
+        c.leave(fp)
+        return 0
+    }
+    let utf8_str: u32 = c.g_convert_with_fallback(str_buf, c.u32(cur_str_size).to_i32(), S + 308, S + 314, S + 323, 0, 0, 0)?  // "UTF-8", "UTF-16LE", "?"
+    let _r: u32 = if utf8_str != 0 { utf8_str } else { g_strdup_inline(mut c, S + 325)? }  // "<invalid>"
+    c.leave(fp)
+    return _r
+}
+
+/// Read the hosts array. Assume failures here are non-fatal.
+@overflow(wrap)
+fn procmon_read_hosts(mut c: rt.Cx, wth: u32, host_port_array_offset: i64, err: u32, err_info: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(20)?
+    let num_hosts = fp
+    let addr = fp + 4
+    if !(c.u32(wth + 136) != 0 && c.u32(wth + 140) != 0) {
+        c.leave(fp)
+        return
+    }
+    if c.file_seek(c.u32(wth), host_port_array_offset, SEEK_SET, err)? == -1 {
+        c.leave(fp)
+        return
+    }
+    if !c.wtap_read_bytes_or_eof(c.u32(wth), num_hosts, 4, err, err_info)? {
+        c.leave(fp)
+        return
+    }
+    c.set_u32(num_hosts, c.u32(num_hosts))
+    if c.u32(num_hosts) > MAX_PROCMON_STRINGS {
+        c.set_u32(num_hosts, MAX_PROCMON_STRINGS)
+    }
+    let str_buf: u32 = c.g_malloc_n(8192, 2)?
+    // Procmon appears to use the hosts table to store ASCII representations of
+    // addresses, so skip those.
+    let numeric_re: u32 = c.g_regex_new(S + 406, 10241, 0, 0)?  // "^([0-9.]+|.*:.*)$"
+    let idx: u32 = 0
+    while idx < c.u32(num_hosts) {
+        if !c.wtap_read_bytes_or_eof(c.u32(wth), addr, 16, err, err_info)? {
+            c.g_regex_unref(numeric_re)?
+            c.g_free(str_buf)?
+            c.leave(fp)
+            return
+        }
+        let name: u32 = procmon_read_string(mut c, c.u32(wth), str_buf, err, err_info)?
+        if name == 0 {
+            idx += 1
+            continue
+        }
+        if c.g_regex_match(numeric_re, name, 0, 0)? != 0 {
+            c.g_free(name)?
+            idx += 1
+            continue
+        }
+        // The PML format gives us a 16 byte blob with no indication as to
+        // whether or not the blob is a v4 or v6 address. Given that there are
+        // several pingable v6 addresses that end with 12 bytes of zeroes (at
+        // the time of this writing 2600::, 2409::, 2a09::, and 2a11:: are all
+        // pingable), let's assume that all addresses are v6 and ones that end
+        // with 12 bytes of zeroes are also v4.
+        c.call(c.u32(wth + 140), [addr.to_u64(), name.to_u64(), rt.int(false).to_u64()])?
+        if c.u32(addr + 4) == 0 && c.u64(addr + 8) == 0 {
+            let v4addr: u32 = c.u32(addr + 4)
+            let _ = c.call(c.u32(wth + 136), [v4addr.to_u64(), name.to_u64(), rt.int(false).to_u64()])?
+        }
+        c.g_free(name)?
+        idx += 1
+    }
+    c.g_regex_unref(numeric_re)?
+    c.g_free(str_buf)?
+    c.leave(fp)
+}
+
+@overflow(wrap)
+fn procmon_close(mut c: rt.Cx, wth: u32) needs { rt.World } fails { rt.Thrown } {
+    if wth != 0 && c.u32(wth + 68) != 0 {
+        let file_info: u32 = c.u32(wth + 68)
+        file_info_cleanup(mut c, file_info)?
+        c.set_u32(wth + 68, 0)
+    }
+}
+
+@overflow(wrap)
+fn procmon_read_event(mut c: rt.Cx, fh: u32, rec: u32, file_info: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(74)?
+    let wblock = fp
+    let event_header = fp + 16
+    let sizeof_stacktrace = fp + 68
+    let extra_details_stream_size = fp + 72
+    c.set_u32(wblock + 12, rec)
+    c.set_u32(wblock + 8, c.wtap_block_create(WTAP_BLOCK_FT_SPECIFIC_EVENT)?)
+    c.set_u32(c.u32(wblock + 12) + 4, WTAP_HAS_CAP_LEN)
+    c.set_i32(c.u32(wblock + 12) + 32, WTAP_TSPREC_NSEC)
+    // Read the event header
+    if !c.wtap_read_bytes(fh, event_header, 52, err, err_info)? {
+        c.leave(fp)
+        return false
+    }
+    // Append the raw data of the event header
+    c.ws_buffer_append(c.u32(wblock + 12) + 232, event_header, 52)?
+    // The event header is dissection data, so we byte swap local variables here.
+    let eh_event_class: u32 = c.u32(event_header + 8)
+    let eh_timestamp: u64 = c.u64(event_header + 28)
+    let eh_stack_trace_depth: u16 = c.u16(event_header + 40)
+    let eh_details_size: u32 = c.u32(event_header + 44)
+    let eh_extra_details_offset: u32 = c.u32(event_header + 48)
+    c.set_u32(c.u32(wblock + 12) + 4, c.u32(c.u32(wblock + 12) + 4) | WTAP_HAS_TS)
+    c.filetime_to_nstime(c.u32(wblock + 12) + 16, eh_timestamp)
+    // Read stack trace data
+    c.set_u32(sizeof_stacktrace, (eh_stack_trace_depth.to_i32() * (if c.u32(file_info + 8) != 0 { 8i32 } else { 4 })).to_u32())
+    let event_size: u64 = (56 + c.u32(sizeof_stacktrace) + eh_details_size).to_u64()
+    if event_size > MAX_PROCMON_EVENT_SIZE {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 424, c.va([event_size]))?)  // "procmon: partial event length is too large: %llu bytes"
+        c.leave(fp)
+        return false
+    }
+    // Append the size of the stack trace data so the dissector doesn't need to know about system bitness
+    c.ws_buffer_append(c.u32(wblock + 12) + 232, sizeof_stacktrace, 4)?
+    if !c.wtap_read_bytes_buffer(fh, c.u32(wblock + 12) + 232, c.u32(sizeof_stacktrace), err, err_info)? {
+        c.leave(fp)
+        return false
+    }
+    // Read detail data
+    if !c.wtap_read_bytes_buffer(fh, c.u32(wblock + 12) + 232, eh_details_size, err, err_info)? {
+        c.leave(fp)
+        return false
+    }
+    if eh_extra_details_offset > 0 {
+        let current_offset: i64 = c.file_tell(fh)
+        // The extra details structure surprisingly can be separated from the event structure
+        let real_details_offset: i64 = (eh_extra_details_offset - (COMMON_EVENT_STRUCT_SIZE + eh_details_size + c.u32(sizeof_stacktrace))).to_i64()
+        if c.file_seek(fh, real_details_offset, SEEK_CUR, err)? == -1 {
+            c.leave(fp)
+            return false
+        }
+        // However, pass the record data up as if it's consecutive
+        if !c.wtap_read_bytes(fh, extra_details_stream_size, 2, err, err_info)? {
+            c.leave(fp)
+            return false
+        }
+        c.set_u16(extra_details_stream_size, c.u16(extra_details_stream_size))
+        event_size += (2 + c.u16(extra_details_stream_size).to_u32()).to_u64()
+        if event_size > MAX_PROCMON_EVENT_SIZE {
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, c.wmem_strdup_printf(0, S + 479, c.va([event_size]))?)  // "procmon: full event length is too large: %llu bytes"
+            c.leave(fp)
+            return false
+        }
+        c.ws_buffer_append(c.u32(wblock + 12) + 232, extra_details_stream_size, 2)?
+        if !c.wtap_read_bytes_buffer(fh, c.u32(wblock + 12) + 232, c.u16(extra_details_stream_size).to_u32(), err, err_info)? {
+            c.leave(fp)
+            return false
+        }
+        // If the extra data doesn't immediately follow the other data
+        if real_details_offset != 0 {
+            if c.file_seek(fh, current_offset, SEEK_SET, err)? == -1 {
+                c.leave(fp)
+                return false
+            }
+        }
+    }
+    // We return these to the caller in procmon_read().
+    c.wtap_setup_ft_specific_event_rec(c.u32(wblock + 12), c.i32(procmon_file_type_subtype), eh_event_class)
+    let _1: u32 = ws_buffer_length(mut c, c.u32(wblock + 12) + 232)
+    c.set_u32(c.u32(wblock + 12) + 48, _1)
+    c.set_u32(c.u32(wblock + 12) + 56, c.u32(file_info + 964))
+    c.set_u32(c.u32(wblock + 12) + 60, c.u32(file_info + 968))
+    c.set_u32(c.u32(wblock + 12) + 64, c.u32(file_info + 972))
+    c.set_u32(c.u32(wblock + 12) + 68, c.u32(file_info + 976))
+    c.set_bool(c.u32(wblock + 12) + 72, c.u32(file_info + 8) != 0)
+    c.set_bool(wblock + 4, false)
+    // We want dissectors (particularly packet_frame) to be able to
+    // access packet comments and whatnot that are in the block. wblock->block
+    // will be unref'd by procmon_seek_read(), so move the block to where
+    // dissectors can find it.
+    c.set_u32(c.u32(wblock + 12) + 208, c.u32(wblock + 8))
+    c.set_u32(wblock + 8, 0)
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+fn procmon_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let file_info: u32 = c.u32(wth + 68)
+    // file.c and strato.c call wtap_set_cb_new_ipv{4,6} after calling
+    // wtap_open_offline, so read our hosts array here.
+    if c.u32(file_info + 940) == 0 {
+        procmon_read_hosts(mut c, wth, c.u64(file_info + 928).to_i64(), err, err_info)?
+    }
+    // Stop processing once our offset reaches past events (or the file is malformed)
+    if c.u32(file_info + 940) >= c.u32(file_info + 564) {
+        return false
+    }
+    c.set_i64(data_offset, c.u32(c.u32(file_info + 936) + c.u32(file_info + 940) * 4).to_i64())
+    // Process Monitor writes the events one after another, and the
+    // offsets in the array are in the same order. Reject an event that
+    // starts before the end of the previous one; otherwise, many entries
+    // pointing to the same large event would make us read and dissect
+    // it again and again, many more bytes than are in the file. (The
+    // extra details of an event can be elsewhere; the end of an event
+    // is the end of the details that immediately follow its header.)
+    if c.i64(data_offset) < c.i64(file_info + 944) {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 345, c.va([c.u32(file_info + 940).to_u64(), c.i64(data_offset).to_u64()]))?)  // "procmon: event %u at offset %lld overlaps the previous ..."
+        return false
+    }
+    if c.file_seek(c.u32(wth), c.i64(data_offset), SEEK_SET, err)? == -1 {
+        return false
+    }
+    c.set_u32(file_info + 940, c.u32(file_info + 940) + 1)
+    // if (*data_offset+COMMON_EVENT_STRUCT_SIZE >= (int64_t)file_info->header.event_offsets_array_offset) {
+    // *err = WTAP_ERR_BAD_FILE;
+    // *err_info = ws_strdup_printf("procmon: Not enough room for event content at offset %"  PRIi64, *data_offset);
+    // return false;
+    // }
+    if !procmon_read_event(mut c, c.u32(wth), rec, file_info, err, err_info)? {
+        return false
+    }
+    c.set_i64(file_info + 944, c.file_tell(c.u32(wth)))
+    return true
+}
+
+@overflow(wrap)
+fn procmon_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let file_info: u32 = c.u32(wth + 68)
+    // seek to the right file position
+    if c.file_seek(c.u32(wth + 4), seek_off, SEEK_SET, err)? < 0 {
+        return false
+    }
+    // Seek error
+    return procmon_read_event(mut c, c.u32(wth + 4), rec, file_info, err, err_info)?
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => compare_offset_refs(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32()).to_u64()
+        1u32 => rt.int(procmon_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        2u32 => rt.int(procmon_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        3u32 => { procmon_close(mut c, rt.arg(a, 0).to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}

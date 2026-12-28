@@ -1,0 +1,507 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Resolved Addresses and MAC Address Blocks. Ledger: D-STAT-05 to 23, D-TOOL-08 to 12. Made of: Table.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` empty: what the addresses and ports of the capture are called. `mac`: who owns which hardware addresses.
+//
+// Follows Wireshark's ui/qt/resolved_addresses_dialog.cpp, widgets/resolved_addresses_view.cpp, manuf_dialog.cpp,
+//   models/manuf_table_model.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.addresses
+
+/// There are two of them, one for each `about`.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ResolvedAddressesDialog"
+
+@derive(Copy, Eq)
+priv enum Page { Addresses, Ports, Comment, Blocks }
+@derive(Copy, Eq)
+priv enum Which { Kind, Copy, Save }
+
+pub struct State {
+    page: Page
+    /// All rows of the pages, as the library gave them. What the table shows is taken from them.
+    all: Vec<vamptap.data.Sheet>
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    /// One for each page, so that what was typed is still there when somebody comes back.
+    search: Vec<ui.TextField>
+    /// The kind of address and the kind of port, by their place in the menu.
+    kinds: Vec<u32>
+    /// MAC Address Blocks: looks for a vendor and not for an address.
+    by_vendor: bool = false
+    short: bool = false
+    /// Three, four or five bytes of each block, the first in the highest place, and how many.
+    blocks: Vec<(u64, u8)> = []
+    came: bool = false
+    menu: vamptap.menu.State
+    which: Which = .Kind
+    trouble: str = ""
+    /// What is wrong with the words that are looked for.
+    fault: str = ""
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Page { id: str }
+    Search { change: ui.FieldChange }
+    Short
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+}
+
+priv const ADDRESS_KINDS: [str; 5] = ["All entries", "Hosts", "Ethernet Addresses", "Ethernet Manufacturers", "Ethernet Well-Known Addresses"]
+priv const PORT_KINDS: [str; 5] = ["All entries", "tcp", "udp", "sctp", "dccp"]
+priv const FORMS: [(str, str); 3] = [("Plain Text", "txt"), ("CSV", "csv"), ("JSON", "json")]
+
+priv fn bare() -> vamptap.data.Sheet { vamptap.data.Sheet { columns: [], cells: [], keys: [], depth: [], ink: [], frame: [], note: "" } }
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let mac = about == "mac"
+    let t = vamptap.table.Table.new()
+    t.file = here.file.clone()
+    t.wide = if mac { "vendor" } else { "name" }
+    t.title = if mac { "MAC Address Blocks" } else { "Resolved Addresses" }
+    let s = State { page: if mac { .Blocks } else { .Addresses }, all: [], sheet: bare(), table: move t, search: [ui.TextField {}, ui.TextField {}, ui.TextField {}], kinds: [0u32, 0u32], menu: vamptap.menu.State.new() }
+    s.offers()
+    s.fit(here.w, here.h)
+    vamptap.windows.Opened { state: move s, title: if mac { "MAC Address Blocks" } else { "Resolved Addresses" }, w: if mac { 720.0 } else { 760.0 }, h: 560.0, report: if mac { "manuf" } else { "addresses" } }
+}
+
+priv fn State.place(s: State) -> u64 { match s.page { .Addresses | .Blocks => 0u64, .Ports => 1u64, .Comment => 2u64 } }
+/// What the row menu has: a block of addresses is not of this capture, so there is nothing to filter by.
+priv fn State.offers(mut s: State) {
+    s.table.offers = if s.page is .Blocks { vamptap.table.Offers {} } else { vamptap.table.Offers { filter: true, find: true } }
+    let copy: Vec<vamptap.table.Entry> = []
+    let save: Vec<vamptap.table.Entry> = []
+    for (words, end) in FORMS { copy.push(vamptap.table.Entry { verb: "some.copy.$end", label: "as $words" }); save.push(vamptap.table.Entry { verb: "some.save.$end", label: "as $words" }) }
+    s.table.more = if s.page is .Blocks { [] } else { [vamptap.table.Entry { label: "Copy Selected Rows", under: copy }, vamptap.table.Entry { label: "Save Selected Rows", under: save }] }
+}
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.table.sized(w, vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.LINE_H * 2.0 - vamptap.window.FOOT_H, 60.0)) }
+
+/// Puts into the table what the page, the kind and the words let through.
+priv fn State.sift(mut s: State) {
+    let k = s.place()
+    s.fault = ""
+    if k >= s.all.len() || s.page is .Comment { s.sheet = bare(); s.table.fill(s.sheet); return }
+    let words = s.search[k].value.trim().clone()
+    let rows: Vec<u32> = []
+    let from = s.all[k]
+    if s.page is .Blocks {
+        if words.len() == 0u64 { for r in 0u64..from.len() { rows.push(r.to_u32()) } }
+        else if s.by_vendor {
+            match vamptap.read_pattern(std.bytes.of_str(words)) {
+                .Ok(p) => for r in 0u64..from.len() { if p.finds(from.bytes(r, 2u64)) { rows.push(r.to_u32()) } }
+                .Err(why) => { s.fault = "Invalid regular expression: $why"; return }
+            }
+        } else {
+            let (bytes, n) = mac_of(words)
+            if n == 0u8 { s.fault = "“$words” is not a valid MAC address"; return }
+            for r in 0u64..s.blocks.len() { if owns(s.blocks[r], bytes, n) { rows.push(r.to_u32()) } }
+        }
+    } else {
+        // The kind stands in the first column of addresses and in the third of ports.
+        let kind = if s.kinds[k] == 0u32 { "" } else if k == 0u64 { ADDRESS_KINDS[s.kinds[k].to_u64()].clone() } else { PORT_KINDS[s.kinds[k].to_u64()].clone() }
+        let column = if k == 0u64 { 0u64 } else { 2u64 }
+        let small = lower(words)
+        for r in 0u64..from.len() {
+            if kind.len() > 0u64 && from.words(r, column) != kind { continue }
+            if small.len() > 0u64 && !(has(from.bytes(r, if k == 0u64 { 1u64 } else { 0u64 }), small) || (if k == 0u64 { has(from.bytes(r, 2u64), small) } else { has(std.bytes.of_str(from.words(r, 1u64)), small) })) { continue }
+            rows.push(r.to_u32())
+        }
+    }
+    let to = from.clone()
+    if rows.len() < to.len() { to.arrange(rows) }
+    s.sheet = move to
+    s.table.fill(s.sheet)
+}
+priv fn lower(text: str) -> Vec<u8> { let out: Vec<u8> = []; for b in std.bytes.of_str(text) { out.push(small_letter(b)) }; out }
+priv fn small_letter(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+priv fn has(text: [u8], small: [u8]) -> bool {
+    if small.len() > text.len() { return false }
+    for i in 0u64..text.len() - small.len() + 1u64 {
+        let k = 0u64
+        while k < small.len() && small_letter(text[i + k]) == small[k] { k += 1u64 }
+        if k == small.len() { return true }
+    }
+    false
+}
+
+priv fn hex_value(b: u8) -> u8 { if b >= 48u8 && b <= 57u8 { b - 48u8 } else if b >= 97u8 && b <= 102u8 { b - 87u8 } else if b >= 65u8 && b <= 70u8 { b - 55u8 } else { 255u8 } }
+/// The bytes of an address, first byte highest, and how many; 0 when it is none. As C's hex_str_to_bytes: with `:`, `-`, `.` or nothing between
+/// them, in ones, twos or fours. The marks for groups and for addresses given out locally do not count.
+priv fn mac_of(text: str) -> (u64, u8) {
+    let t = std.bytes.of_str(text)
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < t.len() {
+        let n = 0u64
+        while i + n < t.len() && n < 4u64 && hex_value(t[i + n]) != 255u8 { n += 1u64 }
+        if n == 0u64 || n == 3u64 { return (0u64, 0u8) }
+        if n == 1u64 { bytes.push(hex_value(t[i])) } else { for k in 0u64..n / 2u64 { bytes.push(hex_value(t[i + k * 2u64]) * 16u8 + hex_value(t[i + k * 2u64 + 1u64])) } }
+        i += n
+        if i < t.len() && (t[i] == 58u8 || t[i] == 45u8 || t[i] == 46u8 || t[i] == 32u8) { i += 1u64 } else if i < t.len() && n == 1u64 { return (0u64, 0u8) }
+    }
+    if bytes.len() == 0u64 || bytes.len() > 6u64 { return (0u64, 0u8) }
+    bytes[0u64] = bytes[0u64] & 0xFCu8
+    let all = 0u64
+    for b in bytes { all = all * 256u64 + b.to_u64() }
+    (all << (8u64 * (8u64 - bytes.len())), bytes.len().to_u8())
+}
+/// Whether the address lies in the block, or the block begins with this part of an address.
+priv fn owns(block: (u64, u8), bytes: u64, n: u8) -> bool {
+    let (at, size) = block
+    if n < size { return at >> (8u64 * (8u64 - n.to_u64())) == bytes >> (8u64 * (8u64 - n.to_u64())) }
+    // Blocks of 28 and 36 bits end in the middle of a byte.
+    let keep = if size == 3u8 { 24u64 } else if size == 4u8 { 28u64 } else { 36u64 }
+    at >> (64u64 - keep) == bytes >> (64u64 - keep)
+}
+/// `8C:1F:64:00:10/36` as numbers.
+priv fn block_of(text: [u8]) -> (u64, u8) {
+    let all = 0u64
+    let n = 0u64
+    let i = 0u64
+    while i + 1u64 < text.len() && n < 5u64 && hex_value(text[i]) != 255u8 && hex_value(text[i + 1u64]) != 255u8 {
+        all = all * 256u64 + hex_value(text[i]).to_u64() * 16u64 + hex_value(text[i + 1u64]).to_u64()
+        n += 1u64
+        i += 2u64
+        if i < text.len() && text[i] == 58u8 { i += 1u64 } else { break }
+    }
+    if n == 0u64 { (0u64, 3u8) } else { (all << (8u64 * (8u64 - n)), n.to_u8()) }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let full = s.sheet.len() > 0u64
+    let k = s.place()
+    let facts: Vec<str> = []
+    if s.came && s.page != .Comment {
+        let n = "${vamptap.commas(s.table.rows)} ${match s.page { .Ports => if s.table.rows == 1u64 { "port" } else { "ports" }, .Blocks => if s.table.rows == 1u64 { "block" } else { "blocks" }, _ => if s.table.rows == 1u64 { "address" } else { "addresses" } }}"
+        facts.push(if k < s.all.len() && s.table.rows < s.all[k].len() { "$n of ${vamptap.commas(s.all[k].len())}" } else { n })
+    }
+    let actions: Vec<vamptap.window.Action> = if s.page is .Blocks { [vamptap.window.press("some", "Copy", s.table.chosen > 0u64)] } else { [vamptap.window.press("refresh", "Refresh", here.file.len() > 0u64), vamptap.window.menu("copy", "Copy", full), vamptap.window.menu("save", "Save As…", full)] }
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: if s.fault.len() > 0u64 { s.fault.clone() } else { s.trouble.clone() }, actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.col("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.page is .Blocks {
+                vamptap.window.pills(mut v, "by", l, here.w, [vamptap.window.Pill { id: "address", words: "MAC Address" }, vamptap.window.Pill { id: "vendor", words: "Vendor Name" }], if s.by_vendor { "vendor" } else { "address" }, 130.0, |id, _at| -> Act { .Page { id: id.clone() } }, |mut v: ui.View<Act>| -> () { vamptap.window.tick(mut v, "short", "Short name", s.short, l, .Short) })
+            } else {
+                let counts: Vec<str> = []
+                for i in 0u64..2u64 { counts.push(if i < s.all.len() { vamptap.commas(s.all[i].len()) } else { "" }) }
+                let pills = [vamptap.window.Pill { id: "addresses", words: "Addresses", count: counts[0u64].clone() }, vamptap.window.Pill { id: "ports", words: "Ports", count: counts[1u64].clone() }, vamptap.window.Pill { id: "comment", words: "Capture File Comments" }]
+                vamptap.window.pills(mut v, "pages", l, here.w, pills, match s.page { .Ports => "ports", .Comment => "comment", _ => "addresses" }, 0.0, |id, _at| -> Act { .Page { id: id.clone() } }, |mut _v: ui.View<Act>| -> () {})
+            }
+            if s.page is .Comment { draw_comment(s, here, mut v); return }
+            v.row("search", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+                let hint = match s.page { .Ports => "Search for port or name", .Blocks => if s.by_vendor { "Search name" } else { "Search address" }, _ => "Search for address or name" }
+                vamptap.window.field(mut v, "find", hint, s.search[k], 0.0, l, |move change| -> Act { .Search { change } }, s.fault.len() > 0u64)
+                if s.page != .Blocks { vamptap.window.action(mut v, vamptap.window.menu("kind", if s.page is .Ports { PORT_KINDS[s.kinds[1u64].to_u64()] } else { ADDRESS_KINDS[s.kinds[0u64].to_u64()] }), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+            }
+            if full { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+            else { vamptap.window.empty(mut v, "none", l, s.nothing(here)) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+priv fn State.nothing(s: State, here: vamptap.windows.Here) -> str {
+    if !s.came { return if s.trouble.len() > 0u64 { "" } else { "Reading the list…" } }
+    let k = s.place()
+    if k < s.all.len() && s.all[k].len() > 0u64 { return "Nothing here has that name or address." }
+    if here.file.len() == 0u64 { "No capture is open." } else if s.page is .Ports { "No names of ports are loaded." } else { "No address of this capture has a name." }
+}
+
+/// The text of the page of comments, which begins like a file of hosts.
+priv fn State.comment(s: State, here: vamptap.windows.Here) -> str {
+    let words = if s.all.len() > 2u64 && s.all[2u64].len() > 0u64 { s.all[2u64].words(0u64, 0u64) } else { "" }
+    "# Resolved addresses found in ${if here.file.len() > 0u64 { here.file.clone() } else { "[no file]" }}\n\n# Comments\n#\n# ${if words.len() > 0u64 { "\n\n$words\n" } else { "No entries." }}"
+}
+priv fn draw_comment(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    v.scroll("comment", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE, top: 8.0, bottom: 16.0 } }) }) { mut v =>
+            let r = 0u64
+            for line in s.comment(here).split("\n") {
+                v.row_at("l", r, ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center }) { mut v => v.text("t", line, v.style(ui.Style { color: .Some(if line.starts_with("#") { l.soft } else { l.text }), font: vamptap.face(12.5, ui.FACE_MONO) })) }
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    match s.which {
+        .Kind => {
+            let ports = s.page is .Ports
+            for k in 0u64..5u64 { out.push(vamptap.menu.Entry { words: if ports { PORT_KINDS[k].clone() } else { ADDRESS_KINDS[k].clone() }, what: k.to_u32(), mark: .Dot, on: s.kinds[if ports { 1u64 } else { 0u64 }] == k.to_u32() }) }
+        }
+        _ => for k in 0u64..FORMS.len() { out.push(vamptap.menu.entry(if s.which == .Copy { "as ${FORMS[k].0}" } else { "${FORMS[k].0} (*.${FORMS[k].1})" }, k.to_u32())) }
+    }
+    out
+}
+
+/// The table, or its selected rows, as a file of `hosts`, `ethers` or `services`, as CSV or as JSON.
+priv fn State.written(s: State, form: str, some: bool) -> str {
+    let ports = s.page is .Ports
+    // The kind of an address is not part of it: the file would not be one of hosts.
+    let columns: [(u64, str)] = if ports { [(0u64, "Name"), (1u64, "Port"), (2u64, "Type")] } else { [(1u64, "Address"), (2u64, "Name")] }
+    let o = std.bytes.Bytes.with_capacity(4096u64)
+    if form == "txt" && !some { o.push_str(if ports { "# service-name\tport/protocol\n" } else { "# Address\tName\n" }) }
+    if form == "csv" && !some { o.push_str(if ports { "Name,Port,Type\n" } else { "Address,Name\n" }) }
+    if form == "json" { o.push_str("[\n") }
+    let first = true
+    for row in s.table.seen {
+        let r = row.to_u64()
+        if some && !s.table.picked.contains(s.sheet.keys[r]) { continue }
+        if form == "txt" {
+            if ports { o.push_str("${s.sheet.words(r, 0u64)}\t${s.sheet.words(r, 1u64)}/${s.sheet.words(r, 2u64)}\n") } else { o.push_str("${s.sheet.words(r, 1u64)}\t${s.sheet.words(r, 2u64)}\n") }
+            continue
+        }
+        if form == "json" { o.push_str(if first { "    {\n" } else { ",\n    {\n" }); first = false }
+        for i in 0u64..columns.len() {
+            let (c, title) = columns[i]
+            let last = i + 1u64 == columns.len()
+            if form == "csv" { o.push_str("\"${s.sheet.words(r, c).replace("\"", "\"\"")}\"${if last { "\n" } else { "," }}") }
+            else { o.push_str("        \"$title\": ${in_quotes(s.sheet.words(r, c))}${if last { "\n" } else { ",\n" }}") }
+        }
+        if form == "json" { o.push_str("    }") }
+    }
+    if form == "json" { o.push_str(if first { "]\n" } else { "\n]\n" }) }
+    o.into_str_lossy()
+}
+priv fn in_quotes(text: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    o.push_byte(34u8)
+    for b in std.bytes.of_str(text) {
+        if b == 34u8 || b == 92u8 { o.push_byte(92u8); o.push_byte(b) }
+        else if b < 32u8 { o.push_str("\\u00"); for d in [b / 16u8, b % 16u8] { o.push_byte(if d < 10u8 { 48u8 + d } else { 87u8 + d }) } }
+        else { o.push_byte(b) }
+    }
+    o.push_byte(34u8)
+    o.into_str_lossy()
+}
+priv fn State.hand_over(s: State, save: bool, form: str, some: bool) -> vamptap.windows.Effect {
+    let text = s.written(form, some)
+    if !save { return .Copy { text } }
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    .Save { verb: "saved", name: "${if s.page is .Ports { "services" } else { "hosts" }}.$form", bytes }
+}
+
+priv fn State.table_does(mut s: State, here: vamptap.windows.Here, move act: vamptap.table.Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.table.hear(mut s.sheet, move act) {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Do { verb, keys, .. } => {
+                if verb.starts_with("some.") { out.push(s.hand_over(verb.starts_with("some.save."), verb[10u64..verb.len()], true)) }
+                else if keys.len() > 0u64 && vamptap.screen.traffic.is_filter(verb) {
+                    let filter = ""
+                    for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == keys[0u64] { filter = s.sheet.words(r, 3u64) } }
+                    out.append_move(vamptap.screen.traffic.use_filter(here, verb, filter))
+                }
+            }
+            _ => {}
+        }
+    }
+    if s.table.focus(vamptap.window.inside().child("body"), "rows") is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => s.table_does(here, move act)
+        .Search { change } => { let k = s.place(); s.search[k].apply_change(change); s.sift(); [] }
+        .Short => { s.short = !s.short; s.table_does(here, .Show { column: "short", on: s.short }) }
+        .Page { id } => {
+            s.menu.close()
+            match id { "vendor" => { s.by_vendor = true }, "address" => { s.by_vendor = false }, "ports" => { s.page = .Ports }, "comment" => { s.page = .Comment }, _ => { s.page = .Addresses } }
+            if s.page != .Blocks {
+                // Each page is a table of its own.
+                let t = vamptap.table.Table.new()
+                t.wide = "name"
+                t.file = here.file.clone()
+                t.title = s.table.title.clone()
+                s.table = move t
+                s.offers()
+                s.fit(here.w, here.h)
+            }
+            s.sift()
+            if s.page is .Ports { return s.table_does(here, .Sort { column: "port", down: false }) }
+            if s.page is .Addresses { return s.table_does(here, .Sort { column: "address", down: false }) }
+            []
+        }
+        .Foot { id, at } => match id {
+            "refresh" => [.Ask { ask: .Do { win: here.win, verb: "refresh", keys: [], value: "" } }]
+            "some" => s.table_does(here, .Do { verb: "copy.rows" })
+            _ => { s.which = match id { "copy" => .Copy, "save" => .Save, _ => .Kind }; s.menu.open_under(at); [] }
+        }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            if s.which is .Kind { let k = s.place(); s.kinds[k] = what; s.sift(); return [] }
+            [s.hand_over(s.which == .Save, FORMS[what.to_u64()].1, false)]
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => {
+            let .Sheet { of } = move body else { return [] }
+            let k = part.to_u64()
+            let first = !s.came && k == 0u64
+            if k == 0u64 { s.came = true; s.trouble = "" }
+            if k > s.all.len() { return [] }
+            if s.page is .Blocks { let list: Vec<(u64, u8)> = []; for r in 0u64..of.len() { list.push(block_of(of.bytes(r, 0u64))) }; s.blocks = list }
+            if k == s.all.len() { s.all.push(move of) } else { s.all[k] = move of }
+            if k == s.place() { s.sift() }
+            // The order that Wireshark begins with; blocks come in order.
+            if first && s.page is .Addresses { return s.table_does(here, .Sort { column: "address", down: false }) }
+            []
+        }
+        .Text { verb, .. } => { if verb == "sized" { s.fit(here.w, here.h) }; [] }
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => {
+            s.table.file = name.clone()
+            // Vendors do not come from a capture.
+            if name.len() == 0u64 && s.page != .Blocks { s.all = []; s.came = true; s.sift() }
+            []
+        }
+        _ => []
+    }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+priv fn told_sheet(mut b: vamptap.windows.Bench, part: u16, move of: vamptap.data.Sheet) { let win = b.id; b.told(.Body { win, rev: 1u64, part, body: .Sheet { of } }) }
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Addresses { act }) { b.did.push(move e) }; b.frame() }
+priv fn press_foot(mut b: vamptap.windows.Bench, id: str) { does(mut b, .Foot { id: id.clone(), at: ui.Rect { x: 200.0, y: 200.0, w: 80.0, h: 24.0 } }) }
+priv fn pick(mut b: vamptap.windows.Bench, id: str, what: u32) { press_foot(mut b, id); does(mut b, .Menu { act: .Take { level: 0u32, row: what } }) }
+priv fn seek(mut b: vamptap.windows.Bench, text: str) { b.click(200.0, 44.0 + 44.0 + 22.0); b.press(.Char { ch: 'a' }, ui.Mods { cmd: true }); b.press(.Backspace, ui.Mods {}); b.type(text) }
+priv fn four(ids: [str; 4], titles: [str; 4], rows: [(str, str, str, str)]) -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for i in 0u64..4u64 { columns.push(vamptap.data.Column { id: ids[i].clone(), title: titles[i].clone(), shown: i != 3u64 }) }
+    let s = vamptap.data.Sheet.new(move columns)
+    for r in 0u64..rows.len() { let (a, b, c, d) = rows[r]; s.add(r); s.push_text(0u64, a); s.push_text(1u64, b); s.push_text(2u64, c); s.push_text(3u64, d) }
+    s
+}
+priv fn some_addresses() -> vamptap.data.Sheet {
+    four(["type", "address", "name", "filter"], ["Type", "Address", "Name", "Filter"], [
+        ("Hosts", "172.16.8.1", "gateway.test", "ip.addr == 172.16.8.1"), ("Hosts", "10.0.0.12", "files.test", "ip.addr == 10.0.0.12"), ("Hosts", "2001:db8::17", "say \"hi\".test", "ipv6.addr == 2001:db8::17"),
+        ("Ethernet Addresses", "00:00:5e:00:53:01", "IANA_00:53:01", "eth.addr == 00:00:5e:00:53:01"), ("Ethernet Manufacturers", "00:00:0c", "Cisco", "eth.addr[0:3] == 00:00:0c"), ("Ethernet Well-Known Addresses", "01:80:c2:00:00:00", "Nearest-Customer-Bridge", "eth.addr == 01:80:c2:00:00:00")])
+}
+priv fn some_ports() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Name" }, vamptap.data.Column { id: "port", title: "Port", unit: .Count }, vamptap.data.Column { id: "type", title: "Type" }, vamptap.data.Column { id: "filter", title: "Filter", shown: false }])
+    let rows: [(str, f64, str); 5] = [("https", 443.0, "tcp"), ("http", 80.0, "tcp"), ("domain", 53.0, "udp"), ("diameter", 3868.0, "sctp"), ("domain", 53.0, "tcp")]
+    for r in 0u64..rows.len() { let (name, port, kind) = rows[r]; s.add(r); s.push_text(0u64, name); s.push_both(1u64, "${port.to_u64()}", port); s.push_text(2u64, kind); s.push_text(3u64, "$kind.port == ${port.to_u64()}") }
+    s
+}
+priv fn some_comment(text: str) -> vamptap.data.Sheet { let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "comment", title: "Comment" }]); s.add(1u64); s.push_text(0u64, text); s }
+priv fn some_blocks() -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for (id, title) in [("block", "Address Block"), ("short", "Short Name"), ("vendor", "Vendor Name")] { columns.push(vamptap.data.Column { id: id.clone(), title: title.clone(), shown: id != "short" }) }
+    let s = vamptap.data.Sheet.new(move columns)
+    let rows: [(str, str, str); 5] = [("00:00:0C", "Cisco", "Cisco Systems, Inc"), ("00:1B:C5:00:00/36", "ConvergingSy", "Converging Systems Inc."), ("00:1B:C5:00:10/36", "OpenRBcomDir", "OpenRB.com, Direct SIA"), ("04:C3:E6:00/28", "DreamTechDev", "DREAMTECH DEVELOPMENT LLC"), ("AC:DE:48", "Private", "Private")]
+    for r in 0u64..rows.len() { let (a, b, c) = rows[r]; s.add(r); s.push_text(0u64, a); s.push_text(1u64, b); s.push_text(2u64, c) }
+    s
+}
+
+test "resolved addresses, what is looked for and the files" {
+    let b = vamptap.windows.Bench.open(.Addresses, "")
+    assert b.asked("addresses") && b.shows("Resolved Addresses") && b.shows("Reading the list…")
+    told_sheet(mut b, 0u16, some_addresses())
+    told_sheet(mut b, 1u16, some_ports())
+    told_sheet(mut b, 2u16, some_comment("Made by hand"))
+    assert b.shows("gateway.test") && b.shows("Nearest-Customer-Bridge") && b.shows("6 addresses")
+    // Words are found in the address and in the name, in small and in capital letters.
+    seek(mut b, "TEST")
+    assert b.shows("3 addresses of 6") && !b.shows("Cisco")
+    pick(mut b, "copy", 0u32)
+    assert b.copied() is .Some(text) && text == "# Address\tName\n10.0.0.12\tfiles.test\n172.16.8.1\tgateway.test\n2001:db8::17\tsay \"hi\".test\n"
+    pick(mut b, "copy", 1u32)
+    assert b.copied() is .Some(text) && text.starts_with("Address,Name\n\"10.0.0.12\",\"files.test\"\n") && text.ends_with("\"say \"\"hi\"\".test\"\n")
+    seek(mut b, "hi")
+    pick(mut b, "copy", 2u32)
+    assert b.copied() is .Some(text) && text == "[\n    {\n        \"Address\": \"2001:db8::17\",\n        \"Name\": \"say \\\"hi\\\".test\"\n    }\n]\n"
+    seek(mut b, "zzz")
+    assert b.shows("Nothing here has that name or address.")
+    seek(mut b, "")
+    pick(mut b, "kind", 3u32)
+    assert b.shows("1 address of 6") && b.shows("Cisco")
+    pick(mut b, "save", 1u32)
+    assert b.did[b.did.len() - 1u64] is .Save { name, bytes, .. } && name == "hosts.csv" && bytes.len() == 32u64
+    // Ports begin in the order of their numbers, and their kinds are protocols.
+    does(mut b, .Page { id: "ports" })
+    pick(mut b, "copy", 0u32)
+    assert b.copied() is .Some(text) && text.starts_with("# service-name\tport/protocol\ndomain\t53/udp\n") && text.ends_with("diameter\t3868/sctp\n")
+    pick(mut b, "kind", 2u32)
+    assert b.shows("1 port of 5")
+    seek(mut b, "53")
+    does(mut b, .Table { act: .Down { x: 40.0, y: 26.0 + 11.0, right: false, clicks: 1u32, mods: ui.Mods {} } })
+    does(mut b, .Table { act: .Do { verb: "apply.selected" } })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "udp.port == 53"
+    does(mut b, .Table { act: .Do { verb: "some.copy.csv" } })
+    assert b.copied() is .Some(text) && text == "\"domain\",\"53\",\"udp\"\n"
+    does(mut b, .Page { id: "comment" })
+    assert b.shows("Made by hand") && b.shows("# Comments")
+    // What was typed for a page is still there.
+    does(mut b, .Page { id: "addresses" })
+    assert b.shows("1 address of 6")
+    press_foot(mut b, "refresh")
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, .. } && verb == "refresh"
+    // Closed: what it shows stays, and it says so.
+    b.here.file = ""
+    b.told(.File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 })
+    assert b.shows("no capture file") && b.shows("1 address of 6")
+}
+
+test "blocks of addresses and their vendors" {
+    let b = vamptap.windows.Bench.open(.Addresses, "mac")
+    assert b.asked("manuf") && b.shows("MAC Address Blocks")
+    told_sheet(mut b, 0u16, some_blocks())
+    assert b.shows("DREAMTECH DEVELOPMENT LLC") && b.shows("5 blocks")
+    seek(mut b, "00:1b:c5:00:1f:ff")
+    assert b.shows("OpenRB.com, Direct SIA") && b.shows("1 block of 5")
+    seek(mut b, "001b.c5")
+    assert b.shows("2 blocks of 5")
+    // An address that somebody may give himself still belongs to its vendor.
+    seek(mut b, "aedf48")
+    assert b.shows("Nothing here has that name or address.") || b.shows("0 blocks of 5")
+    seek(mut b, "ae-de-48-01")
+    assert b.shows("Private") && b.shows("1 block of 5")
+    seek(mut b, "zz")
+    assert b.shows("“zz” is not a valid MAC address")
+    does(mut b, .Page { id: "vendor" })
+    seek(mut b, "^dream|inc\\.?$")
+    assert b.shows("3 blocks of 5") && b.shows("Converging Systems Inc.")
+    seek(mut b, "(")
+    assert b.shows("Invalid regular expression")
+    seek(mut b, "cisco")
+    does(mut b, .Short)
+    assert b.shows("Short Name")
+    does(mut b, .Table { act: .Down { x: 40.0, y: 26.0 + 11.0, right: false, clicks: 1u32, mods: ui.Mods {} } })
+    press_foot(mut b, "some")
+    assert b.copied() is .Some(text) && text.contains("00:00:0C") && text.contains("Cisco Systems, Inc")
+    b.told(.File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 })
+    assert b.shows("Cisco Systems, Inc")
+}
+
+test "a hundred thousand addresses" {
+    let b = vamptap.windows.Bench.open(.Addresses, "mac")
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "block", title: "Address Block" }, vamptap.data.Column { id: "short", title: "Short Name", shown: false }, vamptap.data.Column { id: "vendor", title: "Vendor Name" }])
+    for r in 0u64..100_000u64 { s.add(r); s.push_text(0u64, "00:${vamptap.commas(r)}"); s.push_text(1u64, "V$r"); s.push_text(2u64, "Vendor $r Incorporated") }
+    told_sheet(mut b, 0u16, move s)
+    does(mut b, .Page { id: "vendor" })
+    seek(mut b, "Vendor 9999. ")
+    assert b.shows("11 blocks of 100,000")
+}
+

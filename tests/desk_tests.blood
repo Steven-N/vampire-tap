@@ -1,0 +1,346 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// The desk without the library: the order of questions, the rows of a table
+// ============================================================================
+
+priv fn queue_of(asks: Vec<Ask>) -> Queue {
+    let q = Queue {}
+    for i in 0..asks.len() { q.put(Order { no: i.to_u32() + 1, ask: asks[i].clone() }) }
+    q
+}
+/// The numbers of the questions in the order they are answered.
+priv fn order_of(mut q: Queue, reading: bool) -> Vec<u32> {
+    let v: Vec<u32> = []
+    while q.next(reading) is .Some(o) { v.push(o.no) }
+    v
+}
+
+test "the packet looked at comes before lines, lines before reports" {
+    let q = queue_of([.Watch { win: 5, report: "conv,tcp", filter: "" }, .Lines { win: 0, first: 0, count: 50 }, .Packet { win: 0, frame: 7 }])
+    assert order_of(mut q, false) == [3u32, 2u32, 1u32]
+}
+
+test "a newer question takes the place of an older one from the same window" {
+    let q = queue_of([.Packet { win: 0, frame: 1 }, .Packet { win: 3, frame: 9 }, .Packet { win: 0, frame: 2 }])
+    assert order_of(mut q, false) == [3u32, 2u32]
+}
+
+test "another file throws away what was asked of the old one, but not settings" {
+    let q = queue_of([.Set { name: "a", value: "1" }, .Packet { win: 0, frame: 1 }, .Lines { win: 0, first: 0, count: 5 }, .Open { path: "x", as_type: 0 }])
+    assert order_of(mut q, false) == [1u32, 4u32]
+}
+
+test "sorting waits until the file is read" {
+    let q = queue_of([.Order { column: .Some(1), down: false }, .Lines { win: 0, first: 0, count: 5 }])
+    assert order_of(mut q, true) == [2u32]
+    assert order_of(mut q, false) == [1u32]
+}
+
+test "only the last letter typed into the filter field is checked" {
+    let q = queue_of([.Do { win: 0, verb: "check-filter", keys: [], value: "t" }, .Do { win: 0, verb: "check-filter", keys: [], value: "tc" }, .Do { win: 4, verb: "x", keys: [], value: "" }])
+    assert order_of(mut q, false) == [2u32, 3u32]
+}
+
+test "the rest of an answer gives way to a newer question" {
+    let q = queue_of([.Lines { win: 0, first: 100, count: 5 }])
+    q.put_rest(Order { no: 9, ask: .Lines { win: 0, first: 20, count: 80 } })
+    assert order_of(mut q, false) == [1u32]
+}
+
+test "a file is saved when it was read, and another one waits for that" {
+    let save: Ask = .Do { win: 0, verb: "open.save", keys: [], value: "" }
+    let q = queue_of([save, .Lines { win: 0, first: 0, count: 5 }, .Close])
+    // nobody needs the lines of a file that is closed
+    assert order_of(mut q, true).is_empty()
+    assert order_of(mut q, false) == [1u32, 3u32]
+}
+
+test "a look at a file ends when one is opened" {
+    let q = queue_of([.Do { win: 4, verb: "open.look", keys: [], value: "a" }, .Do { win: 4, verb: "open.look", keys: [], value: "b" }])
+    assert q.has_file()
+    assert order_of(mut q, false) == [2u32]
+    q.put(Order { no: 5, ask: .Lines { win: 0, first: 0, count: 5 } })
+    assert !q.has_file()
+    q.put(Order { no: 3, ask: .Open { path: "x", as_type: 0 } })
+    assert q.has_file()
+}
+
+test "what is done with a report waits until the report was started" {
+    let watch: Ask = .Watch { win: 5, report: "conv,tcp", filter: "" }
+    let shown: Ask = .Do { win: 5, verb: "shown", keys: [], value: "1" }
+    let q = queue_of([watch.clone(), shown.clone(), .Filter { text: "http" }, .Do { win: 7, verb: "shown", keys: [], value: "1" }])
+    assert order_of(mut q, false) == [3u32, 4u32, 1u32, 2u32]
+    // an action on the report that is there now comes before the next one
+    q = queue_of([shown.clone(), watch.clone(), .Do { win: 5, verb: "names", keys: [], value: "1" }])
+    assert order_of(mut q, true) == [1u32, 2u32, 3u32]
+    // the filter field of a report's window does not wait
+    q = queue_of([watch.clone(), .Do { win: 5, verb: "check-filter", keys: [], value: "t" }])
+    assert order_of(mut q, false) == [2u32, 1u32]
+}
+
+test "a newer report of a window takes the actions on the older one along" {
+    let watch: Ask = .Watch { win: 5, report: "conv,tcp", filter: "" }
+    let shown: Ask = .Do { win: 5, verb: "shown", keys: [], value: "1" }
+    let q = queue_of([watch.clone(), shown.clone(), .Do { win: 6, verb: "x", keys: [], value: "" }, watch.clone(), shown.clone()])
+    assert order_of(mut q, false) == [3u32, 4u32, 5u32]
+    q = queue_of([watch.clone(), shown.clone(), .Unwatch { win: 5 }])
+    assert order_of(mut q, false) == [3u32]
+}
+
+test "names of files, and values one a line" {
+    assert name_of_path("/a/b.pcap") == "b.pcap" && name_of_path("b") == "b" && name_of_path("/a/") == ""
+    assert two(7) == "07" && two(12) == "12"
+    let v = pairs_in("path: /a: b\ntype: pcap\n")
+    assert value_in(v, "path") == "/a: b" && value_in(v, "type") == "pcap" && value_in(v, "none") == ""
+}
+
+test "messages in the bell are taken out whole" {
+    let v: Vec<u8> = [2, 3, 0, 0, 0, 'a', 'b', 'c', 0, 0]
+    let one = next_ring(mut v)
+    match one { .Some(r) => { assert r.0 == 2; assert r.1 == b"abc" }, .None => { assert false } }
+    assert next_ring(mut v) is .None
+    v.push_bytes([0, 0, 0])
+    match next_ring(mut v) { .Some(r) => { assert r.0 == 0; assert r.1.is_empty() }, .None => { assert false } }
+    assert v.is_empty()
+}
+
+priv fn table_for_test() -> Report {
+    let r = Report { win: 1, name: "filters,display", group: .Table, filter: "", next_key: 3 }
+    r.rows = [Row { key: 0, cells: ["a", "tcp"] }, Row { key: 1, cells: ["b", "udp"] }, Row { key: 2, cells: ["p", "arp"], fixed: true }]
+    r
+}
+priv fn columns_for_test() -> Vec<vamptap.data.Column> { [col("name", "Name", .Text), col("filter", "Filter", .Text)] }
+priv fn names_in(r: Report) -> str { let s = ""; for w in r.rows { s = "$s${w.cells[0]}" }; s }
+
+test "rows are changed, copied, moved and removed, those of a parent stay last" {
+    let r = table_for_test()
+    let k = columns_for_test()
+    change_rows(mut r, k, "cell", [1], "name\tB")
+    assert names_in(r) == "aBp"
+    change_rows(mut r, k, "cell", [2], "name\tQ")
+    assert names_in(r) == "aBp"
+    change_rows(mut r, k, "copy", [0], "")
+    assert names_in(r) == "aaBp"
+    assert r.rows[1].key == 3
+    change_rows(mut r, k, "copy", [2], "")
+    assert names_in(r) == "aaBpp"
+    assert !r.rows[3].fixed && r.rows[4].fixed
+    change_rows(mut r, k, "move", [1], "0")
+    assert names_in(r) == "Baapp"
+    change_rows(mut r, k, "move", [1], "")
+    assert names_in(r) == "aapBp"
+    change_rows(mut r, k, "remove", [0, 3, 2], "")
+    assert names_in(r) == "pBp"
+    change_rows(mut r, k, "add", [], "")
+    assert names_in(r) == "pBp"
+    assert r.rows.len() == 4
+}
+
+test "a report is known by the name tshark gives it" {
+    assert group_of("") is .None
+    for (name, rest) in [("conv,tcp", "tcp"), ("expert", ""), ("follow,tcp,ascii,0", "tcp,ascii,0"), ("uat,x", "x")] {
+        match group_of(name) { .Some(g) => { assert g.1 == rest }, .None => { assert false } }
+    }
+    assert group_of("http,tree") is .Some((.Tree, _))
+    assert group_of("io,phs") is .Some((.Hierarchy, _))
+    assert group_of("io,stat,1") is .Some((.IoGraph, _))
+    assert group_of("rlc-3gpp,stat") is .Some((.Lte, _))
+    assert group_of("rlc-3gpp,graph") is .Some((.RlcGraph, _))
+    assert group_of("gsm_map,summary") is .Some((.Summaries, _))
+    assert group_of("tcp,dedup,3") is .Some((.Multicast, _))
+    // What nobody else knows is looked for among the library's own tables.
+    assert group_of("gsm_map,operation") is .Some((.Counters, _))
+    assert group_of("rpc,srt,100003,3") is .Some((.Counters, _))
+}
+
+test "a form is one value a line" {
+    let p = pairs_in("a.b: 1\n\nc: x: y\nnothing\nd: ")
+    assert p.len() == 3
+    assert value_in(p, "a.b") == "1"
+    assert value_in(p, "c") == "x: y"
+    assert value_in(p, "d") == "" && value_in(p, "e") == ""
+}
+
+test "the menu of a table asks for a filter in many ways" {
+    assert is_for_filter("apply.andnot") && is_for_filter("prepare.is") && is_for_filter("find.is") && is_for_filter("colorize.is")
+    assert !is_for_filter("filter") && !is_for_filter("export.packets")
+}
+
+test "auto-switch profile filters put sub-profiles before their parents" {
+    let v = order_profile_filters([("A", "ip"), ("B", "tcp"), ("A/Sub", "udp"), ("A/Sub/Leaf", "dns"), ("A2", "arp")])
+    let names = ""
+    for item in v { names = "$names ${item.0}" }
+    assert names == " A/Sub/Leaf A/Sub A B A2"
+}
+
+test "wire handshake magic and version check" {
+    let h = wire_hello()
+    assert h.len() == WIRE_HELLO_LEN
+    assert h[0..6].eq(b"VTWIRE")
+    assert h[0..8].load_u16_le(6u64) == WIRE_VERSION
+    assert check_wire_hello(h[0..8]) is .Ok(_)
+
+    // Truncated, bad magic, wrong version, and oversized headers must fail cleanly.
+    assert check_wire_hello(b"") is .Err(_)
+    assert check_wire_hello(b"VTWIRE") is .Err(_)
+    assert check_wire_hello(b"BADMAG\x01\x00") is .Err(_)
+    assert check_wire_hello(b"VTWIRE\x02\x00") is .Err(_)
+    assert check_wire_hello(b"VTWIRE\x00\x00") is .Err(_)
+    assert check_wire_hello(b"VTWIRE\x01\x00\x00") is .Err(_)
+
+    // Packed string lists carry the VTWIRE + version header and reject raw/mismatched payloads.
+    let packed = pack_str_list(["-r", "capture.pcap", "-Y", "tcp"])
+    assert packed.len() > WIRE_HELLO_LEN
+    assert packed[0..6].eq(b"VTWIRE")
+    match unpack_str_list_checked(packed.view_of()) {
+        .Ok(items) => { assert items == ["-r", "capture.pcap", "-Y", "tcp"] }
+        .Err(_) => { assert false }
+    }
+    let bad_ver = packed.clone()
+    bad_ver[6] = 99u8
+    assert unpack_str_list_checked(bad_ver.view_of()) is .Err(_)
+    assert unpack_str_list_checked(b"raw-legacy-bytes") is .Err(_)
+}
+
+test "engine entry points reject mismatched wire handshakes immediately" {
+    provide { std.sys.Host, rt.System } {
+        // run_program and probe reject bad/legacy args_packed before touching image.bin.
+        assert vt_engine_run_program(b"/nonexistent", b"/nonexistent", b"tshark", b"tshark", b"bad-args") == 2u8
+        assert vt_engine_probe(b"/nonexistent", b"/nonexistent", b"vamptap", b"bad-args") == 2u8
+
+        // run_desk sends its VTWIRE hello on gate_w and fails immediately on mismatched client hello on ask_r.
+        let bell = (-1i32, -1i32)
+        let ask = (-1i32, -1i32)
+        let told_p = (-1i32, -1i32)
+        let gate = (-1i32, -1i32)
+        assert rt.Os.socket_pair(mut bell) == 0
+        assert rt.Os.socket_pair(mut ask) == 0
+        assert rt.Os.socket_pair(mut told_p) == 0
+        assert rt.Os.socket_pair(mut gate) == 0
+        let bad_hello = b"VTWIRE\x99\x00"
+        assert rt.Os.write(ask.1, bad_hello[0..8]) == 8i64
+        let args = pack_str_list(["vamptap"])
+        let rc = vt_engine_run_desk(b"/nonexistent", b"/nonexistent", args.view_of(), bell.1, ask.0, told_p.1, gate.1)
+        assert rc == 2u8
+        let got = [0u8; 8]
+        assert rt.Os.read(gate.0, mut got[0..8]) == 8i64
+        assert check_wire_hello(got[0..8]) is .Ok(_)
+        // Engine must close gate_w without sending an open-window byte.
+        let extra = [0u8; 1]
+        assert rt.Os.read(gate.0, mut extra[0..1]) == 0i64
+        for fd in [bell.0, ask.1, told_p.0, gate.0] { let _ = rt.Os.close(fd) }
+        assert engine_image_min_size() > 0u64 && engine_image_min_size() <= rt.IMAGE_MAX_SIZE
+    }
+}
+
+test "X11 --display options are stripped cleanly without breaking --display-filter or --" {
+    assert strip_display_args(["vamptap", "--display", ":0", "-r", "a.pcap"]) == ["vamptap", "-r", "a.pcap"]
+    assert strip_display_args(["vamptap", "--display=:0", "-Y", "tcp"]) == ["vamptap", "-Y", "tcp"]
+    assert strip_display_args(["vamptap", "--display-filter", "udp", "--display", ":1"]) == ["vamptap", "--display-filter", "udp"]
+    assert strip_display_args(["vamptap", "--display-filter=udp", "--display=:1"]) == ["vamptap", "--display-filter=udp"]
+    assert strip_display_args(["vamptap", "--", "--display", ":0"]) == ["vamptap", "--", "--display", ":0"]
+    assert strip_display_args(["vamptap", "--display"]) == ["vamptap"]
+}
+
+test "statistics update interval defaults to 3s and clamps to Wireshark range" {
+    assert stats_interval_ms(0u64) == 3000u64
+    assert stats_interval_ms(10u64) == 100u64
+    assert stats_interval_ms(100u64) == 100u64
+    assert stats_interval_ms(500u64) == 500u64
+    assert stats_interval_ms(3000u64) == 3000u64
+    assert stats_interval_ms(50000u64) == 10000u64
+}
+
+test "GUI-only -z names map to their dedicated report groups" {
+    assert group_of("multicast,stat") is .Some((.Multicast, _))
+    assert group_of("mac-3gpp,stat") is .Some((.Lte, _))
+    assert group_of("rlc-3gpp,stat") is .Some((.Lte, _))
+    assert group_of("distribution,stat") is .Some((.Plots, _))
+}
+
+test "Capture Options extcap basename never frees interior pointer or corrupts heap" {
+    provide { rt.NoOs, ws.call.All } {
+        let c = rt.Cx.new_machine([])
+        let paths = [
+            "/Applications/Vampire Tap.app/Contents/MacOS/extcap/randpktdump"
+            "/Applications/Vampire Tap.app/Contents/MacOS/extcap/sshdump"
+            "/Applications/Vampire Tap.app/Contents/MacOS/extcap/udpdump"
+            "/Applications/Vampire Tap.app/Contents/MacOS/extcap/ciscodump"
+            "/Applications/Vampire Tap.app/Contents/MacOS/extcap/androiddump"
+        ]
+        let names = ["randpktdump", "sshdump", "udpdump", "ciscodump", "androiddump"]
+        let ptrs: Vec<u32> = []
+        for s in paths { ptrs.push(give_text(mut c, s)) }
+        let lo_name = give_text(mut c, "lo0")
+        let lo_disp = give_text(mut c, "Loopback: lo0")
+
+        // Simulate repeated Capture Options redraws reading interior pointers returned by get_basename().
+        for _ in 0u32..3u32 {
+            for i in 0u64..paths.len() {
+                let slash = paths[i].len() - names[i].len()
+                let base = ptrs[i] + slash.to_u32()
+                assert extcap_about(c, base) == "Extcap interface: ${names[i]}"
+                assert text_at(c, ptrs[i]) == paths[i]
+            }
+        }
+
+        // Subsequent allocations of the same size class must never alias any interior extcap pointer.
+        let probes: Vec<u32> = []
+        for k in 0u32..64u32 {
+            let p = give_text(mut c, "probe-string-same-slab-class-xxxxxxxxxxxxxxxxxxxxxxxx-${k}")
+            for i in 0u64..paths.len() {
+                let lo = ptrs[i]
+                let hi = lo + paths[i].len().to_u32() + 1u32
+                assert p < lo || p >= hi
+            }
+            probes.push(p)
+        }
+        for i in 0u64..paths.len() { assert text_at(c, ptrs[i]) == paths[i] }
+        assert text_at(c, lo_name) == "lo0"
+        assert text_at(c, lo_disp) == "Loopback: lo0"
+
+        // Populate OPTS/ALL_IFACES with one normal interface and one extcap interface and redraw option_sheets twice.
+        let arr = c.calloc(1, 8)
+        let data = c.calloc(2, ws.at_of.size_interface_t)
+        c.set_u32(arr + ws.at_of.GArray_data, data)
+        c.set_u32(arr + ws.at_of.GArray_len, 2)
+        c.set_u32(ALL_IFACES, arr)
+
+        let d0 = data
+        c.set_u32(d0 + ws.at_of.interface_t_name, lo_name)
+        c.set_u32(d0 + ws.at_of.interface_t_display_name, lo_disp)
+        c.set_i32(d0 + ws.at_of.interface_t_active_dlt, -1)
+
+        let d1 = data + ws.at_of.size_interface_t
+        let ext_name = give_text(mut c, "randpkt")
+        let ext_disp = give_text(mut c, "Random packet generator: randpkt")
+        c.set_u32(d1 + ws.at_of.interface_t_name, ext_name)
+        c.set_u32(d1 + ws.at_of.interface_t_display_name, ext_disp)
+        c.set_u32(d1 + ws.at_of.interface_t_if_info_type, ws.at_of.IF_EXTCAP)
+        c.set_u32(d1 + ws.at_of.interface_t_if_info_extcap, ptrs[0])
+        c.set_i32(d1 + ws.at_of.interface_t_active_dlt, -1)
+
+        for _ in 0u32..2u32 {
+            let (all, facts) = option_sheets(mut c)?
+            assert all.len() == 2u64
+            assert facts.len() == 2u64
+        }
+        assert text_at(c, c.u32(d0 + ws.at_of.interface_t_name)) == "lo0"
+        assert text_at(c, c.u32(d1 + ws.at_of.interface_t_name)) == "randpkt"
+        assert text_at(c, c.u32(d1 + ws.at_of.interface_t_if_info_extcap)) == paths[0]
+
+        for p in probes { c.free(p) }
+        for p in ptrs { c.free(p) }
+        c.free(lo_name)
+        c.free(lo_disp)
+        c.free(ext_name)
+        c.free(ext_disp)
+        c.free(data)
+        c.free(arr)
+        assert !c.fault
+    }
+}

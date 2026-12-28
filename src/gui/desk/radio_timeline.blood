@@ -1,0 +1,118 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 802.11 wireless timeline tap (`wlan_radio_timeline`), following Wireshark's
+// ui/qt/widgets/wireless_timeline.cpp, Copyright 2012-2017 Parc/Samsung/Cisco, Gerald Combs.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Collecting wlan_radio records for the 802.11 timeline strip (M-FIND-11)
+// ============================================================================
+
+/// One entry in the GArray: frame (0), nav (4), rssi (6), start_tsf (8), end_tsf (16), ifs (24).
+priv const RADIO_SIZE: u32 = 32
+/// Matches RENDER_EARLY in wireless_timeline.cpp.
+priv const RADIO_EARLY: i64 = 40000
+
+/// Exact `wlan_radio.timeline` experimental preference bool address (`packet_ieee80211_radio.blood:136`).
+priv const WLAN_RADIO_TIMELINE_ENABLED: u32 = ws.at.packet_ieee80211_radio_rw + 4670u32
+
+/// Registers or unregisters the `wlan_radio_timeline` tap to match `wlan_radio.timeline` so an
+/// inactive timeline does not force full-capture tap dissection during display-filter rescans.
+@overflow(wrap)
+fn radio_timeline_sync(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    let want = c.bool(WLAN_RADIO_TIMELINE_ENABLED)
+    if !want {
+        if s.radio_tap != 0 {
+            let box = s.radio_tap
+            s.radio_tap = 0
+            c.remove_tap_listener(box)?
+            let arr = c.u32(box)
+            if arr != 0 { let _ = c.g_array_free(arr, 1)? }
+            c.g_free(box)?
+        }
+        return
+    }
+    if s.radio_tap != 0 { return }
+    let box = c.g_malloc0(8)?
+    c.set_u32(box, c.g_array_new(0, 0, RADIO_SIZE)?)
+    c.set_u32(box + 4, 0)
+    let tap = give_text(mut c, "wlan_radio_timeline")
+    let e = c.register_tap_listener(tap, box, 0, 0, ws.f.cb_radio_reset, ws.f.cb_radio_packet, 0, 0)?
+    c.free(tap)
+    if e != 0 {
+        let _ = c.g_string_free(e, 1)?
+        let _ = c.g_array_free(c.u32(box), 1)?
+        c.g_free(box)?
+        return
+    }
+    s.radio_tap = box
+}
+
+/// Syncs `wlan_radio_timeline` tap registration at startup.
+@overflow(wrap)
+fn radio_timeline_init(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    radio_timeline_sync(mut c, mut s)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_radio_reset(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    if data == 0 { return }
+    let _ = c.g_array_set_size(c.u32(data), 0)?
+    c.set_u32(data + 4, 1)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_radio_packet(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, wi: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if data == 0 || wi == 0 { return ws.at_of.TAP_PACKET_DONT_REDRAW }
+    let agg = c.u32(wi + ws.at_of.wlan_radio_aggregate)
+    let rssi = if agg != 0 { c.u8(agg + ws.at_of.aggregate_rssi) } else { c.u8(wi + ws.at_of.wlan_radio_rssi) }
+    let fp = c.enter(RADIO_SIZE)?
+    c.set_u32(fp, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u16(fp + 4, c.u16(wi + ws.at_of.wlan_radio_nav))
+    c.set_u8(fp + 6, rssi)
+    c.set_u8(fp + 7, 0)
+    c.set_u64(fp + 8, c.u64(wi + ws.at_of.wlan_radio_start_tsf))
+    c.set_u64(fp + 16, c.u64(wi + ws.at_of.wlan_radio_end_tsf))
+    c.set_u64(fp + 24, c.u64(wi + ws.at_of.wlan_radio_ifs))
+    let _ = c.g_array_append_vals(c.u32(data), fp, 1)?
+    c.leave(fp)
+    c.set_u32(data + 4, 1)
+    ws.at_of.TAP_PACKET_DONT_REDRAW
+}
+
+/// Sends collected 802.11 timeline data to the main window once reading finishes.
+@overflow(wrap)
+fn tell_radio_timeline(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if s.radio_tap == 0 || !(s.reading is .None) || c.u32(s.radio_tap + 4) == 0 { return }
+    c.set_u32(s.radio_tap + 4, 0)
+    let arr = c.u32(s.radio_tap)
+    let rows = c.u32(arr + ws.at_of._GArray_data)
+    let n = c.u32(arr + ws.at_of._GArray_len)
+    if n == 0 || state_of(c) == ws.at_of.FILE_CLOSED {
+        tell(mut c, out, .Text { win: 0, verb: "radio.timeline", text: "" })
+        return
+    }
+    let o = std.bytes.Bytes.with_capacity(n.to_u64() * 48u64)
+    for i in 0..n {
+        let p = rows + i * RADIO_SIZE
+        let frame = c.u32(p)
+        let nav = c.u16(p + 4)
+        let rssi = c.i8(p + 6).to_i32()
+        let start = c.u64(p + 8)
+        let end = c.u64(p + 16)
+        let ifs = c.i64(p + 24)
+        if start == 0 || end == 0 {
+            tell(mut c, out, .Text { win: 0, verb: "radio.timeline", text: "err\tPacket number $frame does not include TSF timestamp, not showing timeline." })
+            return
+        }
+        if ifs < 0 - RADIO_EARLY {
+            tell(mut c, out, .Text { win: 0, verb: "radio.timeline", text: "err\tPacket number $frame has large negative jump in TSF, not showing timeline. Perhaps TSF reference point is set wrong?" })
+            return
+        }
+        if i > 0 { o.push_byte(10u8) }
+        o.push_str("$frame\t$start\t$end\t$ifs\t$nav\t$rssi")
+    }
+    tell(mut c, out, .Text { win: 0, verb: "radio.timeline", text: o.into_str_lossy() })
+}

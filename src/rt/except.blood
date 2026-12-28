@@ -1,0 +1,159 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Stands in for Wireshark's epan/except.c, which was written by Kaz Kylheku <kaz@ashi.footprints.net>.
+
+namespace rt
+
+// ============================================================================
+// C exceptions: Wireshark's THROW, TRY and CATCH on Blood's `fail` and `catch`
+// ============================================================================
+//
+// An `except_t` is the group and the code, eight bytes each, then the message and the data.
+
+const DATA: u32 = 20u32
+
+/// What a protected region goes back to: the top of the stack and the number of clean-ups.
+@derive(Copy)
+pub struct Mark { sp: u32, clean: u64 }
+
+@inline pub fn Cx.mark(c: Cx) -> Mark { Mark { sp: c.sp, clean: c.cleanups.len() } }
+
+/// An exception has arrived at a handler: gives the stack back, runs the clean-ups that were
+/// pending, and writes what was thrown to `exc`.
+pub fn Cx.caught(mut c: Cx, k: Mark, exc: u32) needs { World } fails { Thrown } {
+    let what = (c.exc_group, c.exc_code, c.exc_msg, c.exc_data)
+    c.sp = k.sp
+    while c.cleanups.len() > k.clean {
+        let (f, a) = c.cleanups.pop() catch { std.NotFound { .. } => { break } }
+        c.call(f, [a.to_u64()])?
+    }
+    let (g, code, msg, data) = what
+    c.set_u64(exc, g.to_u64())
+    c.set_u64(exc + 8u32, code.to_u64())
+    c.set_u32(exc + 16u32, msg)
+    c.set_u32(exc + DATA, data)
+}
+
+@inline pub fn Cx.exc_is(c: Cx, exc: u32, code: u32) -> bool { c.u32(exc + 8u32) == code }
+
+pub fn Cx.except_rethrow(mut c: Cx, exc: u32) fails { Thrown } {
+    c.exc_group = c.u32(exc)
+    c.exc_code = c.u32(exc + 8u32)
+    c.exc_msg = c.u32(exc + 16u32)
+    c.exc_data = c.u32(exc + DATA)
+    fail Thrown {}
+}
+
+pub fn Cx.except_throwd(mut c: Cx, group: i64, code: i64, msg: u32, data: u32) fails { Thrown } {
+    c.exc_group = group.to_u32()
+    c.exc_code = code.to_u32()
+    c.exc_msg = msg
+    c.exc_data = data
+    c.stop_if_asked(2u32)
+    fail Thrown {}
+}
+pub fn Cx.except_throw(mut c: Cx, group: i64, code: i64, msg: u32) fails { Thrown } { c.except_throwd(group, code, msg, 0u32)? }
+
+/// Throws with a message of its own, kept as the exception's data so that it can be freed.
+pub fn Cx.except_vthrowf(mut c: Cx, group: i64, code: i64, fmt: u32, va: u32) needs { Os } fails { Thrown } {
+    let buf = c.malloc(1024u32)
+    c.vsnprintf(buf, 1024u32, fmt, va)
+    c.except_throwd(group, code, buf, buf)?
+}
+pub fn Cx.except_throwf(mut c: Cx, group: i64, code: i64, fmt: u32, va: u32) needs { Os } fails { Thrown } { c.except_vthrowf(group, code, fmt, va)? }
+
+pub fn Cx.except_take_data(mut c: Cx, exc: u32) -> u32 {
+    let d = c.u32(exc + DATA)
+    c.set_u32(exc + DATA, 0u32)
+    d
+}
+pub fn Cx.except_alloc(mut c: Cx, size: u32) -> u32 { c.malloc(size) }
+pub fn Cx.except_free(mut c: Cx, p: u32) { c.free(p) }
+pub fn Cx.except_init(mut c: Cx) -> i32 { 1i32 }
+pub fn Cx.except_deinit(mut c: Cx) {}
+pub fn Cx.except_set_allocator(mut c: Cx, alloc: u32, dealloc: u32) {}
+pub fn Cx.except_unhandled_catcher(mut c: Cx, catcher: u32) -> u32 { 0u32 }
+
+pub fn Cx.cleanup_push(mut c: Cx, f: u32, a: u32) { c.cleanups.push((f, a)) }
+pub fn Cx.cleanup_pop(mut c: Cx, run: bool) needs { World } fails { Thrown } {
+    let (f, a) = c.cleanups.pop() catch { std.NotFound { .. } => { return } }
+    if run { let _ = c.call(f, [a.to_u64()])? }
+}
+
+/// For finding faults: when this word is not zero, a thrown exception stops the program with a list of
+/// the functions that led to it. `VAMPTAP_TRAP=1` sets it; 2 is for every exception, not only bad ones.
+pub const TRAP_AT_THROW: u32 = 0xf000u32
+ priv fn Cx.stop_if_asked(c: Cx, level: u32) {
+    if c.u32(TRAP_AT_THROW) < level { return }
+    let none: Vec<u32> = []
+    if none[c.exc_code.to_u64()] == 0u32 { return }
+}
+
+/// Code that C says is never reached.
+@cold pub fn Cx.unreachable(mut c: Cx) fails { Thrown } { c.stop_if_asked(1u32); c.except_throw(1i64, 6i64, 0u32)? }
+
+/// A call of a number that is no function.
+@cold pub fn Cx.bad_call(mut c: Cx) -> u64 fails { Thrown } {
+    c.stop_if_asked(1u32)
+    c.except_throw(1i64, 6i64, 0u32)?
+    0u64
+}
+
+/// The end of a protected region: throws on what no handler took, frees what one did. When nothing was
+/// thrown, `exc` was never written, and what lies there is left over from another function.
+pub fn Cx.endtry(mut c: Cx, state: u32, exc: u32) fails { Thrown } {
+    if state == 1u32 { c.except_rethrow(exc)? }
+    if state == 0u32 { return }
+    let d = c.u32(exc + DATA)
+    if d != 0u32 { c.free(d) }
+}
+
+/// Stands for a function that no file defines yet.
+@cold pub fn Cx.not_ported(mut c: Cx, name: str) needs { Os } fails { Thrown } {
+    let _ = Os.write(2i32, std.bytes.of_str("not ported: $name\n"))
+    c.exc_group = 1u32
+    c.exc_code = 6u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    fail Thrown {}
+}
+
+/// Stands for a function that a small library leaves out (VT_SMALL): says so and goes on.
+@cold pub fn Cx.left_out(mut c: Cx, name: str) needs { Os } { let _ = Os.write(2i32, std.bytes.of_str("left out: $name\n")) }
+
+/// Where a protected region that began with `setjmp(env)` ends early: the leap to `env` gives the
+/// stack back. Whatever else was thrown goes on to its own handler.
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
+    if !c.jumped_to(env) { fail Thrown {} }
+    c.sp = k.sp
+    c.cleanups.truncate(k.clean)
+}
+
+/// Never throws, but Blood does not know that: it stands in a protected region where nothing else can.
+@inline pub fn Cx.may_throw(c: Cx) fails { Thrown } { if c.exc_code == 0xffffffffu32 { fail Thrown {} } }
+
+// ============================================================================
+// Lua's errors, which C does with longjmp
+// ============================================================================
+
+const LUA_GROUP: u32 = 0x4c7561u32
+
+/// Calls `f(state, ud)`; an error thrown to `to` ends the call. Others go on to their own handlers.
+pub fn Cx.port_lua_call(mut c: Cx, f: u32, state: u32, ud: u32, to: u32) needs { World } fails { Thrown } {
+    let k = c.mark()
+    let _ = c.call(f, [state.to_u64(), ud.to_u64()]) catch { Thrown { .. } => {
+        if c.exc_group != LUA_GROUP || c.exc_data != to { fail Thrown {} }
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        0u64
+    } }
+}
+
+pub fn Cx.port_lua_throw(mut c: Cx, to: u32) fails { Thrown } {
+    c.exc_group = LUA_GROUP
+    c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = to
+    fail Thrown {}
+}

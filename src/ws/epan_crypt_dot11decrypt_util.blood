@@ -1,0 +1,345 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: (BSD-3-Clause OR GPL-2.0-only)
+//
+// Translated from Wireshark's epan/crypt/dot11decrypt_util.c by port/. Do not edit.
+//   dot11decrypt_util.c
+//
+//   Copyright (c) 2002-2005 Sam Leffler, Errno Consulting
+//   Copyright (c) 2006 CACE Technologies, Davis (California)
+//   All rights reserved.
+//
+//   SPDX-License-Identifier: (BSD-3-Clause OR GPL-2.0-only)
+
+namespace ws.epan_crypt_dot11decrypt_util
+
+const S: u32 = ws.at.epan_crypt_dot11decrypt_util_ro
+const D: u32 = ws.at.epan_crypt_dot11decrypt_util_rw
+const F: u32 = ws.at.epan_crypt_dot11decrypt_util_fn
+
+const DOT11DECRYPT_TYPE_MANAGEMENT: i32 = 0
+const FC0_AAD_MASK: i32 = 143
+const FC1_AAD_QOS_MASK: i32 = 71
+const FC1_AAD_MASK: i32 = 199
+const DOT11DECRYPT_MAC_LEN: u32 = 6
+const DOT11DECRYPT_SEQ_FRAG_MASK: i32 = 15
+const DOT11DECRYPT_FC1_DIR_MASK: i32 = 3
+const DOT11DECRYPT_FC1_DIR_DSTODS: i32 = 3
+const MAX_R_LEN: u32 = 256
+const MAX_TMP_LEN: u32 = 1024
+const MAX_CONTEXT_LEN: u32 = 256
+const GCRY_MD_SHA256: i32 = 8
+
+/// From IEEE 802.11 2016 Chapter 12.5.3.3.3 and 12.5.5.3.3 Construct AAD
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_construct_aad(mut c: rt.Cx, wh: u32, A1: u32, A2: u32, A3: u32, aad: u32, aad_len: u32) needs { rt.World } {
+    let mgmt: u8 = rt.int(((c.u8(wh).to_i32() >> 2) & 3).to_u8().to_i32() == DOT11DECRYPT_TYPE_MANAGEMENT).to_u8()
+    let alen: i32 = 22
+    // AAD:
+    // FC with bits 4..6 and 11..13 masked to zero; 14 is always one; 15 zero when QoS Control field present
+    // A1 | A2 | A3
+    // SC with bits 4..15 (seq#) masked to zero
+    // A4 (if present)
+    // QC (if present)
+    // NB: aad[1] set below
+    if mgmt == 0 {
+        c.set_u8(aad, (c.u8(wh).to_i32() & FC0_AAD_MASK).to_u8())
+    } else {
+        c.set_u8(aad, c.u8(wh))
+    }
+    if (c.u8(wh).to_i32() & 140) == 136 {
+        c.set_u8(aad + 1, ((c.u8(wh + 1).to_i32() & FC1_AAD_QOS_MASK) | 64).to_u8())
+    } else {
+        c.set_u8(aad + 1, ((c.u8(wh + 1).to_i32() & FC1_AAD_MASK) | 64).to_u8())
+    }
+    c.memcpy(aad + 2, A1, DOT11DECRYPT_MAC_LEN)
+    c.memcpy(aad + 8, A2, DOT11DECRYPT_MAC_LEN)
+    c.memcpy(aad + 14, A3, DOT11DECRYPT_MAC_LEN)
+    c.set_u8(aad + 20, (c.u8(wh + 22).to_i32() & DOT11DECRYPT_SEQ_FRAG_MASK).to_u8())
+    c.set_u8(aad + 21, 0)
+    // all bits masked
+    // Construct variable-length portion of AAD based
+    // on whether this is a 4-address frame/QOS frame.
+    if (c.u8(wh + 1).to_i32() & DOT11DECRYPT_FC1_DIR_MASK) == DOT11DECRYPT_FC1_DIR_DSTODS {
+        alen += 6
+        c.memcpy(aad + 22, wh + 24, 6)
+        if (c.u8(wh).to_i32() & 140) == 136 {
+            let qwh4: u32 = wh
+            c.set_u8(aad + 28, (c.u8(qwh4 + 30).to_i32() & 15).to_u8())
+            // just priority bits
+            c.set_u8(aad + 29, 0)
+            alen += 2
+        }
+    } else {
+        if (c.u8(wh).to_i32() & 140) == 136 {
+            let qwh: u32 = wh
+            c.set_u8(aad + 22, (c.u8(qwh + 24).to_i32() & 15).to_u8())
+            // just priority bits
+            c.set_u8(aad + 23, 0)
+            alen += 2
+        }
+    }
+    c.set_u32(aad_len, alen.to_u32())
+}
+
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_prf(mut c: rt.Cx, key: u32, key_len: u32, label: u32, context: u32, context_len: u32, hash_algo: i32, output: u32, output_len: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(1280)?
+    let R = fp
+    let tmp = fp + 256
+    // Will hold "label || 0 || context || i"
+    let label_len: u32 = 0
+    let hash_len: u16 = c.gcry_md_get_algo_dlen(hash_algo)?.to_u16()
+    let offset: u32 = 0
+    if key == 0 || label == 0 || context == 0 || output == 0 {
+        c.leave(fp)
+        return false
+    }
+    label_len = c.strlen(label)
+    if label_len + 1 + context_len + 1 > MAX_R_LEN || output_len > 64 {
+        c.ws_log_full(S, 5, S + 13, 137, S + 44, S + 61, c.va(rt.NO_ARGS))?  // "dot11decrypt", "epan/crypt/dot11decrypt_util.c", "Invalid input or output sizes"
+        c.leave(fp)
+        return false
+    }
+    // Fill R with "label || 0 || context || i"
+    c.memcpy(R + offset, label, label_len)
+    offset += label_len
+    c.set_u8(R + { let _1 = offset; offset += 1; _1 }, 0)
+    c.memcpy(R + offset, context, context_len)
+    offset += context_len
+    let i: u32 = 0
+    while i <= output_len * 8 / 160 {
+        c.set_u8(R + offset, i.to_u8())
+        if c.ws_hmac_buffer(hash_algo, tmp + hash_len.to_u32() * i, R, offset + 1, key, key_len)? != 0 {
+            c.leave(fp)
+            return false
+        }
+        i += 1
+    }
+    c.memcpy(output, tmp, output_len)
+    c.leave(fp)
+    return true
+}
+
+/// 12.7.1.7.2 Key derivation function (KDF)
+///
+/// @param key Derivation input key.
+/// @param key_len Length of the key in bytes.
+/// @param label A string identifying the purpose of the keys derived using this KDF.
+/// @param context Provides context to identify the derived key.
+/// @param context_len Length of context in bytes.
+/// @param hash_algo Hash algorithm to use for the KDF.
+/// See gcrypt available hash algorithms:
+/// https://gnupg.org/documentation/manuals/gcrypt/Available-hash-algorithms.html
+/// @param[out] output Derived key.
+/// @param output_len Length of derived key in bytes.
+/// @return false on error
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_kdf(mut c: rt.Cx, key: u32, key_len: u32, label: u32, context: u32, context_len: u32, hash_algo: i32, output: u32, output_len: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(1284)?
+    let R = fp
+    let tmp = fp + 256
+    let len_le = fp + 1280
+    let count_le = fp + 1282
+    // Will hold "i || Label || Context || Length"
+    let label_len: u32 = 0
+    let hash_len: u32 = c.gcry_md_get_algo_dlen(hash_algo)?
+    let iterations: u32 = rt.div_u32(output_len * 8, hash_len)
+    c.set_u16(len_le, (output_len * 8).to_u16())
+    let offset: u32 = 0
+    let i: u32 = 0
+    if key == 0 || label == 0 || context == 0 || output == 0 {
+        c.leave(fp)
+        return false
+    }
+    label_len = c.strlen(label)
+    if 2 + label_len + context_len + 2 > MAX_R_LEN || iterations * hash_len > MAX_TMP_LEN {
+        c.ws_log_full(S, 5, S + 13, 197, S + 91, S + 108, c.va(rt.NO_ARGS))?  // "dot11decrypt", "epan/crypt/dot11decrypt_util.c", "Invalid input sizes"
+        c.leave(fp)
+        return false
+    }
+    // Fill tmp with "i || Label || Context || Length"
+    offset += 2
+    // Skip "i" (will be copied in for loop below)
+    c.memcpy(R + offset, label, label_len)
+    offset += label_len
+    c.memcpy(R + offset, context, context_len)
+    offset += context_len
+    c.memcpy(R + offset, len_le, 2)
+    offset += 2
+    i = 0
+    while i < iterations {
+        c.set_u16(count_le, (i + 1).to_u16())
+        c.memcpy(R, count_le, 2)
+        if c.ws_hmac_buffer(hash_algo, tmp + hash_len * i, R, offset, key, key_len)? != 0 {
+            c.leave(fp)
+            return false
+        }
+        i += 1
+    }
+    c.memcpy(output, tmp, output_len)
+    c.leave(fp)
+    return true
+}
+
+/// Derive PMK-R0 and PMKR0Name. See IEEE 802.11-2016 12.7.1.7.3 PMK-R0
+///
+/// @param xxkey PSK / MPMK or certain part of MSK.
+/// @param xxkey_len Length of xxkey in bytes.
+/// @param ssid SSID
+/// @param ssid_len Length of SSID in bytes.
+/// @param mdid MDID (Mobility Domain Identifier).
+/// @param r0kh_id PMK-R0 key holder identifier in the Authenticator.
+/// @param r0kh_id_len Length of r0kh_id in bytes.
+/// @param s0kh_id PMK-R0 key holder in the Supplicant (STA mac address)
+/// @param hash_algo Hash algorithm to use for the KDF.
+/// See gcrypt available hash algorithms:
+/// https://gnupg.org/documentation/manuals/gcrypt/Available-hash-algorithms.html
+/// @param[out] pmk_r0 Pairwise master key, first level
+/// @param pmk_r0_len Length of pmk_r0 in bytes.
+/// @param[out] pmk_r0_name Pairwise master key (PMK) R0 name.
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_derive_pmk_r0(mut c: rt.Cx, xxkey: u32, xxkey_len: u32, ssid: u32, ssid_len: u32, mdid: u32, r0kh_id: u32, r0kh_id_len: u32, s0kh_id: u32, hash_algo: i32, pmk_r0: u32, pmk_r0_len: u32, pmk_r0_name: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(368)?
+    let context = fp
+    let r0_key_data = fp + 256
+    let sha256_res = fp + 336
+    let ft_r0n: u32 = S + 128  // "FT-R0N"
+    let ft_r0n_len: u32 = c.strlen(ft_r0n)
+    let offset: u32 = 0
+    let q: u32 = c.gcry_md_get_algo_dlen(hash_algo)?
+    if xxkey == 0 || ssid == 0 || mdid == 0 || r0kh_id == 0 || s0kh_id == 0 || pmk_r0 == 0 || pmk_r0_len == 0 || pmk_r0_name == 0 {
+        c.leave(fp)
+        return false
+    }
+    if 1 + ssid_len + 2 + 1 + r0kh_id_len + DOT11DECRYPT_MAC_LEN > MAX_CONTEXT_LEN {
+        c.ws_log_full(S, 5, S + 13, 286, S + 135, S + 108, c.va(rt.NO_ARGS))?  // "dot11decrypt", "epan/crypt/dot11decrypt_util.c", "Invalid input sizes"
+        c.leave(fp)
+        return false
+    }
+    // R0-Key-Data =
+    // KDF-Hash-Length(XXKey, "FT-R0",
+    // SSIDlength || SSID || MDID || R0KHlength || R0KH-ID || S0KH-ID)
+    // PMK-R0 = L(R0-Key-Data, 0, Q) * PMK-R0Name-Salt = L(R0-Key-Data, Q, 128)
+    c.set_u8(context + { let _1 = offset; offset += 1; _1 }, ssid_len.to_u8())
+    c.memcpy(context + offset, ssid, ssid_len)
+    offset += ssid_len
+    c.memcpy(context + offset, mdid, 2)
+    offset += 2
+    c.set_u8(context + { let _2 = offset; offset += 1; _2 }, r0kh_id_len.to_u8())
+    c.memcpy(context + offset, r0kh_id, r0kh_id_len)
+    offset += r0kh_id_len
+    c.memcpy(context + offset, s0kh_id, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.dot11decrypt_kdf(xxkey, xxkey_len, S + 162, context, offset, hash_algo, r0_key_data, q + 16)?  // "FT-R0"
+    c.memcpy(pmk_r0, r0_key_data, q)
+    c.set_u32(pmk_r0_len, q)
+    // PMK-R0Name-Salt = L(R0-Key-Data, Q, 128)
+    // PMKR0Name = Truncate-128(SHA-256("FT-R0N" || PMK-R0Name-Salt))
+    offset = 0
+    c.memcpy(context + offset, ft_r0n, ft_r0n_len)
+    offset += ft_r0n_len
+    c.memcpy(context + offset, r0_key_data + q, 16)
+    offset += 16
+    if !sha256(mut c, context, offset, sha256_res)? {
+        c.leave(fp)
+        return false
+    }
+    c.memcpy(pmk_r0_name, sha256_res, 16)
+    c.leave(fp)
+    return true
+}
+
+/// Derive PMK-R1 and PMKR1Name. See IEEE 802.11-2016 12.7.1.7.4 PMK-R1
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_derive_pmk_r1(mut c: rt.Cx, pmk_r0: u32, pmk_r0_len: u32, pmk_r0_name: u32, r1kh_id: u32, s1kh_id: u32, hash_algo: i32, pmk_r1: u32, pmk_r1_len: u32, pmk_r1_name: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(68)?
+    let context = fp
+    let sha256_res = fp + 36
+    let ft_r1n: u32 = S + 168  // "FT-R1N"
+    let ft_r1n_len: u32 = c.strlen(ft_r1n)
+    // context len = MAX(R1KH-ID || S1KH-ID, "FT-R1N" || PMKR0Name || R1KH-ID || S1KH-ID)
+    let offset: u32 = 0
+    if pmk_r0 == 0 || pmk_r0_name == 0 || r1kh_id == 0 || s1kh_id == 0 || pmk_r1 == 0 || pmk_r1_len == 0 || pmk_r1_name == 0 {
+        c.leave(fp)
+        return false
+    }
+    c.set_u32(pmk_r1_len, c.gcry_md_get_algo_dlen(hash_algo)?)
+    // PMK-R1 = KDF-Hash-Length(PMK-R0, "FT-R1", R1KH-ID || S1KH-ID)
+    c.memcpy(context + offset, r1kh_id, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.memcpy(context + offset, s1kh_id, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.dot11decrypt_kdf(pmk_r0, pmk_r0_len, S + 175, context, offset, hash_algo, pmk_r1, c.u32(pmk_r1_len))?  // "FT-R1"
+    // PMKR1Name = Truncate-128(SHA-256("FT-R1N" || PMKR0Name || R1KH-ID || S1KH-ID))
+    offset = 0
+    c.memcpy(context + offset, ft_r1n, ft_r1n_len)
+    offset += ft_r1n_len
+    c.memcpy(context + offset, pmk_r0_name, 16)
+    offset += 16
+    c.memcpy(context + offset, r1kh_id, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.memcpy(context + offset, s1kh_id, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    if !sha256(mut c, context, offset, sha256_res)? {
+        c.leave(fp)
+        return false
+    }
+    c.memcpy(pmk_r1_name, sha256_res, 16)
+    c.leave(fp)
+    return true
+}
+
+/// Derive PTK for FT AKMS. See IEE 802.11-2016 12.7.1.7.5 PTK
+///
+/// PTK = KDF-Hash-Length(PMK-R1, "FT-PTK", SNonce || ANonce || BSSID || STA-ADDR)
+/// PTKName = Truncate-128(
+/// SHA-256(PMKR1Name || "FT-PTKN" || SNonce || ANonce || BSSID || STA-ADDR))
+@overflow(wrap)
+pub fn rt.Cx.dot11decrypt_derive_ft_ptk(mut c: rt.Cx, pmk_r1: u32, pmk_r1_len: u32, pmk_r1_name: u32, snonce: u32, anonce: u32, bssid: u32, sta_addr: u32, hash_algo: i32, ptk: u32, ptk_len: u32, ptk_name: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(76)?
+    let context = fp
+    let offset: u32 = 0
+    // PTK = KDF-Hash-Length(PMK-R1, "FT-PTK", SNonce || ANonce || BSSID || STA-ADDR)
+    c.memcpy(context + offset, snonce, 32)
+    offset += 32
+    c.memcpy(context + offset, anonce, 32)
+    offset += 32
+    c.memcpy(context + offset, bssid, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.memcpy(context + offset, sta_addr, DOT11DECRYPT_MAC_LEN)
+    offset += DOT11DECRYPT_MAC_LEN
+    c.dot11decrypt_kdf(pmk_r1, pmk_r1_len, S + 181, context, offset, hash_algo, ptk, ptk_len)?  // "FT-PTK"
+    // TODO derive PTKName
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+fn sha256(mut c: rt.Cx, data: u32, len: u32, output: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let ctx = fp
+    let result: u32 = c.gcry_md_open(ctx, GCRY_MD_SHA256, 0)?
+    let digest: u32 = 0
+    if result != 0 {
+        c.leave(fp)
+        return false
+    }
+    c.gcry_md_write(c.u32(ctx), data, len)?
+    digest = c.gcry_md_read(c.u32(ctx), GCRY_MD_SHA256)?
+    if digest == 0 {
+        c.leave(fp)
+        return false
+    }
+    c.memcpy(output, digest, 32)
+    c.gcry_md_close(c.u32(ctx))?
+    c.leave(fp)
+    return true
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

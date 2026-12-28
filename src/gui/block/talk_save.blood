@@ -1,0 +1,229 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported from Wireshark (ui/cli/tap-follow.c)
+// Copyright 2011-2013, QA Cafe <info@qacafe.com>
+
+namespace vamptap.talk
+
+// ============================================================================
+// The text of a stream as tshark prints it
+// ============================================================================
+
+/// 12.5 as `12.500000`: exactly what C's `%.6f` prints, which rounds the number itself and halves to the even digit.
+pub fn put_fixed(mut o: std.bytes.Bytes, v: f64, digits: u64) {
+    let bits = v.to_bits()
+    if bits >> 63u64 == 1u64 { o.push_byte('-') }
+    let e = (bits >> 52u64) & 2047u64
+    let m = (bits & 0xFFFFFFFFFFFFFu64) | (if e == 0u64 { 0u64 } else { 0x10000000000000u64 })
+    if e == 2047u64 { o.push_str(if m == 0x10000000000000u64 { "inf" } else { "nan" }); return }
+    // v = m / 2^shift. Beyond 2^63 there are no such times.
+    if e >= 1075u64 { o.push_u64(m << std.num.min(e - 1075u64, 10u64)); if digits > 0u64 { o.push_byte('.') }; for _ in 0u64..digits { o.push_byte('0') }; return }
+    let shift = 1075u64 - std.num.max(e, 1u64)
+    // Below 2^-60 only whether there is something left matters.
+    if shift > 60u64 {
+        let drop = shift - 60u64
+        let rest = if drop > 63u64 { m } else { m & ((1u64 << drop) - 1u64) }
+        m = (if drop > 63u64 { 0u64 } else { m >> drop }) | (if rest > 0u64 { 1u64 } else { 0u64 })
+        shift = 60u64
+    }
+    let whole = m >> shift
+    let mask = (1u64 << shift) - 1u64
+    let rest = m & mask
+    let tens: Vec<u8> = Vec.with_capacity(digits)
+    for _ in 0u64..digits {
+        rest = rest * 10u64
+        tens.push((rest >> shift).to_u8())
+        rest = rest & mask
+    }
+    let half = if shift == 0u64 { 0u64 } else { 1u64 << (shift - 1u64) }
+    let last = if digits > 0u64 { tens[digits - 1u64].to_u64() } else { whole }
+    if shift > 0u64 && (rest > half || (rest == half && last % 2u64 == 1u64)) {
+        let k = digits
+        let up = true
+        while up && k > 0u64 {
+            k -= 1u64
+            if tens[k] == 9u8 { tens[k] = 0u8 } else { tens[k] += 1u8; up = false }
+        }
+        if up { whole += 1u64 }
+    }
+    o.push_u64(whole)
+    if digits > 0u64 { o.push_byte('.') }
+    for t in tens { o.push_byte(t + 48u8) }
+}
+
+/// `10.0.0.1:80` and `[fe80::1]:80` as address and port.
+pub fn host_and_port(side: str) -> (str, str) {
+    let at = side.len()
+    while at > 0u64 && side.byte(at - 1u64) != ':' { at -= 1u64 }
+    if at == 0u64 { return (side.clone(), "0") }
+    let host = side[0u64..(at - 1u64)]
+    if host.starts_with("[") && host.ends_with("]") { host = host[1u64..(host.len() - 1u64)] }
+    (host.clone(), side[at..side.len()].clone())
+}
+
+@inline priv fn low(mut o: std.bytes.Bytes, v: u8) {
+    o.push_byte(std.enc.hex_digit_lower((v >> 4u8).to_u64()))
+    o.push_byte(std.enc.hex_digit_lower((v & 15u8).to_u64()))
+}
+
+/// One line of 16 bytes: `00000010  48 54 …  HTTP`. `room`: whether a short line is filled up, as in the window.
+pub fn put_hex_row(mut o: std.bytes.Bytes, b: [u8], offset: u64, digits: u64, dot: str) {
+    o.push_hex(offset & 0xFFFFFFFFu64, digits, .Upper)
+    o.push_str("  ")
+    for k in 0u64..16u64 {
+        if k == 8u64 { o.push_byte(' ') }
+        if k < b.len() { low(mut o, b[k]); o.push_byte(' ') } else { o.push_str("   ") }
+    }
+    o.push_str(" ")
+    for k in 0u64..b.len() {
+        if k == 8u64 { o.push_byte(' ') }
+        if plain(b[k]) { o.push_byte(b[k]) } else { o.push_str(dot) }
+    }
+}
+
+/// Up to 8 bytes of a C array. `more`: whether other bytes follow.
+priv fn put_c_row(mut o: std.bytes.Bytes, b: [u8], more: bool) {
+    for k in 0u64..b.len() {
+        o.push_str("0x")
+        low(mut o, b[k])
+        o.push_byte(',')
+        if k < 7u64 || !more { o.push_byte(' ') }
+    }
+    if !more { o.push_str("};") }
+}
+
+priv fn put_base64(mut o: std.bytes.Bytes, b: [u8]) { o.push_str(std.enc.base64_str(b, .Standard)) }
+
+priv const RULE: str = "===================================================================\n"
+
+/// Writes a whole stream in one form, a piece at a time.
+pub struct Save { form: Form, proto: str, chart: Vec<u32>, turn: u64, at: u64, begun: bool, ended: bool, count: [u64; 2], place: [u64; 2] }
+
+/// `proto` is the protocol's name in filters: `tcp`, `http2`.
+pub fn Save.new(form: Form, proto: str) -> Save {
+    Save { form, proto: proto.clone(), chart: form.chart(), turn: 0u64, at: 0u64, begun: false, ended: false, count: [0u64, 0u64], place: [0u64, 0u64] }
+}
+
+priv fn Form.tshark(f: Form) -> str {
+    match f { .Hex => "hex", .Ascii => "ascii", .CArray => "carray", .Ebcdic => "ebcdic", .Raw => "raw", .Yaml => "yaml", .Page { n } => std.text.lower(PAGES[n.to_u64()].0), _ => "utf-8" }
+}
+
+priv fn put_top(mut o: std.bytes.Bytes, s: Save, d: vamptap.data.Talk) {
+    if s.form == .Yaml {
+        o.push_str("peers:\n")
+        for k in 0u64..2u64 {
+            let (host, port) = host_and_port(if k < d.sides.len() { d.sides[k] } else { "" })
+            o.push_str("  - peer: $k\n    host: $host\n    port: $port\n")
+        }
+        o.push_str("packets:\n")
+        return
+    }
+    o.push_str("\n")
+    o.push_str(RULE)
+    o.push_str("Follow: ${s.proto},${s.form.tshark()}\nFilter: ${d.note}\n")
+    for k in 0u64..2u64 { o.push_str("Node $k: "); o.push_str(if k < d.sides.len() { d.sides[k] } else { "" }); o.push_str("\n") }
+}
+
+/// The start of a turn's text.
+priv fn put_turn_top(mut o: std.bytes.Bytes, s: Save, t: vamptap.data.Turn) {
+    let server = t.side != 0u8
+    let n = s.count[if server { 1u64 } else { 0u64 }]
+    let who = if server { 1u64 } else { 0u64 }
+    match s.form {
+        .Ascii | .Ebcdic => { if server { o.push_byte('\t') }; o.push_u64(t.len); o.push_byte('\n') }
+        .Raw => if server { o.push_byte('\t') }
+        .CArray => o.push_str("char peer${who}_$n[] = { /* Packet ${t.frame} */\n")
+        .Yaml => {
+            o.push_str("  - packet: ${t.frame}\n    peer: $who\n    index: $n\n    timestamp: ")
+            put_fixed(mut o, t.time, 9u64)
+            o.push_str("\n    data: !!binary |\n")
+        }
+        _ => {}
+    }
+}
+
+/// How much of a turn is written at once.
+priv const BLOCK: u64 = 912u64 * 1024u64
+
+/// Adds up to about a megabyte of the stream, and says whether there is more to come.
+pub fn Save.more(mut s: Save, d: vamptap.data.Talk, mut o: std.bytes.Bytes) -> bool {
+    if s.ended { return false }
+    if !s.begun { s.begun = true; put_top(mut o, s, d) }
+    let from = o.len()
+    while s.turn < d.turns.len() {
+        if o.len() - from >= BLOCK { return true }
+        let t: vamptap.data.Turn = d.turns[s.turn]
+        let who = if t.side != 0u8 { 1u64 } else { 0u64 }
+        if s.at == 0u64 { put_turn_top(mut o, s, t) }
+        // Pieces end where a line of every form ends: 912 is a multiple of 16 and of 57.
+        let whole = s.form.flows()
+        let end = if whole { t.len } else { std.num.min(s.at + BLOCK, t.len) }
+        put_piece(mut o, s, d.bytes.view_of()[t.at..(t.at + t.len)], s.at, end, who)
+        s.at = end
+        if end == t.len {
+            s.count[who] += 1u64
+            s.place[who] += t.len
+            s.turn += 1u64
+            s.at = 0u64
+        }
+    }
+    if s.form != .Yaml { o.push_str(RULE) }
+    s.ended = true
+    false
+}
+
+priv fn put_piece(mut o: std.bytes.Bytes, s: Save, b: [u8], from: u64, end: u64, who: u64) {
+    let at = from
+    match s.form {
+        .Hex => while at < end {
+            let to = std.num.min(at + 16u64, end)
+            if who == 1u64 { o.push_byte('\t') }
+            put_hex_row(mut o, b[at..to], s.place[who] + at, 8u64, ".")
+            // C drops one space from the end, which it takes for the gap after the eighth character.
+            if b[to - 1u64] == 32u8 && to - at != 8u64 { o.truncate(o.len() - 1u64) }
+            o.push_byte('\n')
+            at = to
+        }
+        .Raw => { for k in at..end { low(mut o, b[k]) }; if end == b.len() { o.push_byte('\n') } }
+        .Yaml => while at < end {
+            let to = std.num.min(at + 57u64, end)
+            o.push_str("      ")
+            put_base64(mut o, b[at..to])
+            o.push_byte('\n')
+            at = to
+        }
+        .CArray => loop {
+            let to = std.num.min(at + 8u64, end)
+            put_c_row(mut o, b[at..to], to < b.len())
+            o.push_byte('\n')
+            at = to
+            if at >= end { break }
+        }
+        .Ascii => { for c in b { o.push_byte(if plain(c) || c == '\r' || c == '\n' { c } else { '.' }) }; o.push_byte('\n') }
+        .Ebcdic => {
+            // C cleans up first and translates then, the line feed at the end too, and prints up to the first zero.
+            for c in b {
+                let x = EBCDIC[(if plain(c) || c == '\r' || c == '\n' { c } else { '.' }).to_u64()]
+                if x == 0u8 { return }
+                o.push_byte(x)
+            }
+            o.push_byte(EBCDIC[10u64])
+        }
+        _ => {
+            // The length is that of the text, which is only known after it is made.
+            let text = std.bytes.Bytes.with_capacity(b.len() + 16u64)
+            let r = s.form.reads(.Follow)
+            while at < end {
+                let c = r.sign(s.chart, b, at, end)
+                let _ = text.push_scalar(c.ch)
+                at += c.len
+            }
+            if who == 1u64 { o.push_byte('\t') }
+            o.push_u64(text.len())
+            o.push_byte('\n')
+            o.push_bytes(text)
+            o.push_byte('\n')
+        }
+    }
+}

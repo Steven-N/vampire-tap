@@ -1,0 +1,426 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Writes a PDF, for printing packets and for saving graphs and ladders.
+//
+//     let p = vamptap.paper.Paper.new(A4, "office.pcapng")      // or LETTER, or any size in points: `Paper.sized(w, h, title)`
+//     p.write("Hello", 40.0, 40.0, 200.0, 18.0, Pen { size: 11.0 })   // in a box: `align` across it, in the middle of its height
+//     p.line(40.0, 60.0, 240.0, 60.0, 1.0, colour)
+//     p.page()                                                  // the next page; the first is there from the start
+//     let bytes = p.done()                                      // the file
+//
+// Places are in points from the upper left corner, y goes down. Colours are `ui.Color`s, and `a` below 1 lets through what is
+// behind.
+//
+// Text that runs over pages: `p.say(text, indent, pen)` writes a line under the last one, breaks it between words where it is too
+// long, and goes to the next page at the lower margin; `p.gap(h)` leaves room, `p.need(h)` goes to the next page if less than that
+// is left. `p.table(columns, rows, cell)` does the same with a table, and repeats its heading on each page. `p.y` is where the
+// next line begins. `margin` is around all of it, `foot` stands at the bottom of each page beside the number of the page.
+//
+// Letters: Helvetica and Courier, which every reader has, with their real widths. They have the letters of western Europe.
+// For any other the screen gives a TrueType font, `p.lend(bytes)`: `font_files()` says where one may be found. Only the letters
+// that were used are put into the file. Without such a font they are written as `?`.
+
+namespace vamptap.paper
+
+pub const A4: (f32, f32) = (595.28, 841.89)
+pub const LETTER: (f32, f32) = (612.0, 792.0)
+
+@derive(Copy, Eq) pub enum Face { Plain, Bold, Mono, MonoBold }
+
+@derive(Copy) pub struct Pen { size: f32 = 9.0, face: Face = .Plain, ink: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, align: ui.TextAlign = ui.TextAlign.Left }
+
+pub struct Column { title: str, w: f32, align: ui.TextAlign = ui.TextAlign.Left, face: Face = .Plain, wrap: bool = false }
+
+pub struct Paper {
+    w: f32
+    h: f32
+    title: str
+    pub margin: f32 = 42.0
+    pub foot: str = ""
+    pub numbers: bool = true
+    /// Where the next line of running text begins.
+    pub y: f32 = 42.0
+    /// What was drawn on the page that is being written, and the pages before it, packed.
+    ink: std.bytes.Bytes = std.bytes.Bytes.new()
+    pages: Vec<Vec<u8>> = []
+    /// Fonts for the letters that the standard ones do not have, in the order to ask them.
+    fonts: Vec<TrueType> = []
+    /// Shades that let something through, each once.
+    shades: Vec<u8> = []
+    // What the page is set to, so that it is only said when it changes.
+    fill: u32 = NOTHING
+    stroke: u32 = NOTHING
+    shade: u8 = 255u8
+    width: f32 = -1.0
+    clips: u32 = 0u32
+}
+
+priv const NOTHING: u32 = 0xFFFFFFFFu32
+
+pub fn Paper.new(size: (f32, f32), title: str) -> Paper { Paper.sized(size.0, size.1, title) }
+pub fn Paper.sized(w: f32, h: f32, title: str) -> Paper { let p = Paper { w, h, title: title.clone() }; p.start(); p }
+
+/// Fonts that may be on this computer, for the letters that Helvetica and Courier lack.
+pub fn font_files() -> Vec<str> {
+    if std.os.target() is .MacOs { ["/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"] }
+    else { ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", "/usr/share/fonts/truetype/freefont/FreeSans.ttf"] }
+}
+
+/// Takes a TrueType font for letters that the standard fonts do not have. The error says why it can not be used.
+pub fn Paper.lend(mut p: Paper, move font: Vec<u8>) -> Option<str> { match read_font(move font) { .Ok(f) => { p.fonts.push(move f); .None }, .Err(why) => .Some(why) } }
+
+pub fn Paper.count(p: Paper) -> u64 { p.pages.len() + 1u64 }
+
+/// The next page.
+pub fn Paper.page(mut p: Paper) { p.close(); p.start() }
+
+fn Paper.start(mut p: Paper) {
+    p.ink.truncate(0u64)
+    // From here on y goes down.
+    p.ink.push_str("1 0 0 -1 0 ")
+    p.num(p.h)
+    p.ink.push_str("cm\n")
+    p.fill = NOTHING
+    p.stroke = NOTHING
+    p.shade = 255u8
+    p.width = -1.0
+    p.clips = 0u32
+    p.y = p.margin
+}
+
+fn Paper.close(mut p: Paper) {
+    while p.clips > 0u32 { p.unclip() }
+    p.pages.push(std.compress.deflate.deflate_zlib(p.ink.view_of()))
+}
+
+// ----------------------------------------------------------------------------
+// Lines and shapes
+// ----------------------------------------------------------------------------
+
+/// A number with up to three digits after the point, and a space.
+fn Paper.num(mut p: Paper, v: f32) { put_num(mut p.ink, v) }
+priv fn put_num(mut o: std.bytes.Bytes, v: f32) {
+    let x = v.to_f64()
+    if !std.f64.is_finite(x) { o.push_str("0 "); return }
+    if x < 0.0 { x = 0.0 - x; if x >= 0.0005 { o.push_byte('-') } }
+    let n = (x * 1000.0 + 0.5).to_u64()
+    o.push_str("${n / 1000u64}")
+    let part = n % 1000u64
+    if part > 0u64 {
+        o.push_byte('.')
+        o.push_byte('0' + (part / 100u64).to_u8())
+        if part % 100u64 > 0u64 { o.push_byte('0' + (part / 10u64 % 10u64).to_u8()); if part % 10u64 > 0u64 { o.push_byte('0' + (part % 10u64).to_u8()) } }
+    }
+    o.push_byte(' ')
+}
+
+fn rgb_of(c: ui.Color) -> u32 { (ui.linear_to_srgb_u8(c.r).to_u32() << 16u32) | (ui.linear_to_srgb_u8(c.g).to_u32() << 8u32) | ui.linear_to_srgb_u8(c.b).to_u32() }
+
+fn Paper.set(mut p: Paper, c: ui.Color, stroke: bool) {
+    let shade = (std.num.min(std.num.max(c.a, 0.0), 1.0) * 255.0 + 0.5).to_f64().to_u64().to_u8()
+    if shade != p.shade { p.shade = shade; p.ink.push_str("/G$shade gs\n"); if !p.shades.contains(shade) { p.shades.push(shade) } }
+    let rgb = rgb_of(c)
+    if rgb == (if stroke { p.stroke } else { p.fill }) { return }
+    if stroke { p.stroke = rgb } else { p.fill = rgb }
+    for shift in [16u32, 8u32, 0u32] { p.num((((rgb >> shift) & 255u32).to_f64() / 255.0).to_f32()) }
+    p.ink.push_str(if stroke { "RG\n" } else { "rg\n" })
+}
+
+fn Paper.pen(mut p: Paper, width: f32, ink: ui.Color) {
+    p.set(ink, true)
+    if width != p.width { p.width = width; p.num(width); p.ink.push_str("w\n") }
+}
+
+pub fn Paper.line(mut p: Paper, x: f32, y: f32, to_x: f32, to_y: f32, width: f32, ink: ui.Color, dash: f32 = 0.0) {
+    if ink.a <= 0.0 || width <= 0.0 { return }
+    p.pen(width, ink)
+    if dash > 0.0 { p.ink.push_str("["); p.num(dash); p.num(dash); p.ink.push_str("] 0 d\n") }
+    p.num(x); p.num(y); p.ink.push_str("m "); p.num(to_x); p.num(to_y); p.ink.push_str("l S\n")
+    if dash > 0.0 { p.ink.push_str("[] 0 d\n") }
+}
+
+/// Many points joined by lines: the line of a graph.
+pub fn Paper.path(mut p: Paper, points: [(f32, f32)], width: f32, ink: ui.Color, dash: f32 = 0.0) {
+    if points.len() < 2u64 || ink.a <= 0.0 || width <= 0.0 { return }
+    p.pen(width, ink)
+    p.ink.push_str("1 j ")
+    if dash > 0.0 { p.ink.push_str("["); p.num(dash); p.num(dash); p.ink.push_str("] 0 d\n") }
+    p.trace(points)
+    p.ink.push_str("S 0 j\n")
+    if dash > 0.0 { p.ink.push_str("[] 0 d\n") }
+}
+
+/// A filled shape with these corners.
+pub fn Paper.shape(mut p: Paper, corners: [(f32, f32)], fill: ui.Color) {
+    if corners.len() < 3u64 || fill.a <= 0.0 { return }
+    p.set(fill, false)
+    p.trace(corners)
+    p.ink.push_str("h f\n")
+}
+
+fn Paper.trace(mut p: Paper, points: [(f32, f32)]) { for k in 0u64..points.len() { p.num(points[k].0); p.num(points[k].1); p.ink.push_str(if k == 0u64 { "m\n" } else { "l\n" }) } }
+
+/// A rectangle, with round corners if `radius` is not 0. `edge` draws a line of this width along the inside.
+pub fn Paper.rect(mut p: Paper, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0, edge: ui.Color = ui.Color.clear(), edge_w: f32 = 1.0) {
+    if w <= 0.0 || h <= 0.0 { return }
+    if fill.a > 0.0 { p.set(fill, false); p.box(x, y, w, h, radius); p.ink.push_str("f\n") }
+    if edge.a > 0.0 && w > edge_w && h > edge_w { p.pen(edge_w, edge); p.box(x + edge_w / 2.0, y + edge_w / 2.0, w - edge_w, h - edge_w, radius - edge_w / 2.0); p.ink.push_str("S\n") }
+}
+
+fn Paper.box(mut p: Paper, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    let r = std.num.min(radius, std.num.min(w, h) / 2.0)
+    if r <= 0.05 { p.num(x); p.num(y); p.num(w); p.num(h); p.ink.push_str("re "); return }
+    // How far the handles of a curve are from its corner, for a quarter of a circle.
+    let k = r * 0.44772
+    let (z, q) = (x + w, y + h)
+    p.num(x + r); p.num(y); p.ink.push_str("m ")
+    p.num(z - r); p.num(y); p.ink.push_str("l ")
+    p.bend(z - k, y, z, y + k, z, y + r)
+    p.num(z); p.num(q - r); p.ink.push_str("l ")
+    p.bend(z, q - k, z - k, q, z - r, q)
+    p.num(x + r); p.num(q); p.ink.push_str("l ")
+    p.bend(x + k, q, x, q - k, x, q - r)
+    p.num(x); p.num(y + r); p.ink.push_str("l ")
+    p.bend(x, y + k, x + k, y, x + r, y)
+    p.ink.push_str("h ")
+}
+fn Paper.bend(mut p: Paper, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) { for v in [a, b, c, d, e, f] { p.num(v) }; p.ink.push_str("c ") }
+
+/// Until `unclip` nothing is drawn outside of this rectangle.
+pub fn Paper.clip(mut p: Paper, x: f32, y: f32, w: f32, h: f32) {
+    p.ink.push_str("q ")
+    p.num(x); p.num(y); p.num(std.num.max(w, 0.0)); p.num(std.num.max(h, 0.0))
+    p.ink.push_str("re W n\n")
+    p.clips += 1u32
+}
+pub fn Paper.unclip(mut p: Paper) {
+    if p.clips == 0u32 { return }
+    p.ink.push_str("Q\n")
+    p.clips -= 1u32
+    // The reader has gone back to what was set before; we do not know it any more, so all is said again.
+    p.fill = NOTHING
+    p.stroke = NOTHING
+    p.width = -1.0
+    p.shade = 254u8
+}
+
+// ----------------------------------------------------------------------------
+// Text
+// ----------------------------------------------------------------------------
+
+/// Who writes a character: a standard font (0 and its code), or one that was lent (its number from 1, and the glyph).
+fn Paper.writer(p: Paper, ch: u32) -> (u64, u32) {
+    let code = code_of(ch)
+    if code != 0u8 { return (0u64, code.to_u32()) }
+    if ch == 9u32 || ch == 10u32 || ch == 13u32 { return (0u64, 32u32) }
+    for k in 0u64..p.fonts.len() { let g = p.fonts[k].glyph(ch); if g != 0u32 { return (k + 1u64, g) } }
+    (0u64, 63u32)
+}
+
+fn Paper.advance(p: Paper, face: Face, who: u64, code: u32, ch: u32) -> f32 {
+    // In a font of one width every letter takes whole columns, whoever writes it.
+    if face == .Mono || face == .MonoBold { return 600.0 * (if who > 0u64 { std.num.max(columns_of(ch), 1u64).to_f64().to_f32() } else { 1.0 }) }
+    if who == 0u64 { standard_width(face, code.to_u8()) } else { p.fonts[who - 1u64].advance(code) }
+}
+priv fn columns_of(ch: u32) -> u64 { if std.text.Char.check(ch) is .Some(c) { std.text.char_width(c) } else { 1u64 } }
+
+/// How wide a text is.
+pub fn Paper.measure(p: Paper, text: str, size: f32, face: Face) -> f32 {
+    let t = std.bytes.of_str(text)
+    let w: f32 = 0.0
+    let at: u64 = 0u64
+    while at < t.len() { let s = vamptap.talk.utf8_at(t, at, t.len()); at += s.len; let (who, code) = p.writer(s.ch); w += p.advance(face, who, code, s.ch) }
+    w * size / 1000.0
+}
+
+/// Writes one line in a box, in the middle of its height. What does not fit goes over the edge; see `cut`.
+pub fn Paper.write(mut p: Paper, text: str, x: f32, y: f32, w: f32, h: f32, pen: Pen) {
+    if text.len() == 0u64 || pen.ink.a <= 0.0 { return }
+    let from = match pen.align { .Left => x, .Center => x + (w - p.measure(text, pen.size, pen.face)) / 2.0, .Right => x + w - p.measure(text, pen.size, pen.face) }
+    // Capitals are about 0.72 high; their middle is the middle of the box.
+    p.text(text, from, y + h / 2.0 + pen.size * 0.36, pen)
+}
+
+/// Writes one line that begins at `x` and stands on `y`.
+pub fn Paper.text(mut p: Paper, text: str, x: f32, y: f32, pen: Pen) {
+    let t = std.bytes.of_str(text)
+    if t.len() == 0u64 || pen.ink.a <= 0.0 || pen.size <= 0.0 { return }
+    p.set(pen.ink, false)
+    let mono = pen.face == .Mono || pen.face == .MonoBold
+    p.ink.push_str("BT ")
+    let at: u64 = 0u64
+    let place = x
+    while at < t.len() {
+        // As many letters as the same font writes.
+        let first = vamptap.talk.utf8_at(t, at, t.len())
+        let (who, _) = p.writer(first.ch)
+        let start = place
+        // A lent letter among letters of one width stands in the middle of its column, and is made narrower if it is too wide for it.
+        let narrow: f32 = 1.0
+        if mono && who > 0u64 {
+            let (cell, own) = (p.advance(pen.face, who, first.ch, first.ch), p.fonts[who - 1u64].advance(p.writer(first.ch).1))
+            if own > cell { narrow = cell / own }
+            start += (cell - own * narrow) / 2.0 * pen.size / 1000.0
+        }
+        if who == 0u64 { p.ink.push_str(match pen.face { .Plain => "/F1 ", .Bold => "/F2 ", .Mono => "/F3 ", .MonoBold => "/F4 " }) } else { p.ink.push_str("/L$who ") }
+        p.num(pen.size)
+        p.ink.push_str("Tf ")
+        p.num(narrow)
+        p.ink.push_str("0 0 -1 ")
+        p.num(start)
+        p.num(y)
+        p.ink.push_str(if who == 0u64 { "Tm (" } else { "Tm <" })
+        while at < t.len() {
+            let s = vamptap.talk.utf8_at(t, at, t.len())
+            let (by, code) = p.writer(s.ch)
+            if by != who { break }
+            at += s.len
+            place += p.advance(pen.face, by, code, s.ch) * pen.size / 1000.0
+            if who == 0u64 {
+                let c = code.to_u8()
+                if c == '(' || c == ')' || c == '\\' { p.ink.push_byte('\\') }
+                p.ink.push_byte(c)
+            } else {
+                p.fonts[who - 1u64].use_glyph(code, s.ch)
+                p.ink.push_hex(code.to_u64(), 4u64, .Upper)
+                if mono { break }
+            }
+        }
+        p.ink.push_str(if who == 0u64 { ") Tj\n" } else { "> Tj\n" })
+    }
+    p.ink.push_str("ET\n")
+}
+
+/// Cuts a text to a width and puts `…` at the end.
+pub fn Paper.cut(p: Paper, text: str, w: f32, size: f32, face: Face) -> str {
+    if p.measure(text, size, face) <= w { return text.clone() }
+    let t = std.bytes.of_str(text)
+    let room = w - p.measure("…", size, face)
+    let at: u64 = 0u64
+    let x: f32 = 0.0
+    while at < t.len() {
+        let s = vamptap.talk.utf8_at(t, at, t.len())
+        let (who, code) = p.writer(s.ch)
+        x += p.advance(face, who, code, s.ch) * size / 1000.0
+        if x > room { break }
+        at += s.len
+    }
+    while at > 0u64 && t[at - 1u64] == ' ' { at -= 1u64 }
+    if room <= 0.0 { "" } else { "${std.text.from_utf8_lossy(t[0u64..at])}…" }
+}
+
+/// Breaks a text into lines, between words where that is possible.
+pub fn Paper.wrap(p: Paper, text: str, w: f32, size: f32, face: Face) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = std.bytes.of_str(text)
+    let from: u64 = 0u64
+    let at: u64 = 0u64
+    let x: f32 = 0.0
+    // Behind the last space, where the line may be broken.
+    let space: u64 = 0u64
+    while at < t.len() {
+        let s = vamptap.talk.utf8_at(t, at, t.len())
+        if s.ch == '\n' {
+            out.push(std.text.from_utf8_lossy(t[from..at]))
+            at += s.len
+            from = at
+            space = at
+            x = 0.0
+            continue
+        }
+        let (who, code) = p.writer(s.ch)
+        let step = p.advance(face, who, code, s.ch) * size / 1000.0
+        if x + step > w && at > from && s.ch != ' ' {
+            let to = if space > from { space } else { at }
+            out.push(std.text.from_utf8_lossy(t[from..to]))
+            from = to
+            at = to
+            space = to
+            x = 0.0
+            continue
+        }
+        x += step
+        at += s.len
+        if s.ch == ' ' { space = at }
+    }
+    if from < t.len() || out.len() == 0u64 { out.push(std.text.from_utf8_lossy(t[from..t.len()])) }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// What runs over pages
+// ----------------------------------------------------------------------------
+
+/// The lower end of running text, above the foot.
+fn Paper.floor(p: Paper) -> f32 { p.h - p.margin - (if p.numbers || p.foot.len() > 0u64 { 14.0 } else { 0.0 }) }
+
+/// Goes to the next page if less than `h` is left on this one. True if it did.
+pub fn Paper.need(mut p: Paper, h: f32) -> bool { if p.y + h <= p.floor() || p.y <= p.margin + 0.5 { false } else { p.page(); true } }
+pub fn Paper.gap(mut p: Paper, h: f32) { p.y += h }
+
+/// Writes a line under the last one; more than one if it is too long.
+pub fn Paper.say(mut p: Paper, text: str, indent: f32, pen: Pen) {
+    let high = pen.size * 1.3
+    let room = p.w - p.margin * 2.0 - indent
+    for x in p.wrap(text, room, pen.size, pen.face) {
+        let _ = p.need(high)
+        p.write(x, p.margin + indent, p.y, room, high, pen)
+        p.y += high
+    }
+}
+
+/// A table with a heading on each page. Columns whose `w` is 0 share what is left over.
+pub fn Paper.table(mut p: Paper, columns: [Column], rows: u64, size: f32, cell: |u64, u64| -> str) {
+    let line = ui.Color.from_rgb(0xD9CDD3u32, 1.0)
+    let pad: f32 = 4.0
+    let high = size * 1.3
+    let fixed: f32 = 0.0
+    let open: u64 = 0u64
+    for c in columns { fixed += c.w; if c.w <= 0.0 { open += 1u64 } }
+    let widths: Vec<f32> = Vec.new()
+    for c in columns { widths.push(if c.w > 0.0 { c.w } else { std.num.max((p.w - p.margin * 2.0 - fixed) / open.to_f64().to_f32(), 30.0) }) }
+    let wide: f32 = 0.0
+    for w in widths { wide += w }
+    let _ = p.need(high * 4.0)
+    p.heading(columns, widths, size, line)
+    for r in 0u64..rows {
+        // The cells first, because the longest says how high the row is.
+        let cells: Vec<Vec<str>> = Vec.new()
+        let most: u64 = 1u64
+        for k in 0u64..columns.len() {
+            let text = cell(r, k)
+            let lines: Vec<str> = if columns[k].wrap { p.wrap(text, widths[k] - pad * 2.0, size, columns[k].face) } else { [p.cut(text, widths[k] - pad * 2.0, size, columns[k].face)] }
+            most = std.num.max(most, lines.len())
+            cells.push(move lines)
+        }
+        if p.y + most.to_f64().to_f32() * high + 3.0 > p.floor() { p.page(); p.heading(columns, widths, size, line) }
+        for i in 0u64..most {
+            // Only a row that is higher than a page is broken.
+            if p.y + high > p.floor() { p.page(); p.heading(columns, widths, size, line) }
+            let x = p.margin
+            for k in 0u64..columns.len() {
+                if i < cells[k].len() { p.write(cells[k][i], x + pad, p.y + 1.5, widths[k] - pad * 2.0, high, Pen { size, face: columns[k].face, align: columns[k].align }) }
+                x += widths[k]
+            }
+            p.y += high
+        }
+        p.y += 3.0
+        p.line(p.margin, p.y, p.margin + wide, p.y, 0.4, line)
+    }
+}
+
+fn Paper.heading(mut p: Paper, columns: [Column], widths: [f32], size: f32, line: ui.Color) {
+    let high = size * 1.3 + 6.0
+    let x = p.margin
+    let wide: f32 = 0.0
+    for w in widths { wide += w }
+    p.rect(p.margin, p.y, wide, high, ui.Color.from_rgb(0xF3ECEFu32, 1.0))
+    for k in 0u64..columns.len() {
+        let name = p.cut(columns[k].title, widths[k] - 8.0, size, .Bold)
+        p.write(name, x + 4.0, p.y, widths[k] - 8.0, high, Pen { size, face: .Bold, align: columns[k].align })
+        x += widths[k]
+    }
+    p.y += high
+    p.line(p.margin, p.y, p.margin + wide, p.y, 0.8, line)
+}

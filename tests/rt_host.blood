@@ -1,0 +1,238 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// What the system tells about itself. It is different on every computer, so these tests look at how
+// the answers fit together.
+
+test "sysctl" {
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let (b, n, mib) = (c.malloc(600), c.malloc(4), c.malloc(80))
+        let name = put(mut c, "hw.memsize")
+        // Without room, only the length.
+        assert c.sysctlbyname(name, 0, n, 0, 0) == 0 && c.u32(n) == 8
+        assert c.sysctlbyname(name, b, n, 0, 0) == 0 && c.u32(n) == 8
+        let size = c.u64(b)
+        assert size > 500000000 && size % 4096 == 0
+        // Also by its number.
+        c.set_i32(mib, 6)
+        c.set_i32(mib + 4, 24)
+        assert c.sysctl(mib, 2, b, n, 0, 0) == 0 && c.u64(b) == size
+        c.set_u32(n, 7)
+        assert c.sysctlbyname(name, b, n, 0, 0) == -1 && c.errno() == rt.ENOMEM
+        // As Wireshark asks for the name of the processor.
+        let brand = put(mut c, "machdep.cpu.brand_string")
+        c.set_u32(n, 20)
+        assert c.sysctlnametomib(brand, mib, n) == 0
+        let count = c.u32(n)
+        assert c.sysctl(mib, count, 0, n, 0, 0) == 0 && c.u32(n) > 3
+        assert c.sysctl(mib, count, b, n, 0, 0) == 0 && c.strlen(b) + 1 == c.u32(n)
+        let none = put(mut c, "nosuch.thing")
+        assert c.sysctlbyname(none, b, n, 0, 0) == -1 && c.errno() == rt.ENOENT
+        assert c.sysctlnametomib(none, mib, n) == -1 && c.errno() == rt.ENOENT
+        // Nobody may change anything.
+        assert c.sysctlbyname(name, 0, 0, b, 8) == -1 && c.errno() == rt.EPERM
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "network interfaces" {
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let (n, b, q, va) = (c.malloc(4), c.malloc(16), c.malloc(40), c.malloc(8))
+        assert c.getifaddrs(n) == 0
+        let all = c.u32(n)
+        let p = all
+        let home = false
+        let s = c.socket(2, 2, 0)
+        c.set_u64(va, q.to_u64())
+        while p != 0 {
+            let (name, a) = (c.u32(p + 4), c.u32(p + 12))
+            if a != 0 && c.u8(a + 1) == 18 {
+                // The address of the card has the number of the interface.
+                let i = c.if_nametoindex(name)
+                assert i != 0 && i == c.u16(a + 2).to_u32()
+                assert c.if_indextoname(i, b) == b && c.strcmp(b, name) == 0
+                // Asking for its flags alone says the same.
+                let _ = c.memset(q, 0, 40)
+                let _ = c.strcpy(q, name)
+                if !std.os.linux() { assert c.ioctl(s, 0xc0206911, va) == 0 && c.u16(q + 16).to_u32() == (c.u32(p + 8) & 0xffff) }
+            }
+            // Loopback has 127.0.0.1 with the mask 255.0.0.0.
+            if a != 0 && c.u8(a + 1) == 2 && c.u32(a + 4) == 0x0100007f { home = (c.u32(p + 8) & 8) != 0 && c.u8(c.u32(p + 16) + 4) == 255 }
+            p = c.u32(p)
+        }
+        assert home
+        c.freeifaddrs(all)
+        let none = put(mut c, "nosuch0")
+        assert c.if_nametoindex(none) == 0 && c.errno() == rt.ENXIO
+        assert c.if_indextoname(9999, b) == 0 && c.errno() == rt.ENXIO
+        assert c.close(s) == 0
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "requests for capture devices, on files that are none" {
+    if std.os.linux() { return }
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let (va, p, list) = (c.malloc(8), c.calloc(1, 40), c.calloc(1, 64))
+        c.set_u64(va, p.to_u64())
+        c.set_u32(p, 1)
+        c.set_u32(p + 4, list)
+        let null = put(mut c, "/dev/null")
+        let (z, s) = (c.open(null, 2, 0), c.socket(2, 2, 0))
+        // BIOCSETF and BIOCGDLTLIST as C of 32 bits numbers them, BIOCPROMISC, BIOCGBLEN.
+        for what in [0x80084267u32, 0xc00c4279, 0x20004269, 0x40044266] {
+            assert c.ioctl(z, what, va) == -1 && c.errno() == 19
+            assert c.ioctl(s, what, va) == -1 && c.errno() == rt.ENXIO
+            assert c.ioctl(-1, what, va) == -1 && c.errno() == rt.EBADF
+        }
+        // More instructions than there may be, or none where the address leads.
+        c.set_u32(p, 0x20000001)
+        assert c.ioctl(z, 0x80084267, va) == -1 && c.errno() == rt.EINVAL
+        assert !c.fault
+        c.set_u32(p, 1)
+        c.set_u32(p + 4, 0xfffffff0)
+        assert c.ioctl(z, 0x80084267, va) == -1 && c.errno() == rt.EFAULT
+    }
+}
+
+test "names of this computer" {
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let (hints, to, a, b, s) = (c.calloc(1, 32), c.calloc(1, 4), c.calloc(1, 16), c.malloc(100), c.malloc(40))
+        let (local, http) = (put(mut c, "localhost"), put(mut c, "http"))
+        // AI_CANONNAME, IPv4, TCP.
+        c.set_i32(hints, 2)
+        c.set_i32(hints + 4, 2)
+        c.set_i32(hints + 8, 1)
+        assert c.getaddrinfo(local, http, hints, to) == 0
+        let p = c.u32(to)
+        assert c.i32(p + 4) == 2 && c.i32(p + 8) == 1 && c.i32(p + 12) == 6 && c.u32(p + 16) == 16 && c.u32(p + 28) == 0
+        assert get(c, c.u32(p + 20)) == "localhost"
+        assert c.u16(c.u32(p + 24) + 2) == 0x5000 && c.u32(c.u32(p + 24) + 4) == 0x0100007f
+        // And back.
+        assert c.getnameinfo(c.u32(p + 24), 16, b, 100, s, 40, 0) == 0 && get(c, b) == "localhost" && get(c, s) == "http"
+        assert c.getnameinfo(c.u32(p + 24), 16, b, 100, s, 40, 10) == 0 && get(c, b) == "127.0.0.1" && get(c, s) == "80"
+        assert c.getnameinfo(c.u32(p + 24), 16, b, 9, 0, 0, 2) == 14
+        c.freeaddrinfo(p)
+        let h = c.gethostbyname(local)
+        assert h != 0 && get(c, c.u32(h)) == "localhost" && c.i32(h + 8) == 2 && c.i32(h + 12) == 4
+        assert c.u32(c.u32(c.u32(h + 16))) == 0x0100007f && c.u32(c.u32(h + 16) + 4) == 0 && c.u32(c.u32(h + 4)) == 0
+        c.set_u8(a + 15, 1)
+        let h = c.gethostbyaddr(a, 16, 30)
+        assert h != 0 && get(c, c.u32(h)).starts_with("localhost") && c.i32(h + 8) == 30 && c.i32(h + 12) == 16
+        let bad = put(mut c, "no such name")
+        assert c.gethostbyname(bad) == 0 && c.i32(rt.var_h_errno) == 1
+        assert c.getaddrinfo(bad, 0, hints, to) == 8
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "a folder is read when its first name is asked for" {
+    provide { std.sys.Host, rt.System } {
+        let c = new_machine()
+        let dir = put(mut c, "/tmp/vt_dir_${c.getpid()}")
+        let one = put(mut c, "/tmp/vt_dir_${c.getpid()}/one")
+        assert c.opendir(dir) == 0 && c.errno() == rt.ENOENT
+        assert c.mkdir(dir, 0o700) == 0
+        let early = c.opendir(dir)
+        let late = c.opendir(dir)
+        let fd = c.open(one, 0x0601, 0o600)
+        assert fd >= 0 && c.close(fd) == 0
+        assert names_in(mut c, early) == ". .. one"
+        assert names_in(mut c, early) == ""
+        // Deleted before it is asked for: not there. Again from the start: as it is now.
+        assert c.unlink(one) == 0
+        assert names_in(mut c, late) == ". .."
+        c.rewinddir(early)
+        assert names_in(mut c, early) == ". .."
+        assert c.rmdir(dir) == 0
+        c.rewinddir(early)
+        assert c.readdir(early) == 0
+        assert c.closedir(early) == 0 && c.closedir(late) == 0
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+fn names_in(mut c: rt.Cx, d: u32) -> str needs { rt.Os } {
+    let all: Vec<str> = []
+    loop {
+        let e = c.readdir(d)
+        if e == 0 { break }
+        all.push(get(c, e + 21))
+    }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "cpu_count, PoolTasks laziness, and /proc/self/status thread parser" {
+    provide { std.sys.Host, rt.System } {
+        // Adding std.tasks.PoolTasks to rt.System must remain lazy: zero worker threads spawned
+        // before scope/fork {} is entered, so single-threaded CLI processes stay single-threaded.
+        assert rt.Os.is_single_threaded()
+        assert rt.Os.cpu_count() >= 1u64
+        assert rt.parse_proc_status_threads(b"Name:\tvamptap\nThreads:\t1\nSigQ:\t0/1\n") == .Some(1u64)
+        assert rt.parse_proc_status_threads(b"Name:\tvamptap\nThreads:   12\n") == .Some(12u64)
+        assert rt.parse_proc_status_threads(b"Threads:\t4") == .Some(4u64)
+        assert rt.parse_proc_status_threads(b"Name:\tvamptap\nPid:\t42\n") is .None
+        assert rt.parse_proc_status_threads(b"Threads:\tinvalid\n") is .None
+    }
+}
+
+test "fork is refused inside multi-threaded PoolTasks while CoW on_copies succeeds in desk and threaded modes" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let k_cores = put(mut c, "VAMPTAP_CORES")
+        let v_cores = put(mut c, "4")
+        let _ = c.setenv(k_cores, v_cores, 1i32)
+        c.free(k_cores)
+        c.free(v_cores)
+
+        // Desk mode (`BELL != 0`): CoW-cloned threaded `on_copies` succeeds safely without calling fork(2).
+        c.set_u32(vamptap.over.BELL, 1u32)
+        let desk_pieces: u32 = 0u32
+        let desk_ok = vamptap.over.on_copies(mut c, 512u32, 64u32, |mut w, h| {
+            let _ = w.brk
+            while h.next() is .Some(first) { h.say(first, b"d") }
+        }, |mut c, i, b| {
+            let _ = (c.brk, b.len())
+            if i != vamptap.over.TICK { desk_pieces = desk_pieces + 1u32 }
+            true
+        })
+        c.set_u32(vamptap.over.BELL, 0u32)
+        assert desk_ok && desk_pieces == 8u32
+
+        // With an active PoolTasks worker thread, OS reports > 1 thread: split() MUST still return -ENOSYS,
+        // while threaded CoW on_copies() succeeds safely without fork(2).
+        let started = std.sync.Channel.unbounded<bool>()
+        let stop = std.sync.Channel.unbounded<bool>()
+        let checked = scope {
+            let worker = fork {
+                let _ = started.send(true)
+                let _ = try { stop.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+            }
+            let _ = try { started.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+            let single = rt.Os.is_single_threaded()
+            let split_res = rt.Os.split()
+            let mt_pieces: u32 = 0u32
+            let mt_ok = vamptap.over.on_copies(mut c, 512u32, 64u32, |mut w, h| {
+                let _ = w.brk
+                while h.next() is .Some(first) { h.say(first, b"m") }
+            }, |mut c, i, b| {
+                let _ = (c.brk, b.len())
+                if i != vamptap.over.TICK { mt_pieces = mt_pieces + 1u32 }
+                true
+            })
+            let _ = stop.send(true)
+            let _ = std.tasks.Task.join(move worker)
+            (!single) && split_res == 0i32 - rt.ENOSYS && mt_ok && mt_pieces == 8u32
+        }
+        std.sync.Channel.release(move started)
+        std.sync.Channel.release(move stop)
+        assert checked
+    }
+}

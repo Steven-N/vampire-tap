@@ -1,0 +1,214 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What is in a folder: reading it, putting it in order, and the words for it. No drawing here.
+
+namespace vamptap.files
+
+pub struct File {
+    name: str
+    folder: bool = false
+    size: u64 = 0u64
+    /// When it was changed, in seconds since 1970, or 0.
+    time: i64 = 0i64
+    hidden: bool = false
+}
+
+/// A line of the list of file types: `All Capture Files`, and the ends that belong to it. No ends: every file.
+pub struct Type { words: str, ends: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Name, Size, Time }
+
+/// Reads a folder. Each file is asked for its size, so a large folder on a slow disk takes its time: never call it on the window's thread.
+pub fn look_in(dir: str) -> Result<Vec<File>, str> needs { std.sys.Fs } {
+    try {
+        let out: Vec<File> = Vec.new()
+        for e in std.sys.Fs.list(dir)? {
+            let f = File { name: e.name.clone(), folder: e.kind is .Dir, hidden: e.hidden || e.name.starts_with(".") }
+            // A link counts as what it leads to. One that leads nowhere is a file of no size.
+            try {
+                let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(under(dir, e.name)))?
+                f.folder = s.kind is .Dir
+                f.size = s.len
+                f.time = s.modified.ns / 1000000000i64
+            } catch { std.sys.IoError { .. } => {} }
+            out.push(f)
+        }
+        .Ok(out)
+    } catch { std.sys.IoError { kind, .. } => .Err(vamptap.file_trouble(kind)) }
+}
+
+// ============================================================================
+// Paths
+// ============================================================================
+
+pub fn under(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// The folder that holds a path. That of `/` is `/`.
+pub fn above(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    while end > 0u64 && path.byte(end - 1u64) != 47u8 { end -= 1u64 }
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    if end == 0u64 { "/" } else { path[0u64..end].clone() }
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let at = end
+    while at > 0u64 && path.byte(at - 1u64) != 47u8 { at -= 1u64 }
+    if at == end { "/" } else { path[at..end].clone() }
+}
+
+/// The folders on the way to a path, with the words for each. Inside the home folder the way begins there.
+pub fn way(dir: str, home: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let inside = home.len() > 1u64 && (dir == home || dir.starts_with("$home/"))
+    let at = if inside { out.push((leaf(home), home.clone())); home.len() } else { out.push(("/", "/")); 0u64 }
+    let rest = dir[at..dir.len()].clone()
+    for part in rest.split("/") {
+        if part.len() == 0u64 { continue }
+        let last = out[out.len() - 1u64].1.clone()
+        out.push((part.clone(), under(last, part)))
+    }
+    out
+}
+
+/// A typed path: `~` is the home folder, and one that does not begin at the root is seen from `dir`.
+pub fn full(typed: str, dir: str, home: str) -> str {
+    let t = typed.trim()
+    if t == "~" { return home.clone() }
+    if t.starts_with("~/") { return under(home, t[2u64..t.len()]) }
+    if t.starts_with("/") { return if t.len() > 1u64 && t.ends_with("/") { t[0u64..t.len() - 1u64].clone() } else { t.clone() } }
+    under(dir, t)
+}
+
+// ============================================================================
+// Order
+// ============================================================================
+
+priv fn low(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+priv fn digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// By name as people read it: small and capital letters are the same, and `trace 9` comes before `trace 10`.
+pub fn compare(a: str, b: str) -> Ordering {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        if digit(a.byte(i)) && digit(b.byte(j)) {
+            while i < a.len() && a.byte(i) == 48u8 { i += 1u64 }
+            while j < b.len() && b.byte(j) == 48u8 { j += 1u64 }
+            let m = i
+            let n = j
+            while m < a.len() && digit(a.byte(m)) { m += 1u64 }
+            while n < b.len() && digit(b.byte(n)) { n += 1u64 }
+            if m - i != n - j { return (m - i).cmp(n - j) }
+            while i < m {
+                if a.byte(i) != b.byte(j) { return a.byte(i).cmp(b.byte(j)) }
+                i += 1u64
+                j += 1u64
+            }
+            continue
+        }
+        let x = low(a.byte(i))
+        let y = low(b.byte(j))
+        if x != y { return x.cmp(y) }
+        i += 1u64
+        j += 1u64
+    }
+    let rest = (a.len() - i).cmp(b.len() - j)
+    if rest is .Equal { std.bytes.of_str(a).cmp(std.bytes.of_str(b)) } else { rest }
+}
+
+/// Whether two names are one file. A Mac's disk takes `Trace.pcap` and `trace.pcap` for the same.
+pub fn same_name(a: str, b: str) -> bool { if std.os.target() is .MacOs { vamptap.lower_case(a) == vamptap.lower_case(b) } else { a == b } }
+
+/// Whether the word is somewhere in the name, in small or capital letters.
+pub fn has(name: str, word: str) -> bool {
+    if word.len() == 0u64 { return true }
+    if word.len() > name.len() { return false }
+    for k in 0u64..name.len() - word.len() + 1u64 {
+        let same = true
+        for i in 0u64..word.len() { if low(name.byte(k + i)) != low(word.byte(i)) { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether a file belongs to a type. `trace.pcapng.gz` belongs to `pcapng.gz` and to `gz`.
+pub fn Type.holds(t: Type, name: str) -> bool {
+    if t.ends.len() == 0u64 { return true }
+    for e in t.ends {
+        if name.len() > e.len() + 1u64 && name.byte(name.len() - e.len() - 1u64) == 46u8 {
+            let same = true
+            for i in 0u64..e.len() { if low(name.byte(name.len() - e.len() + i)) != low(e.byte(i)) { same = false; break } }
+            if same { return true }
+        }
+    }
+    false
+}
+
+/// Which files are shown, and in which order. Folders are always first.
+pub fn order(files: [File], word: str, kind: Option<Type>, hidden: bool, only_folders: bool, by: Sort, down: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for k in 0u64..files.len() {
+        let f = files[k]
+        if f.hidden && !hidden { continue }
+        if only_folders && !f.folder { continue }
+        if !has(f.name, word) { continue }
+        if !f.folder && kind is .Some(t) { if !t.holds(f.name) { continue } }
+        out.push(k.to_u32())
+    }
+    out.sort_by({ (x: u32, y: u32) -> Ordering =>
+        let a = files[x.to_u64()]
+        let b = files[y.to_u64()]
+        if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+        let first: Ordering = match by {
+            .Name => .Equal
+            .Size => if a.folder { .Equal } else { a.size.cmp(b.size) }
+            .Time => a.time.cmp(b.time)
+        }
+        let o = if first is .Equal { compare(a.name, b.name) } else { first }
+        // Folders keep their order when files are sorted by size.
+        if down && !(a.folder && by == .Size) { match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } else { o }
+    })
+    out
+}
+
+// ============================================================================
+// Words
+// ============================================================================
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: i64) -> str { if n < 10i64 { "0$n" } else { "$n" } }
+
+/// `Today 18:03`, `24 Dec 18:03`, `24 Dec 2025`. `zone` is what the clock here is ahead of UTC, in seconds.
+pub fn when(time: i64, now: i64, zone: i64) -> str {
+    if time <= 0i64 { return "" }
+    let t = time + zone
+    let day = t / 86400i64
+    let today = (now + zone) / 86400i64
+    let clock = "${two(t % 86400i64 / 3600i64)}:${two(t % 3600i64 / 60i64)}"
+    if day == today { return "Today $clock" }
+    if day + 1i64 == today { return "Yesterday $clock" }
+    let (year, month, d) = vamptap.graph.civil(day)
+    let (this_year, _, _) = vamptap.graph.civil(today)
+    let words = "$d ${MONTHS[(month - 1i64).to_u64()]}"
+    if year == this_year { "$words $clock" } else { "$words $year" }
+}
+
+/// `4.1 kB`, as the program shows sizes everywhere.
+pub fn size(n: u64) -> str {
+    if n < 1000u64 { return "$n B" }
+    let names: [str; 5] = ["kB", "MB", "GB", "TB", "PB"]
+    let k = 0u64
+    let v = n
+    while v >= 1000000u64 && k < 4u64 { v /= 1000u64; k += 1u64 }
+    let tenths = (v + 50u64) / 100u64
+    if tenths >= 10000u64 && k < 4u64 { return "1 ${names[k + 1u64]}" }
+    if tenths >= 100u64 { "${(v + 500u64) / 1000u64} ${names[k]}" } else if tenths % 10u64 == 0u64 { "${tenths / 10u64} ${names[k]}" } else { "${tenths / 10u64}.${tenths % 10u64} ${names[k]}" }
+}

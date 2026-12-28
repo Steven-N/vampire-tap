@@ -1,0 +1,218 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/rfc7468.c by port/. Do not edit.
+//   rfc7468.c
+//
+//   Implements loading of files in the format specified by RFC 7468.
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.wiretap_rfc7468
+
+const S: u32 = ws.at.wiretap_rfc7468_ro
+const D: u32 = ws.at.wiretap_rfc7468_rw
+const F: u32 = ws.at.wiretap_rfc7468_fn
+
+const WTAP_OPEN_ERROR: i32 = -1
+const PREEB_BEGIN_LEN: u32 = 11
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const SEEK_SET: i32 = 0
+const WTAP_ENCAP_RFC7468: i32 = 202
+const WTAP_TSPREC_SEC: i32 = 0
+const WTAP_OPEN_MINE: i32 = 1
+const WTAP_ERR_BAD_FILE: i32 = -13
+const LINE_TYPE_POSTEB: u32 = 1
+const LINE_TYPE_PREEB: u32 = 0
+const POSTEB_BEGIN_LEN: u32 = 9
+const LINE_TYPE_OTHER: u32 = 2
+const INT_MAX: u32 = 2147483647
+const INT_MAX_i32: i32 = 2147483647
+const rfc7468_file_type_subtype: u32 = D + 0
+const PREEB_BEGIN: u32 = S + 0
+const POSTEB_BEGIN: u32 = S + 152
+const rfc7468_blocks_supported: u32 = S + 76
+const rfc7468_info: u32 = S + 12
+const fn_rfc7468_read: u32 = F + 0
+const fn_rfc7468_seek_read: u32 = F + 1
+
+@inline(always) @overflow(wrap)
+fn g_strdup_inline(mut c: rt.Cx, str_: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    return c.g_strdup(str_)?
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_clean(mut c: rt.Cx, buffer: u32) needs { rt.World } {
+    c.set_u32(buffer + 8, 0)
+    c.set_u32(buffer + 12, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_length(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer + 12) - c.u32(buffer + 8)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rfc7468_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(2048)?
+    let initial_chunk = fp
+    // To detect whether this file matches our format, we need to find the
+    // first pre-encapsulation boundary, which may be located anywhere in the file,
+    // since it may be preceded by explanatory text. However, we don't want to
+    // read the entire file to find it, since the file may be huge, and detection
+    // needs to be fast. Therefore, we'll assume that if the boundary exists,
+    // it's located within a small initial chunk of the file. The size of
+    // the chunk was chosen arbitrarily.
+    let initial_chunk_size: i32 = c.file_read(initial_chunk, 2048, c.u32(wth))?
+    if initial_chunk_size < 0 {
+        c.set_i32(err, c.file_error(c.u32(wth), err_info)?)
+        c.leave(fp)
+        return WTAP_OPEN_ERROR
+    }
+    let chunk_end_ptr: u32 = initial_chunk + initial_chunk_size.to_u32()
+    // Try to find a line that starts with PREEB_BEGIN in the initial chunk.
+    let line_ptr: u32 = initial_chunk
+    while true {
+        if (chunk_end_ptr - line_ptr).to_i32().to_u32() < PREEB_BEGIN_LEN {
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        if c.memcmp(line_ptr, PREEB_BEGIN, PREEB_BEGIN_LEN) == 0 {
+            break
+        }
+        // Try next line.
+        let lf_ptr: u32 = c.memchr(line_ptr, 10, (chunk_end_ptr - line_ptr).to_i32().to_u32())
+        if lf_ptr == 0 {
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        line_ptr = lf_ptr + 1
+    }
+    if c.file_seek(c.u32(wth), 0, SEEK_SET, err)? == -1 {
+        c.leave(fp)
+        return WTAP_OPEN_ERROR
+    }
+    c.set_i32(wth + 12, c.i32(rfc7468_file_type_subtype))
+    c.set_i32(wth + 92, WTAP_ENCAP_RFC7468)
+    c.set_u32(wth + 16, 0)
+    c.set_i32(wth + 96, WTAP_TSPREC_SEC)
+    c.set_u32(wth + 76, fn_rfc7468_read)
+    c.set_u32(wth + 80, fn_rfc7468_seek_read)
+    c.leave(fp)
+    return WTAP_OPEN_MINE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_rfc7468(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(rfc7468_file_type_subtype, c.wtap_register_file_type_subtype(rfc7468_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 92, c.i32(rfc7468_file_type_subtype))?  // "RFC7468"
+}
+
+@overflow(wrap)
+fn rfc7468_read_line(mut c: rt.Cx, fh: u32, line_type: u32, buf: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(131)?
+    let line_chunk = fp
+    // Make the chunk size large enough that most lines can fit in a single chunk.
+    // Strict RFC 7468 syntax only allows up to 64 characters per line, but we provide
+    // some leeway to accommodate nonconformant producers and explanatory text.
+    // The 3 extra bytes are for the trailing CR+LF and NUL terminator.
+    let line_chunk_end: u32 = 0
+    if ({ line_chunk_end = c.file_getsp(line_chunk, 131, fh)?; line_chunk_end } == 0) {
+        c.set_i32(err, c.file_error(fh, err_info)?)
+        c.leave(fp)
+        return false
+    }
+    // First chunk determines the line type.
+    if c.memcmp(line_chunk, PREEB_BEGIN, PREEB_BEGIN_LEN) == 0 {
+        c.set_u32(line_type, LINE_TYPE_PREEB)
+    } else {
+        if c.memcmp(line_chunk, POSTEB_BEGIN, POSTEB_BEGIN_LEN) == 0 {
+            c.set_u32(line_type, LINE_TYPE_POSTEB)
+        } else {
+            c.set_u32(line_type, LINE_TYPE_OTHER)
+        }
+    }
+    while true {
+        let line_chunk_len: u32 = (line_chunk_end - line_chunk).to_i32().to_u32()
+        if line_chunk_len > INT_MAX - ws_buffer_length(mut c, buf) {
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, c.g_strdup_printf(S + 162, c.va([INT_MAX_i32.to_u64()]))?)  // "File contains an encoding larger than the maximum of %d..."
+            c.leave(fp)
+            return false
+        }
+        c.ws_buffer_append(buf, line_chunk, line_chunk_len)?
+        if c.i8(line_chunk_end - 1).to_i32() == 10 || c.file_eof(fh) {
+            break
+        }
+        if ({ line_chunk_end = c.file_getsp(line_chunk, 131, fh)?; line_chunk_end } == 0) {
+            c.set_i32(err, c.file_error(fh, err_info)?)
+            c.leave(fp)
+            return false
+        }
+    }
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+fn rfc7468_read_impl(mut c: rt.Cx, wth: u32, fh: u32, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let line_type = fp
+    ws_buffer_clean(mut c, rec + 232)
+    let saw_preeb: bool = false
+    while true {
+        if !rfc7468_read_line(mut c, fh, line_type, rec + 232, err, err_info)? {
+            if c.i32(err) != 0 || !saw_preeb {
+                c.leave(fp)
+                return false
+            }
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, g_strdup_inline(mut c, S + 100)?)  // "Missing post-encapsulation boundary at end of file"
+            c.leave(fp)
+            return false
+        }
+        if saw_preeb {
+            if c.u32(line_type) == LINE_TYPE_POSTEB {
+                break
+            }
+        } else {
+            if c.u32(line_type) == LINE_TYPE_PREEB {
+                saw_preeb = true
+            }
+        }
+    }
+    c.wtap_setup_packet_rec(rec, c.i32(wth + 92))
+    c.set_u32(rec + 4, 0)
+    c.set_i64(rec + 16, 0)
+    c.set_i32(rec + 24, 0)
+    c.set_u32(rec + 40, ws_buffer_length(mut c, rec + 232))
+    c.set_u32(rec + 44, ws_buffer_length(mut c, rec + 232))
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+fn rfc7468_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_i64(data_offset, c.file_tell(c.u32(wth)))
+    return rfc7468_read_impl(mut c, wth, c.u32(wth), rec, err, err_info)?
+}
+
+@overflow(wrap)
+fn rfc7468_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.file_seek(c.u32(wth + 4), seek_off, SEEK_SET, err)? < 0 {
+        return false
+    }
+    return rfc7468_read_impl(mut c, wth, c.u32(wth + 4), rec, err, err_info)?
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => rt.int(rfc7468_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        1u32 => rt.int(rfc7468_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        _ => c.bad_call()?
+    }
+}

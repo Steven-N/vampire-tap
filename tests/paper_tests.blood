@@ -1,0 +1,175 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The PDF writer: the file is read back here, object by object.
+
+namespace vamptap.paper.tests
+
+priv fn has(b: [u8], text: str) -> bool { place(b, text, 0u64) is .Some(_) }
+priv fn place(b: [u8], text: str, from: u64) -> Option<u64> { let k = std.bytes.find(b, from, b.len(), std.bytes.of_str(text)); if k < b.len() { .Some(k) } else { .None } }
+priv fn number(b: [u8], from: u64) -> u64 { let v: u64 = 0u64; let k = from; while k < b.len() && b[k] >= '0' && b[k] <= '9' { v = v * 10u64 + (b[k] - '0').to_u64(); k += 1u64 }; v }
+
+/// What is drawn on the pages: all streams, unpacked, one after the other.
+priv fn drawn(b: [u8]) -> str {
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    while place(b, "/Length ", at) is .Some(k) {
+        let n = number(b, k + 8u64)
+        let .Some(s) = place(b, "stream\n", k) else { break }
+        let from = s + 7u64
+        let packed = place(b[k..s], "/FlateDecode", 0u64) is .Some(_)
+        if packed { let x = std.compress.deflate.inflate_zlib(b[from..(from + n)], std.compress.deflate.Options {}) catch { _ => Vec.new() }; assert x.len() > 0u64; o.push_bytes(x.view_of()) } else { o.push_bytes(b[from..(from + n)]) }
+        assert std.text.from_utf8_lossy(b[(from + n)..(from + n + 10u64)]) == "\nendstream"
+        at = from + n
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// Every place in the table is the place of its object, and the end of the file points to the table.
+priv fn sound(b: [u8]) -> bool {
+    let at: u64 = 0u64
+    let last: Option<u64> = .None
+    while place(b, "startxref\n", at) is .Some(k) { last = .Some(k); at = k + 1u64 }
+    let .Some(end) = last else { return false }
+    let table = number(b, end + 10u64)
+    if !std.text.from_utf8_lossy(b[table..(table + 7u64)]).starts_with("xref\n0 ") { return false }
+    let n = number(b, table + 7u64)
+    let .Some(first) = place(b, "0000000000 65535 f \n", table) else { return false }
+    for k in 1u64..n {
+        let line = first + k * 20u64
+        let want = std.bytes.of_str("$k 0 obj\n")
+        let from = number(b, line)
+        if from + want.len() > b.len() || !std.bytes.eq(b[from..(from + want.len())], want) { return false }
+        if std.text.from_utf8_lossy(b[(line + 10u64)..(line + 20u64)]) != " 00000 n \n" { return false }
+    }
+    n > 4u64 && has(b, "/Size $n ") && has(b, "%%EOF")
+}
+
+test "the table of the file says where each object is" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "Grüße 🦇")
+    p.foot = "office.pcapng"
+    for k in 0u64..3u64 { if k > 0u64 { p.page() }; p.write("Page $k", 40.0, 40.0, 200.0, 18.0, vamptap.paper.Pen { size: 11.0 }) }
+    assert p.count() == 3u64
+    let b = p.done()
+    assert std.text.from_utf8_lossy(b[0u64..8u64]) == "%PDF-1.5" && sound(b)
+    assert has(b, "/Count 3 ") && has(b, "/MediaBox [0 0 595.28 841.89 ]")
+    // The title in UTF-16, with the pair for what is beyond it.
+    assert has(b, "/Title <FEFF0047007200FC00DF00650020D83EDD87>")
+    let text = drawn(b)
+    assert text.contains("(Page 0) Tj") && text.contains("(Page 2) Tj") && text.contains("(1 / 3) Tj") && text.contains("(3 / 3) Tj") && text.contains("(office.pcapng) Tj")
+    // Without a foot there is none.
+    let q = vamptap.paper.Paper.new(vamptap.paper.LETTER, "")
+    q.numbers = false
+    let c = q.done()
+    assert sound(c) && !drawn(c).contains("Tj") && has(c, "[0 0 612 792 ]")
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "widths are those of Helvetica and Courier" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    // H 722, e 556, l 222, o 556; bold 722, 556, 278, 611.
+    assert near(p.measure("Hello", 10.0, .Plain), 22.78) && near(p.measure("Hello", 10.0, .Bold), 24.45)
+    assert near(p.measure("Hello", 10.0, .Mono), 30.0) && near(p.measure("", 10.0, .Plain), 0.0)
+    // Bold signs beyond ASCII, one by one.
+    assert near(p.measure("µ", 100.0, .Bold), 61.1) && near(p.measure("“", 100.0, .Bold), 50.0) && near(p.measure("ß", 100.0, .Bold), 61.1) && near(p.measure("…", 100.0, .Bold), 100.0)
+    assert near(p.measure("é€–", 100.0, .Plain), 55.6 * 3.0)
+}
+
+test "letters are written in the font's own numbers, and signs that would end a text are kept" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    p.numbers = false
+    p.text("a(b)\\c é € – “x”", 10.0, 20.0, vamptap.paper.Pen {})
+    p.text("日本", 10.0, 40.0, vamptap.paper.Pen {})
+    let packed = p.done()
+    let .Some(k) = place(packed, "/Length ", 0u64) else { assert false; return }
+    let .Some(from) = place(packed, "stream\n", k) else { assert false; return }
+    let o = std.compress.deflate.inflate_zlib(packed[(from + 7u64)..(from + 7u64 + number(packed, k + 8u64))], std.compress.deflate.Options {}) catch { _ => Vec.new() }
+    let want = std.bytes.Bytes.new()
+    want.push_str("(a\\(b\\)\\\\c ")
+    want.push_bytes([0xE9u8, 32u8, 0x80u8, 32u8, 0x96u8, 32u8, 0x93u8, 'x', 0x94u8])
+    want.push_str(") Tj")
+    assert std.bytes.find(o.view_of(), 0u64, o.len(), want.view_of()) < o.len()
+    // Nobody has these letters.
+    assert has(o, "(??) Tj")
+}
+
+test "a text is broken between words, and cut with a mark" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    let w = p.measure("The quick brown", 10.0, .Plain) + 0.5
+    let lines = p.wrap("The quick brown fox jumps\nover", w, 10.0, .Plain)
+    assert lines.len() == 3u64 && lines[0u64] == "The quick brown " && lines[1u64] == "fox jumps" && lines[2u64] == "over"
+    // A word longer than the line is broken anywhere, and nothing gets lost.
+    let long = "x".repeat(100u64)
+    let pieces = p.wrap(long, 50.0, 10.0, .Plain)
+    let sum: u64 = 0u64
+    for x in pieces { sum += x.len(); assert p.measure(x, 10.0, .Plain) <= 50.0 }
+    assert sum == 100u64 && pieces.len() == 10u64
+    let short = p.cut("The quick brown fox", w, 10.0, .Plain)
+    assert short.ends_with("…") && p.measure(short, 10.0, .Plain) <= w && short.len() > 12u64
+    assert p.cut("The quick", w, 10.0, .Plain) == "The quick" && p.cut("abc", 1.0, 10.0, .Plain) == ""
+}
+
+test "a table goes on over the pages with its heading" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    let columns = [vamptap.paper.Column { title: "No.", w: 40.0, align: .Right }, vamptap.paper.Column { title: "Info", w: 0.0, wrap: true }]
+    p.table(columns, 150u64, 9.0, |r, c| if c == 0u64 { "${r + 1u64}" } else if r == 5u64 { "many words ".repeat(40u64) } else { "row $r" })
+    let n = p.count()
+    let text = drawn(p.done())
+    let heads: u64 = 0u64
+    let at: u64 = 0u64
+    let b = std.bytes.of_str(text)
+    while place(b, "(Info) Tj", at) is .Some(k) { heads += 1u64; at = k + 1u64 }
+    assert n >= 3u64 && heads == n
+    for r in 0u64..150u64 { if r != 5u64 { assert text.contains("(row $r) Tj") } }
+}
+
+test "running text goes to the next page at the margin" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    for k in 0u64..100u64 { p.say("line $k", 0.0, vamptap.paper.Pen { size: 10.0 }) }
+    assert p.count() == 2u64 && p.y > 300.0 && p.y < 700.0
+    assert p.need(1000.0) && p.count() == 3u64 && !p.need(1000.0)
+}
+
+test "colours, lines and shapes are said once and forgotten after a clip" {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+    p.numbers = false
+    let red = ui.Color.from_rgb(0xFF0000u32, 1.0)
+    p.rect(10.0, 10.0, 20.0, 20.0, red)
+    p.rect(40.0, 10.0, 20.0, 20.0, red)
+    p.clip(0.0, 0.0, 100.0, 100.0)
+    p.unclip()
+    p.rect(70.0, 10.0, 20.0, 20.0, ui.Color.with_alpha(red, 0.5))
+    // What can not be drawn is left out.
+    p.line(0.0, 0.0, 10.0, 0.0, 0.0, red)
+    p.path([(1.0, 1.0)], 1.0, red)
+    let b = p.done()
+    let text = drawn(b)
+    assert text.contains("1 0 0 rg\n10 10 20 20 re f\n40 10 20 20 re f\n") && text.contains("q 0 0 100 100 re W n\nQ\n")
+    assert has(b, "/G128 << /ca 0.502 /CA 0.502 >>") && !text.contains(" l S")
+}
+
+test "a lent font writes what the standard ones lack, and only its letters go into the file" {
+    provide { std.sys.Host } {
+        let p = vamptap.paper.Paper.new(vamptap.paper.A4, "")
+        assert p.lend([1u8, 2u8, 3u8]) is .Some(_)
+        let size: u64 = 0u64
+        for path in vamptap.paper.font_files() {
+            let data = std.sys.Fs.read(path) catch { _ => Vec.new() }
+            if data.len() == 0u64 { continue }
+            size = data.len()
+            assert p.lend(move data) is .None
+            break
+        }
+        // A computer without any of these fonts has nothing to try.
+        if size > 0u64 {
+            p.write("Кириллица and Ελληνικά", 40.0, 40.0, 300.0, 18.0, vamptap.paper.Pen {})
+            let b = p.done()
+            assert sound(b) && b.len() < 60000u64 && b.len() < size / 5u64
+            assert has(b, "/Subtype /CIDFontType2") && has(b, "/ToUnicode ")
+            // К is U+041A, and can be copied out of the file again.
+            let text = drawn(b)
+            assert text.contains("<041A>") && text.contains("( and ) Tj")
+        }
+    }
+}

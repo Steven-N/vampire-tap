@@ -1,0 +1,375 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.filter_field
+
+/// `tshark -G fields`, written to a file beforehand. The tests that need it are skipped without it.
+priv fn all_names(path: str) -> Option<Names> needs { std.sys.Fs } {
+    let file = match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(_) => return .None }
+    let n = Names.new()
+    let d = file.view_of()
+    let i: u64 = 0u64
+    while i < d.len() {
+        let end = std.bytes.find(d, i, d.len(), std.bytes.of_str("\n"))
+        let cells = std.text.split((std.text.from_utf8_slice(d[i..end]) ?? ""), "\t")
+        if cells.len() >= 3u64 {
+            if cells[0u64] == "P" { n.add(cells[2u64], cells[1u64], "FT_PROTOCOL") }
+            else if cells.len() > 3u64 { n.add(cells[2u64], cells[1u64], cells[3u64]) }
+        }
+        i = end + 1u64
+    }
+    n.build()
+    .Some(move n)
+}
+
+test "names are found" {
+    let n = Names.new()
+    n.add("tcp.port", "Source or Destination Port", "FT_UINT16")
+    n.add("tcp", "Transmission Control Protocol", "FT_PROTOCOL")
+    n.add("tcp.port", "Again", "FT_UINT16")
+    n.add("tcpcl", "TCP Convergence Layer", "FT_PROTOCOL")
+    n.add("dns.id", "Transaction ID", "FT_UINT16")
+    n.add("DNS.Odd", "Written large", "FT_STRING")
+    n.build()
+    assert n.len() == 5u64
+    let o = n.offer("TC", 10u64)
+    assert [n.name(k.to_u64()) for k in o] == ["tcp.port", "tcp", "tcpcl"]
+    assert n.find("dns.odd") is .Some(k) && n.name(k) == "DNS.Odd" && n.kind(k) == .Text && n.label(k) == "Written large"
+    assert n.find("dns.") is .None
+    assert [n.name(k.to_u64()) for k in n.offer("port", 10u64)] == ["tcp.port"]
+}
+
+priv fn book() -> Book { Book { names: Names.few(), macros: ["private_ip"], history: ["tcp.port == 443 and ip", "dns"], saved: [Saved { name: "Web", text: "tcp.port == 80 || tcp.port == 443" }] } }
+
+test "what fits at the caret" {
+    assert at("") == .Test && at("tc") == .Test && at("ip and tc") == .Test && at("!(tc") == .Test
+    assert at("tcp.port ") == .Compare && at("len(tcp) ") == .Compare && at("ip.src[0:2] ") == .Compare
+    assert at("len(tc") == .Argument && at("max(tcp.srcport, tc") == .Argument
+    assert at("tcp.port == ") == .Against && at("tcp.port==") == .Against && at("ip.src != 1") == .Against && at("dns contains ") == .Against
+    assert at("tcp.port in {") == .Member && at("tcp.port in {80, ") == .Member && at("tcp.port in {80 ") == .Member
+    assert at("tcp.port == 80 ") == .Join && at("tcp.port in {80} ") == .Join && at("(ip) ") == .Join && at("dns contains \"a b\" ") == .Join
+    assert at("dns contains \"a b") == .Nowhere && at("dns matches \"a\\\"b") == .Nowhere && at("ip.src[0") == .Nowhere
+    assert at("ip.src == 10.0.0.0/8 a") == .Join && at("eth.addr == ff:ff:ff:ff:ff:ff ") == .Join
+    assert spot("ip and tcp.port == 8", 20u64).field == "tcp.port"
+    // The whole word is replaced, not only what is before the caret.
+    let s = spot("ip.sr == 1", 3u64)
+    assert s.from == 0u64 && s.to == 5u64
+}
+
+priv fn at(t: str) -> Place { spot(t, t.len()).place }
+
+priv fn first(t: str) -> str {
+    let o = complete(t, t.len(), book(), [], true)
+    if o.list.len() > 0u64 { o.take(0u64, t).0 } else { "" }
+}
+
+test "a word is completed" {
+    let b = book()
+    assert first("ip and tcp.po") == "ip and tcp.port"
+    assert first("tcp.port =") == ""
+    assert first("tcp.port con") == "tcp.port contains "
+    assert first("tcp.port == 80 a") == "tcp.port == 80 and "
+    assert first("tcp.port == 8") == "tcp.port == 80 || tcp.port == 443"
+    assert first("$$pri") == "$$private_ip("
+    assert first("le") == "len("
+    assert complete("", 0u64, b, [], false).list.len() == 0u64
+    let v: Vec<Value> = [Value { text: "1", label: "ICMP" }, Value { text: "6", label: "TCP" }, Value { text: "17", label: "UDP" }]
+    let o = complete("ip.proto == ", 12u64, b, v, true)
+    assert o.list.len() == 3u64 && o.list[1u64].about == "TCP"
+    let u = complete("ip.proto == ud", 14u64, b, v, false)
+    assert u.take(0u64, "ip.proto == ud").0 == "ip.proto == 17"
+    let c = complete_capture("dst p", 5u64, book(), false)
+    assert c.list[0u64].show == "port" || c.list[0u64].show == "psnp"
+    b.used("arp")
+    b.used("dns")
+    assert b.history == ["dns", "arp", "tcp.port == 443 and ip"]
+}
+
+// ----------------------------------------------------------------------------
+// The field in a window
+// ----------------------------------------------------------------------------
+
+priv struct Page { dark: bool, b: Book, fields: Vec<Field>, w: f32 = 620.0 }
+
+priv fn page_draw(p: Page, mut v: ui.View<Act>) {
+    let l = vamptap.look_of(p.dark)
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { bg: .Some(l.bar), pad: ui.Insets.all(20.0) }) }) { mut v =>
+        for k in 0u64..p.fields.len() { draw(mut v, "$k", p.fields[k], l, p.w) }
+    }
+}
+
+priv fn page_act(mut p: Page, move act: Act) -> Option<ui.Id> {
+    let f = p.fields[0u64].clone()
+    f.hear(p.b, move act)
+    let focus = false
+    for w in f.wants { if w is .Focus { focus = true } }
+    p.fields[0u64] = move f
+    if focus { .Some(ui.key("root").child("0").child("box").child("mid").child("text")) } else { .None }
+}
+
+priv fn stage(style: Style) -> vamptap.stage.Stage<Page, Act> {
+    let g = vamptap.stage.Stage.new<Page, Act>(Page { dark: true, b: book(), fields: [Field.new(style)] }, 660.0, 400.0, page_draw, page_act)
+    g.click(200.0, 36.0)
+    g
+}
+
+priv fn applied(f: Field) -> str {
+    let out = "nothing"
+    for w in f.wants { if w is .Apply { text } { out = text.clone() } }
+    out
+}
+
+test "a filter is typed, completed and used" {
+    let g = stage(.Main)
+    assert g.s.fields[0u64].live
+    g.type("udp.po")
+    assert g.s.fields[0u64].list == .Offers && g.s.fields[0u64].shown() == .Busy
+    g.press(.Down)
+    assert g.s.fields[0u64].marked is .Some(k) && k == 0u64
+    // Return takes the marked name and does not use the filter yet.
+    g.press(.Enter)
+    assert g.s.fields[0u64].value() == "udp.port" && applied(g.s.fields[0u64]) == "nothing"
+    g.type(" == 5")
+    assert g.s.fields[0u64].shown() == .Good
+    g.press(.Enter)
+    assert applied(g.s.fields[0u64]) == "udp.port == 5" && g.s.fields[0u64].applied == "udp.port == 5"
+    // Emptied, it still says what is in use.
+    let bare = g.s.fields[0u64].clone()
+    bare.write(g.s.b, "")
+    let was = move g.s.fields
+    g.s.fields = [move bare]
+    g.frame()
+    assert g.shows("Current filter: udp.port == 5")
+    g.s.fields = move was
+    g.frame()
+    // Return on a wrong one says why, and uses nothing.
+    g.type("x")
+    g.s.fields[0u64].wants = []
+    g.press(.Enter)
+    assert g.s.fields[0u64].shown() == .Bad && applied(g.s.fields[0u64]) == "nothing"
+    assert g.shows(g.s.fields[0u64].verdict.why)
+    g.press(.Escape)
+    assert g.s.fields[0u64].wants[g.s.fields[0u64].wants.len() - 1u64] is .Leave
+}
+
+test "Tab takes an offer, and undo brings the old word back" {
+    let g = stage(.Main)
+    g.type("tcp.st")
+    g.press(.Tab)
+    assert g.s.fields[0u64].value() == "tcp.stream" && g.s.fields[0u64].live
+    g.press(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert g.s.fields[0u64].value() == "tcp.st"
+}
+
+test "Return waits for the desk when only the desk can judge" {
+    let g = stage(.Main)
+    g.type("zigbee.x == 1")
+    let f = g.s.fields[0u64].clone()
+    assert f.verdict.is == .Busy
+    f.hear(g.s.b, .Return)
+    assert applied(f) == "nothing"
+    // An answer about an older text is dropped.
+    f.judged(g.s.b, Verdict { text: "zigbee.x", is: .Good })
+    assert f.verdict.is == .Busy
+    f.judged(g.s.b, Verdict { text: "zigbee.x == 1", is: .Good })
+    assert applied(f) == "zigbee.x == 1"
+}
+
+test "named values come behind =" {
+    let g = stage(.Main)
+    g.type("ip.proto == ")
+    let f = g.s.fields[0u64].clone()
+    let asked = false
+    for w in f.wants { if w is .Values { field } && field == "ip.proto" { asked = true } }
+    assert asked
+    f.valued(g.s.b, "ip.proto", [Value { text: "6", label: "TCP" }, Value { text: "17", label: "UDP" }])
+    assert f.list == .None
+    let e = f.text.selection
+    f.hear(g.s.b, .Edit { change: ui.FieldChange { operation: .Type, selection: e, text: "u" } })
+    assert f.lines.len() == 1u64 && f.lines[0u64].show == "17"
+    f.hear(g.s.b, .Tab)
+    assert f.value() == "ip.proto == 17"
+}
+
+test "history and bookmarks write, and do not use" {
+    let g = stage(.Main)
+    g.press(.Down)
+    assert g.s.fields[0u64].list == .History
+    g.press(.Down)
+    g.press(.Enter)
+    assert g.s.fields[0u64].value() == "tcp.port == 443 and ip" && applied(g.s.fields[0u64]) == "nothing"
+    let f = g.s.fields[0u64].clone()
+    f.hear(g.s.b, .Open { list: .Bookmarks })
+    assert f.lines[0u64].on && !f.lines[1u64].on && f.lines[4u64].about == "Web"
+    f.hear(g.s.b, .Pick { k: 0u64 })
+    let saved = false
+    for w in f.wants { if w is .Save { text } && text == "tcp.port == 443 and ip" { saved = true } }
+    assert saved && f.list == .None
+}
+
+priv fn wish(f: Field) -> str {
+    if f.wants.len() == 0u64 { return "" }
+    match f.wants[0u64] { .Remove { text } => "remove $text", .Manage => "manage", .Buttons => "buttons", .Expression => "expression", .LeftAlign => "left", .Copy { text } => "copy $text", .Paste => "paste", _ => "" }
+}
+
+/// Opens a list, takes the line with these words, and says what was wished for.
+priv fn picked(mut f: Field, b: Book, list: List, words: str) -> str {
+    f.hear(b, .Open { list: .None })
+    f.hear(b, .Open { list })
+    f.wants = []
+    for k in 0u64..f.lines.len() { if f.lines[k].show == words && f.lines[k].on { f.hear(b, .Pick { k }); return wish(f) } }
+    "no such line"
+}
+
+test "each line of the two menus" {
+    let b = book()
+    let f = Field.new(.Main)
+    f.write(b, "tcp.port == 80 || tcp.port == 443")
+    assert picked(mut f, b, .Bookmarks, "Save this filter") == "no such line"
+    assert picked(mut f, b, .Bookmarks, "Remove this filter") == "remove tcp.port == 80 || tcp.port == 443"
+    assert picked(mut f, b, .Bookmarks, "Manage Display Filters") == "manage"
+    assert picked(mut f, b, .Bookmarks, "Filter Button Preferences…") == "buttons"
+    assert picked(mut f, b, .Edit, "Display Filter Expression…") == "expression"
+    assert picked(mut f, b, .Edit, "Left align buttons") == "left" && f.left
+    assert picked(mut f, b, .Edit, "Paste") == "paste"
+    f.write(b, "dns")
+    assert picked(mut f, b, .Edit, "Cut") == "no such line"
+    let _ = picked(mut f, b, .Edit, "Select All")
+    assert picked(mut f, b, .Edit, "Cut") == "copy dns" && f.value() == ""
+    let _ = picked(mut f, b, .Edit, "Undo")
+    assert f.value() == "dns"
+    f.hear(b, .Open { list: .None })
+    f.text.select_all()
+    f.paste(b, "arp")
+    assert f.value() == "arp"
+}
+
+test "what the foot of the window says" {
+    let b = book()
+    let f = Field.new(.Main)
+    f.write(b, "tcp.prot")
+    f.judged(b, Verdict { text: "tcp.prot", is: .Bad, len: 8u64, why: "wrong name" })
+    assert f.message(b) == "Invalid filter: wrong name"
+    f.write(b, "ssl")
+    f.judged(b, Verdict { text: "ssl", is: .Old, len: 3u64, why: "old name" })
+    assert f.message(b) == "old name"
+}
+
+test "completion can be switched off" {
+    let g = stage(.Main)
+    g.s.b.complete = false
+    g.type("udp.po")
+    assert g.s.fields[0u64].list == .None && g.s.fields[0u64].value() == "udp.po"
+}
+
+test "a dropped filter" {
+    let b = book()
+    let f = Field.new(.Main)
+    f.drop(b, "ip.ttl == 64", true, false)
+    assert f.value() == "ip.ttl == 64" && applied(f) == "nothing"
+    let g = Field.new(.Main)
+    g.drop(b, "ip.ttl == 64", false, false)
+    assert applied(g) == "ip.ttl == 64"
+    g.drop(b, "dns", false, false)
+    assert g.list == .Join && g.lines.len() == 7u64 && !g.lines[0u64].on
+    g.hear(b, .Pick { k: 5u64 })
+    assert applied(g) == "(ip.ttl == 64) && !(dns)"
+}
+
+test "the capture field offers libpcap's words, and lets the desk judge" {
+    let g = stage(.Capture)
+    g.type("dst po")
+    assert g.s.fields[0u64].lines[0u64].show == "port" && g.s.fields[0u64].verdict.is == .Busy
+    g.press(.Tab)
+    assert g.s.fields[0u64].value() == "dst port "
+}
+
+test "a list for 275,000 names comes within 5 ms" {
+    provide { std.sys.Host } {
+        let n = Names.new()
+        for k in 0u64..2750u64 {
+            n.add("proto$k", "Protocol number $k", "FT_PROTOCOL")
+            for j in 1u64..100u64 { n.add("proto$k.some_group.Field$j", "A field with a description", "FT_UINT32") }
+        }
+        n.add("last.retransmission", "Sent again", "FT_NONE")
+        n.build()
+        assert n.len() == 275001u64
+        let b = Book { names: move n }
+        // One letter, a whole prefix, a word in the middle, a word that is nowhere: the last two read every name.
+        for w in ["p", "proto27", "proto1999.some_group.field9", "retrans", "nowhere_at_all"] {
+            let best: u64 = 1000000000u64
+            for _ in 0u64..5u64 {
+                let t = std.sys.Clock.now()
+                let o = complete("ip and $w", 7u64 + w.len(), b, [], false)
+                best = vamptap.min64(best, std.sys.Clock.now() - t)
+                assert w == "nowhere_at_all" || o.list.len() > 0u64
+            }
+            let limit: u64 = if std.sys.Env.var("CI") is .Some(_) { 25000000u64 } else { 5000000u64 }
+            assert best < limit
+        }
+    }
+}
+
+test "pictures" {
+    provide { std.sys.Host } { provide { ui.WindowHost } {
+        if std.sys.Env.var("VT_PICTURES") is .Some(dir) {
+            for dark in [true, false] {
+                let b = book()
+                if all_names("out/fields.txt") is .Some(n) { b.names = move n }
+                let empty = Field.new(.Main)
+                let open = Field.new(.Main)
+                open.write(b, "tcp.port ==")
+                let good = Field.new(.Main)
+                good.set(b, "tcp.port == 443 && ip.addr == 192.168.0.1")
+                let old = Field.new(.Main)
+                old.write(b, "ssl.handshake")
+                old.judged(b, Verdict { text: "ssl.handshake", is: .Old, at: 0u64, len: 13u64, why: "\"ssl.handshake\" is deprecated in favour of \"tls.handshake\". See Help section 6.4.8 for details." })
+                let bad = Field.new(.Main)
+                bad.write(b, "tcp.port == 80 and tcp.prot == 5")
+                bad.judged(b, Verdict { text: "tcp.port == 80 and tcp.prot == 5", is: .Bad, at: 19u64, len: 8u64, why: "\"tcp.prot\" is not a valid protocol or protocol field." })
+                let shade = if dark { "dark" } else { "light" }
+                let _ = vamptap.stage.picture<Page, Act>(Page { dark, b: book(), fields: [empty, open, good, old.clone(), bad.clone()] }, 660.0, 260.0, dark, "$dir/filter-states-$shade.png", page_draw)
+                bad.live = true
+                let _ = vamptap.stage.picture<Page, Act>(Page { dark, b: book(), fields: [bad] }, 660.0, 110.0, dark, "$dir/filter-bad-$shade.png", page_draw)
+                let list = Field.new(.Main)
+                list.live = true
+                list.write(b, "ip.src == 10.0.0.1 and tcp.")
+                list.hear(b, .Move { by: 1i64 })
+                list.hear(b, .Move { by: 1i64 })
+                list.hear(b, .Move { by: 1i64 })
+                let _ = vamptap.stage.picture<Page, Act>(Page { dark, b: book(), fields: [list] }, 660.0, 360.0, dark, "$dir/filter-list-$shade.png", page_draw)
+                let marks = Field.new(.Main)
+                marks.live = true
+                marks.write(b, "dns")
+                marks.hear(b, .Open { list: .Bookmarks })
+                let _ = vamptap.stage.picture<Page, Act>(Page { dark, b: book(), fields: [marks], w: 420.0 }, 460.0, 260.0, dark, "$dir/filter-marks-$shade.png", page_draw)
+            }
+        }
+    } }
+}
+
+test "the lists with the mouse" {
+    let g = stage(.Main)
+    g.type("udp.po")
+    // The first line of the offers, below the field.
+    g.click(100.0, 20.0 + 32.0 + 5.0 + 18.0)
+    assert g.s.fields[0u64].value() == "udp.port" && g.s.fields[0u64].live && g.s.fields[0u64].list == .None
+    g.type(" == 5")
+    assert g.s.fields[0u64].value() == "udp.port == 5"
+    // The last filters, with the button at the right end.
+    g.click(20.0 + 620.0 - 15.0, 36.0)
+    assert g.s.fields[0u64].list == .History
+    g.click(100.0, 20.0 + 32.0 + 5.0 + 18.0)
+    assert g.s.fields[0u64].value() == "tcp.port == 443 and ip" && g.s.fields[0u64].list == .None
+    // The same button closes it again.
+    g.click(20.0 + 620.0 - 15.0, 36.0)
+    g.click(20.0 + 620.0 - 15.0, 36.0)
+    assert g.s.fields[0u64].list == .None
+    // Somewhere else: the list goes, and the button opens it again.
+    g.click(20.0 + 620.0 - 15.0, 36.0)
+    assert g.s.fields[0u64].list == .History
+    g.click(500.0, 380.0)
+    assert g.s.fields[0u64].list == .None
+    g.click(20.0 + 620.0 - 15.0, 36.0)
+    assert g.s.fields[0u64].list == .History
+}

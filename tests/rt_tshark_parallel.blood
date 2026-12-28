@@ -1,0 +1,808 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Unit and soundness tests for Wave 4C-2: strictly gated 8-P-core flow-sharded parallel `tshark`.
+
+namespace rt_tests
+
+// ============================================================================
+// Synthetic Packet & Capture Builders (PCAP LE/BE micro/nano + PCAPNG LE/BE)
+// ============================================================================
+
+priv fn tp_push_be16(mut o: std.bytes.Bytes, v: u16) {
+    o.push_byte((v >> 8u16).to_u8())
+    o.push_byte((v & 0xffu16).to_u8())
+}
+
+priv fn tp_push_be32(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte((v >> 24u32).to_u8())
+    o.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    o.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    o.push_byte((v & 0xffu32).to_u8())
+}
+
+priv fn tp_push_u16_e(mut o: std.bytes.Bytes, v: u16, le: bool) {
+    if le { o.push_u16_le(v) } else { tp_push_be16(mut o, v) }
+}
+
+priv fn tp_push_u32_e(mut o: std.bytes.Bytes, v: u32, le: bool) {
+    if le { o.push_u32_le(v) } else { tp_push_be32(mut o, v) }
+}
+
+priv fn tp_push_u64_e(mut o: std.bytes.Bytes, v: u64, le: bool) {
+    if le {
+        o.push_u64_le(v)
+    } else {
+        tp_push_be32(mut o, (v >> 32u64).to_u32())
+        tp_push_be32(mut o, (v & 0xffffffffu64).to_u32())
+    }
+}
+
+priv fn tp_ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+priv fn tp_tcp4_pkt(src: u32, dst: u32, sp: u16, dp: u16, payload: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    for _ in 0u64..12u64 { o.push_byte(0x22u8) }
+    tp_push_be16(mut o, 0x0800u16)
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    tp_push_be16(mut o, (40u64 + payload.len()).to_u16())
+    tp_push_be16(mut o, 1u16)
+    tp_push_be16(mut o, 0u16)
+    o.push_byte(64u8)
+    o.push_byte(6u8)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be32(mut o, src)
+    tp_push_be32(mut o, dst)
+    tp_push_be16(mut o, sp)
+    tp_push_be16(mut o, dp)
+    tp_push_be32(mut o, 100u32)
+    tp_push_be32(mut o, 0u32)
+    o.push_byte(0x50u8)
+    o.push_byte(0x18u8)
+    tp_push_be16(mut o, 65535u16)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be16(mut o, 0u16)
+    o.push_bytes(payload)
+    o.view_of().to_vec()
+}
+
+priv fn tp_tcp4_mptcp_pkt(src: u32, dst: u32, sp: u16, dp: u16) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..12u64 { o.push_byte(0x22u8) }
+    tp_push_be16(mut o, 0x0800u16)
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    tp_push_be16(mut o, 44u16) // 20 IP + 24 TCP (4 bytes MPTCP option)
+    tp_push_be16(mut o, 1u16)
+    tp_push_be16(mut o, 0u16)
+    o.push_byte(64u8)
+    o.push_byte(6u8)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be32(mut o, src)
+    tp_push_be32(mut o, dst)
+    tp_push_be16(mut o, sp)
+    tp_push_be16(mut o, dp)
+    tp_push_be32(mut o, 100u32)
+    tp_push_be32(mut o, 0u32)
+    o.push_byte(0x60u8) // data offset = 6 (24 bytes)
+    o.push_byte(0x02u8)
+    tp_push_be16(mut o, 65535u16)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be16(mut o, 0u16)
+    // TCP option kind 30 (MPTCP), len 4
+    o.push_byte(30u8)
+    o.push_byte(4u8)
+    o.push_byte(0u8)
+    o.push_byte(0u8)
+    o.view_of().to_vec()
+}
+
+priv fn tp_udp4_pkt(src: u32, dst: u32, sp: u16, dp: u16, payload: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(48u64 + payload.len())
+    for _ in 0u64..12u64 { o.push_byte(0x33u8) }
+    tp_push_be16(mut o, 0x0800u16)
+    let ulen = (8u64 + payload.len()).to_u16()
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    tp_push_be16(mut o, 20u16 + ulen)
+    tp_push_be16(mut o, 2u16)
+    tp_push_be16(mut o, 0u16)
+    o.push_byte(64u8)
+    o.push_byte(17u8)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be32(mut o, src)
+    tp_push_be32(mut o, dst)
+    tp_push_be16(mut o, sp)
+    tp_push_be16(mut o, dp)
+    tp_push_be16(mut o, ulen)
+    tp_push_be16(mut o, 0u16)
+    o.push_bytes(payload)
+    o.view_of().to_vec()
+}
+
+priv fn tp_ipv4_frag_pkt(src: u32, dst: u32, frag_bits: u16) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(60u64)
+    for _ in 0u64..12u64 { o.push_byte(0x44u8) }
+    tp_push_be16(mut o, 0x0800u16)
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    tp_push_be16(mut o, 40u16)
+    tp_push_be16(mut o, 3u16)
+    tp_push_be16(mut o, frag_bits)
+    o.push_byte(64u8)
+    o.push_byte(6u8)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be32(mut o, src)
+    tp_push_be32(mut o, dst)
+    for _ in 0u64..20u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn tp_ipv6_frag_pkt() -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(72u64)
+    for _ in 0u64..12u64 { o.push_byte(0x55u8) }
+    tp_push_be16(mut o, 0x86ddu16)
+    tp_push_be32(mut o, 0x60000000u32)
+    tp_push_be16(mut o, 16u16)
+    o.push_byte(44u8) // IPv6 Fragment next header
+    o.push_byte(64u8)
+    for _ in 0u64..32u64 { o.push_byte(0x01u8) }
+    for _ in 0u64..16u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn tp_arp_pkt() -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(42u64)
+    for _ in 0u64..12u64 { o.push_byte(0x66u8) }
+    tp_push_be16(mut o, 0x0806u16)
+    for _ in 0u64..28u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn tp_icmp_pkt(src: u32, dst: u32, itype: u8) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(48u64)
+    for _ in 0u64..12u64 { o.push_byte(0x77u8) }
+    tp_push_be16(mut o, 0x0800u16)
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    tp_push_be16(mut o, 28u16)
+    tp_push_be16(mut o, 4u16)
+    tp_push_be16(mut o, 0u16)
+    o.push_byte(64u8)
+    o.push_byte(1u8)
+    tp_push_be16(mut o, 0u16)
+    tp_push_be32(mut o, src)
+    tp_push_be32(mut o, dst)
+    o.push_byte(itype)
+    for _ in 0u64..7u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn tp_build_pcap(pkts: [Vec<u8>], le: bool, nano: bool, link: u32, minor: u16) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(24u64 + pkts.len() * 80u64)
+    let magic = if nano { 0xa1b23c4du32 } else { 0xa1b2c3d4u32 }
+    tp_push_u32_e(mut o, magic, le)
+    tp_push_u16_e(mut o, 2u16, le)
+    tp_push_u16_e(mut o, minor, le)
+    tp_push_u32_e(mut o, 0u32, le)
+    tp_push_u32_e(mut o, 0u32, le)
+    tp_push_u32_e(mut o, 65535u32, le)
+    tp_push_u32_e(mut o, link, le)
+    for i in 0u64..pkts.len() {
+        let p = pkts[i].view_of()
+        tp_push_u32_e(mut o, (1700000000u64 + i).to_u32(), le)
+        let sub = if nano { (i * 123456u64).to_u32() } else { (i * 100u64).to_u32() }
+        tp_push_u32_e(mut o, sub, le)
+        tp_push_u32_e(mut o, p.len().to_u32(), le)
+        tp_push_u32_e(mut o, p.len().to_u32(), le)
+        o.push_bytes(p)
+    }
+    o.view_of().to_vec()
+}
+
+priv fn tp_push_pcapng_block(mut o: std.bytes.Bytes, kind: u32, body: [u8], le: bool) {
+    let total = (12u64 + body.len()).to_u32()
+    tp_push_u32_e(mut o, kind, le)
+    tp_push_u32_e(mut o, total, le)
+    o.push_bytes(body)
+    tp_push_u32_e(mut o, total, le)
+}
+
+priv fn tp_build_pcapng(pkts: [Vec<u8>], le: bool, link: u16, tsresol: Option<u8>, tsoffset: Option<i64>, extra_block_kind: u32) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(128u64 + pkts.len() * 96u64)
+    // SHB
+    let shb = std.bytes.Bytes.with_capacity(16u64)
+    tp_push_u32_e(mut shb, 0x1a2b3c4du32, le)
+    tp_push_u16_e(mut shb, 1u16, le)
+    tp_push_u16_e(mut shb, 0u16, le)
+    tp_push_u64_e(mut shb, 0xffffffffffffffffu64, le)
+    tp_push_pcapng_block(mut o, 0x0a0d0d0au32, shb.view_of(), le)
+
+    // IDB
+    let idb = std.bytes.Bytes.with_capacity(32u64)
+    tp_push_u16_e(mut idb, link, le)
+    tp_push_u16_e(mut idb, 0u16, le)
+    tp_push_u32_e(mut idb, 65535u32, le)
+    if tsresol is .Some(r) {
+        tp_push_u16_e(mut idb, 9u16, le)
+        tp_push_u16_e(mut idb, 1u16, le)
+        idb.push_byte(r)
+        idb.push_byte(0u8); idb.push_byte(0u8); idb.push_byte(0u8)
+    }
+    if tsoffset is .Some(off) {
+        tp_push_u16_e(mut idb, 14u16, le)
+        tp_push_u16_e(mut idb, 8u16, le)
+        tp_push_u64_e(mut idb, off.to_u64(), le)
+    }
+    if tsresol is .Some(_) || tsoffset is .Some(_) {
+        tp_push_u16_e(mut idb, 0u16, le)
+        tp_push_u16_e(mut idb, 0u16, le)
+    }
+    tp_push_pcapng_block(mut o, 1u32, idb.view_of(), le)
+
+    // Optional extra IDB with a different encap, or DSB/NRB before packets
+    if extra_block_kind == 100u32 {
+        let idb2 = std.bytes.Bytes.with_capacity(8u64)
+        tp_push_u16_e(mut idb2, 101u16, le) // RAW IP != Ether
+        tp_push_u16_e(mut idb2, 0u16, le)
+        tp_push_u32_e(mut idb2, 65535u32, le)
+        tp_push_pcapng_block(mut o, 1u32, idb2.view_of(), le)
+    } else if extra_block_kind == 10u32 || extra_block_kind == 4u32 {
+        let blk = std.bytes.Bytes.with_capacity(8u64)
+        tp_push_u32_e(mut blk, 0u32, le)
+        tp_push_u32_e(mut blk, 0u32, le)
+        tp_push_pcapng_block(mut o, extra_block_kind, blk.view_of(), le)
+    }
+
+    let units = match tsresol {
+        .Some(9u8) => 1000000000u64
+        _ => 1000000u64
+    }
+    for i in 0u64..pkts.len() {
+        let p = pkts[i].view_of()
+        let pad = ((p.len() + 3u64) & ~3u64) - p.len()
+        let epb = std.bytes.Bytes.with_capacity(20u64 + p.len() + pad)
+        let ts = (1700000000u64 + i) * units + i * 500u64
+        tp_push_u32_e(mut epb, 0u32, le)
+        tp_push_u32_e(mut epb, (ts >> 32u64).to_u32(), le)
+        tp_push_u32_e(mut epb, (ts & 0xffffffffu64).to_u32(), le)
+        tp_push_u32_e(mut epb, p.len().to_u32(), le)
+        tp_push_u32_e(mut epb, p.len().to_u32(), le)
+        epb.push_bytes(p)
+        for _ in 0u64..pad { epb.push_byte(0u8) }
+        tp_push_pcapng_block(mut o, 6u32, epb.view_of(), le)
+    }
+
+    // Optional trailing ISB (kind 5) should be allowed cleanly
+    if extra_block_kind == 5u32 {
+        let isb = std.bytes.Bytes.with_capacity(12u64)
+        tp_push_u32_e(mut isb, 0u32, le)
+        tp_push_u32_e(mut isb, 0u32, le)
+        tp_push_u32_e(mut isb, 0u32, le)
+        tp_push_pcapng_block(mut o, 5u32, isb.view_of(), le)
+    }
+    o.view_of().to_vec()
+}
+
+priv fn tp_env(entries: [str]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for e in entries {
+        o.push_bytes(std.bytes.of_str(e))
+        o.push(0u8)
+    }
+    o
+}
+
+// ============================================================================
+// 1. `Cx.try_machine_from_snap_keep`: non-closing + concurrent multi-thread CoW
+// ============================================================================
+
+test "try_machine_from_snap_keep preserves snap.fd across concurrent threads" {
+    provide { std.sys.Host, rt.System } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-par-snap-${std.sys.Clock.now()}"
+        let img_path = "$base.img"
+        let snap_path = "$base.snap"
+
+        let data: Vec<u8> = []
+        for i in 0u32..65536u32 { data.push(((i * 37u32) ^ 0xa5u32).to_u8()) }
+        std.sys.Fs.write(img_path, data)?
+        let img = rt.Image.open(img_path)
+        assert img is .Some(_)
+        let fp = 0u64
+        let c = rt.Cx.new_machine(data)
+        if img is .Some(i) {
+            fp = rt.image_fingerprint(i, 0xfeedface12345678u64)
+            c = rt.Cx.machine_of(i)
+        }
+        let marker_addr = c.malloc(64u32)
+        assert marker_addr != 0u32
+        c.set_u32(marker_addr, 0x11223344u32)
+        assert c.write_snap(snap_path, fp, 65536u64)
+
+        let snap_opt = rt.Snap.open_checked(snap_path, fp)
+        assert snap_opt is .Some(_)
+        if snap_opt is .Some(snap) {
+            // Invalid-brk Snap must return .None without closing a real fd.
+            let bad = rt.Snap { fd: -1i32, brk: snap.brk, payload_len: snap.payload_len, data_size: snap.data_size, fingerprint: fp }
+            assert rt.Cx.try_machine_from_snap_keep(bad) is .None
+
+            // 4 concurrent OS threads map the exact same Snap simultaneously and mutate privately.
+            let (ok0, ok1, ok2, ok3) = scope {
+                let t1 = fork {
+                    match rt.Cx.try_machine_from_snap_keep(snap) {
+                        .Some(m) => {
+                            let saw = m.u32(marker_addr)
+                            m.set_u32(marker_addr, 0xaaaa0001u32)
+                            saw == 0x11223344u32 && m.u32(marker_addr) == 0xaaaa0001u32 && m.restored
+                        }
+                        .None => false
+                    }
+                }
+                let t2 = fork {
+                    match rt.Cx.try_machine_from_snap_keep(snap) {
+                        .Some(m) => {
+                            let saw = m.u32(marker_addr)
+                            m.set_u32(marker_addr, 0xaaaa0002u32)
+                            saw == 0x11223344u32 && m.u32(marker_addr) == 0xaaaa0002u32 && m.restored
+                        }
+                        .None => false
+                    }
+                }
+                let t3 = fork {
+                    match rt.Cx.try_machine_from_snap_keep(snap) {
+                        .Some(m) => {
+                            let saw = m.u32(marker_addr)
+                            m.set_u32(marker_addr, 0xaaaa0003u32)
+                            saw == 0x11223344u32 && m.u32(marker_addr) == 0xaaaa0003u32 && m.restored
+                        }
+                        .None => false
+                    }
+                }
+                let r0 = match rt.Cx.try_machine_from_snap_keep(snap) {
+                    .Some(m) => {
+                        let saw = m.u32(marker_addr)
+                        m.set_u32(marker_addr, 0xaaaa0000u32)
+                        saw == 0x11223344u32 && m.u32(marker_addr) == 0xaaaa0000u32 && m.restored
+                    }
+                    .None => false
+                }
+                let r1 = match std.tasks.Task.join(move t1) { .Ok(v) => v, .Err(_) => false }
+                let r2 = match std.tasks.Task.join(move t2) { .Ok(v) => v, .Err(_) => false }
+                let r3 = match std.tasks.Task.join(move t3) { .Ok(v) => v, .Err(_) => false }
+                (r0, r1, r2, r3)
+            }
+            assert ok0 && ok1 && ok2 && ok3
+
+            // snap.fd MUST still be open and usable for a subsequent sequential restore!
+            let again = rt.Cx.try_machine_from_snap_keep(snap)
+            assert again is .Some(_)
+            if again is .Some(m) {
+                assert m.u32(marker_addr) == 0x11223344u32 && m.restored
+            }
+            snap.close()
+        }
+
+        let _ = rt.Os.unlink(std.bytes.of_str(img_path))
+        let _ = rt.Os.unlink(std.bytes.of_str(snap_path))
+    }
+}
+
+// ============================================================================
+// 2. Environment Worker Resolution & Strict CLI Eligibility Parser
+// ============================================================================
+
+test "resolve_parallel_workers honors VAMPTAP_NO_PARALLEL and VAMPTAP_CORES" {
+    provide { std.sys.Host, rt.System } {
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_NO_PARALLEL=1"]).view_of()) == 0u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_NO_PARALLEL=yes"]).view_of()) == 0u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=1"]).view_of()) == 0u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=0"]).view_of()) == 0u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=nope"]).view_of()) == 0u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=2"]).view_of()) == 2u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=4"]).view_of()) == 4u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_CORES=8"]).view_of()) == 8u64
+        assert vamptap.over.resolve_parallel_workers(tp_env(["VAMPTAP_NO_PARALLEL=0", "VAMPTAP_CORES=4"]).view_of()) == 4u64
+        let def = vamptap.over.resolve_parallel_workers(tp_env([]).view_of())
+        assert def <= 8u64
+    }
+}
+
+test "parse_parallel_args enforces strict whitelist and safety gates" {
+    // Accepted Mode 1 cases
+    match vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap"]) {
+        .Some(o) => { assert o.mode == vamptap.over.PAR_MODE_LIST && o.path == "a.pcap" && o.dfilter == "" && o.max_packets == 0u32 }
+        .None => { assert false }
+    }
+    match vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "tcp"]) {
+        .Some(o) => { assert o.mode == vamptap.over.PAR_MODE_LIST && o.dfilter == "tcp" }
+        .None => { assert false }
+    }
+    match vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-c", "5000", "-P", "-t", "ad.6"]) {
+        .Some(o) => { assert o.max_packets == 5000u32 && o.has_ts_opt && o.ts_type == vamptap.over.PAR_TS_ABSOLUTE_WITH_YMD && o.ts_prec == 6i32 }
+        .None => { assert false }
+    }
+    // `-t dd` is allowed when NO `-Y` filter is present (every packet passes)
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-t", "dd"]) is .Some(_)
+    // `-t d` is allowed WITH `-Y` (delta-captured depends only on global prev_cap)
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "tcp", "-t", "d"]) is .Some(_)
+
+    // Accepted Mode 2 cases
+    match vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q", "-z", "conv,tcp"]) {
+        .Some(o) => { assert o.mode == vamptap.over.PAR_MODE_CONV_TCP }
+        .None => { assert false }
+    }
+    match vamptap.over.parse_parallel_args(["-nq", "-ra.pcap", "-zconv,udp", "-t", "e"]) {
+        .Some(o) => { assert o.mode == vamptap.over.PAR_MODE_CONV_UDP && o.path == "a.pcap" && o.ts_type == vamptap.over.PAR_TS_EPOCH }
+        .None => { assert false }
+    }
+
+    // Rejected cases (MUST return .None -> sequential fallback!)
+    assert vamptap.over.parse_parallel_args(["-r", "a.pcap"]) is .None                                // missing -n
+    assert vamptap.over.parse_parallel_args(["-n"]) is .None                                         // missing -r
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "-"]) is .None                              // stdin
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-2"]) is .None                   // two-pass
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-R", "tcp"]) is .None            // read filter
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-w", "out.pcap"]) is .None       // write file
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-V"]) is .None                   // verbose details
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-x"]) is .None                   // hex dump
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-T", "json"]) is .None           // json output
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-T", "fields", "-e", "ip.src"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-d", "tcp.port==80,http"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-X", "lua_script:a.lua"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-K", "krb.keytab"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-o", "tcp.desegment_tcp_streams:FALSE"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-M", "1000"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-l"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-C", "Custom"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "--color"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "tcp", "-t", "dd"]) is .None // dd + -Y
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "tcp.stream == 0"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "udp.stream == 1"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "frame.time_delta_displayed > 0"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "frame.cum_bytes > 10"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-Y", "_ws.col.Info"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q", "-z", "conv,tcp,ip.src==1.2.3.4"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q", "-z", "io,stat,1"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-z", "conv,tcp"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q", "-Y", "tcp", "-z", "conv,tcp"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-q", "-z", "conv,tcp", "-t", "d"]) is .None
+    assert vamptap.over.parse_parallel_args(["-n", "-r", "a.pcap", "-c", "0"]) is .None
+}
+
+// ============================================================================
+// 3. Pre-Scanner, Exact Offsets/Timestamps/CumBytes, LPT & Soundness Bailouts
+// ============================================================================
+
+test "prescan_for_parallel handles PCAP LE/BE micro/nano and PCAPNG with exact metadata and LPT" {
+    let a = tp_ip4(10u8, 0u8, 0u8, 1u8)
+    let b = tp_ip4(10u8, 0u8, 0u8, 2u8)
+    // 16 packets across 4 distinct symmetric 5-tuple flows (both A->B and B->A directions!)
+    let pkts: Vec<Vec<u8>> = []
+    for k in 0u64..16u64 {
+        let f = k % 4u64
+        let dp = (8000u64 + f).to_u16()
+        let sp = (40000u64 + f).to_u16()
+        if (k & 4u64) == 0u64 {
+            pkts.push(tp_tcp4_pkt(a, b, sp, dp, b"hello"))
+        } else {
+            pkts.push(tp_tcp4_pkt(b, a, dp, sp, b"world!"))
+        }
+    }
+
+    // Test all 4 PCAP variants (LE/BE x micro/nano)
+    for cfg in [(true, false), (false, false), (true, true), (false, true)] {
+        let (le, nano) = cfg
+        let pcap = tp_build_pcap(pkts.view_of(), le, nano, 1u32, 4u16)
+        // Without force, 16 < 4000 must bail cleanly.
+        assert vamptap.over.prescan_for_parallel(pcap.view_of(), 0u32, 4u64, false, "") is .None
+        // With force, must succeed with exact metadata and LPT partition.
+        match vamptap.over.prescan_for_parallel(pcap.view_of(), 0u32, 4u64, true, "") {
+            .Some(plan) => {
+                assert !plan.is_pcapng
+                assert plan.frames.len() == 16u64
+                assert plan.num_flows == 4u64
+                assert plan.max_flow_packets == 4u64
+                // Verify exact wiretap offsets, timestamps, and cum_bytes_before prefix sums.
+                let exp_off = 24i64
+                let exp_cum = 0u32
+                for i in 0u64..16u64 {
+                    let fm = plan.frames[i]
+                    assert fm.offset == exp_off
+                    assert fm.ts_sec == (1700000000u64 + i).to_i64()
+                    let exp_ns = if nano { (i * 123456u64).to_i32() } else { (i * 100000u64).to_i32() }
+                    assert fm.ts_nsec == exp_ns
+                    assert fm.wire_len == pkts[i].len().to_u32()
+                    assert fm.cum_bytes_before == exp_cum
+                    exp_off += 16i64 + pkts[i].len().to_i64()
+                    exp_cum += pkts[i].len().to_u32()
+                }
+                // Verify exact LPT balance: 4 balanced flows -> 4 packets per worker, strictly ascending, exact partition!
+                assert plan.worker_frames.len() == 4u64
+                let seen: Vec<u8> = Vec.filled(16u64, 0u8)
+                for w in 0u64..4u64 {
+                    assert plan.worker_frames[w].len() == 4u64
+                    let prev = 0u32
+                    let wflow = plan.frames[plan.worker_frames[w][0u64].to_u64() - 1u64].flow_id
+                    for fnum in plan.worker_frames[w] {
+                        assert fnum > prev
+                        prev = fnum
+                        assert plan.frames[fnum.to_u64() - 1u64].flow_id == wflow
+                        seen[fnum.to_u64() - 1u64] = seen[fnum.to_u64() - 1u64] + 1u8
+                    }
+                }
+                for s in seen { assert s == 1u8 }
+            }
+            .None => { assert false }
+        }
+    }
+
+    // Verify `-c 8` max_packets cap stops at 8 frames cleanly.
+    let pcap_le = tp_build_pcap(pkts.view_of(), true, false, 1u32, 4u16)
+    match vamptap.over.prescan_for_parallel(pcap_le.view_of(), 8u32, 2u64, true, "") {
+        .Some(plan) => { assert plan.frames.len() == 8u64 }
+        .None => { assert false }
+    }
+
+    // Verify PCAPNG LE & BE with nanosecond resolution, tsoffset, and trailing ISB!
+    for le in [true, false] {
+        let ng = tp_build_pcapng(pkts.view_of(), le, 1u16, .Some(9u8), .Some(1000i64), 5u32)
+        match vamptap.over.prescan_for_parallel(ng.view_of(), 0u32, 4u64, true, "") {
+            .Some(plan) => {
+                assert plan.is_pcapng
+                assert plan.frames.len() == 16u64
+                assert plan.num_flows == 4u64
+                assert plan.frames[0u64].ts_sec == 1700001000i64
+                assert plan.frames[0u64].ts_nsec == 0i32
+                assert plan.frames[1u64].ts_sec == 1700001001i64
+                assert plan.frames[1u64].ts_nsec == 500i32
+                // Verify each offset points to an EPB block header (kind == 6)!
+                for fm in plan.frames {
+                    let off = fm.offset.to_u64()
+                    let kind = if le { std.bytes.load_u32_le(ng.view_of(), off) } else {
+                        ((ng[off].to_u32() << 24u32) | (ng[off + 1u64].to_u32() << 16u32) | (ng[off + 2u64].to_u32() << 8u32) | ng[off + 3u64].to_u32())
+                    }
+                    assert kind == 6u32
+                }
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "prescan_for_parallel bails soundly on fragments, tunnels, cross-flow ports, ARP, ICMP, elephant flows, and bad PCAPNG" {
+    let a = tp_ip4(10u8, 0u8, 0u8, 1u8)
+    let b = tp_ip4(10u8, 0u8, 0u8, 2u8)
+    let good1 = tp_tcp4_pkt(a, b, 10001u16, 443u16, b"ok")
+    let good2 = tp_tcp4_pkt(a, b, 10002u16, 443u16, b"ok")
+
+    // Baseline two good flows succeed with force=true
+    let base_ok = tp_build_pcap([good1.clone(), good2.clone()], true, false, 1u32, 4u16)
+    assert vamptap.over.prescan_for_parallel(base_ok.view_of(), 0u32, 2u64, true, "") is .Some(_)
+
+    // Each unsound packet MUST trigger immediate bailout even with force=true!
+    let bad_pkts: Vec<Vec<u8>> = [
+        tp_ipv4_frag_pkt(a, b, 0x2000u16),                           // IPv4 MF=1 first fragment
+        tp_ipv4_frag_pkt(a, b, 0x0008u16),                           // IPv4 non-zero fragment offset
+        tp_ipv6_frag_pkt(),                                          // IPv6 Fragment header (nh=44)
+        tp_arp_pkt(),                                                // ARP
+        tp_icmp_pkt(a, b, 3u8),                                      // ICMP Dest Unreachable (error)
+        tp_icmp_pkt(a, b, 8u8),                                      // ICMP Echo
+        tp_udp4_pkt(a, b, 50000u16, 4789u16, b"vxlan"),              // VXLAN tunnel
+        tp_udp4_pkt(a, b, 50000u16, 2152u16, b"gtpu"),               // GTP-U tunnel
+        tp_udp4_pkt(a, b, 50000u16, 6081u16, b"geneve"),             // Geneve tunnel
+        tp_udp4_pkt(a, b, 50000u16, 4500u16, b"natt"),               // IPSec NAT-T
+        tp_tcp4_pkt(a, b, 50000u16, 21u16, b"USER a"),               // FTP control
+        tp_tcp4_pkt(a, b, 50000u16, 5060u16, b"INVITE"),             // SIP
+        tp_tcp4_pkt(a, b, 50000u16, 554u16, b"PLAY"),                // RTSP
+        tp_udp4_pkt(a, b, 50000u16, 69u16, b"tftp"),                 // TFTP
+        tp_tcp4_mptcp_pkt(a, b, 50000u16, 443u16)                    // MPTCP option kind 30
+    ]
+    for bp in bad_pkts {
+        let cap = tp_build_pcap([good1.clone(), good2.clone(), bp.clone()], true, false, 1u32, 4u16)
+        assert vamptap.over.prescan_for_parallel(cap.view_of(), 0u32, 2u64, true, "") is .None
+    }
+
+    // Unsupported linktype (DLT 999) and legacy PCAP v2.3 MUST bail!
+    let bad_link = tp_build_pcap([good1.clone(), good2.clone()], true, false, 999u32, 4u16)
+    assert vamptap.over.prescan_for_parallel(bad_link.view_of(), 0u32, 2u64, true, "") is .None
+    let old_pcap = tp_build_pcap([good1.clone(), good2.clone()], true, false, 1u32, 3u16)
+    assert vamptap.over.prescan_for_parallel(old_pcap.view_of(), 0u32, 2u64, true, "") is .None
+
+    // Truncated PCAP record MUST bail!
+    let trunc = base_ok[0u64..(base_ok.len() - 3u64)].to_vec()
+    assert vamptap.over.prescan_for_parallel(trunc.view_of(), 0u32, 2u64, true, "") is .None
+
+    // PCAPNG DSB (10), NRB (4), multiple IDBs with different encaps (100), and truncated block MUST bail!
+    let ng_dsb = tp_build_pcapng([good1.clone(), good2.clone()], true, 1u16, .None, .None, 10u32)
+    assert vamptap.over.prescan_for_parallel(ng_dsb.view_of(), 0u32, 2u64, true, "") is .None
+    let ng_nrb = tp_build_pcapng([good1.clone(), good2.clone()], true, 1u16, .None, .None, 4u32)
+    assert vamptap.over.prescan_for_parallel(ng_nrb.view_of(), 0u32, 2u64, true, "") is .None
+    let ng_diff_idb = tp_build_pcapng([good1.clone(), good2.clone()], true, 1u16, .None, .None, 100u32)
+    assert vamptap.over.prescan_for_parallel(ng_diff_idb.view_of(), 0u32, 2u64, true, "") is .None
+    let ng_ok = tp_build_pcapng([good1.clone(), good2.clone()], true, 1u16, .None, .None, 0u32)
+    let ng_trunc = ng_ok[0u64..(ng_ok.len() - 4u64)].to_vec()
+    assert vamptap.over.prescan_for_parallel(ng_trunc.view_of(), 0u32, 2u64, true, "") is .None
+
+    // Elephant flow (>75% in 1 flow) MUST bail when !force, and Wave 4B selective `-Y dns` MUST hand off!
+    let elephant_pkts: Vec<Vec<u8>> = Vec.with_capacity(4020u64)
+    for _ in 0u64..3500u64 { elephant_pkts.push(good1.clone()) }
+    for k in 0u64..520u64 {
+        elephant_pkts.push(tp_tcp4_pkt(a, b, (20000u64 + (k % 20u64)).to_u16(), 443u16, b"ok"))
+    }
+    let elephant_pcap = tp_build_pcap(elephant_pkts.view_of(), true, false, 1u32, 4u16)
+    assert vamptap.over.prescan_for_parallel(elephant_pcap.view_of(), 0u32, 4u64, false, "") is .None
+    assert vamptap.over.prescan_for_parallel(elephant_pcap.view_of(), 0u32, 4u64, true, "") is .Some(_)
+
+    // Balanced 8000-packet capture: 7900 TCP + 100 DNS UDP across 20 flows
+    let mix_pkts: Vec<Vec<u8>> = Vec.with_capacity(8000u64)
+    let dns_q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x04test\x00\x00\x01\x00\x01"
+    for k in 0u64..8000u64 {
+        if k < 100u64 {
+            mix_pkts.push(tp_udp4_pkt(a, b, (30000u64 + k).to_u16(), 53u16, dns_q))
+        } else {
+            mix_pkts.push(tp_tcp4_pkt(a, b, (40000u64 + (k % 20u64)).to_u16(), 443u16, b"payload"))
+        }
+    }
+    let mix_pcap = tp_build_pcap(mix_pkts.view_of(), true, false, 1u32, 4u16)
+    // Selective `-Y dns` (~1.25% kept <= 40%) hands back to Wave 4B sequential guard!
+    assert vamptap.over.prescan_for_parallel(mix_pcap.view_of(), 0u32, 4u64, false, "dns") is .None
+    // Broad `-Y tcp` (~98.75% kept > 40%) and `-Y ip` (100% kept) run parallel!
+    assert vamptap.over.prescan_for_parallel(mix_pcap.view_of(), 0u32, 4u64, false, "tcp") is .Some(_)
+    assert vamptap.over.prescan_for_parallel(mix_pcap.view_of(), 0u32, 4u64, false, "ip") is .Some(_)
+}
+
+// ============================================================================
+// 4. K-Way Ordered ROB Merge & `conv,tcp` Merge Parity Across 1, 2, 4, 8 Workers
+// ============================================================================
+
+test "merge_ordered_lines produces byte-identical output across 1, 2, 4, and 8 workers" {
+    let total = 200u32
+    let expected: Vec<u8> = []
+    for f in 1u32..(total + 1u32) {
+        expected.push_bytes(std.bytes.of_str("frame-$f payload-line\n"))
+    }
+    for wcount in [1u64, 2u64, 4u64, 8u64] {
+        let streams: Vec<vamptap.over.ParLineStream> = []
+        for _ in 0u64..wcount {
+            streams.push(vamptap.over.ParLineStream { buf: [], spans: [] })
+        }
+        // Assign frames across workers with non-uniform flow-like strides (still ascending per worker!)
+        for f in 1u32..(total + 1u32) {
+            let w = ((f.to_u64() * 7u64 + (f.to_u64() / 5u64)) % wcount)
+            let line = std.bytes.of_str("frame-$f payload-line\n")
+            let off = streams[w].buf.len()
+            streams[w].buf.push_bytes(line)
+            streams[w].spans.push(vamptap.over.ParLineSpan { frame_num: f, off, len: line.len() })
+        }
+        let merged = vamptap.over.merge_ordered_lines(streams.view_of())
+        assert merged.view_of().eq(expected.view_of())
+    }
+}
+
+test "merge_conv_rows breaks tot_frames ties by first_frame ASC identically across 1, 2, 4, and 8 workers" {
+    let hdr = b"====\nTCP Conversations\nFilter:<No Filter>\nh1\nh2\n"
+    let ftr = b"====\n"
+    // Build canonical list of 24 conversations with deliberate `tot_frames` ties across different `first_frame`s.
+    let all_tot: [u64; 8] = [50u64, 50u64, 20u64, 50u64, 10u64, 20u64, 10u64, 5u64]
+    let all_first: [u32; 8] = [12u32, 3u32, 9u32, 7u32, 2u32, 4u32, 15u32, 1u32]
+
+    // Expected order: (50, 3), (50, 7), (50, 12), (20, 4), (20, 9), (10, 2), (10, 15), (5, 1)
+    let exp: Vec<u8> = []
+    exp.push_bytes(hdr)
+    for tag in ["row-50-3\n", "row-50-7\n", "row-50-12\n", "row-20-4\n", "row-20-9\n", "row-10-2\n", "row-10-15\n", "row-5-1\n"] {
+        exp.push_bytes(std.bytes.of_str(tag))
+    }
+    exp.push_bytes(ftr)
+
+    for wcount in [1u64, 2u64, 4u64, 8u64] {
+        let buckets: Vec<Vec<vamptap.over.ParConvRow>> = []
+        for _ in 0u64..wcount { buckets.push([]) }
+        for k in 0u64..8u64 {
+            let w = k % wcount
+            let t = all_tot[k]
+            let ff = all_first[k]
+            buckets[w].push(vamptap.over.ParConvRow {
+                tot_frames: t, first_frame: ff, sub_order: k.to_u32(),
+                bytes: std.bytes.of_str("row-$t-$ff\n")
+            })
+        }
+        // Sort each worker's bucket identically to Wireshark's `iousers_draw` (`tot DESC, first ASC`).
+        for w in 0u64..wcount {
+            buckets[w].sort_unstable_by(|x, y| {
+                if x.tot_frames != y.tot_frames { y.tot_frames.cmp(x.tot_frames) }
+                else { x.first_frame.cmp(y.first_frame) }
+            })
+        }
+        let merged = vamptap.over.merge_conv_rows(hdr, ftr, buckets.view_of())
+        assert merged.view_of().eq(exp.view_of())
+    }
+}
+
+// ============================================================================
+// 5. Exact `print_columns` Formatting Helper Unit Checks
+// ============================================================================
+
+test "format_columns_line_bytes matches Wireshark 5.0.1 print_columns widths, hidden Delta, and UTF-8 arrows" {
+    // Exact 8 default Wireshark 5.0.1 columns: No., Time, Delta (HIDDEN), Source, Destination, Protocol, Length, Info
+    let cols: Vec<vamptap.over.ParColSpec> = [
+        vamptap.over.ParColSpec { idx: 0u32, fmt: vamptap.over.PAR_COL_NUMBER, next_fmt: vamptap.over.PAR_COL_CLS_TIME, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 1u32, fmt: vamptap.over.PAR_COL_CLS_TIME, next_fmt: vamptap.over.PAR_COL_DELTA_TIME_DIS, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 2u32, fmt: vamptap.over.PAR_COL_DELTA_TIME_DIS, next_fmt: vamptap.over.PAR_COL_DEF_SRC, visible: false, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 3u32, fmt: vamptap.over.PAR_COL_DEF_SRC, next_fmt: vamptap.over.PAR_COL_DEF_DST, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 4u32, fmt: vamptap.over.PAR_COL_DEF_DST, next_fmt: 35i32, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 5u32, fmt: 35i32, next_fmt: 34i32, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 6u32, fmt: 34i32, next_fmt: 25i32, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 7u32, fmt: 25i32, next_fmt: -1i32, visible: true, use_expr_val: false }
+    ]
+    let texts: Vec<Vec<u8>> = [
+        b"1".to_vec(),
+        b"0.000000".to_vec(),
+        b"0.000000".to_vec(),
+        b"10.0.0.1".to_vec(),
+        b"10.0.0.2".to_vec(),
+        b"TCP".to_vec(),
+        b"66".to_vec(),
+        b"443 -> 51234 [SYN]".to_vec()
+    ]
+    let out: Vec<u8> = []
+    vamptap.over.format_columns_line_bytes(cols.view_of(), texts.view_of(), mut out)
+    // "    1   0.000000     10.0.0.1 → 10.0.0.2     TCP 66 443 -> 51234 [SYN]\n"
+    let want = std.bytes.of_str("    1   0.000000     10.0.0.1 → 10.0.0.2     TCP 66 443 -> 51234 [SYN]\n")
+    assert out.view_of().eq(want)
+
+    // Verify reversed Dst -> Src produces UTF-8 left arrow `←` and wider addresses do not truncate.
+    let rev_cols: Vec<vamptap.over.ParColSpec> = [
+        vamptap.over.ParColSpec { idx: 0u32, fmt: vamptap.over.PAR_COL_DEF_DST, next_fmt: vamptap.over.PAR_COL_DEF_SRC, visible: true, use_expr_val: false },
+        vamptap.over.ParColSpec { idx: 1u32, fmt: vamptap.over.PAR_COL_DEF_SRC, next_fmt: -1i32, visible: true, use_expr_val: false }
+    ]
+    let rev_texts: Vec<Vec<u8>> = [
+        b"2001:db8::dead:beef".to_vec(),
+        b"2001:db8::1".to_vec()
+    ]
+    let out2: Vec<u8> = []
+    vamptap.over.format_columns_line_bytes(rev_cols.view_of(), rev_texts.view_of(), mut out2)
+    let want2 = std.bytes.of_str("2001:db8::dead:beef ←  2001:db8::1\n")
+    assert out2.view_of().eq(want2)
+}
+
+test "try_parallel_tshark bails cleanly to sequential without closing snap on ineligible calls" {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-par-bail-${std.sys.Clock.now()}"
+        let img_path = "$base.img"
+        let snap_path = "$base.snap"
+
+        let data: Vec<u8> = []
+        for i in 0u32..65536u32 { data.push((i & 255u32).to_u8()) }
+        std.sys.Fs.write(img_path, data)?
+        let img = rt.Image.open(img_path)
+        assert img is .Some(_)
+        let fp = 0u64
+        let c = rt.Cx.new_machine(data)
+        if img is .Some(i) {
+            fp = rt.image_fingerprint(i, 0x1122334455667788u64)
+            c = rt.Cx.machine_of(i)
+        }
+        assert c.write_snap(snap_path, fp, 65536u64)
+        let snap_opt = rt.Snap.open_checked(snap_path, fp)
+        assert snap_opt is .Some(_)
+        if snap_opt is .Some(snap) {
+            // Disabled by env -> .None
+            assert vamptap.over.try_parallel_tshark(snap, tp_env(["VAMPTAP_NO_PARALLEL=1"]).view_of(), "tshark", ["-n", "-r", "/nonexistent"]) is .None
+            // Disabled by VAMPTAP_CORES=1 -> .None
+            assert vamptap.over.try_parallel_tshark(snap, tp_env(["VAMPTAP_CORES=1"]).view_of(), "tshark", ["-n", "-r", "/nonexistent"]) is .None
+            // Ineligible flag (-V) -> .None
+            assert vamptap.over.try_parallel_tshark(snap, tp_env(["VAMPTAP_CORES=4"]).view_of(), "tshark", ["-n", "-r", "/nonexistent", "-V"]) is .None
+            // Non-existent capture file -> .None
+            assert vamptap.over.try_parallel_tshark(snap, tp_env(["VAMPTAP_CORES=4"]).view_of(), "tshark", ["-n", "-r", "$base.missing.pcap"]) is .None
+            // Verify snap.fd was NEVER closed by any bailout path!
+            assert rt.Cx.try_machine_from_snap_keep(snap) is .Some(_)
+            snap.close()
+        }
+        let _ = rt.Os.unlink(std.bytes.of_str(img_path))
+        let _ = rt.Os.unlink(std.bytes.of_str(snap_path))
+    }
+}

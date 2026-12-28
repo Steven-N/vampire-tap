@@ -1,0 +1,481 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// What the real system knows of networks, names and itself, for `HostOs`
+// ============================================================================
+//
+// These are functions of the system's own C library that Blood's library has no words for. They hand
+// out lists in memory of their own, which are copied out piece by piece and given back at once.
+
+/// One place in the system's memory, or one length, that a function fills in.
+@repr(C) @derive(Copy) pub struct HostWord { value: u64 }
+/// `struct addrinfo` as a question.
+@repr(C) @derive(Copy) pub struct HostWish { flags: i32, family: i32, kind: i32, proto: i32, len: u64, a: u64, b: u64, c: u64 }
+
+/// Usable on every thread. The package must name these symbols in its `ffi`.
+shareable extern service HostSys {
+    fn getifaddrs(mut head: HostWord) -> i32 fails { std.os.Errno } = "getifaddrs"
+    fn freeifaddrs(head: u64) = "freeifaddrs"
+    fn getaddrinfo(@ptr node: Option<[u8]>, @ptr service: Option<[u8]>, wish: HostWish, mut head: HostWord) -> i32 = "getaddrinfo"
+    fn freeaddrinfo(head: u64) = "freeaddrinfo"
+    fn getnameinfo(a: std.os.SockAddrIn, len: u32, @ptr mut host: [u8], n: u32, @ptr mut service: [u8], m: u32, flags: i32) -> i32 = "getnameinfo"
+    fn sysctlbyname(@ptr name: [u8], old: u64, mut len: HostWord, new: u64, new_len: u64) -> i32 fails { std.os.Errno } = "sysctlbyname"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn take(from: u64, @ptr mut to: [u8], n: u64) = "bcopy"
+    fn give(@ptr from: [u8], to: u64, n: u64) = "bcopy"
+    fn lay_over(@ptr mut to: [u8], n: u64, may: i32, how: i32, fd: i32, at: i64) -> u64 = "mmap"
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn actions_dir(mut actions: std.sys.SpawnActions, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "posix_spawn_file_actions_addchdir_np"
+    fn proc_listallpids(to: u64, room: i32) -> i32 = "proc_listallpids"
+    fn proc_pidinfo(pid: i32, what: i32, arg: u64, to: u64, room: i32) -> i32 = "proc_pidinfo"
+    fn proc_pidfdinfo(pid: i32, fd: i32, what: i32, to: u64, room: i32) -> i32 = "proc_pidfdinfo"
+    fn proc_name(pid: i32, to: u64, room: u32) -> i32 = "proc_name"
+    fn proc_pidpath(pid: i32, to: u64, room: u32) -> i32 = "proc_pidpath"
+    fn sysctl(@ptr name: [u8], n: u32, old: u64, mut len: HostWord, new: u64, new_len: u64) -> i32 = "sysctl"
+    fn select(n: i32, @ptr mut reads: [u8], @ptr mut writes: [u8], @ptr mut errors: [u8], @ptr time: Option<[u8]>) -> i32 fails { std.os.Errno } = "select"
+    fn getrlimit(resource: i32, @ptr mut lim: [u8]) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(resource: i32, @ptr lim: [u8]) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn setsockopt_raw(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn recvfrom_raw(fd: i32, @ptr mut buf: [u8], len: u64, flags: i32, @ptr mut addr: [u8], mut addr_len: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom"
+}
+
+/// `n` bytes from the system's memory.
+priv fn host_bytes(p: u64, n: u64) -> Vec<u8> needs { HostSys } {
+    let v = Vec.filled<u8>(n, 0)
+    if n != 0 && p != 0 { HostSys.take(p, mut v[0..n], n) }
+    v
+}
+priv fn host_u64(p: u64) -> u64 needs { HostSys } { host_bytes(p, 8)[0..8].load_u64_le(0) }
+priv fn host_u32(p: u64) -> u32 needs { HostSys } { host_bytes(p, 4)[0..4].load_u32_le(0) }
+/// The text there, without its zero.
+priv fn host_text(p: u64) -> Vec<u8> needs { HostSys } {
+    let v: Vec<u8> = []
+    if p == 0 { return v }
+    let one = [0u8]
+    while v.len() < 4096 {
+        HostSys.take(p + v.len(), mut one[0..1], 1)
+        if one[0] == 0 { break }
+        v.push(one[0])
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+/// How long the address at `p` is. Linux does not write it down.
+priv fn host_address_len(p: u64) -> u64 needs { HostSys } {
+    let b = host_bytes(p, 2)
+    if !std.os.linux() { return if b[0] == 0 { 4u64 } else { (b[0].to_u64() + 3) / 4 * 4 } }
+    match b[0] { 2 => 16u64, 10 => 28u64, 17 => 20u64, _ => 16u64 }
+}
+/// The address at `p` as macOS lays it out; nothing for no address.
+priv fn address_from_host(p: u64) -> Vec<u8> needs { HostSys } {
+    if p == 0 { return [] }
+    let b = host_bytes(p, host_address_len(p))
+    if !std.os.linux() { return b }
+    if b[0] == 17 { return card_address(b) }
+    b[1] = if b[0] == 10 { 30u8 } else { b[0] }
+    b[0] = b.len().to_u8()
+    b
+}
+/// Linux's `sockaddr_ll` as a `sockaddr_dl` without the name: number, kind and address of a network card.
+priv fn card_address(b: [u8]) -> Vec<u8> {
+    let kind = b.load_u16_le(8)
+    let n = std.num.min(b[11], 8u8)
+    let v: Vec<u8> = [20u8, 18, b[4], b[5], if kind == 1 { 6u8 } else if kind == 772 { 24u8 } else { 1u8 }, 0, n, 0]
+    v.push_bytes(b[12..12 + n.to_u64()])
+    while v.len() < 20 { v.push(0) }
+    v
+}
+
+/// One line of the list of `getifaddrs`: a network interface with one of its addresses. Addresses are
+/// as macOS lays them out; one that there is not is empty.
+pub struct Interface {
+    pub name: Vec<u8>
+    pub flags: u32
+    pub address: Vec<u8>
+    pub mask: Vec<u8>
+    /// For who is asked with one address all at once, or who is at the other end.
+    pub other: Vec<u8>
+    /// The counters, a `struct if_data`: only for the address of the card itself.
+    pub data: Vec<u8>
+}
+
+priv fn list_interfaces(mut into: Vec<Interface>) -> i32 needs { HostSys } {
+    let head = HostWord { value: 0 }
+    try { HostSys.getifaddrs(mut head)? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+    let p = head.value
+    while p != 0 {
+        let flags = host_u32(p + 16)
+        if std.os.linux() { flags = (flags & 0x3ff) | if (flags & 0x1000) != 0 { 0x8000u32 } else { 0u32 } }
+        let address = address_from_host(host_u64(p + 24))
+        let data = if !std.os.linux() && address.len() > 1 && address[1] == 18 { host_u64(p + 48) } else { 0u64 }
+        into.push(Interface {
+            name: host_text(host_u64(p + 8)), flags, address
+            mask: address_from_host(host_u64(p + 32)), other: address_from_host(host_u64(p + 40))
+            data: if data == 0 { [] } else { host_bytes(data, 96) }
+        })
+        p = host_u64(p)
+    }
+    HostSys.freeifaddrs(head.value)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// One answer of `getaddrinfo`.
+pub struct Found {
+    pub family: i32
+    pub kind: i32
+    pub proto: i32
+    pub address: Vec<u8>
+    /// The full name, for the first one, if it was asked for.
+    pub name: Vec<u8>
+}
+
+/// Linux's numbers for what can go wrong, -1 to -12, as macOS's.
+priv const LOOKUP_CODES: [i32; 13] = [0, 3, 8, 2, 4, 7, 5, 10, 9, 1, 6, 11, 14]
+priv fn lookup_code(code: i32) -> i32 {
+    if !std.os.linux() || code == 0 { return code }
+    if code < 0 && code > -13 { LOOKUP_CODES[(0i32 - code).to_u64()] } else { 4 }
+}
+/// Bits by their place: `pairs` has ours and theirs.
+priv fn host_bits(v: i32, pairs: [(i32, i32)]) -> i32 {
+    if !std.os.linux() { return v }
+    let r: i32 = 0
+    for (a, b) in pairs { if (v & a) != 0 { r = r | b } }
+    r
+}
+
+/// Asks the system for a name, with `wish` as flags, family, kind and protocol. Names end with a zero;
+/// an empty one is no name. The answer is 0 or a number of `gai_strerror`.
+priv fn find_host(node: [u8], service: [u8], wish: (i32, i32, i32, i32), mut into: Vec<Found>) -> i32 needs { HostSys } {
+    let head = HostWord { value: 0 }
+    let flags = host_bits(wish.0, [(1, 1), (2, 2), (4, 4), (0x100, 0x10), (0x200, 8), (0x400, 0x20), (0x800, 8), (0x1000, 0x400)])
+    // macOS gives an IPv4 address to who wants one of IPv6 unless it is told not to.
+    if std.os.linux() && wish.0 == 0 { flags = 8 }
+    let e = HostSys.getaddrinfo(if node.len() == 0 { .None } else { .Some(node) }, if service.len() == 0 { .None } else { .Some(service) }, HostWish { flags, family: host_family(wish.1), kind: wish.2, proto: wish.3, len: 0, a: 0, b: 0, c: 0 }, mut head)
+    if e != 0 { return lookup_code(e) }
+    let p = head.value
+    while p != 0 {
+        let family = host_u32(p + 4).to_i32()
+        into.push(Found {
+            family: if std.os.linux() && family == 10 { 30 } else { family }, kind: host_u32(p + 8).to_i32(), proto: host_u32(p + 12).to_i32()
+            address: address_from_host(host_u64(p + if std.os.linux() { 24u64 } else { 32u64 }))
+            name: host_text(host_u64(p + if std.os.linux() { 32u64 } else { 24u64 }))
+        })
+        p = host_u64(p + 40)
+    }
+    HostSys.freeaddrinfo(head.value)
+    0
+}
+/// `getnameinfo`: who has an address, and which service has its port.
+priv fn name_host(a: [u8], flags: i32, mut host: Vec<u8>, mut service: Vec<u8>) -> i32 needs { HostSys } {
+    let h = Vec.filled<u8>(1025, 0)
+    let s = Vec.filled<u8>(64, 0)
+    let f = host_bits(flags, [(1, 4), (2, 1), (4, 8), (8, 2), (0x10, 0x10)])
+    let e = HostSys.getnameinfo(host_address(a), std.num.min(a.len(), 128u64).to_u32(), mut h[0..1025], 1025, mut s[0..64], 64, f)
+    if e != 0 { return lookup_code(e) }
+    host.clear()
+    host.push_bytes(h[0..std.bytes.find_byte(h, 0, 1025, 0)])
+    service.clear()
+    service.push_bytes(s[0..std.bytes.find_byte(s, 0, 64, 0)])
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Settings and devices
+// ---------------------------------------------------------------------------
+
+/// What the system says about itself under a name, which ends with a zero: `sysctlbyname`.
+priv fn read_setting(name: [u8], mut into: Vec<u8>) -> i32 needs { HostSys } {
+    into.clear()
+    if std.os.linux() { return 0i32 - ENOENT }
+    let n = HostWord { value: 0 }
+    try { HostSys.sysctlbyname(name, 0, mut n, 0, 0)? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+    // It may have grown meanwhile.
+    n.value = std.num.min(n.value + 256, 16000000u64)
+    let p = HostSys.calloc(1, n.value)
+    if p == 0 { return 0i32 - ENOMEM }
+    let r = try {
+        HostSys.sysctlbyname(name, p, mut n, 0, 0)?
+        into.push_bytes(host_bytes(p, n.value))
+        0i32
+    } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    HostSys.free(p)
+    r
+}
+
+/// Parses the `Threads:\tN` line from Linux `/proc/self/status`.
+pub fn parse_proc_status_threads(data: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < data.len() {
+        let end = std.bytes.find_byte(data, i, data.len(), '\n')
+        if end - i >= 8u64 && data[i..i + 8u64].eq(b"Threads:") {
+            let p = i + 8u64
+            while p < end && (data[p] == ' ' || data[p] == '\t') { p += 1u64 }
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while p < end && data[p] >= '0' && data[p] <= '9' {
+                if digits >= 18u64 { return .None }
+                val = val * 10u64 + (data[p] - '0').to_u64()
+                digits += 1u64
+                p += 1u64
+            }
+            if digits > 0u64 { return .Some(val) }
+            return .None
+        }
+        i = if end < data.len() { end + 1u64 } else { data.len() }
+    }
+    .None
+}
+
+/// True only when the OS reports exactly 1 live thread in this process.
+/// Fails closed (`false`) if the thread count cannot be determined or on non-POSIX targets,
+/// so POSIX `fork(2)` can never run in a multi-threaded process (e.g. after `PoolTasks` starts).
+priv fn process_is_single_threaded() -> bool needs { HostSys, std.os.Libc, std.sys.FsSys } {
+    if std.os.target() is .MacOs {
+        // PROC_PIDTASKINFO (4): struct proc_taskinfo is 96 bytes; pti_threadnum (i32) sits at offset 84.
+        let p = HostSys.calloc(1u64, 96u64)
+        if p == 0u64 { return false }
+        let n = HostSys.proc_pidinfo(std.sys.FsSys.getpid(), 4i32, 0u64, p, 96i32)
+        let threads = if n >= 88i32 { host_u32(p + 84u64).to_i32() } else { -1i32 }
+        HostSys.free(p)
+        return threads == 1i32
+    }
+    if std.os.linux() {
+        let fd = try { std.os.into_raw(std.os.open_bytes(b"/proc/self/status", std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)?) } catch { std.os.Errno { .. } => { return false } }
+        let all: Vec<u8> = []
+        let chunk = [0u8; 4096]
+        while all.len() < 65536u64 {
+            let r = try { std.os.Libc.read(fd, mut chunk[0..4096])? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    break
+                }
+            }
+            if r <= 0i64 { break }
+            all.push_bytes(chunk[0..r.to_u64()])
+        }
+        std.os.close_quiet(std.os.from_raw(fd))
+        return match parse_proc_status_threads(all.view_of()) { .Some(n) => n == 1u64, .None => false }
+    }
+    false
+}
+
+/// macOS `RLIMIT_*` (0..=8) as Linux numbers them (CPU, FSIZE, DATA, STACK, CORE, AS, MEMLOCK, NPROC, NOFILE).
+priv const LINUX_RLIMITS: [i32; 9] = [0, 1, 2, 3, 4, 9, 8, 6, 7]
+priv const MAC_RLIM_INFINITY: u64 = 0x7fffffffffffffffu64
+priv const LINUX_RLIM_INFINITY: u64 = 0xffffffffffffffffu64
+
+priv fn host_rlimit(what: i32) -> i32 {
+    if what < 0 || what > 8 { return -1 }
+    if std.os.linux() { LINUX_RLIMITS[what.to_u64()] } else { what }
+}
+
+priv fn read_rlimit(what: i32, mut cur: u64, mut max: u64) -> i32 needs { HostSys } {
+    if std.os.target() is .Windows { return 0i32 - ENOSYS }
+    let res = host_rlimit(what)
+    if res < 0 { return 0i32 - EINVAL }
+    let b = [0u8; 16]
+    let r = try { HostSys.getrlimit(res, mut b[0..16])? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+    if r < 0 { return 0i32 - EINVAL }
+    let c0 = b[0..16].load_u64_le(0)
+    let m0 = b[0..16].load_u64_le(8)
+    if std.os.linux() {
+        if c0 == LINUX_RLIM_INFINITY { c0 = MAC_RLIM_INFINITY }
+        if m0 == LINUX_RLIM_INFINITY { m0 = MAC_RLIM_INFINITY }
+    }
+    cur = c0
+    max = m0
+    0i32
+}
+
+priv fn write_rlimit(what: i32, cur: u64, max: u64) -> i32 needs { HostSys } {
+    if std.os.target() is .Windows { return 0i32 - ENOSYS }
+    let res = host_rlimit(what)
+    if res < 0 { return 0i32 - EINVAL }
+    let c0 = cur
+    let m0 = max
+    if std.os.linux() {
+        if c0 == MAC_RLIM_INFINITY { c0 = LINUX_RLIM_INFINITY }
+        if m0 == MAC_RLIM_INFINITY { m0 = LINUX_RLIM_INFINITY }
+    }
+    let b = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b[0..16], 0, c0)
+    std.bytes.store_u64_le_slice(mut b[0..16], 8, m0)
+    try { HostSys.setrlimit(res, b[0..16])? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+}
+
+/// See `Os.process_info`.
+priv fn ask_process(what: i32, pid: i32, fd: i32, room: u32, mut into: Vec<u8>) -> i32 needs { HostSys } {
+    into.clear()
+    if std.os.linux() || std.os.target() is .Windows { return 0i32 - ENOSYS }
+    let n = std.num.min(room, 16000000)
+    let p = if n == 0 { 0u64 } else { HostSys.calloc(1, n.to_u64()) }
+    if n != 0 && p == 0 { return 0i32 - ENOMEM }
+    let size: u64 = 0
+    let r = match what {
+        1 => { let k = HostSys.proc_listallpids(p, n.to_i32()); size = std.num.max(k, 0).to_u64() * 4; k }
+        2 => HostSys.proc_pidinfo(pid, 1, 0, p, n.to_i32())
+        3 => HostSys.proc_pidfdinfo(pid, fd, 3, p, n.to_i32())
+        4 => HostSys.proc_name(pid, p, n)
+        5 => HostSys.proc_pidpath(pid, p, n)
+        _ => {
+            // CTL_KERN: KERN_PROC, KERN_PROC_PID, or KERN_PROCARGS2.
+            let name: Vec<u8> = []
+            let words: Vec<i32> = if what == 6 { [1, 14, 1, pid] } else { [1, 49, pid] }
+            for v in words { for i in 0u32..4 { name.push(((v.to_u32() >> (i * 8)) & 255).to_u8()) } }
+            let len = HostWord { value: n.to_u64() }
+            if HostSys.sysctl(name[0..name.len()], (name.len() / 4).to_u32(), p, mut len, 0, 0) == 0 { len.value.to_i32() } else { -1i32 }
+        }
+    }
+    if size == 0 { size = std.num.max(r, 0).to_u64() }
+    if p != 0 { into.push_bytes(host_bytes(p, std.num.min(size, n.to_u64()))); HostSys.free(p) }
+    r
+}
+
+/// `ioctl` for what fits in 128 bytes. What the value points to is in `more`: it is put into the
+/// system's memory for the call, and its address at `at` in the value.
+/// On Linux, only Linux socket/netdev `SIOC*` requests (`0x8900..=0x89ff`) are dispatched directly;
+/// macOS-only ioctl codes still return `-ENOTTY`.
+priv fn control(fd: i32, what: u32, mut value: [u8], at: u64, mut more: [u8]) -> i32 needs { std.os.Libc, HostSys } {
+    if value.len() > 128 || at + 8 > 128 { return 0i32 - ENOTTY }
+    if std.os.linux() && (what < 0x8900u32 || what > 0x89ffu32) { return 0i32 - ENOTTY }
+    let v = std.os.SockValue { bytes: [0u8; 128] }
+    for i in 0u64..value.len() { v.bytes[i] = value[i] }
+    let p = if more.len() == 0 { 0u64 } else { HostSys.calloc(1, more.len()) }
+    if more.len() != 0 {
+        if p == 0 { return 0i32 - ENOMEM }
+        HostSys.give(more, p, more.len())
+        v.put_u64_le(at, p)
+    }
+    let r = try { std.os.Libc.ioctl(fd, what.to_u64(), mut v)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    if r >= 0 {
+        for i in 0u64..value.len() { value[i] = v.bytes[i] }
+        if p != 0 { HostSys.take(p, mut more, more.len()) }
+    }
+    HostSys.free(p)
+    r
+}
+
+/// Raw `setsockopt(2)` taking a host level, host option name, and arbitrary byte payload.
+/// When `more` is non-empty, it is copied into a temporary host allocation whose 64-bit pointer
+/// is stored at little-endian byte offset `at` inside `value` (for e.g. Linux `struct sock_fprog`).
+priv fn set_socket_option_bytes(fd: i32, level: i32, name: i32, value: [u8], at: u64, more: [u8]) -> i32 needs { HostSys } {
+    if value.len() == 0u64 || value.len() > 256u64 { return 0i32 - EINVAL }
+    if more.len() == 0u64 {
+        return try { HostSys.setsockopt_raw(fd, level, name, value, value.len().to_u32())? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    if at + 8u64 > value.len() { return 0i32 - EINVAL }
+    let p = HostSys.calloc(1u64, more.len())
+    if p == 0u64 { return 0i32 - ENOMEM }
+    HostSys.give(more, p, more.len())
+    let buf = [0u8; 256]
+    for i in 0u64..value.len() { buf[i] = value[i] }
+    std.bytes.store_u64_le_slice(mut buf[0..256], at, p)
+    let r = try { HostSys.setsockopt_raw(fd, level, name, buf[0..value.len()], value.len().to_u32())? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    HostSys.free(p)
+    r
+}
+
+/// Raw `recvfrom(2)` preserving raw host `sockaddr` bytes (e.g. Linux `struct sockaddr_ll`) and host flags (e.g. `MSG_TRUNC`).
+priv fn recv_raw_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64 needs { HostSys } {
+    from.clear()
+    let sa = [0u8; 128]
+    let slen = std.os.SockLen { len: 128u32 }
+    let r = try { HostSys.recvfrom_raw(fd, mut into, into.len(), flags, mut sa[0..128], mut slen)? } catch { std.os.Errno { code } => minus(code) }
+    if r >= 0i64 {
+        let n = std.num.min(slen.len.to_u64(), 128u64)
+        from.push_bytes(sa[0..n])
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Waiting for files as `select` does
+// ---------------------------------------------------------------------------
+
+/// What marks a file in a list for `poll` as one that C asked about with `select`.
+///
+/// On macOS the two do not say the same: only `select` tells that the last one who wrote to a named
+/// pipe has gone.
+priv const BY_SELECT: u8 = 0x80
+priv fn any_by_select(list: [u8]) -> bool {
+    let i: u64 = 0
+    while i < list.len() { if (list[i + 5] & BY_SELECT) != 0 { return true }; i = i + 8 }
+    false
+}
+/// Has `select` chosen a file of this list?
+@overflow(wrap) priv fn any_chosen(list: [u8], reads: [u8], writes: [u8], errors: [u8]) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        let fd = list.load_i32_le(i)
+        i = i + 8
+        if fd < 0 { continue }
+        let at = (fd / 8).to_u64()
+        if ((reads[at] | writes[at] | errors[at]) & (1u32 << (fd % 8).to_u32()).to_u8()) != 0 { return true }
+    }
+    false
+}
+/// A list for `poll` in which some files are marked. Those get what `select` says: 1 to read, 4 to write, 2 an error.
+@overflow(wrap) priv fn wait_by_select(mut list: [u8], ms: i32) -> i32 needs { HostSys, std.os.Libc, std.sys.Clock } {
+    let end = std.sys.Clock.now().to_i64() + ms.to_i64() * 1000000
+    while true {
+        let reads = [0u8; 128]
+        let writes = [0u8; 128]
+        let errors = [0u8; 128]
+        let most: i32 = -1
+        let others: Vec<u8> = []
+        let i: u64 = 0
+        while i < list.len() {
+            let fd = list.load_i32_le(i)
+            let ask = list[i + 4]
+            list[i + 6] = 0
+            list[i + 7] = 0
+            if (list[i + 5] & BY_SELECT) == 0 { others.push_bytes(list[i..i + 8]) }
+            i = i + 8
+            if fd < 0 { continue }
+            if fd > 1023 { return 0 - EINVAL }
+            most = std.num.max(most, fd)
+            let (at, bit) = ((fd / 8).to_u64(), (1u32 << (fd % 8).to_u32()).to_u8())
+            if (ask & 0x41) != 0 { reads[at] = reads[at] | bit }
+            if (ask & 4) != 0 { writes[at] = writes[at] | bit }
+            if (ask & 2) != 0 { errors[at] = errors[at] | bit }
+        }
+        let left = if ms < 0 { 0i64 } else { std.num.max((end - std.sys.Clock.now().to_i64()) / 1000, 0i64) }
+        let time = [0u8; 16]
+        std.bytes.store_u64_le_slice(mut time[0..16], 0, (left / 1000000).to_u64())
+        std.bytes.store_u32_le_slice(mut time[0..16], 8, (left % 1000000).to_u32())
+        let r = try { HostSys.select(most + 1, mut reads[0..128], mut writes[0..128], mut errors[0..128], if ms < 0 { .None } else { .Some(time[0..16]) })? } catch { std.os.Errno { code } => { return 0 - mac_code(code) } }
+        if r == 0 { return 0 }
+        // What `poll` says of the others is what they asked for.
+        if any_chosen(others[0..others.len()], reads[0..128], writes[0..128], errors[0..128]) { let _ = wait_for(mut others[0..others.len()], 0) }
+        let ready: i32 = 0
+        let k: u64 = 0
+        i = 0
+        while i < list.len() {
+            let fd = list.load_i32_le(i)
+            if (list[i + 5] & BY_SELECT) == 0 { list[i + 6] = others[k + 6]; list[i + 7] = others[k + 7]; k = k + 8 }
+            else if fd >= 0 {
+                let (at, bit) = ((fd / 8).to_u64(), (1u32 << (fd % 8).to_u32()).to_u8())
+                list[i + 6] = (if (reads[at] & bit) != 0 { 1u8 } else { 0u8 }) | (if (writes[at] & bit) != 0 { 4u8 } else { 0u8 }) | (if (errors[at] & bit) != 0 { 2u8 } else { 0u8 })
+            }
+            if list[i + 6] != 0 || list[i + 7] != 0 { ready = ready + 1 }
+            i = i + 8
+        }
+        if ready != 0 { return ready }
+        // The end of a named pipe, of which `poll` does not tell.
+        std.sys.Clock.sleep(std.time.nanos(5000000))
+    }
+    0
+}

@@ -1,0 +1,229 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// C ABI entry points for the prebuilt Wireshark engine staticlib (`libvamptap_engine.a`).
+// Unloaded by the GUI package; compiled into `vamptap_engine` with `--emit staticlib --rt-prefix vt_eng`.
+
+namespace vamptap.desk
+
+priv fn engine_environ(files: str) -> Vec<u8> needs { std.sys.Env } {
+    let v = vamptap.without(rt.host_environ(), vamptap.DEPTH)
+    v.push_bytes(std.bytes.of_str("${vamptap.DEPTH}=${vamptap.depth() + 1u64}"))
+    v.push(0u8)
+    if std.sys.Env.var("WIRESHARK_DATA_DIR") is .Some(_) { return v }
+    v.push_bytes(std.bytes.of_str("WIRESHARK_DATA_DIR=$files"))
+    v.push(0u8)
+    v
+}
+
+priv fn eng_write_all(fd: i32, data: [u8]) -> bool needs { rt.Os } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let w = rt.Os.write(fd, data[off..data.len()])
+        if w <= 0 { return false }
+        off = off + w.to_u64()
+    }
+    true
+}
+
+priv fn eng_read_exact(fd: i32, n: u64) -> Option<Vec<u8>> needs { rt.Os } {
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let off: u64 = 0u64
+    while off < n {
+        let r = rt.Os.read(fd, mut out[off..n])
+        if r <= 0 { return .None }
+        off = off + r.to_u64()
+    }
+    .Some(move out)
+}
+
+priv fn read_wire_in(ask_r: i32, asks: std.sync.Channel<Order>, door_w: i32) needs { rt.Os } {
+    loop {
+        let hdr = match eng_read_exact(ask_r, 4u64) { .Some(h) => h, .None => return }
+        let len = hdr[0..4].load_u32_le(0).to_u64()
+        if len > WIRE_MAX_FRAME_LEN { return }
+        let body = match eng_read_exact(ask_r, len) { .Some(b) => b, .None => return }
+        match unpack_wire_in(body.view_of()) {
+            .Some(.Order { of }) => { let _ = asks.send(move of); knock(door_w, 0) }
+            .Some(.Stop { no }) => { knock(door_w, no) }
+            .Some(.Slip { verb, value }) => { vamptap.over.push_slip(door_w, verb, value) }
+            .None => return
+        }
+    }
+}
+
+priv fn write_wire_told(told: std.sync.Channel<Told>, told_w: i32) needs { rt.Os } {
+    let hdr = [0u8; 4]
+    loop {
+        let t = try { told.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let body = pack_told(t)
+        std.bytes.store_u32_le_slice(mut hdr[0..4], 0, body.len().to_u32())
+        if !eng_write_all(told_w, hdr[0..4]) { break }
+        if body.len() > 0 && !eng_write_all(told_w, body.view_of()) { break }
+    }
+    let _ = rt.Os.close(told_w)
+}
+
+priv fn forward_gate(gate: std.sync.Channel<bool>, gate_w: i32) needs { rt.Os } {
+    let open = try { gate.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+    let b: [u8; 1] = [if open { 1u8 } else { 0u8 }]
+    let _ = eng_write_all(gate_w, b[0..1])
+    let _ = rt.Os.close(gate_w)
+}
+
+/// Minimum valid byte size for the linked `ws` static-data image (`image.bin`).
+/// Matches `port/src/link.blood`, which lays out `.ro`/`.rw` sections from `rt.DATA_LO` padded to 16-byte alignment.
+fn engine_image_min_size() -> u64 {
+    let end = std.num.max(ws.at.epan_epan_rw, ws.at.port_posix_rw)
+    if end > rt.DATA_LO { (end - rt.DATA_LO).to_u64() } else { 16u64 }
+}
+
+priv fn close_desk_fds(bell_w: i32, ask_r: i32, told_w: i32, gate_w: i32) needs { rt.Os } {
+    let _ = rt.Os.close(gate_w)
+    let _ = rt.Os.close(told_w)
+    let _ = rt.Os.close(bell_w)
+    let _ = rt.Os.close(ask_r)
+}
+
+@export("vt_engine_run_program")
+pub fn vt_engine_run_program(image_path: [u8], files_dir: [u8], name: [u8], argv0: [u8], args_packed: [u8]) -> u8 {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let args = match unpack_str_list_checked(args_packed) {
+            .Ok(a) => a
+            .Err(why) => { std.sys.Stdio.eprintln("vamptap: $why."); return 2u8 }
+        }
+        let img_p = std.text.from_utf8_lossy(image_path)
+        let image = match rt.Image.open_checked(img_p, engine_image_min_size(), 16u64) {
+            .Some(i) => i
+            .None => { std.sys.Stdio.eprintln("vamptap: $img_p cannot be read or is invalid."); return 2u8 }
+        }
+        let env = engine_environ(std.text.from_utf8_lossy(files_dir))
+        let prog = std.text.from_utf8_lossy(name)
+        let snap: Option<rt.Snap> = if program_uses_epan(prog) { open_snapshot_for(img_p, image, env.view_of()) } else { .None }
+        run_program_with_snap(image, snap, env.view_of(), prog, std.text.from_utf8_lossy(argv0), args)
+    }
+}
+
+@export("vt_engine_probe")
+pub fn vt_engine_probe(image_path: [u8], files_dir: [u8], argv0: [u8], args_packed: [u8]) -> u8 {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let args = match unpack_str_list_checked(args_packed) {
+            .Ok(a) => a
+            .Err(why) => { std.sys.Stdio.eprintln("vamptap: $why."); return 2u8 }
+        }
+        let img_p = std.text.from_utf8_lossy(image_path)
+        let image = match rt.Image.open_checked(img_p, engine_image_min_size(), 16u64) {
+            .Some(i) => i
+            .None => { std.sys.Stdio.eprintln("vamptap: $img_p cannot be read or is invalid."); return 2u8 }
+        }
+        let env = engine_environ(std.text.from_utf8_lossy(files_dir))
+        let snap = open_snapshot_for(img_p, image, env.view_of())
+        probe_with_snap(image, snap, env.view_of(), std.text.from_utf8_lossy(argv0), args)
+    }
+}
+
+/// Generates a deterministic post-`epan_init` snapshot (`epan.snap`) at `snap_path` from `image_path`.
+@export("vt_engine_make_snapshot")
+pub fn vt_engine_make_snapshot(image_path: [u8], files_dir: [u8], snap_path: [u8]) -> u8 {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let out_p = std.text.from_utf8_lossy(snap_path)
+        if out_p.len() == 0u64 {
+            std.sys.Stdio.eprintln("vamptap: --make-snapshot requires a destination path.")
+            return 2u8
+        }
+        let img_p = std.text.from_utf8_lossy(image_path)
+        let image = match rt.Image.open_checked(img_p, engine_image_min_size(), 16u64) {
+            .Some(i) => i
+            .None => { std.sys.Stdio.eprintln("vamptap: $img_p cannot be read or is invalid."); return 2u8 }
+        }
+        let fp = rt.image_fingerprint(image, engine_layout_tag())
+        let env = engine_environ(std.text.from_utf8_lossy(files_dir))
+        vamptap.over.make_epan_snapshot(image, env.view_of(), out_p, fp)
+    }
+}
+
+/// Runs the multi-threaded desk engine behind the wire boundary (`PoolTasks` spawns 5 worker tasks here, and
+/// the GUI client already runs on additional OS threads; `src/over/many.blood` refuses POSIX `fork(2)` in this mode).
+@export("vt_engine_run_desk")
+pub fn vt_engine_run_desk(image_path: [u8], files_dir: [u8], args_packed: [u8], bell_w: i32, ask_r: i32, told_w: i32, gate_w: i32) -> u8 {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        // Exchange startup magic + protocol version before decoding any frames or opening the image.
+        let hello = wire_hello()
+        if !eng_write_all(gate_w, hello[0..8]) {
+            std.sys.Stdio.eprintln("vamptap: engine wire handshake failed: could not write hello.")
+            close_desk_fds(bell_w, ask_r, told_w, gate_w)
+            return 2u8
+        }
+        let peer_hello: Result<(), str> = match eng_read_exact(ask_r, WIRE_HELLO_LEN) {
+            .Some(b) => check_wire_hello(b.view_of())
+            .None => .Err("client closed connection before wire handshake")
+        }
+        if peer_hello is .Err(why) {
+            std.sys.Stdio.eprintln("vamptap: engine wire handshake failed: $why.")
+            close_desk_fds(bell_w, ask_r, told_w, gate_w)
+            return 2u8
+        }
+        let args = match unpack_str_list_checked(args_packed) {
+            .Ok(a) => a
+            .Err(why) => {
+                let b: [u8; 1] = [0u8]
+                let _ = eng_write_all(gate_w, b[0..1])
+                close_desk_fds(bell_w, ask_r, told_w, gate_w)
+                std.sys.Stdio.eprintln("vamptap: $why.")
+                return 2u8
+            }
+        }
+        let img_p = std.text.from_utf8_lossy(image_path)
+        let image = match rt.Image.open_checked(img_p, engine_image_min_size(), 16u64) {
+            .Some(i) => i
+            .None => {
+                let b: [u8; 1] = [0u8]
+                let _ = eng_write_all(gate_w, b[0..1])
+                close_desk_fds(bell_w, ask_r, told_w, gate_w)
+                std.sys.Stdio.eprintln("vamptap: $img_p cannot be read or is invalid.")
+                return 2u8
+            }
+        }
+        let env = engine_environ(std.text.from_utf8_lossy(files_dir))
+        let snap = open_snapshot_for(img_p, image, env.view_of())
+        let door = (-1i32, -1i32)
+        if rt.Os.pipe(mut door) < 0 {
+            if snap is .Some(s) { s.close() }
+            image.close()
+            let b: [u8; 1] = [0u8]
+            let _ = eng_write_all(gate_w, b[0..1])
+            close_desk_fds(bell_w, ask_r, told_w, gate_w)
+            std.sys.Stdio.eprintln("vamptap: could not open engine door pipe.")
+            return 2u8
+        }
+        let _ = rt.Os.set_flags(door.0, 4)
+        let asks = std.sync.Channel.unbounded<Order>()
+        let told = std.sync.Channel.unbounded<Told>()
+        let sort = std.sync.Channel.unbounded<NameList>()
+        let sorted = std.sync.Channel.unbounded<NameList>()
+        let gate = std.sync.Channel.unbounded<bool>()
+        let status = scope {
+            let t = fork { work(image, snap, env.view_of(), args, Post { asks: asks, told: told, sort: sort, sorted: sorted, gate: gate }, bell_w, door.0) }
+            let sorter = fork { sort_names(sort, sorted, door.1) }
+            let reader = fork { read_wire_in(ask_r, asks, door.1) }
+            let writer = fork { write_wire_told(told, told_w) }
+            let gater = fork { forward_gate(gate, gate_w) }
+            let st = match std.tasks.Task.join(move t) { .Ok(n) => n, .Err(_) => 1u8 }
+            told.close()
+            sort.close()
+            gate.close()
+            let _ = std.tasks.Task.join(move writer)
+            let _ = std.tasks.Task.join(move gater)
+            let _ = std.tasks.Task.join(move sorter)
+            let _ = std.tasks.Task.join(move reader)
+            st
+        }
+        for fd in [door.0, door.1, bell_w, ask_r] { let _ = rt.Os.close(fd) }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move told)
+        std.sync.Channel.release(move sort)
+        std.sync.Channel.release(move sorted)
+        std.sync.Channel.release(move gate)
+        status
+    }
+}

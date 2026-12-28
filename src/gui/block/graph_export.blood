@@ -1,0 +1,151 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A graph as numbers and as a picture. The CSV is that of ui/qt/io_graph_dialog.cpp (makeCsv) and ui/qt/plot.cpp (makeCsv),
+// Copyright 1998 Gerald Combs. One thing is better than there: a number is written in full, where Wireshark's I/O Graphs keep
+// six digits (1234567 becomes 1.23457e+06).
+
+namespace vamptap.graph
+
+// ============================================================================
+// Numbers
+// ============================================================================
+
+priv fn quoted(s: str) -> str { "\"${std.text.replace(s, "\"", "\"\"")}\"" }
+
+/// Whole numbers without a point, all others with as many digits as they need.
+priv fn number(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "" }
+    if v == std.f64.round(v) && v.abs() < 9.0e15 { return "${v.to_i64()}" }
+    "$v"
+}
+
+/// `2026-12-27T14:05:30.123456789Z`
+priv fn iso(ns: i64) -> str {
+    let (y, m, d) = civil(down(ns, DAY_NS))
+    "$y-${two(m)}-${two(d)}T${clock_text(ns, true, 9)}Z"
+}
+
+/// What I/O Graphs saves: a line for each interval, a column for each line that is shown. A line that ended earlier has zeros.
+pub fn State.csv(s: State, part: u64 = 0u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096u64)
+    o.push_str("\"Interval start\"")
+    if part >= s.panes.len() { o.push_str("\n"); return vamptap.done(move o) }
+    let p = s.panes[part]
+    let on: Vec<u64> = []
+    for k in 0u64..p.curves.len() { if p.curves[k].shown { on.push(k); o.push_str(","); o.push_str(quoted(p.curves[k].name)) } }
+    o.push_str("\n")
+    let at: Vec<u64> = Vec.filled(on.len(), 0u64)
+    let clock = s.script().clock
+    loop {
+        // The next place on the axis that any line has.
+        let x: f64 = 1.0e300
+        for j in 0u64..on.len() { let l = p.curves[on[j]].line; if at[j] < l.len() && l.x[at[j]] < x { x = l.x[at[j]] } }
+        if x >= 1.0e300 { break }
+        if clock { o.push_str(iso(s.origin_ns + std.f64.round(x * 1.0e9).to_i64())) } else { o.push_str(number(std.f64.round(x * 1.0e9) / 1.0e9)) }
+        for j in 0u64..on.len() {
+            let c = p.curves[on[j]]
+            o.push_str(",")
+            if at[j] < c.line.len() && c.line.x[at[j]] == x {
+                o.push_str(number(c.value(at[j])))
+                // Of several points in one place the last one counts.
+                while at[j] < c.line.len() && c.line.x[at[j]] == x { at[j] = at[j] + 1u64 }
+            } else { o.push_str("0") }
+        }
+        o.push_str("\n")
+    }
+    vamptap.done(move o)
+}
+
+/// What Plots saves: every value of one line with its packet. `shift` is added to get from the axis to the start of the capture.
+pub fn State.csv_of(s: State, key: u64, shift: f64 = 0.0) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096u64)
+    for p in s.panes {
+        for c in p.curves {
+            if c.key != key { continue }
+            o.push_str("\"Time (s)\",\"Time from capture start (s)\",\"Packet number\",${quoted(c.name)}\n")
+            for i in 0u64..c.line.len() {
+                let frame = if i < c.line.frame.len() { c.line.frame[i] } else { 0u32 }
+                o.push_str("${fixed9(c.line.x[i])},${fixed9(c.line.x[i] + shift)},$frame,${number(c.value(i))}\n")
+            }
+            return vamptap.done(move o)
+        }
+    }
+    vamptap.done(move o)
+}
+
+/// Nine places after the point, no commas.
+priv fn fixed9(v: f64) -> str {
+    let n = std.f64.round(v.abs() * 1.0e9).to_u64()
+    let part = "${n % 1000000000u64}"
+    let o = if v < 0.0 && n > 0u64 { "-" } else { "" }
+    o.push("${n / 1000000000u64}.")
+    for _ in part.len()..9u64 { o.push("0") }
+    o.push(part)
+    o
+}
+
+// ============================================================================
+// Pictures
+// ============================================================================
+
+@derive(Copy, Eq) pub enum Form { Png, Jpeg, Bmp }
+
+/// The form a file name asks for.
+pub fn form_of(path: str) -> Option<Form> {
+    let p = path.lower()
+    if p.ends_with(".png") { .Some(.Png) } else if p.ends_with(".jpg") || p.ends_with(".jpeg") { .Some(.Jpeg) } else if p.ends_with(".bmp") { .Some(.Bmp) } else { .None }
+}
+
+/// Draws the graph without a window, `w` by `h` points at twice as many pixels, and without what only the pointer shows.
+/// Only the thread of the windows can do this; `encoded` can be done anywhere.
+pub fn State.image(mut s: State, look: vamptap.Look, w: f32, h: f32) -> Option<image.Image> needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "Graph", if look.dark { .Dark } else { .Light }, .Headless {})
+    if !sh.is_open() { sh.close(); return .None }
+    let pointer = std.mem.replace(mut s.pointer, .None)
+    let lit = std.mem.replace(mut s.lit, .None)
+    let grab = std.mem.replace(mut s.grab, Grab.None)
+    let sc = ui.Scene.open<Act>(1024u64, w, h)
+    sc.prefer(.Instant)
+    for _ in 0u64..2u64 {
+        sc.invalidate()
+        let kind = sc.step_host_with(s, mut sh, |s: State, mut v: ui.View<Act>| -> () { draw(mut v, "graph", s, look, w, h) })
+        let _ = sh.present_offscreen(mut sc, kind, true)
+    }
+    s.pointer = pointer
+    s.lit = lit
+    s.grab = move grab
+    let size = sh.pixel_size()
+    let pixels = Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4u64, 0u8)
+    let got = sh.read_pixels(mut pixels.items.slice_mut(0u64, pixels.len()))
+    sc.close()
+    sh.close()
+    if got == 0u64 || pixels.len() == 0u64 { return .None }
+    // The window gives blue first, files want red first. The page has no holes.
+    let i: u64 = 0u64
+    while i + 3u64 < pixels.len() { let b = pixels[i]; pixels[i] = pixels[i + 2u64]; pixels[i + 2u64] = b; pixels[i + 3u64] = 255u8; i += 4u64 }
+    .Some(image.Image { w: size.w, h: size.h, pixels })
+}
+
+/// The bytes of a file.
+pub fn encoded(img: image.Image, form: Form) -> Vec<u8> fails { image.Error } {
+    match form { .Png => image.png_encode(img)?, .Jpeg => image.jpeg_encode(img, 92u32)?, .Bmp => bmp(img) }
+}
+
+/// A plain BMP of 24 bits without a mark for the colour space: with that mark, as the library writes it, macOS cannot open the file.
+priv fn bmp(img: image.Image) -> Vec<u8> {
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    let row = (w * 3u64 + 3u64) / 4u64 * 4u64
+    let o: Vec<u8> = Vec.with_capacity(54u64 + row * h)
+    o.push('B')
+    o.push('M')
+    // The size of the file, nothing, where the pixels begin; then the header: its size, width, height, one plane of 24 bits, not
+    // packed, the size of the pixels, 144 dots an inch, all colours.
+    for n in [54u64 + row * h, 0u64, 54u64, 40u64, w, h, 1u64 + 24u64 * 65536u64, 0u64, row * h, 5669u64, 5669u64, 0u64, 0u64] { for k in 0u64..4u64 { o.push(((n >> (k * 8u64)) & 255u64).to_u8()) } }
+    for y in 0u64..h {
+        let at = (h - 1u64 - y) * w * 4u64
+        for x in 0u64..w { let p = at + x * 4u64; o.push(img.pixels[p + 2u64]); o.push(img.pixels[p + 1u64]); o.push(img.pixels[p]) }
+        for _ in w * 3u64..row { o.push(0u8) }
+    }
+    o
+}

@@ -1,0 +1,328 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// RULES: a table of the settings that can be changed, with everything around it. Colouring and tagging rules, saved filters, user
+// tables and Decode As are all of this kind; a page of the preferences can hold one as well.
+//
+//   The desk sends the rows and a form with what else there is to know (src/gui/desk/tables.blood says what); from then on they are the
+//   window's. It has each changed row checked, shows the first fault, and sends all own rows back when it is done.
+//
+//       let r = vamptap.rules.State.new("rule", "rules", vamptap.window.inside().child("rules"))
+//       r.hint = "The first rule that matches wins."            // what else is to be set: see `State`
+//       r.told(here, w, h, t)                                   // everything the desk tells; w and h: the room for `draw`
+//       r.hear(here, w, h, act)                                 // for each `Act.Rules { act }`
+//       r.foot(before)                                          // the foot of the window; `before` are your own actions
+//       v.scope("rules", |move act| -> Act { .Rules { act } }, |mut v| -> () { r.draw(mut v, l, w, h) })     // the line and the table
+//       v.scope("over", |move act| -> Act { .Rules { act } }, |mut v| -> () { r.draw_over(mut v, l) })       // above everything
+//       for id in r.pressed() { … }                             // after `hear`: your own actions
+//
+// Rows of a parent profile come last. They can be copied, not changed, and say which profile they are from; one that is not used because
+// an own row takes its place says that too. Rows that are not used can be hidden: they wait in `hidden` and go back to their place.
+//
+// Which rows a new one replaces, what "Copy from" adds and when OK is held back is from Wireshark's ui/qt/coloring_rules_dialog.cpp,
+// filter_dialog.cpp, uat_dialog.cpp, tagging_rules_dialog.cpp and utils/hide_overridden_rows.h:
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.rules
+
+/// How many rows are checked in one question.
+priv const PIECE: u64 = 200u64
+priv const LINE_H: f32 = vamptap.window.LINE_H
+
+pub struct State {
+    // ---- What the window sets ----
+    /// What a row is called: "rule", "rules".
+    one: str
+    more: str
+    /// Said in the foot when nothing is wrong.
+    hint: str = ""
+    /// Actions of the window behind the signs for adding and removing. Those named in `alone` need one selected row.
+    tools: Vec<vamptap.window.Action> = []
+    alone: Vec<str> = []
+    /// A row can be put right by the desk after each change, and its choices come from there: Decode As.
+    asks: bool = false
+    /// A fault in a row that is turned off holds back OK as well: user tables.
+    strict: bool = false
+    /// The rows are the window's own: no question goes to the desk, and there is nothing to copy from other profiles.
+    local: bool = false
+    scope: ui.Id
+
+    // ---- The rows ----
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    filled: bool = false
+    /// The path of the own file, and whether there is none.
+    file: str = ""
+    none_yet: bool = false
+    edited: bool = false
+    /// The rows themselves were changed, not only a value.
+    edited_rows: bool = false
+    /// Rules can be read from a file and written to one.
+    moves_files: bool = false
+    /// Whether the rows of parent profiles are used, if there is a parent; and as it was.
+    parent: Option<bool> = .None
+    parent_was: bool = false
+    any: bool = false
+    same: Vec<str> = []
+    /// The column that turns a row off.
+    off: str = ""
+    blank: Vec<str> = []
+    /// The profiles that have such a file, and the paths.
+    names: Vec<str> = []
+    paths: Vec<str> = []
+    /// What each column is for.
+    helps: Vec<(str, str)> = []
+    /// The other values of the form that can be changed: those of the tagging rules.
+    values: Vec<vamptap.data.Item> = []
+
+    // ---- What is going on ----
+    /// The menu under this action: "profiles", or the id of a value.
+    menu: vamptap.menu.State
+    menu_of: str = ""
+    field: ui.TextField = ui.TextField {}
+    /// The colours of this row are being chosen.
+    colour: Option<Colours> = .None
+    /// A path is asked for: for this cell.
+    browsing: Option<(u64, str)> = .None
+    /// Rows to be checked, and those that are.
+    queue: Vec<u64> = []
+    asked: Vec<u64> = []
+    hides: bool = false
+    /// The rows as they were before some were hidden.
+    hidden: Option<vamptap.data.Sheet> = .None
+    away: std.Set<u64>
+    pressed: Vec<str> = []
+    sent: bool = false
+    /// The desk has taken over the rows.
+    applied: bool = false
+    trouble: str = ""
+}
+
+pub struct Colours { key: u64, form: vamptap.data.Form, state: vamptap.form.State, was: Vec<str> }
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Line { id: str, at: ui.Rect }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Colour { act: vamptap.form.Act }
+    /// The colours are as they shall be, or as they were.
+    Coloured { keep: bool }
+    Value { change: ui.FieldChange }
+    Return
+    Escape
+}
+
+pub fn State.new(one: str, more: str, scope: ui.Id) -> State {
+    let t = vamptap.table.Table.new()
+    t.rows_change = true
+    t.copies = .Report
+    t.shows_word = true
+    t.empty = "There are no $more yet."
+    State { one: one.clone(), more: more.clone(), scope, sheet: vamptap.data.Sheet.new([]), table: move t, menu: vamptap.menu.State.new(), away: std.Set.new() }
+}
+
+/// What your own actions were, once.
+pub fn State.presses(mut r: State) -> Vec<str> { std.mem.take(mut r.pressed) }
+
+// ============================================================================
+// Rows
+// ============================================================================
+
+fn State.row_of(r: State, key: u64) -> Option<u64> { for k in 0u64..r.sheet.len() { if r.sheet.keys[k] == key { return .Some(k) } }; .None }
+fn State.is_fixed(r: State, row: u64) -> bool { row < r.sheet.fixed.len() && r.sheet.fixed[row] }
+
+/// The text of a cell of the current row.
+pub fn State.cell(r: State, column: str) -> str {
+    if r.table.current is .Some(key) && r.row_of(key) is .Some(row) && r.sheet.column(column) is .Some(c) { r.sheet.words(row, c, true) } else { "" }
+}
+
+/// The only selected row.
+pub fn State.only_one(r: State) -> bool { r.table.chosen == 1u64 && r.table.current is .Some(_) }
+
+/// A row without its last cell, which says where it is from.
+fn State.cells(r: State, row: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in 0u64..r.sheet.columns.len() { if r.sheet.columns[c].id != "from" { out.push(r.sheet.words(row, c, true)) } }
+    out
+}
+
+/// All own rows, also those that are hidden.
+pub fn State.own(r: State) -> Vec<Vec<str>> {
+    if r.hidden is .Some(_) { let whole = r.clone(); whole.show_all(); return whole.own() }
+    let out: Vec<Vec<str>> = []
+    for k in 0u64..r.sheet.len() { if !r.is_fixed(k) { out.push(r.cells(k)) } }
+    out
+}
+
+/// Own rows go before those of the parents.
+fn State.add_rows(mut r: State, rows: Vec<Vec<str>>, fixed: bool) {
+    let n = r.sheet.len()
+    let at = n
+    if !fixed { at = 0u64; while at < n && !r.is_fixed(at) { at += 1u64 } }
+    let order: Vec<u32> = []
+    for k in 0u64..at { order.push(k.to_u32()) }
+    for _ in rows { order.push(vamptap.data.NEW_ROW) }
+    for k in at..n { order.push(k.to_u32()) }
+    while r.sheet.fixed.len() < n { r.sheet.fixed.push(false) }
+    r.sheet.arrange(order)
+    while r.sheet.fixed.len() < r.sheet.len() { r.sheet.fixed.push(false) }
+    let from = r.sheet.column("from") ?? r.sheet.columns.len()
+    for c in 0u64..r.sheet.columns.len() {
+        let old = std.mem.replace(mut r.sheet.cells[c], vamptap.data.Cells.new())
+        for k in 0u64..r.sheet.len() {
+            if k < at || k >= at + rows.len() { r.sheet.cells[c].push_text(std.text.from_utf8_lossy(old.bytes(k))); continue }
+            let row = rows[k - at]
+            // `from` is the last cell of a row of a parent; own rows have none.
+            let i = if c == from { if fixed { row.len() - 1u64 } else { row.len() } } else if c > from { c - 1u64 } else { c }
+            r.sheet.cells[c].push_text(if i < row.len() { row[i] } else { "" })
+        }
+    }
+    for k in 0u64..rows.len() {
+        r.sheet.fixed[at + k] = fixed
+        if !fixed { r.queue.push(r.sheet.keys[at + k]) }
+    }
+    r.refresh()
+    if !fixed && rows.len() > 0u64 { let key = r.sheet.keys[at]; r.table.select(r.sheet, key) }
+}
+
+fn State.drop(mut r: State, gone: |u64| -> bool) {
+    let order: Vec<u32> = []
+    for k in 0u64..r.sheet.len() { if !gone(k) { order.push(k.to_u32()) } }
+    r.sheet.arrange(order)
+}
+
+// ----------------------------------------------------------------------------
+// What a row looks like
+// ----------------------------------------------------------------------------
+
+priv const REPLACED: str = " · replaced"
+
+fn State.is_replaced(r: State, row: u64) -> bool {
+    if r.sheet.column("from") is .Some(c) { r.sheet.words(row, c).ends_with(REPLACED) } else { false }
+}
+
+/// Which rows of the parents are not used because an own one takes their place. When one of the columns has to be equal, each is looked up by
+/// itself, otherwise all of them together.
+fn State.replace(mut r: State) {
+    let any_fixed = false
+    for f in r.sheet.fixed { if f { any_fixed = true; break } }
+    let .Some(from) = r.sheet.column("from") else { return }
+    r.sheet.columns[from].shown = any_fixed
+    if !any_fixed { return }
+    let which: Vec<u64> = []
+    for id in r.same { if r.sheet.column(id) is .Some(c) { which.push(c) } }
+    let taken: std.Set<str> = std.Set.new()
+    for k in 0u64..r.sheet.len() {
+        if r.is_fixed(k) { continue }
+        for n in r.names_of(k, which) { taken.insert(n.clone()) }
+    }
+    let out = vamptap.data.Cells.new()
+    for k in 0u64..r.sheet.len() {
+        let was = r.sheet.words(k, from)
+        let name = if was.ends_with(REPLACED) { was[0u64..was.len() - REPLACED.len()].clone() } else { was }
+        let gone = false
+        if r.is_fixed(k) { for n in r.names_of(k, which) { if taken.contains(n) { gone = true; break } } }
+        out.push_text(if gone { "$name$REPLACED" } else { name })
+    }
+    r.sheet.cells[from] = move out
+}
+
+/// What another row has to have to be the same.
+fn State.names_of(r: State, row: u64, which: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = ""
+    for c in which {
+        let w = r.sheet.words(row, c, true)
+        if r.any { out.push("$c\u{1f}$w") } else { all = "$all\u{1f}$w" }
+    }
+    if !r.any && which.len() > 0u64 { out.push(all) }
+    out
+}
+
+/// A colouring rule wears its colours.
+fn State.wear(mut r: State) {
+    let .Some(fg) = r.sheet.column("fg") else { return }
+    let .Some(bg) = r.sheet.column("bg") else { return }
+    let ink: Vec<vamptap.data.Ink> = Vec.with_capacity(r.sheet.len())
+    for k in 0u64..r.sheet.len() {
+        let f = vamptap.form.colour_of(r.sheet.words(k, fg))
+        let b = vamptap.form.colour_of(r.sheet.words(k, bg))
+        ink.push(if f is .Some(f) && b is .Some(b) { .Exact { fg: f, bg: b } } else { .Plain })
+    }
+    r.sheet.ink = move ink
+}
+
+fn State.refresh(mut r: State) {
+    r.replace()
+    r.wear()
+    r.table.fill(r.sheet)
+}
+
+// ----------------------------------------------------------------------------
+// Hiding what is not used
+// ----------------------------------------------------------------------------
+
+/// A row that is turned off, or one of a parent that is replaced. The own row that is being worked on stays.
+fn State.is_unused(r: State, row: u64) -> bool {
+    if r.is_replaced(row) { return true }
+    if !r.is_fixed(row) && r.table.current == .Some(r.sheet.keys[row]) { return false }
+    if r.sheet.column(r.off) is .Some(c) { !vamptap.table.is_on(r.sheet.bytes(row, c)) } else { false }
+}
+
+pub fn State.unused(r: State) -> u64 { let n: u64 = 0; for k in 0u64..r.sheet.len() { if r.is_unused(k) { n += 1u64 } }; n }
+
+fn State.hide(mut r: State) {
+    if r.hidden is .Some(_) { r.show_all() }
+    r.hidden = .Some(r.sheet.clone())
+    let out: Vec<bool> = []
+    for k in 0u64..r.sheet.len() { let no = r.is_unused(k); if no { r.away.insert(r.sheet.keys[k]) }; out.push(no) }
+    r.drop(|k| -> bool { out[k] })
+    r.table.fill(r.sheet)
+}
+
+/// Brings hidden rows back: each one behind the row it was behind, and all of the parents last.
+fn State.show_all(mut r: State) {
+    let .Some(full) = std.mem.replace(mut r.hidden, Option<vamptap.data.Sheet>.None) else { return }
+    let here: std.Set<u64> = std.Set.new()
+    let next: u64 = 1u64
+    for k in r.sheet.keys { here.insert(k); if k >= next { next = k + 1u64 } }
+    for k in full.keys { if k >= next { next = k + 1u64 } }
+    let behind: std.Map<u64, Vec<u64>> = std.Map.new()
+    let first: Vec<u64> = []
+    let last: Option<u64> = .None
+    for k in 0u64..full.len() {
+        let key = full.keys[k]
+        if !r.away.contains(key) { if here.contains(key) { last = .Some(key) }; continue }
+        if last is .Some(b) { let list: Vec<u64> = behind.get(b) ?? []; list.push(k); behind.insert(b, move list) } else { first.push(k) }
+    }
+    // Every row: whether it comes from `full`, and its place there or here.
+    let all: Vec<(bool, u64)> = []
+    for k in first { all.push((true, k)) }
+    for k in 0u64..r.sheet.len() {
+        all.push((false, k))
+        for h in behind.get(r.sheet.keys[k]) ?? [] { all.push((true, h)) }
+    }
+    let out = vamptap.data.Sheet.new(r.sheet.columns.clone())
+    let to_full: Vec<u32> = Vec.filled(full.len(), vamptap.data.NEW_ROW)
+    let to_here: Vec<u32> = Vec.filled(r.sheet.len(), vamptap.data.NEW_ROW)
+    for turn in [false, true] {
+        for (old, k) in all {
+            let from = if old { full } else { r.sheet }
+            let fixed = k < from.fixed.len() && from.fixed[k]
+            if fixed != turn { continue }
+            // A row that was added meanwhile may have got the key of a hidden one.
+            let key = from.keys[k]
+            if old && here.contains(key) { key = next; next += 1u64; r.queue.push(key) }
+            if old { to_full[k] = out.len().to_u32() } else { to_here[k] = out.len().to_u32() }
+            out.add(key)
+            for c in 0u64..out.columns.len() { out.push_text(c, from.words(k, c, true)) }
+            out.fixed.push(fixed)
+        }
+    }
+    for f in full.faults { let at = to_full[f.row.to_u64()]; if at != vamptap.data.NEW_ROW { out.faults.push(vamptap.data.Fault { row: at, column: f.column, text: f.text.clone() }) } }
+    for f in r.sheet.faults { let at = to_here[f.row.to_u64()]; if at != vamptap.data.NEW_ROW { out.faults.push(vamptap.data.Fault { row: at, column: f.column, text: f.text.clone() }) } }
+    r.away.clear()
+    r.sheet = move out
+    r.refresh()
+}

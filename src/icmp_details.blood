@@ -1,0 +1,842 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The wording follows Wireshark's epan/dissectors/packet-icmp.c and packet-icmpv6.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Packet details: ICMP and ICMPv6
+// ============================================================================
+
+/// The sum of the 16-bit words of `b[from..to]`.
+priv fn sum_words(b: [u8], from: u64, to: u64) -> u64 {
+    let sum: u64 = 0u64
+    let i = from
+    while i + 2u64 <= to { sum += r16(b, i); i += 2u64 }
+    if i < to { sum += r8(b, i) << 8u64 }
+    sum
+}
+
+priv fn swap16(v: u64) -> u64 { ((v & 255u64) << 8u64) | (v >> 8u64) }
+
+/// `sum` is the checksum the packet should carry, or nothing when it cannot be worked out.
+priv fn sum_rows(mut t: Tree, key: str, at: u64, said: u64, sum: Option<u64>, err: bool) {
+    t.hexed("$key.checksum", at, 2u64, "Checksum", said, 4u64)
+    let state: str = match sum {
+        .None => {
+            t.o.push_str(if err { " [unverified] [in ICMP error packet]" } else { " [unverified] [fragmented datagram]" })
+            "Unverified"
+        }
+        .Some(v) => {
+            if v == said { t.o.push_str(" [correct]"); "Good" } else {
+                let hexv = hx(v, 4u64)
+                t.o.push_str(" incorrect, should be 0x$hexv")
+                t.expert("$key.checksum_bad", SEV_WARN, "Checksum", "Bad checksum [should be 0x$hexv]")
+                "Bad"
+            }
+        }
+    }
+    t.verdict("$key.checksum.status", at, 0u64, "Checksum Status", state)
+    t.gen()
+}
+
+/// The time in an echo request that is closest to when it was captured.
+@derive(Copy)
+priv struct Sent { len: u64, when: u64, gap: u64 }
+
+priv fn Sent.weigh(mut g: Sent, secs: u64, usecs: u64, len: u64, now: u64) {
+    if usecs >= 1000000u64 || secs >= 18000000000u64 { return }
+    let v = secs * 1000000000u64 + usecs * 1000u64
+    let gap = if v > now { v - now } else { now - v }
+    if gap < g.gap { g.gap = gap; g.when = v; g.len = len }
+}
+
+/// The time an echo request was sent, when its data starts with one: ping writes a `timeval` in
+/// whatever layout its computer uses. Anything more than a day off is not a time.
+priv fn sent_time(b: [u8], at: u64, cap: u64, now: u64) -> Sent {
+    let g = Sent { len: 0u64, when: 0u64, gap: 86400000000000u64 }
+    if at + 8u64 > cap { return g }
+    let wide = at + 16u64 <= cap
+    if wide { g.weigh(std.bytes.load_u64_le(b, at), std.bytes.load_u64_le(b, at + 8u64), 16u64, now) }
+    let us = std.bytes.load_u32_le(b, at + 4u64).to_u64()
+    if g.len == 0u64 || us != 0u64 { g.weigh(std.bytes.load_u32_le(b, at).to_u64(), us, 8u64, now) }
+    g.weigh(r32(b, at), r32(b, at + 4u64), 8u64, now)
+    if wide { g.weigh(r64(b, at), r64(b, at + 8u64), 16u64, now) }
+    g
+}
+
+/// The lines that tie an echo request to its reply.
+priv fn ping_rows(mut t: Tree, cap: Capture, x: Ctx, request: bool, unicast: bool, v6: bool) {
+    let key: str = if v6 { "icmpv6" } else { "icmp" }
+    match cap.ping_of(x.i) {
+        .Some(n) => {
+            if request {
+                t.num("$key.resp_in", 0u64, 0u64, if v6 { "Response In" } else { "Response frame" }, n)
+                t.gen()
+            } else {
+                t.num("$key.resp_to", 0u64, 0u64, if v6 { "Response To" } else { "Request frame" }, n)
+                t.gen()
+                let gap: u64 = x.ts - cap.pkt(n - 1u64).ts
+                t.item("$key.resptime", 0u64, 0u64, if v6 { "Response Time" } else { "Response time" })
+                let us = (gap + 500u64) / 1000u64
+                t.o.push_str("${us / 1000u64}.${pad_str(us % 1000u64, 3u64)} ms")
+                t.gen()
+            }
+        }
+        .None => {
+            if !request || !unicast { return }
+            t.line("$key.no_resp", 0u64, 0u64, "No response seen")
+            t.gen()
+            let text: str = if v6 { "No response seen to ICMPv6 request in frame ${x.i + 1u64}" } else { "No response seen to ICMP request" }
+            t.expert("$key.resp_not_found", SEV_WARN, "Sequence", text)
+        }
+    }
+}
+
+/// The packet an error message quotes. Running past its end is not an error here.
+priv fn quoted(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x0: Ctx, v6: bool) fails { Cut } {
+    let x: Ctx = x0
+    x.err = true
+    x.in_icmp = !v6
+    let depth = t.depth
+    let me = t.now.clone()
+    let cut = false
+    try {
+        s.need(s.at, 1u64)?
+        let version = r8(b, s.at) >> 4u64
+        if v6 || version == 6u64 { ip6_rows(mut t, d, cap, deep, b, s, x)? }
+        else if version == 4u64 { ip4_rows(mut t, d, cap, deep, b, s, x)? } else {
+            t.proto("ip", s.at, 1u64, "Internet Protocol, bogus version ($version)")
+            t.down()
+            t.bits("ip.version", s.at, 1u64, r8(b, s.at), 0xf0u64, 8u64, "Version")
+            t.o.push_u64(version)
+            t.expert("ip.bogus_ip_version", SEV_ERROR, "Protocol", "Bogus IP version")
+            t.up()
+        }
+    } catch { Cut { bad } => { cut = !bad } }
+    t.depth = depth
+    if cut { t.now = if v6 { "IPv6" } else { "IPv4" }; fail Cut { bad: false } }
+    t.now = me
+}
+
+/// Nested milliseconds: `3 hours, 17 minutes, 26.660 seconds`.
+priv fn ms_words(ms: u64) -> str {
+    let s = ms / 1000u64
+    if ms % 1000u64 == 0u64 { return secs_words(s) }
+    let whole = s - s % 60u64
+    let tail = "${s % 60u64}.${pad_str(ms % 1000u64, 3u64)} seconds"
+    if whole == 0u64 { tail } else { "${secs_words(whole)}, $tail" }
+}
+
+/// A time of day in milliseconds. Some computers send it the wrong way round, so the reading closest
+/// to `now` is taken.
+priv fn clock_row(mut t: Tree, b: [u8], at: u64, now: u64, field: str, label: str) {
+    let day: u64 = 86400000u64
+    let be = r32(b, at) & 0x7fffffffu64
+    let le = std.bytes.load_u32_le(b, at).to_u64() & 0x7fffffffu64
+    let ms = (now / 1000000u64) % day
+    let guess = if be < day && le >= day { be } else if le < day && be >= day { le } else {
+        let both = be < day && le < day
+        let late = both && ms >= day - day / 4u64
+        let x = if late && be < ms && be <= day / 4u64 { be + day } else { be }
+        let y = if late && le < ms && le <= day / 4u64 { le + day } else { le }
+        if seq_sub(x, ms) < seq_sub(y, ms) { be } else { le }
+    }
+    t.num(field, at, 4u64, label, r32(b, at))
+    t.o.push_str(" (${ms_words(guess)} after midnight UTC)")
+}
+
+fn icmp_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx) fails { Cut } {
+    let a = s.at
+    t.now = "ICMP"
+    t.layer("icmp")
+    s.need(a, 2u64)?
+    s.need(a + 5u64, 1u64)?
+    let kind = r8(b, a)
+    let code = r8(b, a + 1u64)
+    t.line("icmp", a, s.cap - a, "Internet Control Message Protocol")
+    t.down()
+    t.say("icmp.type", a, 1u64, "Type", "${icmp_type_or(kind)} ($kind)")
+    if kind == 3u64 || kind == 5u64 || kind == 11u64 { t.expert("icmp.type.error", SEV_NOTE, "Response", "Type indicates an error") }
+    if kind == 4u64 || kind == 6u64 || (kind >= 15u64 && kind <= 18u64) || (kind >= 30u64 && kind <= 39u64) {
+        t.expert("icmp.type.deprecated", SEV_NOTE, "Deprecated", "Type is deprecated")
+    }
+    t.num("icmp.code", a + 1u64, 1u64, "Code", code)
+    let what = icmp_code_text(kind, code)
+    if what.len() > 0u64 { t.o.push_str(" ($what)") }
+    let plain = match kind { 8u64 | 0u64 | 6u64 | 13u64 | 14u64 | 10u64 | 17u64 | 18u64 | 42u64 => true, _ => false }
+    if plain && code != 0u64 { t.expert("icmp.code.must_be_zero", SEV_WARN, "Protocol", "Invalid code: must be 0 for this ICMP type") }
+    let sum: Option<u64> = if x.frag || x.err || s.cap < s.end { .None } else { .Some(fold16(sum_words(b, a, a + 2u64) + sum_words(b, a + 4u64, s.end))) }
+    s.need(a + 2u64, 2u64)?
+    sum_rows(mut t, "icmp", a + 2u64, r16(b, a + 2u64), sum, x.err)
+    let v = a + 4u64
+    let words = r8(b, a + 5u64)
+    if kind == 6u64 { words = 0u64 }
+    if kind == 0u64 || kind == 8u64 || (kind >= 13u64 && kind <= 18u64) {
+        for (k, field, label) in [(0u64, "icmp.ident", "Identifier"), (2u64, "icmp.seq", "Sequence Number")] {
+            s.need(v + k, 2u64)?
+            let n = r16(b, v + k)
+            let m = swap16(n)
+            t.say(field, v + k, 2u64, "$label (BE)", "$n (0x${hx(n, 4u64)})")
+            t.say("${field}_le", v + k, 2u64, "$label (LE)", "$m (0x${hx(m, 4u64)})")
+            t.val(m)
+        }
+    }
+    if kind == 3u64 || kind == 11u64 || kind == 12u64 {
+        let mtu = kind == 3u64 && code == 4u64
+        if kind == 12u64 { s.need(v, 1u64)?; t.num("icmp.pointer", v, 1u64, "Pointer", r8(b, v)) } else if words > 0u64 { s.need(v, 1u64)?; t.bytes("icmp.unused", b, v, 1u64, "Unused") }
+        if words > 0u64 {
+            t.num("icmp.length", v + 1u64, 1u64, "Length", words)
+            t.num("icmp.length.original_datagram", v + 1u64, 1u64, "Length of original datagram", words * 4u64)
+            t.gen()
+            s.need(v + 2u64, 2u64)?
+            if !mtu { t.bytes("icmp.unused", b, v + 2u64, 2u64, "Unused") }
+        } else if kind == 12u64 { s.need(v + 1u64, 3u64)?; t.bytes("icmp.unused", b, v + 1u64, 3u64, "Unused") }
+        else {
+            let n: u64 = if mtu { 2u64 } else { 4u64 }
+            s.need(v, n)?
+            t.bytes("icmp.unused", b, v, n, "Unused")
+        }
+        s.need(v + 2u64, 2u64)?
+        if mtu { t.num("icmp.mtu", v + 2u64, 2u64, "MTU of next hop", r16(b, v + 2u64)) }
+    }
+    if kind == 5u64 { s.need(v, 4u64)?; t.ip4("icmp.redir_gw", v, "Gateway Address", r32(b, v)) }
+    let count: u64 = 0u64
+    let size: u64 = 0u64
+    if kind == 9u64 {
+        s.need(v, 2u64)?
+        count = r8(b, v)
+        size = r8(b, v + 1u64)
+        t.num("icmp.num_addrs", v, 1u64, "Number of addresses", count)
+        t.num("icmp.addr_entry_size", v + 1u64, 1u64, "Address entry size", size)
+        s.need(v + 2u64, 2u64)?
+        t.num("icmp.lifetime", v + 2u64, 2u64, "Lifetime", r16(b, v + 2u64))
+        t.o.push_str(" (${secs_words(r16(b, v + 2u64))})")
+    }
+    if kind == 42u64 || kind == 43u64 {
+        s.need(v, 2u64)?
+        let n = r16(b, v)
+        t.say("icmp.ident", v, 2u64, "Identifier (BE)", "$n (0x${hx(n, 4u64)})")
+        t.say("icmp.ident_le", v, 2u64, "Identifier (LE)", "${swap16(n)} (0x${hx(swap16(n), 4u64)})")
+        t.val(swap16(n))
+        s.need(v + 2u64, 2u64)?
+        let q = r8(b, v + 2u64)
+        t.say("icmp.ext.echo.seq", v + 2u64, 1u64, "Sequence Number", "$q (0x${hx(q, 2u64)})")
+        let f = r8(b, v + 3u64)
+        if kind == 42u64 {
+            t.bits("icmp.ext.echo.req.res", v + 3u64, 1u64, f, 0xfeu64, 8u64, "Reserved")
+            t.o.push_str("0x${hx(f >> 1u64, 2u64)}")
+            t.bit("icmp.ext.echo.req.local", v + 3u64, 1u64, f, 1u64, 8u64, "Local bit")
+        }
+    }
+    let from = a + 8u64
+    if icmp_quotes(kind) {
+        s.need(from, 4u64)?
+        let q = Span { at: from, cap: s.cap, end: s.end }
+        if kind == 5u64 { q.end = min64(q.end, from + (r8(b, from) & 15u64) * 4u64 + 8u64) }
+        else if words > 0u64 && s.end - a > 8u64 + words * 4u64 && r16(b, from + 2u64) > words * 4u64 {
+            q.end = min64(q.end, from + ((r8(b, from) & 15u64) + words) * 4u64)
+        }
+        q.cap = min64(q.cap, q.end)
+        if x.err {
+            t.bytes("icmp.data", b, q.at, q.cap - q.at, "ICMP Data")
+            t.expert("icmp.nested_error", SEV_WARN, "Malformed", "ICMP error message nested inside an ICMP error message")
+        } else { quoted(mut t, d, cap, deep, b, q, x, false)? }
+        if s.end - a > 136u64 && r16(b, from + 2u64) <= 128u64 { label_rows(mut t, b, Span { at: from + max64(words * 4u64, 128u64), cap: s.cap, end: s.end })? }
+    } else if kind == 0u64 || kind == 8u64 {
+        if !x.err {
+            let dst = ip4_dst(b, x.l3, (r8(b, x.l3) & 15u64) * 4u64)
+            ping_rows(mut t, cap, x, kind == 8u64, dst != 0xffffffffu64 && (dst >> 28u64) != 14u64, false)
+        }
+        if s.cap <= from { t.up(); return }
+        let sent = sent_time(b, from, s.cap, x.ts)
+        let n = sent.len
+        if n == 0u64 {
+            t.bytes("icmp.data", b, from, s.cap - from, "ICMP Data")
+            t.hide()
+            data_rows(mut t, b, Span { at: from, cap: s.cap, end: s.end })
+        } else {
+            t.bytes("icmp.data", b, from, s.cap - from, "ICMP Data")
+            t.down()
+            sent_rows(mut t, from, n, sent.when, x.ts, "icmp.data_time", "Timestamp from icmp data")
+            data_rows(mut t, b, Span { at: from + n, cap: s.cap, end: s.end })
+            t.up()
+        }
+    } else if kind == 9u64 {
+        if size == 2u64 {
+            for k in 0u64..count {
+                let at = from + k * 8u64
+                s.need(at, 8u64)?
+                t.ip4("icmp.router_address", at, "Router address", r32(b, at))
+                let level: i64 = r32(b, at + 4u64).to_i64()
+                if level >= 2147483648 { level = level - 4294967296 }
+                t.say("icmp.pref_level", at + 4u64, 4u64, "Preference level", "$level")
+                t.val(bits_of(level))
+            }
+        } else { data_rows(mut t, b, Span { at: min64(from, s.cap), cap: s.cap, end: s.end }) }
+    } else if kind == 13u64 || kind == 14u64 {
+        for (k, field, label) in [(0u64, "icmp.originate_timestamp", "Originate Timestamp"), (4u64, "icmp.receive_timestamp", "Receive Timestamp"), (8u64, "icmp.transmit_timestamp", "Transmit Timestamp")] {
+            s.need(from + k, 4u64)?
+            clock_row(mut t, b, from + k, x.ts, field, label)
+        }
+    } else if kind == 17u64 || kind == 18u64 {
+        s.need(from, 4u64)?
+        t.ip4("icmp.address_mask", from, "Address Mask", r32(b, from))
+    } else if (kind == 42u64 || kind == 43u64) && s.end > from {
+        label_rows(mut t, b, Span { at: from, cap: s.cap, end: s.end })?
+    }
+    t.up()
+}
+
+priv fn icmp_type_or(kind: u64) -> str {
+    let s = icmp_type_name(kind)
+    if s.len() > 0u64 { s } else { "Unknown" }
+}
+
+priv fn sent_rows(mut t: Tree, at: u64, n: u64, when: u64, now: u64, field: str, label: str) {
+    t.item(field, at, n, label)
+    t.val(when)
+    put_date(mut t.o, when)
+    t.ago("${field}_relative", at, n, "$label (relative)", now.to_i64() - when.to_i64())
+    t.gen()
+}
+
+/// What routers add to the end of an error message: MPLS labels and the interface involved.
+priv fn label_rows(mut t: Tree, b: [u8], s: Span) fails { Cut } {
+    if s.at >= s.end { return }
+    let a = s.at
+    s.need(a, 0u64)?
+    t.line("icmp.ext", a, s.cap - min64(a, s.cap), "ICMP Multi-Part Extensions")
+    let head = t.nodes.len() - 1u64
+    if s.end - a < 4u64 { return }
+    s.need(a, 2u64)?
+    t.down()
+    let v = r8(b, a) >> 4u64
+    t.num("icmp.ext.version", a, 1u64, "Version", v)
+    t.bits("icmp.ext.res", a, 2u64, r16(b, a), 0x0fffu64, 16u64, "Reserved")
+    t.o.push_str("0x${hx(r16(b, a) & 0xfffu64, 3u64)}")
+    if v != 1u64 && v != 2u64 { t.append(head, " (unsupported version)"); t.up(); return }
+    let i = a + 4u64
+    let sum_to = s.end
+    // Where the object that names the interface to ask about stops; the checksum stops there too.
+    let interface_id: u64 = 0u64
+    let interfaces: u64 = 0u64
+    while i + 4u64 <= s.end {
+        s.need(i, 4u64)?
+        let n = r16(b, i)
+        let kind = r8(b, i + 2u64)
+        let sub = r8(b, i + 3u64)
+        let to = min64(i + n, s.end)
+        let title = if kind == 1u64 && sub == 1u64 { "MPLS Stack Entry" } else if kind == 2u64 { "Interface Information Object" }
+            else if kind == 3u64 { "Interface Identification Object" } else { "Unknown object ($kind/$sub)" }
+        if kind == 2u64 { interfaces += 1u64; if interfaces > 4u64 { title = "More than 4 Interface Information Objects" } }
+        if n < 4u64 { title = "Unknown object" }
+        t.line("", i, max64(to - i, 4u64), title)
+        if i + n > s.end { t.o.push_str(" (truncated)") }
+        t.down()
+        t.num("icmp.ext.length", i, 2u64, "Length", n)
+        if n < 4u64 { t.expert("icmp.ext.obj.len.invalid", SEV_ERROR, "Malformed", "Invalid ICMP extension object length: $n (minimum 4)") }
+        else if i + n > s.end { t.expert("icmp.ext.obj.len.truncated", SEV_WARN, "Malformed", "Truncated ICMP extension object: declared length $n, available ${s.end - i}") }
+        t.say("icmp.ext.class", i + 2u64, 1u64, "Class", "${class_word(kind)} ($kind)")
+        if n < 4u64 { t.up(); break }
+        if kind == 1u64 && sub == 1u64 {
+            t.num("icmp.ext.ctype", i + 3u64, 1u64, "C-Type", sub)
+            stack_rows(mut t, b, s, i + 4u64, to)?
+        } else if kind == 2u64 { interface_rows(mut t, b, s, i, to)? }
+        else if kind == 3u64 {
+            if interface_id == 0u64 { interface_id = to }
+            identity_rows(mut t, b, s, i, to)?
+        } else {
+            t.num("icmp.ext.ctype", i + 3u64, 1u64, "C-Type", sub)
+            if kind == 1u64 { t.num("icmp.ext.ctype", i + 3u64, 1u64, "C-Type", sub) }
+            if to > i + 4u64 { s.need(i + 4u64, 1u64)?; t.bytes("icmp.ext.data", b, i + 4u64, min64(to, s.cap) - i - 4u64, "Data") }
+        }
+        t.up()
+        i = to
+    }
+    s.need(a + 2u64, 2u64)?
+    let said = r16(b, a + 2u64)
+    if interface_id != 0u64 { sum_to = interface_id }
+    if said == 0u64 {
+        t.say("icmp.ext.checksum", a + 2u64, 2u64, "Checksum", "[missing]")
+        t.gen()
+        t.verdict("icmp.ext.checksum.status", a + 2u64, 0u64, "Checksum Status", "Not present")
+        t.gen()
+    } else {
+        s.need(a, sum_to - a)?
+        sum_rows(mut t, "icmp.ext", a + 2u64, said, .Some(fold16(sum_words(b, a, a + 2u64) + sum_words(b, a + 4u64, sum_to))), false)
+    }
+    t.up()
+}
+
+priv fn class_word(kind: u64) -> str {
+    match kind { 1u64 => "MPLS Label Stack Class", 2u64 => "Interface Information Object", 3u64 => "Interface Identification Object", _ => "Unknown" }
+}
+
+/// MPLS labels, outermost first.
+priv fn stack_rows(mut t: Tree, b: [u8], s: Span, from: u64, to: u64) fails { Cut } {
+    let j = from
+    while j + 4u64 <= to {
+        s.need(j, 4u64)?
+        let w = r32(b, j)
+        let tmp = (w >> 8u64) & 255u64
+        t.line("", j, 4u64, "Label: ${w >> 12u64}, Exp: ${(tmp >> 1u64) & 7u64}, S: ${tmp & 1u64}, TTL: ${w & 255u64}")
+        t.down()
+        t.bits("icmp.mpls.label", j, 3u64, w >> 8u64, 0xfffff0u64, 24u64, "Label")
+        t.o.push_u64(w >> 12u64)
+        t.bits("icmp.mpls.exp", j + 2u64, 1u64, tmp, 0x0eu64, 24u64, "Experimental")
+        t.o.push_u64((tmp >> 1u64) & 7u64)
+        t.bit("icmp.mpls.s", j + 2u64, 1u64, tmp, 1u64, 8u64, "Stack bit")
+        t.num("icmp.mpls.ttl", j + 3u64, 1u64, "Time to live", w & 255u64)
+        t.up()
+        j += 4u64
+    }
+    if j < to { s.need(j, 1u64)?; t.bytes("icmp.mpls.data", b, j, min64(to, s.cap) - j, "Data") }
+}
+
+/// The interface an extended echo request asks about (RFC 8335).
+priv fn identity_rows(mut t: Tree, b: [u8], s: Span, i: u64, to: u64) fails { Cut } {
+    let c = r8(b, i + 3u64)
+    let how: str = match c { 1u64 => "Identifies Interface By Name", 2u64 => "Identifies Interface By Index", 3u64 => "Identifies Interface By Address", _ => "Unknown C-Type $c" }
+    t.num("icmp.ext.ctype", i + 3u64, 1u64, "C-Type", c)
+    t.o.push_str(" ($how)")
+    let j = i + 4u64
+    if c == 1u64 {
+        s.need(j, to - j)?
+        t.say("icmp.int_ident.name", j, to - j, "Name", ascii_text(b, j, to))
+    } else if c == 2u64 {
+        s.need(j, 4u64)?
+        t.num("icmp.int_ident.index", j, 4u64, "Interface Index", r32(b, j))
+    } else if c == 3u64 {
+        s.need(j, 4u64)?
+        let family = r16(b, j)
+        let n = r8(b, j + 2u64)
+        named16(mut t, "icmp.int_ident.afi", j, "Address Family Identifier", address_family_name(family), family)
+        t.num("icmp.int_ident.addr_length", j + 2u64, 1u64, "Address Length", n)
+        t.bytes("icmp.int_ident.reserved", b, j + 3u64, 1u64, "Reserved")
+        let k = j + 4u64
+        if family == 1u64 {
+            while n >= 4u64 && k + 4u64 <= s.end { s.need(k, 4u64)?; t.ip4("icmp.int_ident.ipv4", k, "IPv4 Address", r32(b, k)); k += 4u64; n -= 4u64 }
+        } else if family == 2u64 {
+            while n >= 16u64 && k + 16u64 <= s.end { s.need(k, 16u64)?; t.ip6("icmp.int_ident.ipv6", b, k, "IPv6 Address"); k += 16u64; n -= 16u64 }
+        } else if s.cap > j + 4u64 { t.bytes("icmp.int_ident.address", b, j + 4u64, s.cap - j - 4u64, "Address") }
+    }
+}
+
+priv fn named16(mut t: Tree, field: str, at: u64, label: str, name: str, v: u64) {
+    t.say(field, at, 2u64, label, if name.len() > 0u64 { "$name ($v)" } else { "Unknown ($v)" })
+}
+
+/// The interface a packet came in by or would have left by (RFC 5837).
+priv fn interface_rows(mut t: Tree, b: [u8], s: Span, i: u64, to: u64) fails { Cut } {
+    let c = r8(b, i + 3u64)
+    let role: str = match c >> 6u64 {
+        0u64 => "IP interface upon which datagram arrived", 1u64 => "Sub-IP component of an IP interface upon which datagram arrived"
+        2u64 => "IP interface through which datagram would be forwarded", _ => "IP next-hop to which datagram would be forwarded"
+    }
+    t.num("icmp.ext.ctype", i + 3u64, 1u64, "C-Type", c)
+    t.o.push_str(", Interface Role: $role")
+    for (bit, name) in [(8u64, "ifIndex"), (4u64, "IP Address"), (2u64, "Interface Name"), (1u64, "MTU")] { if (c & bit) != 0u64 { t.o.push_str(", $name") } }
+    t.down()
+    t.bits("icmp.int_info.role", i + 3u64, 1u64, c, 0xc0u64, 8u64, "Interface Role")
+    t.o.push_str("$role (${c >> 6u64})")
+    t.bits("icmp.int_info.reserved", i + 3u64, 1u64, c, 0x30u64, 8u64, "Reserved")
+    t.o.push_u64((c >> 4u64) & 3u64)
+    t.flag("icmp.int_info.ifindex", i + 3u64, 1u64, c, 8u64, 8u64, "ifIndex", "True", "False")
+    t.flag("icmp.int_info.ipaddr", i + 3u64, 1u64, c, 4u64, 8u64, "IP Address", "Present", "Not Present")
+    t.flag("icmp.int_info.name_present", i + 3u64, 1u64, c, 2u64, 8u64, "Interface Name", "Present", "Not Present")
+    t.flag("icmp.int_info.mtu_present", i + 3u64, 1u64, c, 1u64, 8u64, "MTU", "Present", "Not Present")
+    t.up()
+    let j = i + 4u64
+    if (c & 8u64) != 0u64 {
+        s.need(j, 4u64)?
+        t.num("icmp.int_info.index", j, 4u64, "Interface Index", r32(b, j))
+        j += 4u64
+    }
+    if (c & 4u64) != 0u64 && to >= j + 2u64 {
+        s.need(j, 2u64)?
+        let family = r16(b, j)
+        t.line("", j, if family == 1u64 { 8u64 } else { 20u64 }, "IP Address Sub-Object")
+        t.down()
+        t.num("icmp.int_info.afi", j, 2u64, "Address Family Identifier", family)
+        s.need(j + 2u64, 2u64)?
+        t.bytes("icmp.reserved", b, j + 2u64, 2u64, "Reserved")
+        j += 4u64
+        if family == 1u64 {
+            s.need(j, 4u64)?
+            t.ip4("icmp.int_info.ipv4", j, "Source", r32(b, j))
+            j += 4u64
+        } else if family == 2u64 {
+            s.need(j, 16u64)?
+            t.ip6("icmp.int_info.ipv6", b, j, "Source")
+            j += 16u64
+        } else {
+            if to > j { t.bytes("icmp.int_info.ipunknown", b, j, min64(to, s.cap) - j, "Source") }
+            t.up()
+            return
+        }
+        t.up()
+    }
+    if (c & 2u64) != 0u64 && to > j {
+        s.need(j, 1u64)?
+        let n = r8(b, j)
+        if n == 0u64 {
+            t.up()
+            t.expert_on("icmp.ext.obj.len.invalid", SEV_ERROR, "Malformed", "Invalid interface name sub-object length: 0 (minimum 1)", i, to - i)
+            t.down()
+            return
+        }
+        t.line("", j, n, "Interface Name Sub-Object")
+        t.down()
+        t.num("icmp.int_info.name_length", j, 1u64, "Name Length", n)
+        if to >= j + 1u64 + n {
+            s.need(j + 1u64, n - 1u64)?
+            // Names are padded with zeros.
+            let end = j + n
+            while end > j + 1u64 && b[end - 1u64] == 0u8 { end -= 1u64 }
+            t.say("icmp.int_info.name", j + 1u64, n - 1u64, "Name", ascii_text(b, j + 1u64, end))
+        }
+        t.up()
+        j += n
+    }
+    if (c & 1u64) != 0u64 && j + 4u64 <= s.end {
+        s.need(j, 4u64)?
+        t.num("icmp.int_info.mtu", j, 4u64, "Maximum Transmission Unit", r32(b, j))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ICMPv6
+// ---------------------------------------------------------------------------
+
+fn icmp6_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx) fails { Cut } {
+    let a = s.at
+    t.now = "ICMPv6"
+    t.proto("icmpv6", a, s.cap - a, "Internet Control Message Protocol v6")
+    t.down()
+    s.need(a, 1u64)?
+    let kind = r8(b, a)
+    let known = icmp6_type_name(kind)
+    t.say("icmpv6.type", a, 1u64, "Type", "${if known.len() > 0u64 { known } else { "Unknown" }} ($kind)")
+    if kind < 128u64 { t.expert("icmpv6.type.error", SEV_NOTE, "Response", "Type indicates an error") }
+    if kind >= 133u64 && kind <= 137u64 && x.ttl != 255u64 {
+        t.expert("icmpv6.nd.hlim.invalid", SEV_WARN, "Protocol", "IPv6 Hop Limit must be 255 for this ICMPv6 message (found ${x.ttl})")
+    }
+    let other = (kind < 1u64 || kind > 4u64) && (kind < 128u64 || kind > 137u64) && kind != 143u64
+    if other {
+        t.expert("icmpv6.undecoded.type", SEV_NOTE, "Undecoded", "Dissector for ICMPv6 Type ($kind) code not implemented, Contact Wireshark developers if you want this supported")
+    }
+    s.need(a + 1u64, 1u64)?
+    let code = r8(b, a + 1u64)
+    t.num("icmpv6.code", a + 1u64, 1u64, "Code", code)
+    let what = icmp6_code_text(kind, code)
+    if what.len() > 0u64 { t.o.push_str(" ($what)") }
+    s.need(a + 2u64, 2u64)?
+    let said = r16(b, a + 2u64)
+    let size = s.end - a
+    let sum: Option<u64> = if x.frag || x.err || s.cap < s.end { .None } else {
+        .Some(fold16(sum_words(b, x.pseudo, x.pseudo + 16u64) + sum_words(b, x.bound, x.bound + 16u64) + size + 58u64 + sum_words(b, a, a + 2u64) + sum_words(b, a + 4u64, s.end)))
+    }
+    sum_rows(mut t, "icmpv6", a + 2u64, said, sum, x.err)
+    let v = a + 4u64
+    if kind == 128u64 || kind == 129u64 {
+        s.need(v, 2u64)?
+        t.hexed("icmpv6.echo.identifier", v, 2u64, "Identifier", r16(b, v), 4u64)
+        s.need(v + 2u64, 2u64)?
+        t.num("icmpv6.echo.sequence_number", v + 2u64, 2u64, "Sequence", r16(b, v + 2u64))
+        if !x.err { ping_rows(mut t, cap, x, kind == 128u64, b[x.bound] != 255u8, true) }
+        let from = v + 4u64
+        let sent = sent_time(b, from, s.cap, x.ts)
+        let n = sent.len
+        if n > 0u64 { sent_rows(mut t, from, n, sent.when, x.ts, "icmpv6.data_time", "Timestamp from Echo data") }
+        data_rows(mut t, b, Span { at: from + n, cap: s.cap, end: s.end })
+        t.up()
+        return
+    }
+    if other {
+        if s.cap > v { t.bytes("icmpv6.data", b, v, s.cap - v, "Data") }
+        t.up()
+        return
+    }
+    if kind <= 4u64 {
+        s.need(v, 4u64)?
+        if kind == 2u64 { t.num("icmpv6.mtu", v, 4u64, "MTU", r32(b, v)) }
+        else if kind == 4u64 { t.num("icmpv6.pointer", v, 4u64, "Pointer", r32(b, v)) }
+        else if r8(b, v) != 0u64 {
+            t.num("icmpv6.length", v, 1u64, "Length", r8(b, v))
+            t.bytes("icmpv6.reserved", b, v + 1u64, 3u64, "Reserved")
+        } else { t.bytes("icmpv6.reserved", b, v, 4u64, "Reserved") }
+        s.need(v + 4u64, 1u64)?
+        let q = Span { at: v + 4u64, cap: s.cap, end: s.end }
+        if (r8(b, q.at) >> 4u64) == 6u64 { quoted(mut t, d, cap, deep, b, q, x, true)? } else { data_rows(mut t, b, q) }
+    } else if kind == 143u64 { report_rows(mut t, b, s)? }
+    else if kind <= 132u64 { listener_rows(mut t, b, s, kind)? }
+    else { neighbor_rows(mut t, d, cap, deep, b, s, x, kind)? }
+    t.up()
+}
+
+/// Multicast listener queries, reports and goodbyes.
+priv fn listener_rows(mut t: Tree, b: [u8], s: Span, kind: u64) fails { Cut } {
+    let v = s.at + 4u64
+    let v2 = kind == 130u64 && s.cap - s.at >= 28u64
+    s.need(v, 2u64)?
+    let code = r16(b, v)
+    if v2 {
+        if code >= 32768u64 { code = ((code & 0xfffu64) | 0x1000u64) << (((code & 0x7000u64) >> 12u64) + 3u64) }
+        t.num("icmpv6.mld.maximum_response_code", v, 2u64, "Maximum Response Code", code)
+    } else { t.num("icmpv6.mld.maximum_response_delay", v, 2u64, "Maximum Response Delay [ms]", code) }
+    s.need(v + 2u64, 2u64)?
+    t.bytes("icmpv6.reserved", b, v + 2u64, 2u64, "Reserved")
+    s.need(v + 4u64, 16u64)?
+    t.ip6("icmpv6.mld.multicast_address", b, v + 4u64, "Multicast Address")
+    if !v2 { return }
+    let i = v + 20u64
+    let f = r8(b, i)
+    t.hexed("icmpv6.mld.flag", i, 1u64, "Flags", f, 2u64)
+    if (f & 8u64) != 0u64 { t.o.push_str(", Suppress Router-Side Processing") }
+    t.down()
+    t.flag("icmpv6.mld.flag.s", i, 1u64, f, 8u64, 8u64, "Suppress Router-Side Processing", "True", "False")
+    t.bits("icmpv6.mld.flag.qrv", i, 1u64, f, 7u64, 8u64, "QRV (Querier's Robustness Variable)")
+    t.o.push_u64(f & 7u64)
+    t.bits("icmpv6.mld.flag.reserved", i, 1u64, f, 0xf0u64, 8u64, "Reserved")
+    t.o.push_u64(f >> 4u64)
+    t.up()
+    let every = r8(b, i + 1u64)
+    if every >= 128u64 { every = ((every & 15u64) | 16u64) << (((every & 0x70u64) >> 4u64) + 3u64) }
+    t.num("icmpv6.mld.qqi", i + 1u64, 1u64, "QQIC (Querier's Query Interval Code)", every)
+    let n = r16(b, i + 2u64)
+    t.num("icmpv6.mld.nb_sources", i + 2u64, 2u64, "Number of Sources", n)
+    for k in 0u64..n {
+        s.need(i + 4u64 + k * 16u64, 16u64)?
+        t.ip6("icmpv6.mld.source_address", b, i + 4u64 + k * 16u64, "Source Address")
+    }
+}
+
+/// Version 2 multicast listener reports.
+priv fn report_rows(mut t: Tree, b: [u8], s: Span) fails { Cut } {
+    let v = s.at + 4u64
+    s.need(v, 2u64)?
+    t.bytes("icmpv6.reserved", b, v, 2u64, "Reserved")
+    s.need(v + 2u64, 2u64)?
+    t.num("icmpv6.mldr.nb_mcast_records", v + 2u64, 2u64, "Number of Multicast Address Records", r16(b, v + 2u64))
+    let i = v + 4u64
+    while i < s.end {
+        s.need(i, 1u64)?
+        let kind = r8(b, i)
+        let name: str = match kind {
+            1u64 => "Include", 2u64 => "Exclude", 3u64 => "Changed to include", 4u64 => "Changed to exclude", 5u64 => "Allow new sources", 6u64 => "Block old sources", _ => ""
+        }
+        t.line("icmpv6.mldr.mar", i, min64(20u64, s.cap - i), "Multicast Address Record")
+        let top = t.nodes.len() - 1u64
+        t.down()
+        t.say("icmpv6.mldr.mar.record_type", i, 1u64, "Record Type", "${if name.len() > 0u64 { name } else { "Unknown" }} ($kind)")
+        s.need(i + 1u64, 3u64)?
+        let extra = r8(b, i + 1u64) * 4u64
+        t.num("icmpv6.mldr.mar.aux_data_len", i + 1u64, 1u64, "Aux Data Len", extra / 4u64)
+        let n = r16(b, i + 2u64)
+        t.num("icmpv6.mldr.mar.nb_sources", i + 2u64, 2u64, "Number of Sources", n)
+        s.need(i + 4u64, 16u64)?
+        t.ip6("icmpv6.mldr.mar.multicast_address", b, i + 4u64, "Multicast Address")
+        t.append(top, " ${if name.len() > 0u64 { name } else { "Unknown Record Type ($kind)" }}: ${ip6_str(b, i + 4u64)}")
+        i += 20u64
+        for _ in 0u64..n {
+            s.need(i, 16u64)?
+            t.ip6("icmpv6.mldr.mar.source_address", b, i, "Source Address")
+            i += 16u64
+        }
+        if extra > 0u64 { s.need(i, extra)?; t.bytes("icmpv6.mldr.mar.auxiliary_data", b, i, extra, "Auxiliary Data"); i += extra }
+        t.up()
+    }
+}
+
+/// Router and neighbor discovery.
+priv fn neighbor_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, kind: u64) fails { Cut } {
+    let v = s.at + 4u64
+    s.need(v, if kind == 134u64 { 2u64 } else { 4u64 })?
+    let i = v + 4u64
+    if kind == 134u64 {
+        t.num("icmpv6.nd.ra.cur_hop_limit", v, 1u64, "Cur hop limit", r8(b, v))
+        let f = r8(b, v + 1u64)
+        let pref: str = match (f >> 3u64) & 3u64 { 0u64 => "Medium", 1u64 => "High", 2u64 => "Reserved", _ => "Low" }
+        t.hexed("icmpv6.nd.ra.flag", v + 1u64, 1u64, "Flags", f, 2u64)
+        if (f & 0x80u64) != 0u64 { t.o.push_str(", Managed address configuration") }
+        if (f & 0x40u64) != 0u64 { t.o.push_str(", Other configuration") }
+        if (f & 0x20u64) != 0u64 { t.o.push_str(", Home Agent") }
+        t.o.push_str(", Prf (Default Router Preference): $pref")
+        if (f & 4u64) != 0u64 { t.o.push_str(", ND Proxy") }
+        if (f & 2u64) != 0u64 { t.o.push_str(", SNAC Router") }
+        t.down()
+        t.bit("icmpv6.nd.ra.flag.m", v + 1u64, 1u64, f, 0x80u64, 8u64, "Managed address configuration")
+        t.bit("icmpv6.nd.ra.flag.o", v + 1u64, 1u64, f, 0x40u64, 8u64, "Other configuration")
+        t.bit("icmpv6.nd.ra.flag.h", v + 1u64, 1u64, f, 0x20u64, 8u64, "Home Agent")
+        t.bits("icmpv6.nd.ra.flag.prf", v + 1u64, 1u64, f, 0x18u64, 8u64, "Prf (Default Router Preference)")
+        t.o.push_str("$pref (${(f >> 3u64) & 3u64})")
+        t.bit("icmpv6.nd.ra.flag.p", v + 1u64, 1u64, f, 4u64, 8u64, "ND Proxy")
+        t.bit("icmpv6.nd.ra.flag.s", v + 1u64, 1u64, f, 2u64, 8u64, "SNAC Router")
+        t.bits("icmpv6.nd.ra.flag.rsv", v + 1u64, 1u64, f, 1u64, 8u64, "Reserved")
+        t.o.push_u64(f & 1u64)
+        t.up()
+        s.need(v + 2u64, 2u64)?
+        t.num("icmpv6.nd.ra.router_lifetime", v + 2u64, 2u64, "Router lifetime (s)", r16(b, v + 2u64))
+        s.need(i, 8u64)?
+        t.num("icmpv6.nd.ra.reachable_time", i, 4u64, "Reachable time (ms)", r32(b, i))
+        t.num("icmpv6.nd.ra.retrans_timer", i + 4u64, 4u64, "Retrans timer (ms)", r32(b, i + 4u64))
+        i += 8u64
+    } else if kind == 136u64 {
+        let f = r32(b, v)
+        t.hexed("icmpv6.nd.na.flag", v, 4u64, "Flags", f, 8u64)
+        if (f & 0x80000000u64) != 0u64 { t.o.push_str(", Router") }
+        if (f & 0x40000000u64) != 0u64 { t.o.push_str(", Solicited") }
+        if (f & 0x20000000u64) != 0u64 { t.o.push_str(", Override") }
+        t.down()
+        t.bit("icmpv6.nd.na.flag.r", v, 4u64, f, 0x80000000u64, 32u64, "Router")
+        t.bit("icmpv6.nd.na.flag.s", v, 4u64, f, 0x40000000u64, 32u64, "Solicited")
+        t.bit("icmpv6.nd.na.flag.o", v, 4u64, f, 0x20000000u64, 32u64, "Override")
+        t.bits("icmpv6.nd.na.flag.rsv", v, 4u64, f, 0x1fffffffu64, 32u64, "Reserved")
+        t.o.push_u64(f & 0x1fffffffu64)
+        t.up()
+    } else { t.bytes("icmpv6.reserved", b, v, 4u64, "Reserved") }
+    if kind >= 135u64 {
+        s.need(i, 16u64)?
+        t.ip6(if kind == 135u64 { "icmpv6.nd.ns.target_address" } else if kind == 136u64 { "icmpv6.nd.na.target_address" } else { "icmpv6.nd.rd.target_address" }, b, i, "Target Address")
+        i += 16u64
+    }
+    if kind == 137u64 { s.need(i, 16u64)?; t.ip6("icmpv6.rd.na.destination_address", b, i, "Destination Address"); i += 16u64 }
+    while i < s.end { i = neighbor_option(mut t, d, cap, deep, b, s, x, i)? }
+}
+
+priv fn life_row(mut t: Tree, b: [u8], at: u64, field: str, label: str) {
+    let n = r32(b, at)
+    t.num(field, at, 4u64, label, n)
+    t.o.push_str(if n == 0xffffffffu64 { " (Infinity)" } else { " (${secs_words(n)})" })
+}
+
+/// The fields of a prefix option that was not captured whole.
+priv fn prefix_part(mut t: Tree, b: [u8], s: Span, v: u64) fails { Cut } {
+    s.need(v, 1u64)?
+    t.num("icmpv6.opt.prefix.length", v, 1u64, "Prefix Length", r8(b, v))
+    s.need(v + 1u64, 1u64)?
+    prefix_flags(mut t, b, v)
+    s.need(v + 2u64, 4u64)?
+    life_row(mut t, b, v + 2u64, "icmpv6.opt.prefix.valid_lifetime", "Valid Lifetime")
+    s.need(v + 6u64, 4u64)?
+    life_row(mut t, b, v + 6u64, "icmpv6.opt.prefix.preferred_lifetime", "Preferred Lifetime")
+    s.need(v + 10u64, 4u64)?
+    t.line("icmpv6.opt.reserved", v + 10u64, 4u64, "Reserved")
+    s.need(v + 14u64, 16u64)?
+}
+
+priv fn prefix_flags(mut t: Tree, b: [u8], v: u64) {
+    let f = r8(b, v + 1u64)
+    t.hexed("icmpv6.opt.prefix.flag", v + 1u64, 1u64, "Flag", f, 2u64)
+    let flags = [(0x80u64, "l", "On-link Flag (L)"), (0x40u64, "a", "Autonomous Address Configuration Flag (A)"), (0x20u64, "r", "Router Address Flag (R)"), (0x10u64, "p", "DHCPv6-PD Preferred Flag (P)")]
+    for (m, _, label) in flags { if (f & m) != 0u64 { t.o.push_str(", "); t.o.push_str(label) } }
+    t.down()
+    for (m, key, label) in flags { t.bit("icmpv6.opt.prefix.flag.$key", v + 1u64, 1u64, f, m, 8u64, label) }
+    t.bits("icmpv6.opt.prefix.flag.reserved", v + 1u64, 1u64, f, 15u64, 8u64, "Reserved")
+    t.o.push_u64(f & 15u64)
+    t.up()
+}
+
+/// One option. Returns where the next one starts.
+priv fn neighbor_option(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, i: u64) -> u64 fails { Cut } {
+    s.need(i, 2u64)?
+    let kind = r8(b, i)
+    let n = r8(b, i + 1u64) * 8u64
+    let known = nd_option_name(kind)
+    let name = if known.len() > 0u64 { known } else { "Unknown" }
+    t.line("icmpv6.opt", i, min64(max64(n, 2u64), s.cap - i), if known.len() > 0u64 { "ICMPv6 Option ($known" } else { "ICMPv6 Option (Unknown $kind" })
+    let top = t.nodes.len() - 1u64
+    t.down()
+    t.say("icmpv6.opt.type", i, 1u64, "Type", "$name ($kind)")
+    t.num("icmpv6.opt.length", i + 1u64, 1u64, "Length", n / 8u64)
+    t.o.push_str(" ($n bytes)")
+    if n == 0u64 {
+        t.expert("icmpv6.invalid_option_length", SEV_ERROR, "Malformed", "Invalid option length (Zero)")
+        t.append(top, ")")
+        t.up()
+        return s.end
+    }
+    let v = i + 2u64
+    let end = i + n
+    if known.len() == 0u64 {
+        t.expert("icmpv6.undecoded.option", SEV_NOTE, "Undecoded", "Dissector for ICMPv6 Option ($kind) code not implemented, Contact Wireshark developers if you want this supported")
+    }
+    // The fields that were captured are shown, then the option ends where the capture does.
+    if end > s.cap && n == 32u64 && kind == 3u64 { prefix_part(mut t, b, s, v)? }
+    s.need(i, n)?
+    if (kind == 1u64 || kind == 2u64) && n == 8u64 {
+        t.item("icmpv6.opt.linkaddr", v, 6u64, "Link-layer address")
+        put_mac(mut t.o, b, v)
+        t.say(if kind == 1u64 { "icmpv6.opt.src_linkaddr" } else { "icmpv6.opt.target_linkaddr" }, v, 6u64, "Link-layer address", mac_str(b, v))
+        t.hide()
+        t.append(top, " : ${mac_str(b, v)}")
+    } else if kind == 5u64 && n == 8u64 {
+        t.line("icmpv6.opt.reserved", v, 2u64, "Reserved")
+        t.num("icmpv6.opt.mtu", v + 2u64, 4u64, "MTU", r32(b, v + 2u64))
+        t.append(top, " : ${r32(b, v + 2u64)}")
+    } else if kind == 3u64 && n == 32u64 {
+        let bits = r8(b, v)
+        t.num("icmpv6.opt.prefix.length", v, 1u64, "Prefix Length", bits)
+        prefix_flags(mut t, b, v)
+        life_row(mut t, b, v + 2u64, "icmpv6.opt.prefix.valid_lifetime", "Valid Lifetime")
+        life_row(mut t, b, v + 6u64, "icmpv6.opt.prefix.preferred_lifetime", "Preferred Lifetime")
+        t.line("icmpv6.opt.reserved", v + 10u64, 4u64, "Reserved")
+        t.ip6("icmpv6.opt.prefix", b, v + 14u64, "Prefix")
+        t.append(top, " : ${ip6_str(b, v + 14u64)}/$bits")
+    } else if kind == 4u64 {
+        t.line("icmpv6.opt.reserved", v, 6u64, "Reserved")
+        t.line("icmpv6.opt.redirected_packet", v + 6u64, end - v - 6u64, "Redirected Packet")
+        let q = Span { at: v + 6u64, cap: end, end }
+        if n > 8u64 && (r8(b, q.at) >> 4u64) == 6u64 { quoted(mut t, d, cap, deep, b, q, x, true)? } else { data_rows(mut t, b, q) }
+    } else if kind == 14u64 { t.bytes("icmpv6.opt.nonce", b, v, n - 2u64, "Nonce") }
+    else if kind == 24u64 {
+        let bits = r8(b, v)
+        let f = r8(b, v + 1u64)
+        let pref: str = match (f >> 3u64) & 3u64 { 0u64 => "Medium", 1u64 => "High", 2u64 => "Reserved", _ => "Low" }
+        t.num("icmpv6.opt.prefix.length", v, 1u64, "Prefix Length", bits)
+        t.hexed("icmpv6.opt.route_info.flag", v + 1u64, 1u64, "Flag", f, 2u64)
+        t.o.push_str(", Route Preference: $pref")
+        t.down()
+        t.bits("icmpv6.opt.route_info.flag.route_preference", v + 1u64, 1u64, f, 0x18u64, 8u64, "Route Preference")
+        t.o.push_str("$pref (${(f >> 3u64) & 3u64})")
+        t.bits("icmpv6.opt.route_info.flag.reserved", v + 1u64, 1u64, f, 0xe7u64, 8u64, "Reserved")
+        t.o.push_u64(((f >> 3u64) & 0x1cu64) | (f & 7u64))
+        t.up()
+        life_row(mut t, b, v + 2u64, "icmpv6.opt.route_lifetime", "Route Lifetime")
+        // The prefix may be shortened to 8 bytes or left out.
+        let whole: Vec<u8> = Vec.zeroed_u8(16u64)
+        for k in 0u64..min64(16u64, n - 8u64) { whole[k] = b[i + 8u64 + k] }
+        let text = ip6_str(whole.view_of(), 0u64)
+        if n > 8u64 { t.say("icmpv6.opt.prefix", i + 8u64, n - 8u64, "Prefix", text) }
+        t.append(top, " : $pref $text/$bits")
+    } else if kind == 25u64 && n >= 24u64 {
+        t.line("icmpv6.opt.reserved", v, 2u64, "Reserved")
+        life_row(mut t, b, v + 2u64, "icmpv6.opt.rdnss.lifetime", "Lifetime")
+        let j = i + 8u64
+        while j + 16u64 <= end {
+            t.ip6("icmpv6.opt.rdnss", b, j, "Recursive DNS Servers")
+            t.append(top, " ${ip6_str(b, j)}")
+            j += 16u64
+        }
+    } else if kind == 31u64 && n >= 16u64 {
+        t.line("icmpv6.opt.reserved", v, 2u64, "Reserved")
+        life_row(mut t, b, v + 2u64, "icmpv6.opt.dnssl.lifetime", "Lifetime")
+        let j = i + 8u64
+        while j < end && b[j] != 0u8 {
+            let o = std.bytes.Bytes.with_capacity(64u64)
+            let used: u64 = try { read_dns_name(mut o, b[j..end], 0u64)? } catch { Short { .. } => 0u64 }
+            if used == 0u64 { break }
+            let text = done(move o)
+            t.say("icmpv6.opt.dnssl", j, used, "Domain Names", text)
+            t.append(top, " $text")
+            j += used
+        }
+        if j < end { t.line("icmpv6.opt.padding", j, end - j, "Padding") }
+    } else if n > 2u64 { t.bytes("", b, v, n - 2u64, "Data") }
+    t.append(top, ")")
+    t.up()
+    end
+}

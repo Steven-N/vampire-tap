@@ -1,0 +1,477 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// RTP streams. Ledger: D-TEL-68 to 86. Made of: Table.
+// What it can do is from Wireshark's ui/qt/rtp_stream_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.rtp_streams
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "RtpStreamDialog"
+
+pub struct State {
+    pane: vamptap.pane.Pane
+    /// The menu of a button in the foot, and which one.
+    menu: vamptap.menu.State
+    button: str
+    only: bool
+    day: bool
+    trouble: str
+    /// Streams that VoIP Calls wants selected before the table is there.
+    wanted: Vec<u64>
+    /// For each row two numbers: which way its stream goes, and which way the opposite one would.
+    ways: Vec<(u32, u32)>
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    /// A shortcut, as a verb.
+    Run { verb: str }
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let p = vamptap.pane.Pane.new("streams", vamptap.window.inside())
+    p.table.copies = .Values
+    p.table.copy_more = ["ssrc_text", "lost_share"]
+    p.table.offers = vamptap.table.Offers { filter: true }
+    p.table.sort = [vamptap.table.Sort { column: "src", down: false }]
+    p.table.wide = "payload"
+    let (how, keys) = vamptap.voice.ordered(about)
+    // As in Wireshark, the switch is on at first if there is a filter; the desk begins that way too.
+    let s = State { pane: move p, menu: vamptap.menu.State.new(), button: "", only: here.filter.len() > 0u64, day: false, trouble: "", wanted: if how == "select" { keys } else { [] }, ways: [] }
+    vamptap.windows.Opened { state: move s, title: "RTP Streams", about: here.file.clone(), w: 1180.0, h: 460.0, report: "rtp,streams" }
+}
+
+// ----------------------------------------------------------------------------
+// Drawing
+// ----------------------------------------------------------------------------
+
+/// How many packets the selected streams have.
+priv fn packets(s: State) -> u64 {
+    let n: f64 = 0.0
+    let .Some(c) = s.pane.sheet.column("packets") else { return 0u64 }
+    for r in 0u64..s.pane.sheet.len() { if s.pane.table.picked.contains(s.pane.sheet.keys[r]) { n += s.pane.sheet.num(r, c) } }
+    n.to_u64()
+}
+
+priv fn facts(s: State, wide: bool) -> Vec<str> {
+    let t = s.pane.table
+    let out: Vec<str> = []
+    if t.rows > 0u64 && (wide || t.chosen == 0u64) { out.push(vamptap.pane.counted(t.rows, "stream", "streams")) }
+    if t.chosen > 0u64 { out.push("${vamptap.data.Unit.words(.Count, t.chosen.to_f64())} selected"); if wide { out.push(vamptap.pane.counted(packets(s), "packet", "packets")) } }
+    out
+}
+
+priv fn e(verb: str, words: str, key: str, on: bool) -> (str, str, str, bool) { (verb.clone(), words.clone(), key.clone(), on) }
+/// The menus of the foot: verb, words, key, whether it can be used.
+priv fn entries(s: State) -> Vec<(str, str, str, bool)> {
+    let some = s.pane.table.chosen > 0u64
+    let any = s.pane.table.rows > 0u64
+    match s.button {
+        "select" => [
+            e("all", "All", vamptap.voice.held("A"), any), e("none", "None", vamptap.voice.held("A", true), some), e("invert", "Invert", vamptap.voice.held("I"), any)
+            e("", "", "", false)
+            e("reverse", "Find Reverse", "R", some), e("pairs", "Find All Pairs", vamptap.voice.shifted("R"), any), e("singles", "Find Only Singles", vamptap.voice.held("R"), any)
+        ]
+        "stream" => [
+            e("setup", "Go to Setup Packet", "G", some), e("mark", "Mark Packets", "M", some)
+            e("", "", "", false)
+            e("filter", "Prepare Filter", "P", some), e("export", "Export as RTPDump …", "E", some)
+        ]
+        "play" => [e(vamptap.voice.PLAY[0u64].0, vamptap.voice.PLAY[0u64].1, "", some), e(vamptap.voice.PLAY[1u64].0, vamptap.voice.PLAY[1u64].1, "", some), e(vamptap.voice.PLAY[2u64].0, vamptap.voice.PLAY[2u64].1, "", some)]
+        "analyze" => [e(vamptap.voice.ANALYZE[0u64].0, vamptap.voice.ANALYZE[0u64].1, "", some), e(vamptap.voice.ANALYZE[1u64].0, vamptap.voice.ANALYZE[1u64].1, "A", some), e(vamptap.voice.ANALYZE[2u64].0, vamptap.voice.ANALYZE[2u64].1, "", some)]
+        _ => []
+    }
+}
+
+priv fn row(verb: str, label: str, keys: str, on: bool) -> vamptap.table.Entry { vamptap.table.Entry { verb: verb.clone(), label: label.clone(), keys: keys.clone(), on } }
+/// The window's own entries of the menu of a row.
+priv fn more(some: bool) -> Vec<vamptap.table.Entry> {
+    let out: Vec<vamptap.table.Entry> = [
+        vamptap.table.Entry { label: "Select", under: [
+            vamptap.table.Entry { verb: "all", label: "All", keys: vamptap.voice.held("A") }, vamptap.table.Entry { verb: "none", label: "None", keys: vamptap.voice.held("A", true) }
+            vamptap.table.Entry { verb: "invert", label: "Invert", keys: vamptap.voice.held("I") }
+        ] }
+        vamptap.table.Entry { label: "Find Reverse", under: [
+            row("reverse", "Find Reverse", "R", some), vamptap.table.Entry { verb: "pairs", label: "Find All Pairs", keys: vamptap.voice.shifted("R") }
+            vamptap.table.Entry { verb: "singles", label: "Find Only Singles", keys: vamptap.voice.held("R") }
+        ] }
+        row("setup", "Go to Setup Packet", "G", some), row("mark", "Mark Packets", "M", some), row("export", "Export as RTPDump …", "E", some)
+    ]
+    for x in move vamptap.voice.row_entries(some) { out.push(move x) }
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.pane.table.rows > 0u64
+    let some = s.pane.table.chosen > 0u64
+    v.key(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }, .Run { verb: "none" })
+    v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Run { verb: "invert" })
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Run { verb: "singles" })
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: facts(s, here.w >= 1000.0), trouble: s.trouble.clone()
+        actions: [
+            vamptap.window.switch("only", vamptap.window.ONLY, s.only, here.filter.len() > 0u64 || s.only), vamptap.window.switch("day", "Time of day", s.day, any)
+            vamptap.window.menu("select", "Select", any), vamptap.window.menu("stream", "Stream", some), vamptap.window.menu("copy", "Copy", any)
+            vamptap.window.menu("analyze", "Analyze", some), vamptap.window.menu("play", "Play Streams", some)
+        ]
+    }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if !any { vamptap.window.empty(mut v, "none", l, if s.pane.filled || here.file.is_empty() { vamptap.window.none(here, "RTP streams", s.only) } else { "Looking for streams …" }); return }
+        let box = vamptap.window.room(here)
+        s.pane.draw(mut v, l, box.w, box.h, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.pane.draw_menu(mut v, l, |move act| -> Act { .Table { act } })
+        let list = if s.button == "copy" { s.pane.copy_menu() } else { vamptap.voice.menu_of(entries(s)) }
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list, s.menu, l) })
+    })
+}
+
+// ----------------------------------------------------------------------------
+// Selecting
+// ----------------------------------------------------------------------------
+
+/// The rows in the order they are shown, as places in the sheet.
+priv fn shown(s: State) -> Vec<u32> { s.pane.table.seen.clone() }
+
+/// For every row on show, the next one below it whose stream goes the other way; or none. As Wireshark does, only the rows below
+/// are looked at.
+priv fn opposite(s: State) -> Vec<Option<u64>> {
+    let rows = shown(s)
+    let out: Vec<Option<u64>> = Vec.filled(rows.len(), Option<u64>.None)
+    if s.ways.len() != s.pane.sheet.len() { return out }
+    // From the bottom: the nearest row with each way.
+    let near: std.Map<u32, u64> = std.Map.new()
+    for back in 0u64..rows.len() {
+        let k = rows.len() - 1u64 - back
+        let (mine, other) = s.ways[rows[k].to_u64()]
+        if near.contains(other) { out[k] = .Some(near.get(other) ?? 0u64) }
+        let _ = near.insert(mine, k)
+    }
+    out
+}
+
+/// What of the streams is selected afterwards.
+priv fn choose(mut s: State, verb: str) {
+    let rows = shown(s)
+    let next = opposite(s)
+    let on: Vec<bool> = []
+    for r in rows { on.push(s.pane.table.picked.contains(s.pane.sheet.keys[r.to_u64()])) }
+    match verb {
+        "invert" => { for k in 0u64..on.len() { on[k] = !on[k] } }
+        "reverse" => { for k in 0u64..on.len() { if on[k] && next[k] is .Some(j) { on[j] = true } } }
+        _ => {
+            let paired: Vec<bool> = Vec.filled(on.len(), false)
+            for k in 0u64..on.len() { if next[k] is .Some(j) { paired[k] = true; paired[j] = true } }
+            for k in 0u64..on.len() { on[k] = paired[k] == (verb == "pairs") }
+        }
+    }
+    s.pane.table.picked.clear()
+    for k in 0u64..on.len() { if on[k] { s.pane.table.picked.insert(s.pane.sheet.keys[rows[k].to_u64()]) } }
+    settle(mut s)
+}
+
+/// The table counts what is selected, and what can be done with it.
+priv fn settle(mut s: State) {
+    s.pane.table.fill(s.pane.sheet)
+    s.pane.table.more = more(s.pane.table.chosen > 0u64)
+}
+
+/// Another window wants streams selected, or not selected.
+priv fn told_streams(mut s: State, how: str, keys: Vec<u64>) {
+    if !s.pane.filled { if how == "select" { for k in keys { s.wanted.push(k) } }; return }
+    let first: Option<u64> = .None
+    for k in s.pane.sheet.keys {
+        if !keys.contains(k) { continue }
+        if how == "select" { s.pane.table.picked.insert(k); if first is .None { first = .Some(k) } } else { let _ = s.pane.table.picked.remove(k) }
+    }
+    settle(mut s)
+}
+
+// ----------------------------------------------------------------------------
+// What is done
+// ----------------------------------------------------------------------------
+
+priv fn ask(here: vamptap.windows.Here, verb: str, move keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } } }
+
+priv fn run(mut s: State, here: vamptap.windows.Here, verb: str) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    let box = vamptap.window.room(here)
+    let picked = s.pane.table.selection(s.pane.sheet)
+    let out: Vec<vamptap.windows.Effect> = match verb {
+        "all" | "none" => s.pane.hear(here, box, .Do { verb: verb.clone() })
+        "invert" | "reverse" | "pairs" | "singles" => { choose(mut s, verb); [] }
+        "only" => { s.only = !s.only; [ask(here, "shown", [], if s.only { "1" } else { "0" })] }
+        "day" => { s.day = !s.day; [ask(here, "absolute", [], if s.day { "1" } else { "0" })] }
+        _ => {
+            if picked.len() == 0u64 { return [] }
+            match verb {
+                "setup" | "mark" => [ask(here, verb, move picked, "")]
+                "filter" => [ask(here, "prepare.is", move picked, "")]
+                "export" => [.Choose { verb: "export-to", save: true, name: "${vamptap.voice.stem(here.file)}.rtp" }]
+                _ => vamptap.voice.handed(verb, picked)
+            }
+        }
+    }
+    settle(mut s)
+    out
+}
+
+/// Letters that are commands here. Once something is looked for in the table, they are letters again.
+priv fn command(text: str) -> str {
+    match text { "g" => "setup", "m" => "mark", "p" => "filter", "r" => "reverse", "R" => "pairs", "a" => "analyze.add", "e" => "export", _ => "" }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here)
+    match move act {
+        .Table { act } => {
+            if act is .Letters { text } && s.pane.table.find.len() == 0u64 { let c = command(text); if c.len() > 0u64 { return run(mut s, here, c) } }
+            // ⇧⌘A is not ⌘A.
+            if act is .Key { key, mods, .. } && mods.shift && key is .Char { ch } && ch == 'a' { return run(mut s, here, "none") }
+            let out = s.pane.hear(here, box, move act)
+            for (verb, _) in move s.pane.asked() { for e in move run(mut s, here, verb) { out.push(move e) } }
+            s.pane.table.more = more(s.pane.table.chosen > 0u64)
+            out
+        }
+        .Foot { id, at } => {
+            if id == "only" || id == "day" { return run(mut s, here, id) }
+            s.button = id
+            s.menu.open_under(at)
+            []
+        }
+        .Menu { act } => {
+            if s.button == "copy" { return s.pane.copied(here, box, mut s.menu, act, "${vamptap.voice.stem(here.file)}-streams") }
+            let list = entries(s)
+            if s.menu.hear(vamptap.voice.menu_of(list), act) is .Some(k) { return run(mut s, here, list[k.to_u64()].0) }
+            []
+        }
+        .Run { verb } => run(mut s, here, verb)
+    }
+}
+
+priv fn read_ways(note: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let a: u32 = 0u32
+    let n: u32 = 0u32
+    for b in std.bytes.of_str(note) {
+        match b { 58u8 => { a = n; n = 0u32 }, 32u8 => { out.push((a, n)); n = 0u32 }, _ => { n = n * 10u32 + (b - 48u8).to_u32() } }
+    }
+    if note.len() > 0u64 { out.push((a, n)) }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                let first = !s.pane.filled
+                s.trouble = ""
+                s.ways = read_ways(of.note)
+                s.pane.take(here, vamptap.window.room(here), move of)
+                if first && s.wanted.len() > 0u64 { let keys = std.mem.take(mut s.wanted); told_streams(mut s, "select", keys) }
+                settle(mut s)
+                if first { return [s.pane.wants_focus()] }
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb == "about" { let (how, keys) = vamptap.voice.ordered(text); if how.len() > 0u64 { told_streams(mut s, how, keys) }; return [] }
+            if verb == "setup" { let n = std.num.parse_u64(text) ?? 0u64; return if n == 0u64 { [] } else { [.Go { frame: n.to_u32(), field: "" }] } }
+            if verb == "mark" {
+                let frames: Vec<u32> = []
+                for w in text.split(" ") { let n = std.num.parse_u64(w) ?? 0u64; if n != 0u64 { frames.push(n.to_u32()) } }
+                return if frames.len() == 0u64 { [] } else { [.Ask { ask: .Mark { frames: move frames, what: 0u8, on: true } }] }
+            }
+            if verb == "export-to" { return [ask(here, "export", s.pane.table.selection(s.pane.sheet), text)] }
+            if verb == "export" { return [] }
+            return vamptap.pane.filtered(here, verb, text)
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+priv fn c(id: str, title: str, unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit: unit.clone() } }
+
+/// Two calls and one stream that nobody answers, as the desk sends them.
+pub fn made_up() -> vamptap.data.Sheet {
+    let ms: vamptap.data.Unit = .Real { digits: 6u8 }
+    let port: vamptap.data.Unit = .Real { digits: 0u8 }
+    let s = vamptap.data.Sheet.new([
+        c("src", "Source Address", .Text), c("sport", "Source Port", port), c("dst", "Destination Address", .Text), c("dport", "Destination Port", port), c("ssrc", "SSRC", port)
+        c("start", "Start Time", .Seconds), c("duration", "Duration", .Real { digits: 2u8 }), c("payload", "Payload", .Text), c("packets", "Packets", .Count), c("lost", "Lost", .Count)
+        c("min_delta", "Min Delta (ms)", ms), c("mean_delta", "Mean Delta (ms)", ms), c("max_delta", "Max Delta (ms)", ms), c("min_jitter", "Min Jitter", ms), c("mean_jitter", "Mean Jitter", ms)
+        c("max_jitter", "Max Jitter", ms), c("status", "Status", .Text), c("ssrc_text", "SSRC formatted", .Text), c("lost_share", "Lost percentage", .Text)
+    ])
+    s.columns[17u64].shown = false
+    s.columns[18u64].shown = false
+    s.note = "0:1 1:0 2:3 4:5 5:4"
+    s
+}
+
+/// One row; `n` are the numbers from the start time to the largest jitter, with packets and lost between.
+fn add_stream(mut s: vamptap.data.Sheet, key: u64, frame: u32, from: str, sport: u32, to: str, dport: u32, ssrc: str, payload: str, packets: u32, lost: i32, share: str, n: [f64]) {
+    s.add(key)
+    s.frame.push(frame)
+    s.ink.push(if lost > 0i32 { .Level { severity: 3u8 } } else { .Plain })
+    s.push_text(0u64, from)
+    s.push_num(1u64, sport.to_f64())
+    s.push_text(2u64, to)
+    s.push_num(3u64, dport.to_f64())
+    s.push_both(4u64, ssrc, 7.0)
+    s.push_num(5u64, n[0u64])
+    s.push_num(6u64, n[1u64])
+    s.push_text(7u64, payload)
+    s.push_num(8u64, packets.to_f64())
+    s.push_both(9u64, "$lost ($share%)", lost.to_f64())
+    for k in 0u64..6u64 { s.push_num(10u64 + k, n[2u64 + k]) }
+    s.push_text(16u64, if lost > 0i32 { "Problem" } else { "" })
+    s.push_text(17u64, ssrc)
+    s.push_text(18u64, share)
+}
+
+pub fn five() -> vamptap.data.Sheet {
+    let s = made_up()
+    add_stream(mut s, 11u64, 61u32, "200.57.7.204", 8000u32, "200.57.7.196", 40376u32, "0xd2bd4e3e", "g711A", 548u32, 0i32, "0.0", [8.479371, 24.124055, 0.159, 44.102477, 5843.742, 0.388213, 2.517173, 7.406751])
+    add_stream(mut s, 12u64, 65u32, "200.57.7.196", 40376u32, "200.57.7.204", 8000u32, "0x58f33dea", "g711A", 891u32, 0i32, "0.0", [8.529324, 26.379411, 18.87, 20.497889, 379.905, 0.003938, 0.099023, 0.250686])
+    add_stream(mut s, 13u64, 2107u32, "200.57.7.202", 30000u32, "200.57.7.196", 40362u32, "0x2e3d", "g711A", 6u32, 0i32, "0.0", [24.615834, 0.110042, 19.805, 22.0084, 30.043, 0.012187, 0.257351, 0.639462])
+    add_stream(mut s, 14u64, 2301u32, "192.168.105.172", 4376u32, "192.168.105.110", 4376u32, "0x5711bf84", "g711A, telephone-event", 12666u32, 0i32, "0.0", [76.878653, 19.95088, 29.93, 30.001323, 30.068, 0.001875, 1.217902, 12.610821])
+    add_stream(mut s, 15u64, 2300u32, "192.168.105.110", 4374u32, "192.168.105.172", 4376u32, "0x9a7b5382", "g711A", 12665u32, 2i32, "0.3", [76.828597, 19.980954, 29.902, 30.091798, 60.002, 0.002875, 0.010113, 0.019409])
+    s
+}
+
+fn bench() -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.RtpStreams, "")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: five() } })
+    b
+}
+
+/// The last question for the desk, as `verb value keys`.
+fn last_ask(b: vamptap.windows.Bench) -> str {
+    let out: str = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = "$verb $value"; for k in keys { out = "$out #$k" } } }
+    out
+}
+fn last_open(b: vamptap.windows.Bench) -> str {
+    let out: str = ""
+    for e in b.did { if e is .Open { kind, about } { out = "${kind.name()} $about" } }
+    out
+}
+priv fn row_y(k: u64) -> f32 { vamptap.window.TITLE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (k.to_f32() + 0.5) }
+
+test "streams are shown by source address, with what is selected" {
+    let b = vamptap.windows.Bench.open(.RtpStreams, "")
+    assert b.asked("rtp,streams") && b.shows("Looking for streams")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: five() } })
+    assert b.shows("5 streams") && b.shows("0xd2bd4e3e") && b.shows("2 (0.3%)") && b.shows("12,666") && b.shows("8.479371")
+    b.click(60.0, row_y(0u64))
+    assert b.shows("1 selected") && b.shows("12,665 packets")
+}
+
+test "finding the opposite streams" {
+    let b = bench()
+    // Shown: 15, 14, 12, 13, 11 by address. 11 and 12 are a call, and so are 14 and 15 if their ports were alike.
+    b.click(60.0, row_y(2u64))
+    b.type("r")
+    assert b.shows("2 selected") && b.shows("1,439 packets")
+    b.type("R")
+    assert b.shows("4 selected")
+    b.press(.Char { ch: 'r' }, ui.Mods { cmd: true })
+    assert b.shows("1 selected") && b.shows("6 packets")
+    b.press(.Char { ch: 'i' }, ui.Mods { cmd: true })
+    assert b.shows("4 selected")
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert b.shows("5 selected")
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true })
+    assert !b.shows("selected")
+}
+
+test "one key for each thing that can be done with a stream" {
+    let b = bench()
+    b.click(60.0, row_y(2u64))
+    b.type("g")
+    assert last_ask(b) == "setup  #12"
+    b.told(.Text { win: b.id, verb: "setup", text: "58" })
+    assert b.went_to() is .Some(58u32)
+    b.type("m")
+    assert last_ask(b) == "mark  #12"
+    b.told(.Text { win: b.id, verb: "mark", text: "65 67" })
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Mark { frames, on, .. } && on && frames.len() == 2u64 && frames[1u64] == 67u32
+    b.type("p")
+    assert last_ask(b) == "prepare.is  #12"
+    b.told(.Text { win: b.id, verb: "prepare.is", text: "(ip.src==200.57.7.196)" })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && text == "(ip.src==200.57.7.196)" && !apply
+    b.type("e")
+    assert b.did[b.did.len() - 1u64] is .Choose { save, name, .. } && save && name == "office.rtp"
+    b.told(.Text { win: b.id, verb: "export-to", text: "/tmp/a.rtp" })
+    assert last_ask(b) == "export /tmp/a.rtp #12"
+    b.type("a")
+    assert last_open(b) == "stream_analysis add 12"
+}
+
+test "other windows get streams, and select them" {
+    let b = bench()
+    assert vamptap.voice.handed("play.add", [11u64, 12u64]).len() == 1u64
+    b.told(.Text { win: b.id, verb: "about", text: "select 11 12 99" })
+    assert b.shows("2 selected")
+    b.told(.Text { win: b.id, verb: "about", text: "deselect 11" })
+    assert b.shows("1 selected") && b.shows("891 packets")
+    // Before the table is there, it waits.
+    let c = vamptap.windows.Bench.open(.RtpStreams, "select 13")
+    c.told(.Body { win: c.id, rev: 1u64, part: 0u16, body: .Sheet { of: five() } })
+    assert c.shows("1 selected") && c.shows("6 packets")
+    // The same streams are selected when the desk has counted again.
+    c.told(.Body { win: c.id, rev: 2u64, part: 0u16, body: .Sheet { of: five() } })
+    assert c.shows("1 selected")
+}
+
+test "copies are Wireshark's" {
+    let s = five()
+    let t = vamptap.table.Table.new()
+    t.copies = .Values
+    t.copy_more = ["ssrc_text", "lost_share"]
+    t.sized(1000.0, 300.0)
+    t.fill(s)
+    let csv = t.export(s, .Csv).split("\n")
+    assert csv[0u64] == "\"Source Address\",\"Source Port\",\"Destination Address\",\"Destination Port\",\"SSRC\",\"Start Time\",\"Duration\",\"Payload\",\"Packets\",\"Lost\",\"Min Delta (ms)\",\"Mean Delta (ms)\",\"Max Delta (ms)\",\"Min Jitter\",\"Mean Jitter\",\"Max Jitter\",\"Status\",\"SSRC formatted\",\"Lost percentage\""
+    assert csv[5u64] == "\"192.168.105.110\",4374,\"192.168.105.172\",4376,7,76.828597,19.980954,\"g711A\",12665,2,29.902,30.091798,60.002,0.002875,0.010113,0.019409,\"Problem\",\"0x9a7b5382\",\"0.3\""
+    assert t.export(s, .Yaml).starts_with("---\n-\n - Source Address\n - Source Port\n")
+}
+
+test "the switch is on at first if there is a filter, and nothing is said to be missing" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 10u32, shown: 2u32, filter: "sip" }, .RtpStreams, "")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up() } })
+    assert b.shows("No RTP streams in what the filter shows.")
+}
+
+test "a hundred thousand streams" {
+    let s = made_up()
+    let note = std.bytes.Bytes.with_capacity(2000000u64)
+    for k in 0u64..100000u64 {
+        let up = k % 2u64 == 0u64
+        add_stream(mut s, k + 1u64, 0u32, if up { "10.0.0.1" } else { "10.0.0.2" }, 4000u32, if up { "10.0.0.2" } else { "10.0.0.1" }, 4000u32, "0x$k", "g711U", 50u32, 0i32, "0.0", [k.to_f64(), 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        if k > 0u64 { note.push_byte(32u8) }
+        note.push_u64(k % 2u64)
+        note.push_byte(58u8)
+        note.push_u64(1u64 - k % 2u64)
+    }
+    s.note = note.into_str_lossy()
+    let b = vamptap.windows.Bench.open(.RtpStreams, "")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: move s } })
+    b.click(60.0, row_y(0u64))
+    b.type("R")
+    // As in Wireshark: all from the first address, and the first one of the other that answers them.
+    assert b.shows("100,000 streams") && b.shows("50,001 selected")
+}

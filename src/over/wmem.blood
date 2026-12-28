@@ -1,0 +1,257 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 1B (E1.3): Block-fast wmem devirtualization and fused bump+zero allocation.
+// Preserves exact 32-bit port ABI offsets from wsutil/wmem/wmem_core.c and
+// wsutil/wmem/wmem_allocator_block_fast.c, falling back to Cx.call for jumbo
+// allocations, block allocation, and all non-block-fast allocators.
+
+namespace vamptap.over.wmem
+
+// Exact function-pointer IDs for wmem_allocator_block_fast.c (never hardcoded integers).
+priv const BF_ALLOC: u32 = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn
+priv const BF_REALLOC: u32 = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn + 1u32
+priv const BF_FREE: u32 = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn + 2u32
+priv const BF_FREE_ALL: u32 = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn + 3u32
+priv const BF_GC: u32 = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn + 4u32
+
+// wmem_allocator_t (40 bytes):
+//   +0 walloc, +4 wfree, +8 wrealloc, +12 free_all, +16 gc, +20 cleanup,
+//   +24 callbacks, +28 private_data, +32 type, +36 in_scope.
+// wmem_block_fast_allocator_t (8 bytes at private_data):
+//   +0 block_list, +4 jumbo_list.
+// wmem_block_fast_hdr_t (8 bytes at block):
+//   +0 next, +4 pos (i32, starts at 8).
+// wmem_block_fast_chunk_t (8 bytes at chunk):
+//   +0 len (u32; 0xFFFFFFFF = JUMBO_MAGIC), +4 pad; user pointer = chunk + 8.
+priv const WMEM_BLOCK_SIZE: i32 = 2097152i32
+priv const WMEM_BLOCK_HEADER_SIZE: i32 = 8i32
+priv const WMEM_BLOCK_MAX_ALLOC_SIZE: u32 = 2097136u32
+priv const WMEM_CHUNK_HEADER_SIZE: u32 = 8u32
+priv const WMEM_ALIGN_MASK: u32 = 0xFFFFFFF8u32
+priv const JUMBO_MAGIC: u32 = 0xFFFFFFFFu32
+priv const WMEM_CB_FREE_EVENT: u32 = 0u32
+
+/// Bump-allocates `size` bytes (1 <= size <= WMEM_BLOCK_MAX_ALLOC_SIZE) inside the current
+/// block-fast block. Returns 0 when a new block must be allocated on the slow path.
+@inline @overflow(wrap)
+priv fn block_fast_bump(mut m: [u8], pd: u32, size: u32) -> u32 {
+    let block = std.bytes.load_u32_le(m, pd.to_u64())
+    if block == 0u32 { return 0u32 }
+    let used = std.bytes.load_u32_le(m, (block + 4u32).to_u64()).to_i32()
+    let real = (((size + 7u32) & WMEM_ALIGN_MASK) + WMEM_CHUNK_HEADER_SIZE).to_i32()
+    if WMEM_BLOCK_SIZE - used < real { return 0u32 }
+    let chunk = block + used.to_u32()
+    std.bytes.store_u32_le_slice(mut m, chunk.to_u64(), size)
+    std.bytes.store_u32_le_slice(mut m, (block + 4u32).to_u64(), (used + real).to_u32())
+    chunk + WMEM_CHUNK_HEADER_SIZE
+}
+
+/// Zeroes exact `size` bytes (1 <= size <= 128) on an already-borrowed mutable memory slice.
+@inline @overflow(wrap)
+priv fn zero_small_slice(mut m: [u8], p: u32, size: u32) {
+    let end = p + size
+    if size >= 16u32 {
+        let z = std.simd.u8x16.splat(0u8)
+        std.simd.u8x16.store(z, mut m, p.to_u64())
+        std.simd.u8x16.store(z, mut m, (end - 16u32).to_u64())
+        if size > 32u32 {
+            std.simd.u8x16.store(z, mut m, (p + 16u32).to_u64())
+            std.simd.u8x16.store(z, mut m, (end - 32u32).to_u64())
+            if size > 64u32 {
+                std.simd.u8x16.store(z, mut m, (p + 32u32).to_u64())
+                std.simd.u8x16.store(z, mut m, (p + 48u32).to_u64())
+                std.simd.u8x16.store(z, mut m, (end - 48u32).to_u64())
+                std.simd.u8x16.store(z, mut m, (end - 64u32).to_u64())
+            }
+        }
+        return
+    }
+    if size >= 8u32 {
+        std.bytes.store_u64_le_slice(mut m, p.to_u64(), 0u64)
+        std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), 0u64)
+        return
+    }
+    if size >= 4u32 {
+        std.bytes.store_u32_le_slice(mut m, p.to_u64(), 0u32)
+        std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), 0u32)
+        return
+    }
+    m[p.to_u64()] = 0u8
+    m[(p + (size >> 1u32)).to_u64()] = 0u8
+    m[(end - 1u32).to_u64()] = 0u8
+}
+
+@cold @overflow(wrap)
+priv fn wmem_alloc_slow(mut c: rt.Cx, f: u32, pd: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.call(f, [pd.to_u64(), size.to_u64()])?.to_u32()
+}
+
+@cold @overflow(wrap)
+priv fn wmem_alloc0_slow(mut c: rt.Cx, f: u32, pd: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let buf = c.call(f, [pd.to_u64(), size.to_u64()])?.to_u32()
+    if buf != 0u32 {
+        let _ = c.memset(buf, 0i32, size)
+    }
+    buf
+}
+
+@cold @overflow(wrap)
+priv fn wmem_free_slow(mut c: rt.Cx, f: u32, pd: u32, ptr: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.call(f, [pd.to_u64(), ptr.to_u64()])?
+}
+
+@cold @overflow(wrap)
+priv fn wmem_realloc_slow(mut c: rt.Cx, f: u32, pd: u32, ptr: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.call(f, [pd.to_u64(), ptr.to_u64(), size.to_u64()])?.to_u32()
+}
+
+@cold @overflow(wrap)
+priv fn wmem_free_all_slow(mut c: rt.Cx, f: u32, pd: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.call(f, [pd.to_u64()])?
+}
+
+@cold @overflow(wrap)
+priv fn wmem_block_fast_free_extras(mut c: rt.Cx, pd: u32, extra_block: u32, first_jumbo: u32) needs { rt.World } fails { rt.Thrown } {
+    let cur = extra_block
+    while cur != 0u32 {
+        let nxt = c.u32(cur)
+        c.wmem_free(0u32, cur)?
+        cur = nxt
+    }
+    let cur_jum = first_jumbo
+    while cur_jum != 0u32 {
+        let nxt_jum = c.u32(cur_jum + 4u32)
+        c.wmem_free(0u32, cur_jum)?
+        cur_jum = nxt_jum
+    }
+    c.set_u32(pd + 4u32, 0u32)
+}
+
+@cold @overflow(wrap)
+priv fn wmem_gc_slow(mut c: rt.Cx, f: u32, pd: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.call(f, [pd.to_u64()])?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_alloc(mut c: rt.Cx, allocator: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if allocator == 0u32 { return c.g_malloc(size)? }
+    if size == 0u32 { return 0u32 }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let f = std.bytes.load_u32_le(m, allocator.to_u64())
+    let pd = std.bytes.load_u32_le(m, (allocator + 28u32).to_u64())
+    if f == BF_ALLOC && size <= WMEM_BLOCK_MAX_ALLOC_SIZE {
+        let p = block_fast_bump(mut m, pd, size)
+        if p != 0u32 { return p }
+    }
+    wmem_alloc_slow(mut c, f, pd, size)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_alloc0(mut c: rt.Cx, allocator: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if allocator == 0u32 {
+        let buf = c.g_malloc(size)?
+        if buf != 0u32 { let _ = c.memset(buf, 0i32, size) }
+        return buf
+    }
+    if size == 0u32 { return 0u32 }
+    let p: u32 = 0u32
+    let f: u32 = 0u32
+    let pd: u32 = 0u32
+    {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        f = std.bytes.load_u32_le(m, allocator.to_u64())
+        pd = std.bytes.load_u32_le(m, (allocator + 28u32).to_u64())
+        if f == BF_ALLOC && size <= WMEM_BLOCK_MAX_ALLOC_SIZE {
+            p = block_fast_bump(mut m, pd, size)
+            if p != 0u32 && size <= 128u32 {
+                zero_small_slice(mut m, p, size)
+                return p
+            }
+        }
+    }
+    if p != 0u32 {
+        let _ = c.memset(p, 0i32, size)
+        return p
+    }
+    wmem_alloc0_slow(mut c, f, pd, size)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_free(mut c: rt.Cx, allocator: u32, ptr: u32) needs { rt.World } fails { rt.Thrown } {
+    if allocator == 0u32 { c.g_free(ptr)?; return }
+    if ptr == 0u32 { return }
+    let f = c.u32(allocator + 4u32)
+    if f == BF_FREE { return }
+    wmem_free_slow(mut c, f, c.u32(allocator + 28u32), ptr)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_realloc(mut c: rt.Cx, allocator: u32, ptr: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if allocator == 0u32 { return c.g_realloc(ptr, size)? }
+    if ptr == 0u32 { return c.wmem_alloc(allocator, size)? }
+    if size == 0u32 { c.wmem_free(allocator, ptr)?; return 0u32 }
+    let f: u32 = 0u32
+    let pd: u32 = 0u32
+    let newptr: u32 = 0u32
+    let old_len: u32 = 0u32
+    {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        f = std.bytes.load_u32_le(m, (allocator + 8u32).to_u64())
+        pd = std.bytes.load_u32_le(m, (allocator + 28u32).to_u64())
+        if f == BF_REALLOC {
+            old_len = std.bytes.load_u32_le(m, (ptr - WMEM_CHUNK_HEADER_SIZE).to_u64())
+            if old_len != JUMBO_MAGIC {
+                if old_len >= size { return ptr }
+                if size <= WMEM_BLOCK_MAX_ALLOC_SIZE {
+                    newptr = block_fast_bump(mut m, pd, size)
+                }
+            }
+        }
+    }
+    if newptr != 0u32 {
+        let _ = c.memcpy(newptr, ptr, old_len)
+        return newptr
+    }
+    wmem_realloc_slow(mut c, f, pd, ptr, size)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_free_all(mut c: rt.Cx, allocator: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(allocator + 24u32) != 0u32 {
+        c.wmem_call_callbacks(allocator, WMEM_CB_FREE_EVENT)?
+    }
+    let f: u32 = 0u32
+    let pd: u32 = 0u32
+    let extra: u32 = 0u32
+    let jum: u32 = 0u32
+    let is_bf = false
+    {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        f = std.bytes.load_u32_le(m, (allocator + 12u32).to_u64())
+        pd = std.bytes.load_u32_le(m, (allocator + 28u32).to_u64())
+        if f == BF_FREE_ALL {
+            is_bf = true
+            let cur = std.bytes.load_u32_le(m, pd.to_u64())
+            if cur != 0u32 {
+                std.bytes.store_u32_le_slice(mut m, (cur + 4u32).to_u64(), WMEM_BLOCK_HEADER_SIZE.to_u32())
+                extra = std.bytes.load_u32_le(m, cur.to_u64())
+                std.bytes.store_u32_le_slice(mut m, cur.to_u64(), 0u32)
+            }
+            jum = std.bytes.load_u32_le(m, (pd + 4u32).to_u64())
+            if extra == 0u32 && jum == 0u32 { return }
+        }
+    }
+    if is_bf {
+        wmem_block_fast_free_extras(mut c, pd, extra, jum)?
+        return
+    }
+    wmem_free_all_slow(mut c, f, pd)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.wmem_gc(mut c: rt.Cx, allocator: u32) needs { rt.World } fails { rt.Thrown } {
+    let f = c.u32(allocator + 16u32)
+    if f == BF_GC { return }
+    wmem_gc_slow(mut c, f, c.u32(allocator + 28u32))?
+}

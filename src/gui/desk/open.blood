@@ -1,0 +1,387 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark's ui/qt/capture_file_dialog.cpp, ui/qt/wireshark_main_window.cpp and ui/file_dialog.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Open, merge and save
+// ============================================================================
+//
+//     open      a Form. `format`: the formats to read as, `NUMBER<tab>name`. `types`: which files to list, `ends<tab>name`,
+//               the ends with spaces between. `dir`: the folder to begin in. `home`: that of the user.
+//     save      a Form. `type`: the formats that can hold this file, `NAME<tab>description`. `ends`: a line for each,
+//               `NAME<tab>end<tab>all ends<tab>1 if it holds all comments<tab>1 if it can be compressed`. `compression`,
+//               `packed` (`gzip<tab>gz`), `comments` (1: the file has some), `other` (1: some format holds them),
+//               `dir`, `name`.
+//
+// The values of these are lines, `path: /x/y`:
+//
+//     open.file       path, type (the number of a format), filter (only packets that match are read)
+//     open.merge      path, filter, how: prepend, chronological, append
+//     open.several    a path in each line; they become one file, by time, that has no name yet
+//     open.save       comments: keep, discard. Answers with the path
+//     open.save-as    path, type, compression, comments. Answers with the path
+//     open.list       the value is a folder. Answers with the folder and a line for each file:
+//                     `d` a folder, `h` hidden, `f` a file<tab>size<tab>seconds since 1970<tab>name; or `trouble: why`
+//     open.look       the value is a file. Answers with its path and what is known of it: Format, Size, Packets, Start, Elapsed
+
+fn open_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.name == "save" || r.name == "export" {
+        r.heed = .File
+        if state_of(c) == ws.at_of.FILE_CLOSED { return "There is no file open." }
+    }
+    ""
+}
+fn open_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name == "open" { [.Form { of: opening(mut c)? }] } else { [.Form { of: saving(mut c, r.name == "save")? }] }
+}
+fn open_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+fn open_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+priv fn value(id: str, label: str, control: vamptap.data.Control, v: str) -> vamptap.data.Item {
+    vamptap.data.Item { id: id.clone(), label: label.clone(), help: "", control: control.clone(), value: v.clone(), first: v.clone(), fault: "" }
+}
+priv fn one_or_none(on: bool) -> str { if on { "1" } else { "" } }
+priv fn between(list: Vec<str>) -> str {
+    let s = ""
+    for x in list { s = if s.is_empty() { x.clone() } else { "$s $x" } }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// What there is to choose from
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn opening(mut c: rt.Cx) -> vamptap.data.Form needs { rt.World } fails { rt.Thrown } {
+    // Those to look for first stay in front.
+    let formats: Vec<str> = ["0\tAutomatically detect file type"]
+    let rest: Vec<(str, str)> = []
+    let at = c.u32(ws.g.open_routines)
+    let n = 1u32
+    while at != 0 && c.u32(at + ws.at_of.open_info_name) != 0 {
+        let name = text_at(c, c.u32(at + ws.at_of.open_info_name))
+        if n < 3 { formats.push("$n\t$name") } else { rest.push((name.lower(), "$n\t$name")) }
+        n = n + 1
+        at = at + ws.at_of.size_open_info
+    }
+    rest.sort_by({ a, b => a.0.cmp(b.0) })
+    for f in rest { formats.push(f.1.clone()) }
+    let types: Vec<str> = ["\tAll Files", "${between(texts_and_free(mut c, c.wtap_get_all_capture_file_extensions_list()?)?)}\tAll Capture Files"]
+    for i in 0i32..c.wtap_get_num_file_type_extensions()? {
+        types.push("${between(texts_and_free(mut c, c.wtap_get_file_extension_type_extensions(i.to_u32())?)?)}\t${text_at(c, c.wtap_get_file_extension_type_name(i)?)}")
+    }
+    vamptap.data.Form { title: "Open Capture File", ok: "Open", items: [
+        value("format", "Read as", .Choice { names: formats }, "0"), value("types", "Files of type", .Choice { names: types }, "")
+        value("dir", "", .Folder, folder_first(mut c)?), value("home", "", .Folder, text_at(c, c.g_get_home_dir()?))
+    ] }
+}
+fn folder_first(mut c: rt.Cx) -> str needs { rt.World } fails { rt.Thrown } { text_at(c, c.get_open_dialog_initial_dir()?) }
+
+/// The texts of a GSList of wiretap's, which it frees.
+priv fn texts_and_free(mut c: rt.Cx, list: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<str> = []
+    for p in list_at(c, list) { v.push(text_at(c, p)) }
+    c.wtap_free_extensions_list(list)?
+    v
+}
+
+/// `all`: the first choice is a format that holds the comments of the file, too, if there is one.
+@overflow(wrap)
+fn saving(mut c: rt.Cx, all: bool) -> vamptap.data.Form needs { rt.World } fails { rt.Thrown } {
+    let comments = c.cf_comment_types(CF)?
+    let links = c.u32(CF + ws.at_of.capture_file_linktypes)
+    let own = c.i32(CF + ws.at_of.capture_file_cd_t)
+    let list = c.wtap_get_savable_file_types_subtypes_for_file(own, links, 0, ws.at_of.FT_SORT_BY_DESCRIPTION)?
+    let types: Vec<str> = []
+    let ends = ""
+    let first = ""
+    let holds = ""
+    for i in 0..if list == 0 { 0u32 } else { c.u32(list + 4) } {
+        let ft = c.i32(c.u32(list) + i * 4)
+        let name = text_at(c, c.wtap_file_type_subtype_name(ft)?)
+        types.push("$name\t${text_at(c, c.wtap_file_type_subtype_description(ft)?)}")
+        if first.is_empty() { first = name.clone() }
+        let whole = lost_comments(mut c, ft, comments)? == 0
+        if whole && holds.is_empty() { holds = name.clone() }
+        let end = c.wtap_default_file_extension(ft)?
+        let every = texts_and_free(mut c, c.wtap_get_file_extensions_list(ft, true)?)?
+        ends = "$ends$name\t${if end == 0 { "" } else { text_at(c, end) }}\t${between(every)}\t${if whole { "1" } else { "0" }}\t${if c.wtap_dump_can_compress(ft)? { "1" } else { "0" }}\n"
+    }
+    if list != 0 { let _ = c.g_array_free(list, 1)? }
+    let packings: Vec<str> = ["none\tUncompressed"]
+    let packed = ""
+    let names = c.ws_get_all_output_compression_type_names_list()?
+    for p in list_at(c, names) {
+        let name = text_at(c, p)
+        if name == "none" { continue }
+        let end = c.ws_compression_type_extension(c.ws_name_to_compression_type(p)?)?
+        packings.push("$name\t$name")
+        packed = "$packed$name\t${if end == 0 { "" } else { text_at(c, end) }}\n"
+    }
+    c.g_slist_free(names)?
+    let now = c.ws_compression_type_name(c.u32(CF + ws.at_of.capture_file_compression_type))?
+    let path = if c.bool(CF + ws.at_of.capture_file_is_tempfile) { "" } else { text_at(c, c.u32(CF + ws.at_of.capture_file_filename)) }
+    vamptap.data.Form { title: if all { "Save Capture File As" } else { "Export Specified Packets" }, ok: "Save", items: [
+        value("type", "Save as", .Choice { names: types }, if all && comments != 0 && !holds.is_empty() { holds } else { first })
+        value("ends", "", .Lines, ends), value("compression", "Compression", .Choice { names: packings }, if now == 0 { "none" } else { text_at(c, now) })
+        value("packed", "", .Lines, packed), value("comments", "", .Switch, one_or_none(comments != 0))
+        value("other", "", .Switch, one_or_none(c.wtap_dump_can_write(links, comments)?)), value("dir", "", .Folder, folder_first(mut c)?)
+        value("name", "", .Line, name_of_path(path))
+    ] }
+}
+fn name_of_path(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i + 1 } }
+    path[at..path.len()].clone()
+}
+
+/// Which kinds of comments, of those in `have`, this format has no room for.
+priv fn lost_comments(mut c: rt.Cx, ft: i32, have: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let lost = 0u32
+    for (kind, block) in [(PER_SECTION, ws.at_of.WTAP_BLOCK_SECTION), (PER_INTERFACE, ws.at_of.WTAP_BLOCK_IF_ID_AND_INFO), (PER_PACKET, ws.at_of.WTAP_BLOCK_PACKET)] {
+        if (have & kind) != 0 && c.wtap_file_type_subtype_supports_option(ft, block, COMMENT)? == ws.at_of.OPTION_NOT_SUPPORTED { lost = lost | kind }
+    }
+    lost
+}
+/// WTAP_COMMENT_PER_SECTION and so on, and OPT_COMMENT.
+priv const PER_SECTION: u32 = 1
+priv const PER_INTERFACE: u32 = 2
+priv const PER_PACKET: u32 = 4
+priv const COMMENT: u32 = 1
+
+// ---------------------------------------------------------------------------
+// Doing it
+// ---------------------------------------------------------------------------
+
+fn open_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let v = pairs_in(value)
+    let path = value_in(v, "path")
+    match verb {
+        "open.file" => { let _ = open_path(mut c, mut s, out, path, (std.num.parse_u64(value_in(v, "type")) ?? 0u64).to_u32(), value_in(v, "filter"), false)? }
+        "open.merge" => merge_file(mut c, mut s, out, path, value_in(v, "filter"), value_in(v, "how"))?
+        "open.several" => merge_several(mut c, mut s, out, value)?
+        "open.save" => save_file(mut c, mut s, out, win, verb, value_in(v, "comments") == "discard")?
+        "open.save-as" => save_as(mut c, mut s, out, win, verb, v)?
+        "open.list" => tell(mut c, out, .Text { win, verb: verb.clone(), text: "$value\n${files_in(mut c, value)}" })
+        "open.look" => tell(mut c, out, .Text { win, verb: verb.clone(), text: "$value\n${look_at_file(mut c, mut s, out, value)?}" })
+        _ => {}
+    }
+}
+/// It could not be done; the window that asked stays open.
+fn refuse(mut c: rt.Cx, out: Post, win: u32, title: str, text: str) needs { rt.Os } { tell(mut c, out, .Trouble { win, title: title.clone(), text: text.clone() }) }
+
+fn save_file(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, discard: bool) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    if c.bool(CF + ws.at_of.capture_file_is_tempfile) { refuse(mut c, out, win, "", "This file has no name yet."); return }
+    let path = text_at(c, c.u32(CF + ws.at_of.capture_file_filename))
+    if c.bool(CF + ws.at_of.capture_file_unsaved_changes) {
+        if !write_file(mut c, mut s, out, win, path, c.i32(CF + ws.at_of.capture_file_cd_t), c.u32(CF + ws.at_of.capture_file_compression_type), discard)? { return }
+    }
+    tell(mut c, out, .Text { win, verb: verb.clone(), text: path })
+}
+
+fn save_as(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, v: Vec<(str, str)>) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    let path = value_in(v, "path")
+    let kind = give_text(mut c, value_in(v, "type"))
+    let ft = c.wtap_name_to_file_type_subtype(kind)?
+    c.free(kind)
+    if ft < 0 { refuse(mut c, out, win, "", "“${value_in(v, "type")}” is not a file format."); return }
+    if !write_file(mut c, mut s, out, win, path, ft, packing_in(mut c, v)?, value_in(v, "comments") == "discard")? { return }
+    note_folder(mut c, path)?
+    tell(mut c, out, .Text { win, verb: verb.clone(), text: path })
+}
+fn packing_in(mut c: rt.Cx, v: Vec<(str, str)>) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let name = value_in(v, "compression")
+    if name.is_empty() { return ws.at_of.WS_FILE_UNCOMPRESSED }
+    let p = give_text(mut c, name)
+    let kind = c.ws_name_to_compression_type(p)?
+    c.free(p)
+    if kind == ws.at_of.WS_FILE_UNKNOWN_COMPRESSION { ws.at_of.WS_FILE_UNCOMPRESSED } else { kind }
+}
+
+/// Writes the open file, and the library goes on with what it wrote.
+priv fn write_file(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, path: str, ft: i32, packing: u32, discard: bool) -> bool needs { rt.World } fails { rt.Thrown } {
+    // What is said about a failure comes as a message of the library; this one lets the window know that it was its own question.
+    let p = give_text(mut c, path)
+    let r = c.cf_save_records(CF, p, ft.to_u32(), packing, discard, false)?
+    c.free(p)
+    if r != ws.at_of.CF_WRITE_OK { refuse(mut c, out, win, "", if r == ws.at_of.CF_WRITE_ABORTED { "Saving was stopped." } else { "The file was not saved." }); return false }
+    c.set_bool(CF + ws.at_of.capture_file_unsaved_changes, false)
+    vamptap.over.note_file(mut c, c.u32(CF + ws.at_of.capture_file_filename))?
+    remember(mut c, mut s, out)?
+    written(mut c, mut s, out)?
+    true
+}
+/// The next dialog begins in the folder of this file.
+fn note_folder(mut c: rt.Cx, path: str) needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    c.set_last_open_dir(c.get_dirname(p)?)?
+    c.free(p)
+}
+
+@overflow(wrap)
+priv fn merge_file(mut c: rt.Cx, mut s: Lib, out: Post, path: str, filter: str, how: str) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    if !filter.trim().is_empty() && filter_fault(mut c, s, filter)?.0 == "filter-bad" {
+        // It says what is wrong with the filter, and opens nothing.
+        let _ = open_path(mut c, mut s, out, path, 0, filter, false)?
+        return
+    }
+    let other = give_text(mut c, path)
+    let own = c.g_strdup(c.u32(CF + ws.at_of.capture_file_filename))?
+    let fp = c.enter(16)?
+    c.set_u32(fp, if how == "prepend" { other } else { own })
+    c.set_u32(fp + 4, if how == "prepend" { own } else { other })
+    c.set_u32(fp + 8, 0)
+    let r = c.cf_merge_files_to_tempfile(0, c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_temp_dir), fp + 8, 2, fp, c.i32(CF + ws.at_of.capture_file_cd_t), how != "chronological")?
+    let made = c.u32(fp + 8)
+    c.leave(fp)
+    c.free(other)
+    c.g_free(own)?
+    if r == ws.at_of.CF_OK { let _ = open_path(mut c, mut s, out, text_at(c, made), 0, filter, true)? }
+    c.g_free(made)?
+}
+
+/// Files that were dropped on the window.
+@overflow(wrap)
+priv fn merge_several(mut c: rt.Cx, mut s: Lib, out: Post, value: str) needs { rt.World } fails { rt.Thrown } {
+    let paths: Vec<str> = []
+    for p in value.split("\n") { if !p.is_empty() { paths.push(p.clone()) } }
+    let n = paths.len().to_u32()
+    if n < 2 { return }
+    let list = c.malloc(4 * n + 4)
+    c.set_u32(list + 4 * n, 0)
+    for k in 0..n { let p = give_text(mut c, paths[k.to_u64()]); c.set_u32(list + 4 * k, p) }
+    let r = c.cf_merge_files_to_tempfile(0, c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_temp_dir), list + 4 * n, n.to_i32(), list, c.wtap_pcapng_file_type_subtype()?, false)?
+    let made = c.u32(list + 4 * n)
+    for k in 0..n { c.free(c.u32(list + 4 * k)) }
+    c.free(list)
+    if r == ws.at_of.CF_OK { let _ = open_path(mut c, mut s, out, text_at(c, made), 0, "", true)? }
+    c.g_free(made)?
+}
+
+// ---------------------------------------------------------------------------
+// Looking around
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn files_in(mut c: rt.Cx, folder: str) -> str needs { rt.Os } {
+    let p = give_text(mut c, folder)
+    let d = c.opendir(p)
+    c.free(p)
+    if d == 0 { return "trouble: ${text_at(c, c.strerror(c.errno()))}\n" }
+    let all: Vec<str> = []
+    let st = c.malloc(STAT_SIZE)
+    while true {
+        let e = c.readdir(d)
+        if e == 0 { break }
+        let name = text_at(c, e + ws.at_of.dirent_d_name)
+        if name == "." || name == ".." { continue }
+        let full = give_text(mut c, if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" })
+        // A link that leads nowhere is shown as itself.
+        let known = c.stat(full, st) == 0 || c.lstat(full, st) == 0
+        c.free(full)
+        let kind = if known && c.u16(st + STAT_MODE) & 0xF000 == 0x4000 { "d" } else { "f" }
+        let mark = if name.starts_with(".") { "h" } else { "" }
+        all.push("$kind$mark\t${if known { c.i64(st + STAT_BYTES) } else { 0i64 }}\t${if known { c.i64(st + STAT_CHANGED) } else { 0i64 }}\t$name\n")
+    }
+    c.free(st)
+    let _ = c.closedir(d)
+    let text = std.text.Builder.new()
+    for line in all { text.push_str(line) }
+    text.to_str()
+}
+/// `struct stat`: src/rt/files.blood.
+priv const STAT_SIZE: u32 = 144
+priv const STAT_MODE: u32 = 4
+priv const STAT_CHANGED: u32 = 48
+priv const STAT_BYTES: u32 = 96
+
+@overflow(wrap)
+priv fn look_at_file(mut c: rt.Cx, mut s: Lib, out: Post, path: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if path.is_empty() { return "" }
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    if c.test_for_directory(p)? == IS_A_FOLDER { return "trouble: directory\n" }
+    let err = s.room
+    c.set_i32(err, 0)
+    c.set_u32(err + 4, 0)
+    let w = c.wtap_open_offline(p, 0, err, err + 4, true, c.application_configuration_environment_prefix()?)?
+    if w == 0 {
+        c.g_free(c.u32(err + 4))?
+        return if c.i32(err) == UNKNOWN_FORMAT { "trouble: unknown file format\n" } else { "trouble: error opening file\n" }
+    }
+    let format = text_at(c, c.wtap_file_type_subtype_description(c.wtap_file_type_subtype(w)?)?)
+    let size = c.format_size_wmem(0, c.wtap_file_size(w, err)?, ws.at_of.FORMAT_SIZE_UNIT_BYTES, 2)?
+    let text = "Format: $format\nSize: ${text_at(c, size)}\n"
+    c.wmem_free(0, size)?
+    let seen = count_packets(mut c, mut s, out, w)?
+    c.wtap_close(w)?
+        if seen.failed { return "${text}Packets: error after ${records_text(seen.records)}\n" }
+    text = "${text}Packets: ${if seen.late { "timed out at " } else { "" }}${records_text(seen.data)}\n"
+    if !seen.timed { return "${text}Start: unknown\nElapsed: unknown\n" }
+    let long = (seen.to - seen.from).to_u32()
+    let days = if long >= 172800 { "${long / 86400} days " } else if long >= 86400 { "1 day " } else { "" }
+    let clock = "$days${two(long % 86400 / 3600)}:${two(long % 3600 / 60)}:${two(long % 60)}"
+    "${text}Start: ${date_of(mut c, seen.from.to_i64())}\nElapsed: ${if seen.late { "unknown" } else { clock }}\n"
+}
+priv fn records_text(n: u32) -> str { if n == 1 { "$n data record" } else { "$n data records" } }
+/// C's WTAP_ERR_FILE_UNKNOWN_FORMAT.
+priv const UNKNOWN_FORMAT: i32 = -3
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// The local date and time, `2003-01-01 00:00:00`.
+@overflow(wrap)
+fn date_of(mut c: rt.Cx, seconds: i64) -> str needs { rt.Os } {
+    let at = c.malloc(8)
+    c.set_i64(at, seconds)
+    let tm = c.localtime(at)
+    c.free(at)
+    if tm == 0 { return "?" }
+    "${c.u32(tm + ws.at_of.tm_tm_year) + 1900}-${two(c.u32(tm + ws.at_of.tm_tm_mon) + 1)}-${two(c.u32(tm + ws.at_of.tm_tm_mday))} ${two(c.u32(tm + ws.at_of.tm_tm_hour))}:${two(c.u32(tm + ws.at_of.tm_tm_min))}:${two(c.u32(tm + ws.at_of.tm_tm_sec))}"
+}
+
+priv struct Counted { records: u32 = 0, data: u32 = 0, timed: bool = false, from: f64 = 0.0, to: f64 = 0.0, late: bool = false, failed: bool = false }
+
+/// Wireshark's `get_stats_for_preview`. It ends early when the time for it is over, or when somebody wants something else.
+@overflow(wrap)
+priv fn count_packets(mut c: rt.Cx, mut s: Lib, out: Post, w: u32) -> Counted needs { rt.World } fails { rt.Thrown } {
+    let n = Counted {}
+    let begun = now()
+    let most = c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_fileopen_preview).to_u64() * 1000000000
+    let rec = c.malloc(ws.at_of.size_wtap_rec + 32)
+    c.wtap_rec_init(rec, 2048)?
+    let err = rec + ws.at_of.size_wtap_rec
+    c.set_i32(err, 0)
+    c.set_u32(err + 4, 0)
+    while c.wtap_read(w, rec, err, err + 4, err + 8)? {
+        if (c.u32(rec + ws.at_of.wtap_rec_presence_flags) & HAS_TIME) != 0 {
+            let t = seconds_at(c, rec + ws.at_of.wtap_rec_ts)
+            if !n.timed { n.from = t; n.to = t; n.timed = true }
+            n.from = std.num.min(n.from, t)
+            n.to = std.num.max(n.to, t)
+        }
+        if c.u32(rec + ws.at_of.wtap_rec_rec_type) <= LAST_DATA { n.data = n.data + 1 }
+        n.records = n.records + 1
+        if n.records % 256 == 0 && (now() - begun >= most || vamptap.over.is_halted(mut c) || is_passed_over(mut s, out)) { n.late = true; break }
+    }
+    n.failed = c.i32(err) != 0
+    if n.failed { c.g_free(c.u32(err + 4))? }
+    c.wtap_rec_cleanup(rec)?
+    c.free(rec)
+    n
+}
+/// WTAP_HAS_TS, and the last kind of record that counts as a packet: REC_TYPE_SYSTEMD_JOURNAL_EXPORT.
+priv const HAS_TIME: u32 = 1
+priv const LAST_DATA: u32 = 4
+
+/// Whether another file is looked at, or opened, by now.
+priv fn is_passed_over(mut s: Lib, out: Post) -> bool {
+    while out.asks.try_recv() is .Ok(o) { s.queue.put(move o) }
+    s.queue.has_file()
+}

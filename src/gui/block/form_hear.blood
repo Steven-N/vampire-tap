@@ -1,0 +1,348 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What happens in a form: every `Act`.
+
+namespace vamptap.form
+
+@derive(Copy, Eq, Show)
+pub enum Popup { Names, Units, Fonts, Menu, Colour }
+
+/// What lies above the form.
+struct Over {
+    what: Popup
+    item: u32
+    entries: Vec<vamptap.menu.Entry> = []
+    menu: vamptap.menu.State = vamptap.menu.State.new()
+    /// The place of the colours.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    hue: f32 = 0.0
+    sat: f32 = 0.0
+    val: f32 = 0.0
+}
+
+/// The size of the colour picker.
+pub const COLOUR_W: f32 = 238.0
+pub const COLOUR_H: f32 = 210.0
+
+/// The fixed-width faces a Mac or a Linux machine usually has.
+priv const FONTS: [str; 12] = ["Menlo", "SF Mono", "Monaco", "Courier New", "Andale Mono", "PT Mono", "JetBrains Mono", "Fira Code", "Source Code Pro", "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono"]
+
+pub fn State.hear(mut s: State, mut f: vamptap.data.Form, b: vamptap.filter_field.Books, move act: Act) {
+    match move act {
+        .Set { item, value } => { s.write(mut f, item.to_u64(), move value) }
+        .Flip { item } => { let v = flipped(f.items[item.to_u64()]); s.write(mut f, item.to_u64(), move v) }
+        .Step { item, by } => {
+            let k = item.to_u64()
+            if f.items[k].control is .Number { units, low, high, digits } {
+                let (n, u) = number_parts(f.items[k].value, units)
+                let v = with_unit(stepped(n, by, low, high, digits), units, u)
+                s.write(mut f, k, move v)
+            }
+        }
+        .Name { item, k } => {
+            let n = item.to_u64()
+            let next: Option<str> = match f.items[n].control { .Choice { names } => .Some(name_value(names[k])), .Many { names } => .Some(with_name(names, f.items[n].value, k)), _ => .None }
+            if next is .Some(v) { s.write(mut f, n, v.clone()) }
+        }
+        .Font { item, name, size } => { let v = with_font(f.items[item.to_u64()].value, name, size); s.write(mut f, item.to_u64(), move v) }
+        .Open { item, what, x, y } => { if s.over is .Some(o) && o.item == item && o.what == what { s.over = .None } else { s.open(f, item, what, x, y) } }
+        .Shut => { if s.over is .Some(o) { s.goal = .Item { item: o.item } }; s.over = .None }
+        .Menu { act } => { s.choose(mut f, act) }
+        .Letter { item, text } => { s.letter(mut f, item, text) }
+        .Under { item } => { s.under = item }
+        .Came { item, around } => { s.here = .Some(item); if around { s.show_around(item) } else if !s.in_sight(f, item) { s.reveal(item) } }
+        .First => { for r in s.rows { if r.stops { s.goal = .Item { item: r.item }; break } }; s.scroll_to(0.0) }
+        .Near { item, back, go } => {
+            if s.stop_beside(item, back) is .Some(r) {
+                s.show_around(r.item)
+                if go { s.goal = .Item { item: r.item } }
+            }
+        }
+        .Fold { item } => {
+            let id = f.items[item.to_u64()].id.clone()
+            if s.is_shut(id) { s.shut = [x.clone() for x in s.shut if x != id] } else { s.shut.push(id) }
+            s.sift(f)
+            s.lay(f)
+        }
+        .Find { text } => { s.find = text; s.over = .None; s.top = 0.0; s.sift(f); s.lay(f) }
+        .GoFind => { if s.finds { s.goal = .Find } }
+        .ChangedOnly => { s.changed_only = !s.changed_only; s.over = .None; s.top = 0.0; s.sift(f); s.lay(f) }
+        .Scroll { by } => { s.over = .None; s.scroll_to(s.top + by) }
+        .Grab { y } => {
+            let (top, h) = s.thumb()
+            // Beside the thumb: it comes under the mouse.
+            s.hold = .Some(if y >= top && y <= top + h { y - top } else { h / 2.0 })
+            s.pull(y)
+        }
+        .Pull { y } => { s.pull(y) }
+        .Let => { s.hold = .None }
+        .Browse { item } => {
+            let i = f.items[item.to_u64()]
+            let save = if i.control is .File { save } { save } else { false }
+            s.wants.push(.Choose { id: i.id.clone(), save, folder: i.control is .Folder, name: i.value.clone() })
+        }
+        .Press { item } => { s.wants.push(.Press { id: f.items[item.to_u64()].id.clone() }) }
+        .Rows { item, row } => { s.wants.push(.Rows { id: f.items[item.to_u64()].id.clone(), row }) }
+        .PutBack { item } => { s.put_back(mut f, item.to_u64()) }
+        .Filter { item, act } => { s.filter(mut f, b, item, move act) }
+        .Range { item, act } => {
+            let k = item.to_u64()
+            let c = s.range(f.items[k].value)
+            if vamptap.range.hear(mut c, s.count, move act) is .Some(typed) { s.wants.push(.Count { typed }) }
+            s.write(mut f, k, c.text())
+        }
+        .Lines { item, act } => {
+            let k = item.to_u64()
+            let id = f.items[k].id.clone()
+            if s.pad_at(id) is .Some(p) {
+                for w in move s.pads[p].pad.hear(move act) {
+                    match move w {
+                        .Copy { text } => { s.wants.push(.Copy { text }) }
+                        .Paste => { s.wants.push(.Paste { id: id.clone() }) }
+                        .Came => { s.here = .Some(item); s.show_around(item) }
+                    }
+                }
+                let text = s.pads[p].pad.text.clone()
+                if text != f.items[k].value { s.write(mut f, k, move text) }
+            }
+        }
+        .Secret { item, change } => {
+            let k = item.to_u64()
+            if s.secret_at(f.items[k].id) is .Some(p) {
+                s.secrets[p].hear(change)
+                let text = s.secrets[p].text.value.clone()
+                if text != f.items[k].value { s.write(mut f, k, move text) }
+            }
+        }
+        .See { item } => { if s.secret_at(f.items[item.to_u64()].id) is .Some(p) { s.secrets[p].seen = !s.secrets[p].seen }; s.goal = .Item { item } }
+        .Hue { hue } => { s.colour(mut f, hue, .None) }
+        .Shade { sat, val } => { s.colour(mut f, -1.0, .Some((sat, val))) }
+        .Colour { item, rgb } => {
+            let (h, sat, val) = hsv_of(rgb)
+            s.colour(mut f, h, .Some((sat, val)))
+            let _ = item
+        }
+    }
+}
+
+/// A new value. What it changes in the layout (a fault, a mark) is seen to here.
+fn State.write(mut s: State, mut f: vamptap.data.Form, k: u64, move value: str) {
+    if f.items[k].value == value { return }
+    f.items[k].value = move value
+    s.wants.push(.Changed { id: f.items[k].id.clone() })
+    s.lay(f)
+}
+
+priv fn State.put_back(mut s: State, mut f: vamptap.data.Form, k: u64) {
+    let v = f.items[k].first.clone()
+    let id = f.items[k].id.clone()
+    s.write(mut f, k, v.clone())
+    if s.filter_at(id) is .Some(p) { s.filters[p].field.text.set(v); s.filters[p].field.verdict = vamptap.filter_field.first_verdict(v) }
+    if s.secret_at(id) is .Some(p) { s.secrets[p].text.set(v) }
+    if s.pad_at(id) is .Some(p) { s.pads[p].pad.set(v); s.lay(f) }
+}
+
+priv fn State.pull(mut s: State, y: f32) {
+    let .Some(grip) = s.hold else { return }
+    let (_, h) = s.thumb()
+    s.over = .None
+    s.scroll_to((y - grip - 3.0) / vamptap.fmax(s.room() - h - 6.0, 1.0) * (s.tall - s.room()))
+}
+
+/// Whether enough of a control can be seen. What the mouse has just pressed must not move away.
+priv fn State.in_sight(s: State, f: vamptap.data.Form, item: u32) -> bool {
+    let .Some(r) = s.row_of(item) else { return true }
+    let (_, y, _, h) = control_at(s, f.items[item.to_u64()], r)
+    let from = vamptap.fmax(r.y + y - s.top, 0.0)
+    let to = r.y + y + h - s.top
+    let room = s.room()
+    (if to > room { room } else { to }) - from >= (if h < 20.0 { h } else { 20.0 }) - 1.0
+}
+
+/// Scrolls just far enough to show an item, and a little of what is around it.
+fn State.reveal(mut s: State, item: u32) {
+    let .Some(r) = s.row_of(item) else { return }
+    let room = s.room()
+    if r.y < s.top + 10.0 { s.scroll_to(r.y - 40.0) }
+    else if r.y + r.h > s.top + room - 10.0 { s.scroll_to(r.y + r.h - room + 40.0) }
+}
+
+priv fn State.filter(mut s: State, mut f: vamptap.data.Form, b: vamptap.filter_field.Books, item: u32, move act: vamptap.filter_field.Act) {
+    let k = item.to_u64()
+    let id = f.items[k].id.clone()
+    let .Some(p) = s.filter_at(id) else { return }
+    if act is .Live { on, .. } && on { s.here = .Some(item); s.show_around(item) }
+    if s.filters[p].is_capture() { s.filters[p].field.hear(b.capture, move act) } else { s.filters[p].field.hear(b.display, move act) }
+    for w in move std.mem.replace(mut s.filters[p].field.wants, []) {
+        match move w {
+            .Focus => { s.goal = .Item { item } }
+            // In a form a filter is only a value: the button of the window uses it.
+            .Apply { .. } | .Leave | .LeftAlign => {}
+            .Copy { text } => { s.wants.push(.Copy { text }) }
+            .Paste => { s.wants.push(.Paste { id: id.clone() }) }
+            x => { s.wants.push(.Filter { id: id.clone(), want: move x }) }
+        }
+    }
+    let v = s.filters[p].field.value()
+    if v != f.items[k].value { s.write(mut f, k, move v) } else { s.lay(f) }
+}
+
+// ----------------------------------------------------------------------------
+// Secrets: the field shows a dot for each letter, and its edits are brought over to the real text
+// ----------------------------------------------------------------------------
+
+pub const DOT: str = "•"
+
+/// The field as it is drawn.
+fn SecretPart.masked(p: SecretPart) -> ui.TextField {
+    if p.seen { return p.text.clone() }
+    let m = p.text.clone()
+    m.value = ""
+    for _ in 0u64..letters(p.text.value, p.text.value.len()) { m.value.push(DOT) }
+    m.selection = ui.FieldSelection { anchor: letters(p.text.value, p.text.selection.anchor) * DOT.len(), caret: letters(p.text.value, p.text.selection.caret) * DOT.len() }
+    m
+}
+
+fn SecretPart.hear(mut p: SecretPart, change: ui.FieldChange) {
+    if p.seen { let _ = p.text.apply_change(change); return }
+    let c = change.clone()
+    c.selection = ui.FieldSelection { anchor: place_of(p.text.value, change.selection.anchor / DOT.len()), caret: place_of(p.text.value, change.selection.caret / DOT.len()) }
+    let _ = p.text.apply_change(c)
+}
+
+/// How many letters lie before a byte, and the byte where a letter begins.
+priv fn letters(t: str, to: u64) -> u64 { let n: u64 = 0u64; for i in 0u64..t.len() { if i < to && t.is_char_boundary(i) { n += 1u64 } }; n }
+priv fn place_of(t: str, letter: u64) -> u64 { let n: u64 = 0u64; for i in 0u64..t.len() { if t.is_char_boundary(i) { if n == letter { return i }; n += 1u64 } }; t.len() }
+
+// ----------------------------------------------------------------------------
+// Lists, menus and colours above the form
+// ----------------------------------------------------------------------------
+
+priv fn State.open(mut s: State, f: vamptap.data.Form, item: u32, what: Popup, x: f32, y: f32) {
+    let i = f.items[item.to_u64()]
+    let .Some(r) = s.row_of(item) else { return }
+    if !i.on && what != .Menu { return }
+    let o = Over { what, item }
+    let marked: Option<u64> = .None
+    match what {
+        .Names => {
+            match i.control {
+                .Choice { names } => {
+                    marked = chosen(names, i.value)
+                    for k in 0u64..names.len() { o.entries.push(vamptap.menu.Entry { words: name_shown(names[k]), what: k.to_u32(), mark: .Dot, on: marked is .Some(j) && j == k }) }
+                }
+                .Many { names } => { for k in 0u64..names.len() { o.entries.push(vamptap.menu.Entry { words: name_shown(names[k]), what: k.to_u32(), mark: .Tick, on: has_name(i.value, name_value(names[k])) }) } }
+                _ => return
+            }
+        }
+        .Units => {
+            let .Number { units, .. } = i.control else { return }
+            let (_, u) = number_parts(i.value, units)
+            for k in 0u64..units.len() { o.entries.push(vamptap.menu.Entry { words: units[k].clone(), what: k.to_u32(), mark: .Dot, on: k == u }) }
+            marked = .Some(u)
+        }
+        .Fonts => {
+            let (name, _) = font_parts(i.value)
+            for k in 0u64..FONTS.len() { o.entries.push(vamptap.menu.Entry { words: FONTS[k].clone(), what: k.to_u32(), mark: .Dot, on: FONTS[k] == name }); if FONTS[k] == name { marked = .Some(k) } }
+        }
+        .Menu => {
+            let changed = is_changed(i)
+            let back = said(i, i.first)
+            if back.len() > 40u64 { back = "${back[0u64..back.floor_char_boundary(40u64)]}…" }
+            o.entries.push(vamptap.menu.Entry { words: if changed { "Put Back: $back" } else { "Put Back" }, what: 0u32, enabled: changed && i.on })
+            o.entries.push(vamptap.menu.line())
+            o.entries.push(vamptap.menu.Entry { words: "Copy Value", what: 1u32, enabled: i.value.len() > 0u64 && !(i.control is .Secret) })
+            o.entries.push(vamptap.menu.Entry { words: "Copy Name", what: 2u32, enabled: i.id.len() > 0u64 })
+        }
+        .Colour => { let (h, sat, val) = hsv_of(colour_of(i.value) ?? 0x808080u32); o.hue = h; o.sat = sat; o.val = val }
+    }
+    let (cx, cy, cw, ch) = control_at(s, i, r)
+    let at = ui.Rect { x: s.left() + cx, y: s.bar() + r.y - s.top + cy, w: cw, h: ch }
+    if what == .Units { let long = vamptap.fmax(cw - 100.0, 40.0); at = ui.Rect { x: at.x + cw - long, w: long, ..at } }
+    if what == .Colour {
+        o.x = vamptap.fclamp(at.x + cw - COLOUR_W, 6.0, s.w - COLOUR_W - 6.0)
+        let below = at.y + ch + 4.0
+        o.y = if below + COLOUR_H > s.h && at.y - COLOUR_H - 4.0 > 0.0 { at.y - COLOUR_H - 4.0 } else { below }
+        s.here = .Some(item)
+        s.goal = .Item { item }
+    } else {
+        if what == .Menu { at = ui.Rect { x, y, w: 0.0, h: 0.0 } }
+        o.menu.open_under(menu_place(o.entries, at, s.w, s.h))
+        if marked is .Some(k) && what != .Menu { o.menu.levels[0u64].marked = .Some(k.to_u32()) }
+    }
+    s.over = .Some(move o)
+}
+
+/// Where a menu has to open so that it stays inside the form. The menu itself only knows the edges of the window.
+priv fn menu_place(entries: Vec<vamptap.menu.Entry>, at: ui.Rect, w: f32, h: f32) -> ui.Rect {
+    let high: f32 = 12.0
+    let long: f32 = 60.0
+    for e in entries { high += if e.kind is .Line { 11.0 } else { vamptap.menu.ROW }; long = vamptap.fmax(long, wide(e.words)) }
+    long = vamptap.fmax(long + 53.0, 140.0)
+    let gap: f32 = if at.h > 0.0 { 4.0 } else { 0.0 }
+    let x = vamptap.fclamp(if at.h > 0.0 && long > at.w || at.x + long > w - 6.0 { at.x + at.w - long } else { at.x }, 6.0, vamptap.fmax(w - 6.0 - long, 6.0))
+    if at.y + at.h + gap + high <= h - 6.0 { return ui.Rect { x, y: at.y, w: at.w, h: at.h } }
+    let over = at.y - gap - high
+    ui.Rect { x, y: vamptap.fmax(if over >= 6.0 { over } else { h - 6.0 - high }, 6.0), w: 0.0, h: 0.0 }
+}
+
+/// Something happened in the list or menu that is open.
+priv fn State.choose(mut s: State, mut f: vamptap.data.Form, act: vamptap.menu.Act) {
+    let .Some(was) = s.over else { return }
+    let o = was.clone()
+    let levels = o.menu.levels.clone()
+    let what = o.menu.hear(o.entries.view_of(), act)
+    let n = o.item.to_u64()
+    let i = f.items[n].clone()
+    let .Some(w) = what else {
+        if o.menu.is_open() { s.over = .Some(move o) } else { s.goal = .Item { item: o.item }; s.over = .None }
+        return
+    }
+    let k = w.to_u64()
+    s.over = .None
+    s.goal = .Item { item: o.item }
+    match o.what {
+        .Names => {
+            if i.control is .Many { names } {
+                // Several can be ticked, so the list stays.
+                s.write(mut f, n, with_name(names, i.value, k))
+                let on = !o.entries[k].on
+                o.entries[k].on = on
+                o.menu.levels = levels
+                s.over = .Some(move o)
+                return
+            }
+            if i.control is .Choice { names } { s.write(mut f, n, name_value(names[k])) }
+        }
+        .Units => { if i.control is .Number { units, .. } { let (x, _) = number_parts(i.value, units); s.write(mut f, n, with_unit(x, units, k)) } }
+        .Fonts => { let (_, size) = font_parts(i.value); s.write(mut f, n, with_font(i.value, FONTS[k], if size.len() > 0u64 { size } else { "13" })) }
+        .Menu => {
+            if k == 0u64 { s.put_back(mut f, n) }
+            else { s.wants.push(.Copy { text: if k == 1u64 { i.value.clone() } else { i.id.clone() } }) }
+        }
+        .Colour => {}
+    }
+}
+
+priv fn State.letter(mut s: State, mut f: vamptap.data.Form, item: u32, text: str) {
+    let want = vamptap.lower_case(text)
+    let i = f.items[item.to_u64()].clone()
+    if i.control is .Choice { names } {
+        let n = names.len()
+        let from = if chosen(names, i.value) is .Some(m) { m + 1u64 } else { 0u64 }
+        for j in 0u64..n { let k = (from + j) % n; if vamptap.lower_case(name_shown(names[k])).starts_with(want) { s.write(mut f, item.to_u64(), name_value(names[k])); return } }
+    }
+}
+
+priv fn State.colour(mut s: State, mut f: vamptap.data.Form, hue: f32, shade: Option<(f32, f32)>) {
+    let .Some(was) = s.over else { return }
+    let o = was.clone()
+    if hue >= 0.0 { o.hue = vamptap.fclamp(hue, 0.0, 1.0) }
+    if shade is .Some(x) { o.sat = vamptap.fclamp(x.0, 0.0, 1.0); o.val = vamptap.fclamp(x.1, 0.0, 1.0) }
+    let k = o.item.to_u64()
+    let text = colour_text(rgb_of(o.hue, o.sat, o.val), f.items[k].first)
+    s.over = .Some(move o)
+    s.write(mut f, k, move text)
+}

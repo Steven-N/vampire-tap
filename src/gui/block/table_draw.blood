@@ -1,0 +1,508 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Drawing a table: heads, the rows on the screen, the last line, scroll bars, and what floats over them.
+
+namespace vamptap.table
+
+/// Draws the table `t.w` by `t.h` points large, as a group named `key`.
+pub fn draw<M>(mut v: ui.View<M>, key: str, s: vamptap.data.Sheet, t: Table, l: vamptap.Look, send: |move Act| -> M) {
+    v.stack(key, ui.Box { w: .Fixed(t.w), h: .Fixed(t.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        v.col("sheet", ui.Box { h: .Fill }) { mut v =>
+            draw_heads(mut v, s, t, l)
+            draw_rows(mut v, s, t, l)
+            if t.foot_h() > 0.0 { draw_foot(mut v, s, t, l) }
+        }
+        draw_drags(mut v, s, t, l)
+        draw_bars(mut v, t, l)
+        draw_fault(mut v, s, t, l)
+        if t.edit is .Some(e) { draw_edit(mut v, s, t, e, l, send) }
+        draw_word(mut v, s, t, l, send)
+    }
+    v.on_input(|move e| -> ui.Reply<M> {
+        match e.kind {
+            .Down { button, clicks } => if button is .Middle { .Pass } else { .Send(send(.Down { x: e.x, y: e.y, right: button is .Right, clicks, mods: e.mods, home: Corner { x: e.rect.x, y: e.rect.y } })) }
+            .Move => {
+                // Nothing to redraw while the pointer stays on the same row.
+                if t.hold is .None && t.edit is .None && t.over is .Some(was) && was == t.spot(e.x, e.y) { .Pass } else { .Send(send(.Move { x: e.x, y: e.y })) }
+            }
+            .Up { .. } => .Send(send(.Up { x: e.x, y: e.y }))
+            .Cancel => .Send(send(.Up { x: -1.0, y: -1.0 }))
+            .Leave => .Send(send(.Leave))
+            .Wheel { dx, dy, precise } => {
+                let k: f32 = if precise { 1.0 } else { 44.0 }
+                // With ⇧ a plain wheel goes sideways.
+                let side = e.mods.shift && dx == 0.0
+                .Send(send(.Wheel { dx: (if side { dy } else { dx }) * k, dy: if side { 0.0 } else { dy * k } }))
+            }
+            .Key { key, .. } => if t.uses(key, e.mods) { .Send(send(.Key { key, mods: e.mods, home: Corner { x: e.rect.x, y: e.rect.y } })) } else { .Pass }
+            .Text { text } => if t.board.is_open() { .Pass } else { .Send(send(.Letters { text })) }
+            .Focus => .Send(send(.Focus { on: true }))
+            .Blur => .Send(send(.Focus { on: false }))
+            _ => .Pass
+        }
+    })
+}
+
+/// Draws the menu of a row or of the heads while it is open: the last thing in the window's outermost stack, so that it lies over all.
+pub fn draw_menu<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look, send: |move Act| -> M) {
+    if t.list_over && t.edit is .Some(e) && t.list_place(s) is .Some((x, y, _, _)) {
+        v.stack("table-list", ui.Box.fill()) { mut v => draw_list(mut v, s, t, e, l, t.home) }
+        // The table hears of the pointer as if the list were in it.
+        let (left, top) = (t.home.x, t.home.y)
+        v.on_input(|move e| -> ui.Reply<M> {
+            let (at_x, at_y) = (e.x - left, e.y - top)
+            match e.kind {
+                .Down { button, clicks } => .Send(send(.Down { x: at_x, y: at_y, right: button is .Right, clicks, mods: e.mods, home: Corner { x: left, y: top } }))
+                .Move => .Send(send(.Move { x: at_x, y: at_y }))
+                .Up { .. } => .Send(send(.Up { x: at_x, y: at_y }))
+                .Wheel { dx, dy, precise } => .Send(send(.Wheel { dx: 0.0, dy: dy * (if precise { 1.0 } else { 44.0 }) }))
+                _ => .Pass
+            }
+        })
+    }
+    if !t.board.is_open() { return }
+    let (entries, _) = t.menu_entries(s)
+    v.scope("table-menu", |move act: vamptap.menu.Act| -> M { send(.Menu { act }) }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries, t.board, l) })
+}
+
+priv fn write<M>(mut v: ui.View<M>, text: str, x: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {
+    if text.len() == 0u64 || w <= 0.0 { return }
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: 0.0, w, h }, color, font, pin_y: .Center })
+}
+
+priv fn fill<M>(mut v: ui.View<M>, x: f32, y: f32, w: f32, h: f32, color: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: color, radius })
+}
+
+@inline priv fn body(align: ui.TextAlign) -> ui.Font { ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, align) }
+@inline priv fn faded(c: ui.Color, a: f32) -> ui.Color { ui.Color.with_alpha(c, a) }
+
+/// Whether a column stands at the right: numbers do.
+priv fn at_right(c: vamptap.data.Column) -> bool { c.unit.is_number() && !(c.cell is .Switch) }
+
+// ----------------------------------------------------------------------------
+// Heads
+// ----------------------------------------------------------------------------
+
+priv fn draw_heads<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look) {
+    let said = std.bytes.Bytes.with_capacity(64u64)
+    v.row("heads", ui.Box { h: .Fixed(HEAD_H), style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        fill(mut v, 0.0, HEAD_H - 1.0, t.w, 1.0, l.line, 0.0)
+        for k in 0u64..t.slots.len() {
+            let a = t.slots[k]
+            let x = a.x - t.left
+            if x + a.w < 0.0 || x > t.w { continue }
+            let c = s.columns[a.column.to_u64()]
+            let held = if t.hold is .Head { slot, to, .. } { slot.to_u64() == k && to is .Some(_) } else { false }
+            let over = t.over is .Some(.Head { slot }) && slot.to_u64() == k
+            if (over || held) && t.hold is .None { fill(mut v, x, 0.0, a.w, HEAD_H - 1.0, faded(l.text, 0.045), 0.0) }
+            // The line between two heads is what one takes hold of to make a column wider.
+            let grip = t.over is .Some(.Edge { slot }) && slot.to_u64() == k || t.hold is .Edge { slot, .. } && slot.to_u64() == k
+            fill(mut v, x + a.w - 1.0, if grip { 0.0 } else { 6.0 }, if grip { 2.0 } else { 1.0 }, if grip { HEAD_H - 1.0 } else { HEAD_H - 13.0 }, if grip { l.soft } else { l.line }, 0.0)
+            let font = vamptap.face(11.0, ui.FACE_SEMIBOLD)
+            let sign: Option<(bool, bool)> = sign_of(t, c.id)
+            let ink = if held { l.faint } else if sign is .Some((_, first)) && first { l.text } else { l.soft }
+            let room = fmax(a.w - 2.0 * PAD - (if sign is .Some(_) { 11.0 } else { 0.0 }), 0.0)
+            let title = c.title.clone()
+            let w = v.measure_text(title, font)
+            if w > room + 0.5 {
+                let kept = c.title.clone()
+                while w > room + 0.5 && kept.len() > 0u64 { kept = shorter(kept); title = "$kept…"; w = v.measure_text(title, font) }
+            }
+            let right = at_right(c)
+            let from = if right { x + a.w - PAD - w } else { x + PAD }
+            write(mut v, title, from, w + 1.0, 15.0, font, ink)
+            if sign is .Some((down, first)) { write(mut v, if down { "▾" } else { "▴" }, if right { from - 11.0 } else { from + w + 3.0 }, 12.0, 15.0, vamptap.face(11.0, ui.FACE_REGULAR), if first { l.text } else { l.faint }) }
+            if said.len() > 0u64 { said.push_str(", ") }
+            said.push_str(c.title)
+            if sign is .Some((down, _)) { said.push_str(if down { " sorted descending" } else { " sorted ascending" }) }
+        }
+    }
+    v.describe(0u8, said.into_str_lossy())
+}
+
+/// Whether a column is sorted by, downwards, and whether it counts first.
+priv fn sign_of(t: Table, id: str) -> Option<(bool, bool)> {
+    if t.rows_change { return .None }
+    for k in 0u64..t.sort.len() { if t.sort[k].column == id { return .Some((t.sort[k].down, k == 0u64)) } }
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// Rows
+// ----------------------------------------------------------------------------
+
+priv fn draw_rows<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look) {
+    let n = t.seen.len()
+    let first = vamptap.min64((t.top / ROW_H.to_f64()).to_u64(), n)
+    let end = vamptap.min64(first + (t.body_h() / ROW_H).to_u64() + 2u64, n)
+    let within = (t.top - first.to_f64() * ROW_H.to_f64()).to_f32()
+    v.col("page", ui.Box { h: .Fixed(t.body_h()), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if n == 0u64 {
+            let middle = ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center)
+            let words = if t.rows == 0u64 { t.empty.clone() } else if t.find.len() > 0u64 { "Nothing here has “${t.find}” in it." } else { "No row is within this limit." }
+            let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x: 16.0, y: t.body_h() * 0.38 - 10.0, w: t.w - 32.0, h: 20.0 }, color: l.soft, font: middle })
+            return
+        }
+        let word = small_letters(t.find)
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: 0.0 - within, sticky: .None, count: n }) { mut v =>
+            for k in first..end { draw_row(mut v, s, t, l, k, word) }
+        }
+    }
+}
+
+priv fn row_ink(s: vamptap.data.Sheet, row: u64) -> vamptap.data.Ink { if row < s.ink.len() { s.ink[row].clone() } else { .Plain } }
+
+priv fn colour_of(l: vamptap.Look, severity: u8) -> ui.Color { match severity { 4u8 => l.bad, 3u8 => l.warn, 2u8 => l.note, 1u8 => l.soft, _ => l.faint } }
+
+priv fn draw_row<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look, k: u64, word: str) {
+    let row = t.seen[k].to_u64()
+    let on = t.picked.contains(s.keys[row])
+    let here = t.at is .Some(a) && a == k
+    // Bright red only where the keys go.
+    let bright = on && (t.focused || t.board.is_open())
+    let ink = row_ink(s, row)
+    let fixed = row < s.fixed.len() && s.fixed[row]
+    let over = t.over is .Some(.Row { at, .. }) && at.to_u64() == k && t.hold is .None
+    let back = if bright { l.red } else if on { l.red_soft } else if over { l.hover } else {
+        match ink { .Level { severity } => if severity == 4u8 { l.bad_bg } else if severity == 3u8 { l.warn_bg } else { l.page }, _ => l.page }
+    }
+    v.row_ix(k, ui.Box { h: .Fixed(ROW_H), style: v.style(ui.Style { bg: .Some(back) }) }) { mut v =>
+        let main = if bright { l.on_red } else if fixed { l.soft } else { l.text }
+        match ink {
+            .Level { severity } => if severity > 0u8 { fill(mut v, 0.0, 0.0, 3.0, ROW_H, if bright { l.on_red } else { colour_of(l, severity) }, 0.0) }
+            .Series { n } => fill(mut v, 0.0, 3.0, 3.0, ROW_H - 6.0, if bright { l.on_red } else { vamptap.graph.ink_of(.Series { n }, l).0 }, 1.5)
+            .Kind { k: kind } => fill(mut v, 0.0, 0.0, 3.0, ROW_H, if bright { l.on_red } else { l.ink(kind) }, 0.0)
+            .Exact { fg, bg } => {
+                // The row wears its own colours; what is selected shows around them.
+                let from = 6.0 - t.left
+                let to = fmin(t.across() - t.left, t.w - EDGE)
+                fill(mut v, from, 2.0, to - from, ROW_H - 4.0, ui.Color.from_rgb(bg, 1.0), 4.0)
+                main = ui.Color.from_rgb(fg, 1.0)
+            }
+            .Plain => {}
+        }
+        if t.span is .Some(p) { draw_span(mut v, s, t, p, row, back, bright, l) }
+        // The cell that would be edited, where there are such.
+        if here && t.focused && t.rows_change && t.edit is .None && t.slot_of(s, t.column) is .Some(c) {
+            let a = t.slots[c]
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: a.x - t.left + 1.0, y: 1.0, w: a.w - 2.0, h: ROW_H - 2.0 }, fill: ui.Color.clear(), radius: 4.0, border_w: 1.0, border_color: faded(if on { l.on_red } else { l.text }, 0.45) })
+        }
+        for c in 0u64..t.slots.len() {
+            let a = t.slots[c]
+            let x = a.x - t.left
+            if x + a.w <= 0.0 || x >= t.w { continue }
+            if t.tinted.len() > 0u64 && t.is_tinted(s, row, a.column.to_u64()) {
+                // Marked, and still to be told from selected.
+                fill(mut v, x + 1.0, if on { 2.0 } else { 0.0 }, a.w - 1.0, if on { ROW_H - 4.0 } else { ROW_H - 1.0 }, l.marked, 2.0)
+                draw_cell(mut v, s, t, l, row, c, x, a.w, l.on_marked, l.marked, false, here || over, word)
+                continue
+            }
+            draw_cell(mut v, s, t, l, row, c, x, a.w, main, back, bright, here || over, word)
+        }
+    }
+    v.describe((if on { ui.SELECTED } else { 0u8 }) | (if s.has_more(row) && t.is_open(s, row) { ui.EXPANDED } else { 0u8 }), said_row(s, t, row))
+}
+
+/// A row for those who listen to it.
+priv fn said_row(s: vamptap.data.Sheet, t: Table, row: u64) -> str {
+    let o = std.bytes.Bytes.with_capacity(96u64)
+    for a in t.slots {
+        if o.len() > 0u64 { o.push_str(", ") }
+        s.put_words(mut o, row, a.column.to_u64(), false)
+    }
+    o.into_str_lossy()
+}
+
+/// A bar from when it started for as long as it took.
+priv fn draw_span<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, p: Span, row: u64, back: ui.Color, bright: bool, l: vamptap.Look) {
+    let .Some(a) = t.slot_of(s, p.start) else { return }
+    let .Some(b) = t.slot_of(s, p.length) else { return }
+    // Only where the two are neighbours does a bar over both say anything.
+    if b != a + 1u64 { return }
+    let from = s.num(row, t.slots[a].column.to_u64())
+    let long = s.num(row, t.slots[b].column.to_u64())
+    let (lo, hi) = t.reach
+    if std.f64.is_nan(from) || std.f64.is_nan(long) || hi <= lo { return }
+    let room = (t.slots[a].w + t.slots[b].w - 8.0).to_f64()
+    let x = ((from - lo) / (hi - lo) * room).to_f32()
+    let w = fmax((long / (hi - lo) * room).to_f32(), 3.0)
+    fill(mut v, t.slots[a].x - t.left + 4.0 + fmin(x, room.to_f32() - 3.0), 3.0, w, ROW_H - 6.0, bar_ink(l, back, bright), 3.0)
+}
+
+/// A bar behind a number: just enough to compare lengths by.
+priv fn bar_ink(l: vamptap.Look, back: ui.Color, bright: bool) -> ui.Color { ui.Color.over_srgb(back, if bright { l.on_red } else { l.text }, if bright { 0.17 } else if l.dark { 0.11 } else { 0.08 }) }
+
+priv fn draw_cell<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look, row: u64, slot: u64, x: f32, w: f32, main: ui.Color, back: ui.Color, bright: bool, near: bool, word: str) {
+    let c = t.slots[slot].column.to_u64()
+    let col = s.columns[c]
+    let left = x + PAD
+    let room = w - 2.0 * PAD
+    if col.cell is .Switch && s.len() > 0u64 {
+        // A row without a value has no check mark: a group in a tree.
+        if s.bytes(row, c).len() == 0u64 && std.f64.is_nan(s.num(row, c)) && !t.rows_change { return }
+        let on = is_on(s.bytes(row, c)) || (s.cells[c].ends.len() == 0u64 && s.num(row, c) == 1.0)
+        draw_check(mut v, x + (w - 14.0) / 2.0, on, main, if bright { l.red } else { l.page })
+        return
+    }
+    if slot == t.tree_slot() {
+        let deep = pt(s.deep(row)) * STEP
+        if s.has_more(row) { write(mut v, if t.is_open(s, row) { "▾" } else { "▸" }, left + deep - 3.0, 16.0, 18.0, vamptap.face(15.0, ui.FACE_REGULAR), if bright { l.on_red } else { l.soft }) }
+        left += deep + STEP
+        room -= deep + STEP
+    }
+    let text = s.words(row, c)
+    if col.cell is .Colour {
+        if colour_from(text) is .Some(rgb) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left, y: 5.0, w: 24.0, h: 12.0 }, fill: ui.Color.from_rgb(rgb, 1.0), radius: 3.0, border_w: 1.0, border_color: faded(main, 0.35) })
+        }
+        left += 32.0
+        room -= 32.0
+    }
+    let chosen = col.cell is .Choice { .. } || col.cell is .File { .. } || col.cell is .Folder
+    if chosen && near && t.can_change(s, row, c) {
+        write(mut v, if col.cell is .Choice { .. } { "⌄" } else { "…" }, x + w - 20.0, 14.0, if col.cell is .Choice { .. } { 20.0 } else { 18.0 }, ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), faded(main, 0.7))
+        room -= 14.0
+    }
+    let number = at_right(col)
+    if number && t.most[c] > 0.0 {
+        let part = (s.num(row, c) / t.most[c]).to_f32()
+        if part > 0.0 { fill(mut v, x + 4.0, 3.0, fmax((w - 8.0) * fmin(part, 1.0), 2.0), ROW_H - 6.0, bar_ink(l, back, bright), 3.0) }
+    }
+    let font = body(if number { .Right } else { .Left })
+    if t.strong.contains(s.keys[row]) { font = ui.Font { align: font.align, ..vamptap.face(12.0, ui.FACE_SEMIBOLD) } }
+    // Half a number is a wrong number.
+    if number && width_of(std.bytes.of_str(text)) > room + 0.5 { text = "…" }
+    if word.len() > 0u64 && t.marks[row] & HIT != 0u8 { draw_found(mut v, text, word, left, room, number, font, bright, l) }
+    let wrong = false
+    for f in s.faults { if f.row.to_u64() == row && f.column.to_u64() == c { wrong = true } }
+    write(mut v, text, left, room, 16.0, font, if wrong && !bright { l.bad } else { main })
+    if wrong { fill(mut v, left, ROW_H - 4.0, fmin(fmax(v.measure_text(text, font), 24.0), room), 1.5, if bright { l.on_red } else { l.bad }, 0.75) }
+}
+
+/// Marks the letters that were looked for.
+priv fn draw_found<M>(mut v: ui.View<M>, text: str, word: str, x: f32, room: f32, right: bool, font: ui.Font, bright: bool, l: vamptap.Look) {
+    let hay = std.bytes.of_str(small_letters(text))
+    let need = std.bytes.of_str(word)
+    let at = std.bytes.find(hay, 0u64, hay.len(), need)
+    if at >= hay.len() { return }
+    let before = v.measure_text(text[0u64..at], font)
+    let long = v.measure_text(text[at..(at + word.len())], font)
+    let from = if right { x + room - v.measure_text(text, font) + before } else { x + before }
+    if from + long > x + room + 2.0 { return }
+    fill(mut v, from - 1.5, 3.0, long + 3.0, ROW_H - 6.0, if bright { faded(l.on_red, 0.28) } else { faded(l.red, if l.dark { 0.55 } else { 0.20 }) }, 3.0)
+}
+
+priv fn draw_check<M>(mut v: ui.View<M>, x: f32, on: bool, ink: ui.Color, under: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 4.0, w: 14.0, h: 14.0 }, fill: if on { faded(ink, 0.85) } else { ui.Color.clear() }, radius: 4.0, border_w: if on { 0.0 } else { 1.0 }, border_color: faded(ink, 0.45) })
+    if on { let _ = v.paint_text("✓", ui.PaintText { at: ui.Rect { x, y: 0.0, w: 14.0, h: 15.0 }, color: under, font: ui.Font.aligned(10.5, ui.FACE_BOLD, .Center), pin_y: .Center }) }
+}
+
+/// `#1a2b3c`, or `1a2b3c`.
+pub fn colour_from(text: str) -> Option<u32> {
+    let b = std.bytes.of_str(text)
+    let from: u64 = if b.len() == 7u64 && b[0u64] == 35u8 { 1u64 } else { 0u64 }
+    if b.len() - from != 6u64 { return .None }
+    let v: u32 = 0u32
+    for k in from..b.len() {
+        let c = b[k]
+        let d = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { return .None }
+        v = v * 16u32 + d.to_u32()
+    }
+    .Some(v)
+}
+
+// ----------------------------------------------------------------------------
+// The last line
+// ----------------------------------------------------------------------------
+
+priv fn draw_foot<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look) {
+    let words = if t.chosen > 1u64 { "${vamptap.commas(t.chosen)} selected" } else if t.found < t.rows { "${vamptap.commas(t.found)} of ${vamptap.commas(t.rows)}" } else { "Total" }
+    v.row("total", ui.Box { h: .Fixed(FOOT_H), style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        fill(mut v, 0.0, 0.0, t.w, 1.0, l.line, 0.0)
+        let room: f32 = t.w - PAD
+        for a in t.slots {
+            let c = a.column.to_u64()
+            let x = a.x - t.left
+            if !t.totals.contains(s.columns[c].id) { continue }
+            room = fmin(room, x)
+            if x + a.w <= 0.0 || x >= t.w { continue }
+            let sum = s.columns[c].unit.words(t.sums[c])
+            if width_of(std.bytes.of_str(sum)) > a.w - 2.0 * PAD + 0.5 { sum = "…" }
+            write(mut v, sum, x + PAD, a.w - 2.0 * PAD, 16.0, body(.Right), l.text)
+        }
+        write(mut v, words, PAD, fmax(room - PAD, 0.0), 15.0, vamptap.face(11.5, ui.FACE_SEMIBOLD), l.soft)
+    }
+    v.describe(0u8, words)
+}
+
+// ----------------------------------------------------------------------------
+// What floats over the rows
+// ----------------------------------------------------------------------------
+
+/// A small thing at a place of its own.
+priv fn put<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.Style) {
+    v.col(key, ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.rect("it", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { overlay: true, blocks_input: false, ..style }) })
+    }
+}
+
+priv fn draw_bars<M>(mut v: ui.View<M>, t: Table, l: vamptap.Look) {
+    let ink = faded(l.text, 0.22)
+    let held = faded(l.text, 0.42)
+    if t.bar_down() is .Some((y, h)) {
+        let near = t.over is .Some(.Down) || t.hold is .Down { .. }
+        put(mut v, "down", t.w - (if near { 9.0 } else { 7.0 }), y, if near { 6.0 } else { 4.0 }, h, ui.Style { bg: .Some(if near { held } else { ink }), radius: 3.0 })
+    }
+    if t.bar_along() is .Some((x, w)) {
+        let near = t.over is .Some(.Along) || t.hold is .Along { .. }
+        put(mut v, "along", x, HEAD_H + t.body_h() - (if near { 9.0 } else { 7.0 }), w, if near { 6.0 } else { 4.0 }, ui.Style { bg: .Some(if near { held } else { ink }), radius: 3.0 })
+    }
+}
+
+/// The line that shows where a column or a row would go.
+priv fn draw_drags<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look) {
+    match t.hold {
+        .Head { slot, to, x, x0 } => {
+            let .Some(gap) = to else { return }
+            let at = if gap.to_u64() < t.slots.len() { t.slots[gap.to_u64()].x } else { t.across() }
+            put(mut v, "gap", fmin(fmax(at - t.left - 1.0, 0.0), t.w - 2.0), 0.0, 2.0, HEAD_H + t.body_h(), ui.Style { bg: .Some(l.soft), radius: 1.0 })
+            let a = t.slots[slot.to_u64()]
+            let title = s.columns[a.column.to_u64()].title
+            let from = a.x - t.left + x - x0
+            v.col("held", ui.Box { pad: ui.Insets { left: fmax(from, 0.0), top: 2.0 } }) { mut v =>
+                v.row("it", ui.Box { w: .Fixed(fmax(a.w, 40.0)), h: .Fixed(HEAD_H - 4.0), style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(l.bar), border_w: 1.0, border: .Some(l.line), radius: 5.0, shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: 0.3 }) }) { mut v =>
+                    write(mut v, title, PAD, a.w - 2.0 * PAD, 15.0, vamptap.face(11.0, ui.FACE_SEMIBOLD), l.text)
+                }
+            }
+        }
+        .Carry { to, .. } => {
+            let .Some(gap) = to else { return }
+            let y = HEAD_H + (gap.to_f64() * ROW_H.to_f64() - t.top).to_f32()
+            put(mut v, "gap", 4.0, fmax(y - 1.0, HEAD_H), t.w - EDGE - 4.0, 2.0, ui.Style { bg: .Some(l.soft), radius: 1.0 })
+        }
+        _ => {}
+    }
+}
+
+/// What is wrong with the current row, just below it.
+priv fn draw_fault<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look) {
+    let .Some(at) = t.at else { return }
+    if t.edit is .Some(e) && e.names.len() > 0u64 { return }
+    if !(t.hold is .None) { return }
+    let row = t.seen[at].to_u64()
+    // The fault of the current cell comes first.
+    let best: Option<u64> = .None
+    for k in 0u64..s.faults.len() {
+        if s.faults[k].row.to_u64() != row { continue }
+        if best is .None || s.columns[s.faults[k].column.to_u64()].id == t.column { best = .Some(k) }
+    }
+    let .Some(k) = best else { return }
+    let .Some((x, y, _)) = t.cell_box(s, s.keys[row], s.columns[s.faults[k].column.to_u64()].id) else { return }
+    if y < HEAD_H - ROW_H || y > HEAD_H + t.body_h() - 4.0 { return }
+    let font = vamptap.face(11.5, ui.FACE_REGULAR)
+    let words = s.faults[k].text
+    let w = fmin(v.measure_text(words, font) + 20.0, t.w - 16.0)
+    let below = y + ROW_H + 26.0 <= t.h
+    let left = fmax(fmin(x + 2.0, t.w - w - 8.0), 8.0)
+    v.col("fault", ui.Box { pad: ui.Insets { left, top: if below { y + ROW_H + 2.0 } else { y - 26.0 } } }) { mut v =>
+        v.row("it", ui.Box { w: .Fixed(w), h: .Fixed(24.0), style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(l.bad_bg), border_w: 1.0, border: .Some(faded(l.bad, 0.45)), radius: 6.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.25 }) }) { mut v =>
+            write(mut v, words, 10.0, w - 18.0, 15.0, font, l.bad)
+        }
+        v.describe(0u8, words)
+    }
+}
+
+/// The field in a cell, and the list below it.
+priv fn draw_edit<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, e: Edit, l: vamptap.Look, send: |move Act| -> M) {
+    let .Some((x, y, w)) = t.cell_box(s, e.key, e.column) else { return }
+    if y < HEAD_H - 4.0 || y + ROW_H > HEAD_H + t.body_h() + 4.0 { return }
+    let from = fmax(x, 0.0)
+    let wide = fmin(x + w, t.w - 4.0) - from
+    if e.typed && wide > 24.0 {
+        let font = body(.Left)
+        v.col("cell", ui.Box { pad: ui.Insets { left: from + 1.0, top: y } }) { mut v =>
+            v.text_field("text", s.columns[(s.column(e.column) ?? 0u64)].title, e.field, ui.FieldSpec {
+                w: .Fixed(wide - 2.0), h: .Fixed(ROW_H), font: .Some(font)
+                style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(l.page), border_w: 1.0, border: .Some(l.soft), radius: 4.0, color: .Some(l.text), font, pad: ui.Insets.xy(PAD - 2.0, 3.0), caret_ink: .Some(l.red) })
+            }) { move change => send(.Field { change }) }
+            v.on_key(.Enter, ui.Mods {}, send(.Key { key: .Enter, mods: ui.Mods {} }))
+            v.on_key(.Escape, ui.Mods {}, send(.Key { key: .Escape, mods: ui.Mods {} }))
+            v.on_key(.Tab, ui.Mods {}, send(.Key { key: .Tab, mods: ui.Mods {} }))
+            v.on_key(.Tab, ui.Mods { shift: true }, send(.Key { key: .Tab, mods: ui.Mods { shift: true } }))
+            if e.names.len() > 0u64 {
+                v.on_key(.Down, ui.Mods {}, send(.Key { key: .Down, mods: ui.Mods {} }))
+                v.on_key(.Up, ui.Mods {}, send(.Key { key: .Up, mods: ui.Mods {} }))
+            }
+            v.on_input(|move i| -> ui.Reply<M> { match i.kind { .Focus => .Send(send(.FieldFocus { on: true })), .Blur => .Send(send(.FieldFocus { on: false })), _ => .Pass } })
+        }
+    }
+    if e.names.len() > 0u64 && !t.list_over { draw_list(mut v, s, t, e, l) }
+}
+
+priv fn draw_list<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, e: Edit, l: vamptap.Look, from: Corner = Corner {}) {
+    let .Some((x, y, wide, high)) = t.list_place(s) else { return }
+    let n = e.names.len()
+    let end = vamptap.min64(e.first + LIST_ROWS, n)
+    let font = if e.about.len() > 0u64 { vamptap.face(12.0, ui.FACE_MONO) } else { body(.Left) }
+    let names: f32 = 0.0
+    for k in 0u64..n { names = fmax(names, list_name(e, k)) }
+    v.col("under", ui.Box { pad: ui.Insets { left: from.x + x, top: from.y + y } }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(5.0), ..vamptap.menu.float_style(l, 9.0) }) }) { mut v =>
+            // How far a long list is scrolled.
+            if n > LIST_ROWS {
+                let room = high - 10.0
+                fill(mut v, wide - 5.0, 5.0 + pt(e.first) / pt(n) * room, 2.0, pt(LIST_ROWS) / pt(n) * room, faded(l.text, 0.28), 1.0)
+            }
+            for k in e.first..end {
+                let on = e.marked is .Some(m) && m == k
+                v.row_ix(k, ui.Box { h: .Fixed(LIST_H), style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { l.red } else if l.dark { l.head } else { l.page }), radius: 5.0 }) }) { mut v =>
+                    write(mut v, e.names[k], 9.0, wide - 28.0, 18.0, font, if on { l.on_red } else { l.text })
+                    if k < e.about.len() { write(mut v, e.about[k], 9.0 + names + 18.0, wide - names - 46.0, 18.0, vamptap.face(11.5, ui.FACE_REGULAR), if on { l.on_red } else { l.soft }) }
+                }
+                v.describe(if on { ui.SELECTED } else { 0u8 }, e.names[k])
+            }
+        }
+    }
+}
+
+/// What is looked for, or the limit that is set, in the lower right corner.
+priv fn draw_word<M>(mut v: ui.View<M>, s: vamptap.data.Sheet, t: Table, l: vamptap.Look, send: |move Act| -> M) {
+    let font = vamptap.face(11.5, ui.FACE_MEDIUM)
+    let finds = t.shows_word && t.find.len() > 0u64
+    let limits: Option<str> = if t.limit is .Some(m) && s.column(m.column) is .Some(c) { .Some("${s.columns[c].title} ${match m.op { .Less => "<", .Greater => ">", .Equal => "=" }}") } else { .None }
+    if !finds && limits is .None { return }
+    let count = "${vamptap.commas(t.found)} of ${vamptap.commas(t.rows)}"
+    let w: f32 = 20.0 + v.measure_text(count, font) + 12.0
+    let word = if finds { t.find.clone() } else { "" }
+    let word_w = fmin(v.measure_text(word, font), 220.0)
+    if finds { w += word_w }
+    let has_limit = limits is .Some(_)
+    let label: str = (move limits) ?? ""
+    let label_w = v.measure_text(label, font)
+    if has_limit { w += label_w + 90.0 + (if finds { 16.0 } else { 0.0 }) }
+    v.stack("word", ui.Box { pad: ui.Insets { left: fmax(t.w - w - EDGE - 4.0, 4.0), top: fmax(t.h - t.foot_h() - 36.0, HEAD_H) } }) { mut v =>
+        v.row("it", ui.Box { w: .Fixed(w), h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(l.head), border_w: 1.0, border: .Some(l.line), radius: 13.0, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.25 }) }) { mut v =>
+            let x: f32 = 12.0
+            if finds { write(mut v, word, x, word_w + 1.0, 15.0, font, l.text); x += word_w + 14.0 }
+            if has_limit { write(mut v, label, x, label_w + 1.0, 15.0, font, l.text); x += label_w + 90.0 }
+            write(mut v, count, x, 200.0, 15.0, font, if t.found == 0u64 { l.warn } else { l.soft })
+        }
+        v.describe(0u8, count)
+        if t.limit is .Some(m) {
+            // Over the free place in the tag.
+            v.col("place", ui.Box { pad: ui.Insets { left: 12.0 + (if finds { word_w + 14.0 } else { 0.0 }) + label_w + 6.0, top: 3.0 } }) { mut v =>
+                let column = m.column.clone()
+                let op = m.op
+                v.field("limit", label, m.text, ui.FieldSpec {
+                    w: .Fixed(74.0), h: .Fixed(20.0), font: .Some(font)
+                    style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(l.page), border_w: 1.0, border: .Some(l.line), radius: 6.0, color: .Some(l.text), font, pad: ui.Insets.xy(6.0, 2.0), caret_ink: .Some(l.red) })
+                }) { move text => send(.Limit { to: .Some(Limit { column: column.clone(), op, text }) }) }
+                v.on_key(.Escape, ui.Mods {}, send(.Limit { to: .None }))
+                // Back to the rows, with the limit as it is.
+                v.on_key(.Enter, ui.Mods {}, send(.EndEdit { keep: true }))
+            }
+        }
+    }
+}

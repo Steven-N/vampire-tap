@@ -1,0 +1,118 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// How the 3GPP MAC and RLC statistics count, and which display filters their rows stand for.
+// From Wireshark's ui/qt/lte_mac_statistics_dialog.cpp and lte_rlc_statistics_dialog.cpp, both
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Nothing here knows the library, so it is tested below.
+
+namespace vamptap.desk
+
+/// What went one way: up or down. Times are nanoseconds.
+pub struct LteSide {
+    frames: u32 = 0
+    bytes: u64 = 0
+    start: i64 = 0
+    stop: i64 = 0
+    /// MAC: what of it is padding, frames sent again by the radio, frames with a wrong checksum.
+    raw: u64 = 0
+    padding: u64 = 0
+    again: u32 = 0
+    broken: u32 = 0
+    /// RLC: status PDUs, what they miss, and numbers that were never seen.
+    acks: u32 = 0
+    nacks: u32 = 0
+    missing: u32 = 0
+}
+
+fn LteSide.seen(mut s: LteSide, time: i64) {
+    if s.frames == 0 { s.start = time }
+    s.stop = time
+    s.frames += 1
+}
+/// Bits per second between the first and the last one. Less than 2 ms are not enough to say.
+fn LteSide.rate(s: LteSide) -> f64 {
+    let ms = (s.stop - s.start).to_f64() / 1000000.0
+    if ms < 2.0 { 0.0 } else { (s.bytes * 8).to_f64() / ms * 1000.0 }
+}
+/// How many of a hundred bytes are padding.
+fn LteSide.padded(s: LteSide) -> f64 { if s.raw == 0 { 0.0 } else { s.padding.to_f64() / s.raw.to_f64() * 100.0 } }
+
+/// Where the library counts a logical channel, and its name. LTE has the long numbers 32 to 38 behind the ten short ones.
+pub const LTE_CHANNELS: u64 = 33
+fn lte_channel(nr: bool, k: u64) -> str { if k == 0 { "CCCH" } else if nr || k <= 10 { "LCID $k" } else { "LCID ${k + 21}" } }
+
+pub const RLC_CCCH: u32 = 1
+pub const RLC_SRB: u32 = 4
+pub const RLC_DRB: u32 = 5
+fn rlc_channel(kind: u32, id: u32) -> str { match kind { RLC_CCCH => "CCCH", RLC_SRB => "SRB-$id", RLC_DRB => "DRB-$id", _ => "Unknown" } }
+fn rlc_mode(mode: u32) -> str { match mode { 1 => "TM", 2 => "UM", 4 => "AM", 8 => "Predef", _ => "Unknown ($mode)" } }
+
+// ----------------------------------------------------------------------------
+// Filters
+// ----------------------------------------------------------------------------
+
+/// What else the filter of a row lets through.
+pub struct LteOptions {
+    /// Requests of the terminal to be scheduled, only in LTE; and the random access before it.
+    sr: bool = false
+    rach: bool = false
+    /// MAC: only uplink or only downlink.
+    side: Option<u32> = .None
+    /// RLC: only frames that were found in MAC frames, instead of only the others.
+    from_mac: bool = false
+}
+
+/// The words around the filter of a terminal.
+priv fn lte_around(nr: bool, ueid: u32, o: LteOptions, main: str) -> str {
+    let (before, behind): (str, str) = ("", "")
+    if o.sr && !nr { before = "(mac-lte.sr-req and mac-lte.ueid == $ueid) or ("; behind = ")" }
+    if o.rach {
+        if nr { before = "${before}mac-nr.rar or " } else { before = "$before(mac-lte.rar or (mac-lte.preamble-sent and mac-lte.ueid == $ueid)) or ("; behind = "$behind)" }
+    }
+    "$before$main$behind"
+}
+
+fn mac_filter(nr: bool, ueid: u32, rnti: u32, o: LteOptions) -> str {
+    let p: str = if nr { "mac-nr" } else { "mac-lte" }
+    let side: str = if o.side is .Some(d) { " && $p.direction==$d" } else { "" }
+    lte_around(nr, ueid, o, "$p.ueid==$ueid && $p.rnti==$rnti$side")
+}
+
+/// `kind` 0 for all channels of the terminal.
+fn rlc_filter(nr: bool, ueid: u32, kind: u32, id: u32, o: LteOptions) -> str {
+    let p: str = if nr { "rlc-nr" } else { "rlc-lte" }
+    let main = "$p.ueid==$ueid"
+    if kind != 0 { main = "$main and $p.${if nr { "bearer" } else { "channel" }}-type == $kind" }
+    if kind == RLC_SRB || kind == RLC_DRB { main = "$main and $p.${if nr { "bearer" } else { "channel" }}-id == $id" }
+    let source: str = if nr { "mac-nr" } else { "mac-lte" }
+    "${if o.from_mac { "" } else { "not " }}$source and ${lte_around(nr, ueid, o, main)}"
+}
+
+// ----------------------------------------------------------------------------
+
+test "rates, padding and names of channels" {
+    let s = LteSide {}
+    for k in 0i64..5 { s.seen(1000000000 + k * 1000000); s.bytes += 1000 }
+    assert s.frames == 5 && s.rate() == 10000000.0 && s.padded() == 0.0
+    s.raw = 200
+    s.padding = 50
+    assert s.padded() == 25.0
+    let short = LteSide {}
+    short.seen(0)
+    short.seen(1999999)
+    short.bytes = 10
+    assert short.rate() == 0.0
+    assert lte_channel(false, 0) == "CCCH" && lte_channel(false, 10) == "LCID 10" && lte_channel(false, 11) == "LCID 32" && lte_channel(false, 17) == "LCID 38" && lte_channel(true, 11) == "LCID 11"
+    assert rlc_channel(RLC_DRB, 3) == "DRB-3" && rlc_mode(4) == "AM" && rlc_mode(3) == "Unknown (3)"
+}
+
+test "filters are those of Wireshark" {
+    assert mac_filter(false, 7, 61, LteOptions {}) == "mac-lte.ueid==7 && mac-lte.rnti==61"
+    assert mac_filter(true, 7, 61, LteOptions { sr: true, rach: true, side: .Some(1u32) }) == "mac-nr.rar or mac-nr.ueid==7 && mac-nr.rnti==61 && mac-nr.direction==1"
+    assert mac_filter(false, 7, 61, LteOptions { sr: true, rach: true }) == "(mac-lte.sr-req and mac-lte.ueid == 7) or ((mac-lte.rar or (mac-lte.preamble-sent and mac-lte.ueid == 7)) or (mac-lte.ueid==7 && mac-lte.rnti==61))"
+    assert rlc_filter(false, 7, 0, 0, LteOptions {}) == "not mac-lte and rlc-lte.ueid==7"
+    assert rlc_filter(false, 7, RLC_SRB, 2, LteOptions { from_mac: true }) == "mac-lte and rlc-lte.ueid==7 and rlc-lte.channel-type == 4 and rlc-lte.channel-id == 2"
+    assert rlc_filter(true, 7, RLC_CCCH, 0, LteOptions { rach: true }) == "not mac-nr and mac-nr.rar or rlc-nr.ueid==7 and rlc-nr.bearer-type == 1"
+}

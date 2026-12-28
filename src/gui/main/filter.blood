@@ -1,0 +1,183 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The display filter of the main window
+// ============================================================================
+//
+// While it is typed, v0.1's own reader filters at every key, if it understands the filter. Return, a click elsewhere
+// or a filter from a menu gives it to the library as well, and the library's packets then take the place of ours.
+
+/// What is in the field.
+pub fn App.typed(s: App) -> str { s.find.value() }
+
+pub fn App.hear_field(mut s: App, d: [u8], move act: vamptap.filter_field.Act) needs { std.tasks.Tasks } {
+    match act {
+        .Tip { key, text, x } => {
+            s.find.tip_key = key.clone()
+            s.bar_tip = .Some(BarTip { key: "f-$key", text: text.clone(), x, y: BAR_H })
+            return
+        }
+        .TipGone { key } => {
+            if s.find.tip_key == key { s.find.tip_key = "" }
+            if s.bar_tip is .Some(t) && t.key == "f-$key" { s.bar_tip = .None }
+            return
+        }
+        _ => { s.find.tip_key = ""; s.bar_tip = .None }
+    }
+    let before = s.typed()
+    let was = s.find.live
+    s.find.hear(s.books.display, move act)
+    if s.find.live != was {
+        if s.find.live { s.pane = PANE_FILTER } else if s.pane == PANE_FILTER { s.pane = PANE_LIST }
+    }
+    if s.typed() != before { s.apply(d) }
+    if was && !s.find.live && !s.find.over && s.own_live && s.find.verdict.is != .Bad { s.give_filter() }
+    s.wants_of_field(d)
+}
+
+pub fn App.wants_of_field(mut s: App, d: [u8]) needs { std.tasks.Tasks } { for w in move std.mem.replace(mut s.find.wants, []) { s.field_wants(d, move w) } }
+
+priv fn App.field_wants(mut s: App, d: [u8], move w: vamptap.filter_field.Want) needs { std.tasks.Tasks } {
+    match move w {
+        .Check { text } => { if s.desk { s.asks.push(.Check { win: 0u32, text, capture: false }) } }
+        .Values { field } => { if s.desk { s.asks.push(.Values { win: 0u32, field }) } }
+        .Apply { text } => { s.use_filter(d, text) }
+        .Save { text } => { s.todo.push(.Window { kind: .Filters, about: "display,add,$text" }) }
+        .Remove { text } => { s.asks.push(.Do { win: 0u32, verb: "filters.remove", keys: [], value: text }) }
+        .Manage => { s.todo.push(.Window { kind: .Filters, about: "display" }) }
+        .Buttons => { s.todo.push(.Window { kind: .Preferences, about: "Filter Buttons" }) }
+        .Expression => { s.todo.push(.Window { kind: .Expression, about: s.typed() }) }
+        .LeftAlign => { s.view.buttons_left = s.find.left; s.set("gui.geometry_leftalign_actions", if s.find.left { "TRUE" } else { "FALSE" }) }
+        .Copy { text } => { s.want_copy = .Some(text) }
+        .Paste => { s.want_paste = true }
+        .Focus => { s.want_focus = .Some(PANE_FILTER) }
+        .Leave => {
+            if s.pane == PANE_FILTER { s.pane = PANE_LIST; s.want_focus = .Some(PANE_LIST) }
+        }
+    }
+}
+
+/// Uses a filter: the packets that match it, and nothing else, until there is another one.
+pub fn App.use_filter(mut s: App, d: [u8], text: str) needs { std.tasks.Tasks } {
+    if s.typed() != text { s.find.set(s.books.display, text) }
+    s.books.display.used(text)
+    // The library is asked whether it is right: that is the colour of the field.
+    s.wants_of_field(d)
+    s.apply(d)
+    s.give_filter()
+    s.pane = PANE_LIST
+    s.want_focus = .Some(PANE_LIST)
+}
+
+/// Hands the filter in the field to the library.
+priv fn App.give_filter(mut s: App) {
+    let text = s.typed()
+    s.find.applied = text.clone()
+    s.own_live = false
+    if !s.desk || (text == s.lib_used && s.sent is .None) { return }
+    s.sent = .Some(text.clone())
+    s.asks.push(.Filter { text })
+}
+
+/// Filters with v0.1's reader, if it understands what is in the field and has read the same packets as the library.
+pub fn App.apply(mut s: App, d: [u8]) needs { std.tasks.Tasks } {
+    let text = s.typed()
+    if text == s.used { return }
+    let ours = if s.cap is .Some(c) { !s.lib || c.count == s.total } else { false }
+    if !ours { return }
+    match read_filter(text) {
+        .Err(_) => {}
+        .Ok(f) => {
+            let keep: Option<u32> = if s.row < s.picks.len() { .Some(s.picks[s.row]) } else { .None }
+            let t0 = std.perf.now_ns()
+            let any = false
+            if s.cap is .Some(c) {
+                match f {
+                    .Some(f) => {
+                        any = true
+                        if f.deep && !s.has_deep { s.deep = deep_all(d, c); s.has_deep = true }
+                        s.picks = sift(f, d, c, s.deep, false)
+                    }
+                    .None => { s.picks = first_n(c.count) }
+                }
+                s.hits = if any { spread(c, s.picks) } else { s.totals.clone() }
+            }
+            s.filter_ns = if any { std.perf.now_ns() - t0 } else { 0u64 }
+            s.used = text
+            s.own_live = s.lib
+            // Stays at the packet that was selected, or the one after it.
+            if keep is .Some(k) {
+                let lo: u64 = 0u64
+                let hi = s.picks.len()
+                while lo < hi { let mid = (lo + hi) / 2u64; if s.picks[mid] < k { lo = mid + 1u64 } else { hi = mid } }
+                s.row = if s.picks.len() == 0u64 { 0u64 } else { min64(lo, s.picks.len() - 1u64) }
+            } else { s.row = 0u64 }
+            s.picked = if s.picks.len() > 0u64 { Picked.one(s.row) } else { Picked.none() }
+            s.anchor = s.row
+            s.top = 0.0
+            s.color_strip()
+            s.read_packet(d)
+            s.center_row()
+        }
+    }
+}
+
+/// The filter that finds packets with the same value as the selected line.
+pub fn App.line_filter(s: App, d: [u8]) -> Option<str> {
+    if s.line is .Some(k) {
+        if k.to_u64() < s.facts.len() { let f = s.facts[k.to_u64()].filter.clone(); return if f.len() > 0u64 { .Some(f) } else { .None } }
+        let name = s.tree.field(k.to_u64())
+        if field_named(name) is .Some(f) {
+            let ty = FIELDS[f].ty
+            if ty == TY_PROTO || ty == TY_NONE { return .Some(name) }
+            if s.shown_pkt() is .Some((_, p)) {
+                let b = bytes_of(d, p)
+                let vals = Vals.new()
+                vals.pull(s.tree, b, source_of(f))
+                for g in vals.list {
+                    if g.node != k { continue }
+                    let o = std.bytes.Bytes.with_capacity(64u64)
+                    if ty == TY_BYTES {
+                        let raw = vals.bytes(b, g)
+                        if raw.len() == 0u64 || raw.len() > 32u64 { return .Some(name) }
+                        if raw.len() == 1u64 { o.push_str("0x") }
+                        for i in 0u64..raw.len() { if i > 0u64 { o.push_byte(58u8) }; hex(mut o, raw[i].to_u64(), 2u64) }
+                        return .Some("$name == ${done(move o)}")
+                    }
+                    put_value(mut o, vals, s.tree, b, f, g)
+                    let text = done(move o)
+                    if ty == TY_STR || ty == TY_ABS { return .Some("$name == \"${escaped(text)}\"") }
+                    return .Some("$name == $text")
+                }
+            }
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn escaped(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for c in std.bytes.of_str(s) { if c == 34u8 || c == 92u8 { o.push_byte(92u8) }; o.push_byte(c) }
+    done(move o)
+}
+
+/// The filter that shows only the conversation of the selected packet.
+pub fn App.follow_filter(s: App) -> Option<str> {
+    if s.shown_pkt() is .Some((_, p)) {
+        if p.conv == NO_CONV { return .None }
+        return .Some(if (p.dir & D_UDP) != 0u8 { "udp.stream == ${p.conv}" } else { "tcp.stream == ${p.conv}" })
+    }
+    .None
+}
+
+/// Puts a filter into the field without using it.
+pub fn App.write_filter(mut s: App, d: [u8], text: str) needs { std.tasks.Tasks } {
+    s.find.write(s.books.display, text)
+    s.wants_of_field(d)
+    s.pane = PANE_FILTER
+    s.want_focus = .Some(PANE_FILTER)
+}

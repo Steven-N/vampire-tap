@@ -1,0 +1,874 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What makes a row of a user table right or wrong: Wireshark's ui/qt/models/uat_model.cpp. What is written and when, which rows
+// come from a parent profile: ui/qt/models/coloring_rules_model.cpp, tagging_rules_model.cpp, filter_list_model.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Tables of the settings that can be changed: user tables, colouring and tagging rules, filters
+// ============================================================================
+//
+// `Ask.Watch` with one of these names gives a `Sheet` (part 0) and a `Form` with what else there is to know (part 1):
+//
+//     uats                       the names of all user tables: only the sheet
+//     uat,NAME                   one user table: NAME is its title, or the name of its file where two tables have one title
+//     colours                    the colouring rules
+//     tags                       the tagging rules
+//     filters,display            the saved display filters; `capture` and `macros` as well
+//
+// The rows belong to the window from then on: it changes them, and sends all of them back with "apply". To give up it only has
+// to end its `Watch`. Rows that come from a parent profile are the last ones, `Sheet.fixed` says so and the hidden column `from`
+// says where from. They are never sent back.
+//
+// Rows travel as text, [[rows_text]] and [[rows_in]]: U+001F between the cells, U+001E between the rows, without `from`.
+//
+// The form: `file` is the path of the profile's own file; `parent` whether rows of parent profiles are used (there only when the
+// profile has a parent); `defaults` whether the own rows are those that came with the program, there being no file yet;
+// `same` how a row takes the place of one of a parent, "any" or "all" and the columns that have to be equal; `sources` the names
+// of the profiles that have such a file, its `value` the paths of the files, one a line; `help.ID` says in `help` what a column is
+// for; `blank` is what a new row has in it, `off` the column that turns a row off; and for the tagging rules `separator`, `emoji_size`
+// and `link_click`. The rows come unchecked: the window asks with "check", some at a time, so that 100,000 rows hold up nobody.
+//
+// `Ask.Do`:
+//
+//     apply     `value` is what was changed in the form, `id: value` one a line, U+001D, and all own rows. Into the library and
+//               into the file. Answered with `Text`: "applied", or "fault" and what is wrong. After "applied" both parts come again.
+//     check     `value` is rows, the keys are theirs. Answered with `Text` "check": a row for each fault, key, column, words
+//     from      `value` is the path of such a file: "from" and its rows
+//     parent    "1": "parent" and the rows of the parent profiles, `from` as their last cell; "0": "defaults" and the rows that
+//               came with the program
+//     export    `value` is a path, U+001D and rows: writes them there. Colouring and tagging rules only
+
+/// A row, as text.
+pub struct Row { key: u64, cells: Vec<str>, fixed: bool = false }
+
+/// What a table is made of. `at` is the `uat_t`.
+priv enum Kind { Names, Uat { at: u32 }, Colours, Tags, Filters { list: u32 } }
+
+/// What a user table is called here: its title, or the name of its file if another table has the same title.
+fn table_word(mut c: rt.Cx, u: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let title = c.u32(u.wrapping_add(ws.at_of.epan_uat_name))
+    if c.uat_get_table_by_name(title)? == u { text_at(c, title) } else { text_at(c, c.u32(u.wrapping_add(ws.at_of.epan_uat_filename))) }
+}
+
+priv fn kind_of(mut c: rt.Cx, name: str) -> Option<Kind> needs { rt.World } fails { rt.Thrown } {
+    if name.starts_with("uat,") {
+        let p = give_text(mut c, name[4..name.len()])
+        let u = c.uat_get_table_by_name(p)?
+        if u == 0 { u = c.uat_find(p)? }
+        c.free(p)
+        return if u == 0 { .None } else { .Some(.Uat { at: u }) }
+    }
+    match name {
+        "uats" => .Some(.Names)
+        "colours" => .Some(.Colours)
+        "tags" => .Some(.Tags)
+        "filters,display" => .Some(.Filters { list: ws.at_of.DFILTER_LIST })
+        "filters,capture" => .Some(.Filters { list: ws.at_of.CFILTER_LIST })
+        "filters,macros" => .Some(.Filters { list: ws.at_of.DMACROS_LIST })
+        _ => .None
+    }
+}
+/// The name of its file in a profile.
+priv fn file_of(c: rt.Cx, k: Kind) -> str {
+    match k {
+        .Names => ""
+        .Uat { at } => text_at(c, c.u32(at.wrapping_add(ws.at_of.epan_uat_filename)))
+        .Colours => "coloring_rules.jsonc"
+        .Tags => "tagrules.jsonc"
+        .Filters { list } => if list == ws.at_of.DFILTER_LIST { "dfilters" } else if list == ws.at_of.CFILTER_LIST { "cfilters" } else { "dmacros" }
+    }
+}
+/// Whether each profile has its own.
+priv fn is_in_profile(c: rt.Cx, k: Kind) -> bool { if k is .Uat { at } { c.bool(at.wrapping_add(ws.at_of.epan_uat_from_profile)) } else { true } }
+
+pub fn is_there(mut c: rt.Cx, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    let yes = c.file_exists(p)?
+    c.free(p)
+    yes
+}
+/// Where the profile's own file of this name is, or will be.
+pub fn own_path(mut c: rt.Cx, file: str, in_profile: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    let n = give_text(mut c, file)
+    let p = c.get_persconffile_path(n, in_profile, c.application_configuration_environment_prefix()?)?
+    c.free(n)
+    let t = text_at(c, p)
+    c.g_free(p)?
+    t
+}
+/// Where the file of this name is that came with the program.
+pub fn default_path(mut c: rt.Cx, file: str) -> str needs { rt.World } fails { rt.Thrown } { "${text_at(c, c.get_datafile_dir(c.application_configuration_environment_prefix()?)?)}/$file" }
+
+/// Whether the current profile takes what it does not have from its parents' files of this name.
+pub fn has_parent_rows(mut c: rt.Cx, file: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let n = give_text(mut c, file)
+    let yes = c.profile_get_include_parent(c.application_configuration_environment_prefix()?, 0, n)?
+    c.free(n)
+    yes
+}
+/// Changes that. Gives back what went wrong.
+pub fn keep_parent_rows(mut c: rt.Cx, file: str, on: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    if on == has_parent_rows(mut c, file)? { return "" }
+    let n = give_text(mut c, file)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let ok = c.profile_set_include_parent(c.application_configuration_environment_prefix()?, 0, n, on, e)?
+    c.free(n)
+    let why = if ok { "" } else { take_text(mut c, c.u32(e)) }
+    c.leave(e)
+    why
+}
+
+/// The files of this name of the parent profiles, the nearest first, each with the name of the profile.
+@overflow(wrap)
+priv fn parent_files(mut c: rt.Cx, file: str) -> Vec<(str, str)> needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.set_u32(fp + 4, 0)
+    let n = give_text(mut c, file)
+    let seen = c.profile_inherit_seen_new()?
+    let _ = c.profile_inherit_read_layers(c.application_configuration_environment_prefix()?, n, 0, true, true, seen, ws.f.cb_note_layer, fp, fp + 4)?
+    c.profile_inherit_seen_free(seen)?
+    c.free(n)
+    c.g_free(c.u32(fp + 4))?
+    let v: Vec<(str, str)> = []
+    let name = ""
+    for p in list_at(c, c.u32(fp)) {
+        let t = take_text(mut c, p)
+        if name.is_empty() { name = t } else { v.push((name, t)); name = "" }
+    }
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    v
+}
+/// Told of each parent profile that has the file: notes the name of the profile and the path.
+pub fn rt.Cx.cb_note_layer(mut c: rt.Cx, layer: u32, path: u32, _filename: u32, _seen: u32, list: u32, _err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(list, c.g_slist_append(c.u32(list), c.g_strdup(c.u32(layer.wrapping_add(ws.at_of.profile_inherit_layer_t_source)))?)?)
+    c.set_u32(list, c.g_slist_append(c.u32(list), c.g_strdup(path)?)?)
+    true
+}
+
+fn table_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    match kind_of(mut c, r.name)? {
+        .None => "There is no such table."
+        .Some(k) => { load_rows(mut c, mut r, k)?; "" }
+    }
+}
+priv fn load_rows(mut c: rt.Cx, mut r: Report, k: Kind) needs { rt.World } fails { rt.Thrown } {
+    r.rows = own_rows(mut c, k)?
+    if !(k is .Names) && has_parent_rows(mut c, file_of(c, k))? { for w in rows_of_parents(mut c, k)? { r.rows.push(Row { key: r.rows.len(), cells: w.clone(), fixed: true }) } }
+    r.next_key = r.rows.len()
+}
+
+/// The rows of the profile itself.
+@overflow(wrap)
+priv fn own_rows(mut c: rt.Cx, k: Kind) -> Vec<Row> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Row> = []
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    match k {
+        .Names => {
+            c.uat_foreach_table(ws.f.cb_note_module, fp)?
+            for u in list_at(c, c.u32(fp)) { v.push(Row { key: v.len(), cells: [text_at(c, c.u32(u)), text_at(c, c.u32(u + ws.at_of.epan_uat_filename)), "${c.u32(c.u32(u + ws.at_of.epan_uat_raw_data) + 4)}"] }) }
+        }
+        .Uat { at } => { for i in 0..c.u32(c.u32(at + ws.at_of.epan_uat_raw_data) + 4) { if !c.uat_record_is_inherited(at, i)? { v.push(Row { key: v.len(), cells: record_cells(mut c, at, i)? }) } } }
+        .Colours => {
+            c.color_filters_clone(fp, ws.f.cb_note_rule)?
+            for f in list_at(c, c.u32(fp)) {
+                // Colours that last until the program ends are not rules.
+                if !is_lasting(c, f) && c.u32(f + ws.at_of.color_filter_t_source_profile) == 0 { v.push(Row { key: v.len(), cells: colour_cells(c, f) }) }
+                c.color_filter_delete(f)?
+            }
+        }
+        .Tags => { for w in rows_from(mut c, k, own_path(mut c, "tagrules.jsonc", true)?)?.0 { v.push(Row { key: v.len(), cells: w.clone() }) } }
+        .Filters { list } => {
+            let l = c.ws_filter_list_read_own(list, c.application_configuration_environment_prefix()?)?
+            // The library has them the other way round.
+            let all = list_at(c, c.u32(l + 4))
+            for i in 0..all.len() {
+                let f = all[all.len() - 1 - i]
+                v.push(Row { key: i, cells: [text_at(c, c.u32(f + ws.at_of.filter_def_name)), text_at(c, c.u32(f + ws.at_of.filter_def_strval))] })
+            }
+            c.ws_filter_list_free(l)?
+        }
+    }
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    v
+}
+@overflow(wrap)
+priv fn record_cells(mut c: rt.Cx, at: u32, i: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let rec = c.u32(c.u32(at + ws.at_of.epan_uat_raw_data)) + i * c.u32(at + ws.at_of.epan_uat_record_size)
+    let cells: Vec<str> = []
+    for j in 0..c.u32(at + ws.at_of.epan_uat_ncols) {
+        let p = c.uat_fld_tostr(rec, field_at(c, at, j))?
+        cells.push(take_text(mut c, p))
+    }
+    cells
+}
+priv fn is_lasting(c: rt.Cx, f: u32) -> bool { text_at(c, c.u32(f.wrapping_add(ws.at_of.color_filter_t_filter_name))).starts_with("___conversation_color_filter___") }
+priv fn yes(b: bool) -> str { if b { "TRUE" } else { "FALSE" } }
+@overflow(wrap)
+priv fn colour_cells(c: rt.Cx, f: u32) -> Vec<str> {
+    [
+        yes(c.bool(f + ws.at_of.color_filter_t_enabled)), text_at(c, c.u32(f + ws.at_of.color_filter_t_filter_name)), text_at(c, c.u32(f + ws.at_of.color_filter_t_filter_text))
+        hex_colour(colour_at(c, f + ws.at_of.color_filter_t_fg_color)), hex_colour(colour_at(c, f + ws.at_of.color_filter_t_bg_color))
+    ]
+}
+@overflow(wrap)
+priv fn tag_cells(c: rt.Cx, f: u32) -> Vec<str> {
+    [
+        yes(!c.bool(f + ws.at_of.tag_rule_t_disabled)), text_at(c, c.u32(f + ws.at_of.tag_rule_t_rule_name)), text_at(c, c.u32(f + ws.at_of.tag_rule_t_filter_text))
+        text_at(c, c.u32(f + ws.at_of.tag_rule_t_tag_content)), text_at(c, c.u32(f + ws.at_of.tag_rule_t_tag_url)), text_at(c, c.u32(f + ws.at_of.tag_rule_t_comment))
+    ]
+}
+
+/// The rows of such a file, and what is wrong with it.
+@overflow(wrap)
+priv fn rows_from(mut c: rt.Cx, k: Kind, path: str) -> (Vec<Vec<str>>, str) needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Vec<str>> = []
+    let why = ""
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.set_u32(fp + 4, 0)
+    let p = give_text(mut c, path)
+    match k {
+        .Names => {}
+        .Uat { at } => {
+            // The library can read it only into the table itself, so what is there is read again afterwards.
+            c.uat_clear(at)?
+            if !c.uat_load(at, p, c.application_configuration_environment_prefix()?, fp + 4)? { why = take_text(mut c, c.u32(fp + 4)) }
+            for i in 0..c.u32(c.u32(at + ws.at_of.epan_uat_raw_data) + 4) { v.push(record_cells(mut c, at, i)?) }
+            let _ = load_again(mut c, at)?
+        }
+        .Colours => {
+            if !c.color_filters_import(p, fp, fp + 4, ws.f.cb_note_rule)? { why = take_text(mut c, c.u32(fp + 4)) }
+            for f in list_at(c, c.u32(fp)) { if !is_lasting(c, f) { v.push(colour_cells(c, f)) }; c.color_filter_delete(f)? }
+        }
+        .Tags => if is_there(mut c, path)? {
+            c.set_u32(fp, c.tag_rules_read_path(p, fp + 4)?)
+            if c.u32(fp + 4) != 0 { why = take_text(mut c, c.u32(fp + 4)) }
+            for f in list_at(c, c.u32(fp)) { v.push(tag_cells(c, f)); c.tag_rule_delete(f)? }
+        }
+        .Filters { list } => { v = filters_in(std.text.from_utf8_lossy(read_all(mut c, path))) }
+    }
+    c.free(p)
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    (v, why)
+}
+/// A user table as the files have it. Gives back what went wrong.
+@overflow(wrap)
+priv fn load_again(mut c: rt.Cx, at: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    c.uat_clear(at)?
+    let why = if c.uat_load(at, 0, c.application_configuration_environment_prefix()?, e)? { "" } else { take_text(mut c, c.u32(e)) }
+    c.leave(e)
+    why
+}
+/// The lines of `dfilters` and its like: a name between quotes, with \ before a quote or another \, and the filter.
+fn filters_in(text: str) -> Vec<Vec<str>> {
+    let v: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        let b = std.bytes.of_str(line)
+        let i: u64 = 0
+        while i < b.len() && (b[i] == ' ' || b[i] == 9) { i = i + 1 }
+        if i == b.len() || b[i] != '"' { continue }
+        i = i + 1
+        let name = std.bytes.Bytes.with_capacity(64)
+        while i < b.len() && b[i] != '"' { if b[i] == '\\' && i + 1 < b.len() { i = i + 1 }; name.push_byte(b[i]); i = i + 1 }
+        if i + 1 >= b.len() { continue }
+        v.push([std.text.from_utf8_lossy(name.view_of()), line[i + 1..b.len()].trim().clone()])
+    }
+    v
+}
+
+/// The rows that the parent profiles have, the nearest first, each with the name of its profile behind it.
+priv fn rows_of_parents(mut c: rt.Cx, k: Kind) -> Vec<Vec<str>> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Vec<str>> = []
+    if !is_in_profile(c, k) { return v }
+    let (any, same) = keys_of(mut c, k)?
+    let ids: Vec<str> = []
+    for one in columns_of(mut c, k)? { ids.push(one.id.clone()) }
+    let off = off_column(c, k)
+    for (name, path) in parent_files(mut c, file_of(c, k))? {
+        let old = v.len()
+        for w in rows_from(mut c, k, path)?.0 {
+            // What a parent has turned off is not taken from it, nor what a nearer one has already.
+            if off < w.len() && w[off] == "FALSE" { continue }
+            let hidden = false
+            for i in 0..old { if is_same(v[i], w, ids, any, same) { hidden = true; break } }
+            if hidden { continue }
+            let all = w.clone()
+            all.push(name.clone())
+            v.push(move all)
+        }
+    }
+    v
+}
+/// The column whose check box turns a row off.
+priv fn off_column(c: rt.Cx, k: Kind) -> u64 {
+    match k {
+        .Colours | .Tags => 0
+        .Uat { at } => { let i = c.i32(at.wrapping_add(ws.at_of.epan_uat_enabled_field)); if i < 0 { 0xFFFFFFFFu64 } else { i.to_u64() } }
+        _ => 0xFFFFFFFFu64
+    }
+}
+/// When a row takes the place of another: when any of these columns is equal, or all of them.
+@overflow(wrap)
+priv fn keys_of(mut c: rt.Cx, k: Kind) -> (bool, Vec<str>) needs { rt.World } fails { rt.Thrown } {
+    match k {
+        .Names => (false, [])
+        .Colours | .Tags => (true, ["name", "filter"])
+        .Filters { list } => if list == ws.at_of.DMACROS_LIST { (false, ["name"]) } else { (true, ["name", "filter"]) }
+        .Uat { at } => {
+            let v: Vec<str> = []
+            let keys = c.u32(at + ws.at_of.epan_uat_key_fields)
+            let n = if keys == 0 { 0u32 } else { c.u32(keys + 4) }
+            for i in 0..(if n == 0 { c.u32(at + ws.at_of.epan_uat_ncols) } else { n }) {
+                v.push(text_at(c, c.u32(field_at(c, at, if n == 0 { i } else { c.u32(c.u32(keys) + i * 4) }) + ws.at_of._uat_field_t_name)))
+            }
+            (false, move v)
+        }
+    }
+}
+/// Whether one row takes the place of the other.
+pub fn is_same(a: Vec<str>, b: Vec<str>, ids: Vec<str>, any: bool, same: Vec<str>) -> bool {
+    for i in 0..std.num.min(ids.len(), std.num.min(a.len(), b.len())) {
+        if !same.contains(ids[i]) { continue }
+        if (a[i] == b[i]) == any { return any }
+    }
+    !any && !same.is_empty()
+}
+
+/// The library hands out a colouring rule; whoever asked for it owns it.
+pub fn rt.Cx.cb_note_rule(mut c: rt.Cx, colorf: u32, list: u32) needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(list, c.g_slist_append(c.u32(list), colorf)?)
+}
+
+/// The `uat_field_t` of a column.
+@overflow(wrap) priv fn field_at(c: rt.Cx, uat: u32, i: u32) -> u32 { c.u32(uat + ws.at_of.epan_uat_fields) + i * ws.at_of.size__uat_field_t }
+
+priv fn hex_colour(v: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(7)
+    o.push_str("#")
+    for i in 0..6 { o.push_byte(b"0123456789abcdef"[((v >> ((5 - i) * 4).to_u32()) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(o.view_of())
+}
+/// "#rrggbb" into a `color_t`.
+@overflow(wrap) priv fn put_colour(mut c: rt.Cx, p: u32, s: str) {
+    let v = 0u32
+    for b in hex_bytes(s) { v = (v << 8) | b.to_u32() }
+    for i in 0..3u32 { c.set_u16(p + i * 2, (((v >> (16 - i * 8)) & 255) * 257).to_u16()) }
+}
+
+// ---------------------------------------------------------------------------
+// What the window sees
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn columns_of(mut c: rt.Cx, k: Kind) -> Vec<vamptap.data.Column> needs { rt.World } fails { rt.Thrown } {
+    match k {
+        .Names => [col("name", "Table", .Text), col("file", "File", .Text), col("rows", "Entries", .Count)]
+        .Colours => [
+            cell_col("enabled", "On", .Switch), cell_col("name", "Name", .Line), cell_col("filter", "Filter", .Filter { capture: false })
+            cell_col("fg", "Foreground", .Colour), cell_col("bg", "Background", .Colour)
+        ]
+        .Tags => [
+            cell_col("enabled", "On", .Switch), cell_col("name", "Name", .Line), cell_col("filter", "Filter", .Filter { capture: false })
+            cell_col("tag", "Tag", .Line), cell_col("link", "Link", .Line), cell_col("comment", "Comment", .Line)
+        ]
+        .Filters { list } => if list == ws.at_of.DMACROS_LIST { [cell_col("name", "Macro Name", .Line), cell_col("filter", "Macro Expression", .Line)] } else {
+            [cell_col("name", "Filter Name", .Line), cell_col("filter", "Filter Expression", .Filter { capture: list == ws.at_of.CFILTER_LIST })]
+        }
+        .Uat { at } => {
+            let v: Vec<vamptap.data.Column> = []
+            for i in 0..c.u32(at + ws.at_of.epan_uat_ncols) {
+                let f = field_at(c, at, i)
+                let how: vamptap.data.Control = match c.u32(f + ws.at_of._uat_field_t_mode) {
+                    ws.at_of.PT_TXTMOD_ENUM => .Choice { names: value_names(c, c.u32(f + ws.at_of._uat_field_t_fld_data)) }
+                    ws.at_of.PT_TXTMOD_COLOR => .Colour
+                    ws.at_of.PT_TXTMOD_FILENAME => .File { save: false }
+                    ws.at_of.PT_TXTMOD_DIRECTORYNAME => .Folder
+                    ws.at_of.PT_TXTMOD_DISPLAY_FILTER => .Filter { capture: false }
+                    ws.at_of.PT_TXTMOD_BOOL => .Switch
+                    _ => .Line
+                }
+                v.push(cell_col(text_at(c, c.u32(f + ws.at_of._uat_field_t_name)), text_at(c, c.u32(f + ws.at_of._uat_field_t_title)), how))
+            }
+            v
+        }
+    }
+}
+priv fn cell_col(id: str, title: str, how: vamptap.data.Control) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), cell: how.clone() } }
+
+/// The names of a `value_string`.
+@overflow(wrap) priv fn value_names(c: rt.Cx, list: u32) -> Vec<str> {
+    let v: Vec<str> = []
+    let at = list
+    while at != 0 && c.u32(at + 4) != 0 { v.push(text_at(c, c.u32(at + 4))); at = at + 8 }
+    v
+}
+
+fn table_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let k = match kind_of(mut c, r.name)? { .Some(k) => k, .None => { return [] } }
+    let columns = columns_of(mut c, k)?
+    let n = columns.len()
+    let from = col("from", "From", .Text)
+    from.shown = false
+    columns.push(move from)
+    let f = Filler.new(move columns)
+    let any = false
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        f.row(row.key, 0)
+        for j in 0..n { f.text(if j < row.cells.len() { row.cells[j] } else { "" }) }
+        f.text(if n < row.cells.len() { row.cells[n] } else { "" })
+        f.sheet.fixed.push(row.fixed)
+        if row.fixed { any = true }
+    }
+    if !any { f.sheet.fixed = [] }
+    // A window that has several of these tables knows by it which one came.
+    f.sheet.note = r.name.clone()
+    if k is .Names { return [.Sheet { of: move f.sheet }] }
+    [.Sheet { of: move f.sheet }, .Form { of: facts_of(mut c, k)? }]
+}
+
+pub fn fact(id: str, label: str, control: vamptap.data.Control, value: str) -> vamptap.data.Item {
+    vamptap.data.Item { id: id.clone(), label: label.clone(), help: "", control: control.clone(), value: value.clone(), first: "", fault: "" }
+}
+/// What there is to know of any file of a profile that is a table: where it is, whether the parents count, who else has one.
+pub fn file_facts(mut c: rt.Cx, file: str, older: str, in_profile: bool) -> Vec<vamptap.data.Item> needs { rt.World } fails { rt.Thrown } {
+    let path = own_path(mut c, file, in_profile)?
+    if !older.is_empty() && !is_there(mut c, path)? { let p = own_path(mut c, older, in_profile)?; if is_there(mut c, p)? { path = p } }
+    let v: Vec<vamptap.data.Item> = [fact("file", "File", .Note, path), fact("defaults", "", .Note, yes(!is_there(mut c, path)?))]
+    if !in_profile { return v }
+    if c.profile_has_parent(0)? { v.push(fact("parent", "Include the parent profile", .Switch, yes(has_parent_rows(mut c, file)?))) }
+    let (names, paths) = sources_of(mut c, file, older)?
+    v.push(fact("sources", "Copy from", .Choice { names }, paths))
+    v
+}
+/// The profiles that have a file of this name with something in it, and the paths of these files, one a line.
+@overflow(wrap)
+priv fn sources_of(mut c: rt.Cx, file: str, older: str) -> (Vec<str>, str) needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let now = text_at(c, c.get_profile_name()?)
+    let own: Vec<(str, str)> = []
+    let global: Vec<(str, str)> = []
+    let first = default_path(mut c, file)?
+    if is_there(mut c, first)? { global.push(("System default", first)) }
+    for d in list_at(c, c.profile_get_list()?) {
+        let of_all = c.bool(d + ws.at_of.profile_def_is_global)
+        let name = text_at(c, c.u32(d + ws.at_of.profile_def_name))
+        if !of_all && name == now { continue }
+        let p = c.get_profile_dir(prefix, c.u32(d + ws.at_of.profile_def_name), of_all)?
+        let dir = take_text(mut c, p)
+        for one in [file.clone(), older.clone()] {
+            if one.is_empty() { continue }
+            let path = give_text(mut c, "$dir/$one")
+            let good = c.config_file_exists_with_entries(path, 35i8)?
+            c.free(path)
+            if !good { continue }
+            if of_all { global.push(("$name (global)", "$dir/$one")) } else { own.push((name.clone(), "$dir/$one")) }
+            break
+        }
+    }
+    let names: Vec<str> = []
+    let paths = ""
+    for (n, p) in own { names.push(n.clone()); paths = if paths.is_empty() { p.clone() } else { "$paths\n$p" } }
+    for (n, p) in global { names.push(n.clone()); paths = if paths.is_empty() { p.clone() } else { "$paths\n$p" } }
+    (names, paths)
+}
+
+@overflow(wrap)
+priv fn facts_of(mut c: rt.Cx, k: Kind) -> vamptap.data.Form needs { rt.World } fails { rt.Thrown } {
+    let v = file_facts(mut c, file_of(c, k), if k is .Colours { "colorfilters" } else { "" }, is_in_profile(c, k))?
+    if k is .Uat { at } { v.push(fact("title", "", .Note, text_at(c, c.u32(at.wrapping_add(ws.at_of.epan_uat_name))))) }
+    let (any, same) = keys_of(mut c, k)?
+    v.push(fact("same", "", .Note, "${if any { "any" } else { "all" }} ${std.text.join(same, " ")}"))
+    v.push(fact("blank", "", .Note, rows_text([blank_of(mut c, k)?])))
+    let off = off_column(c, k)
+    if off < 1000 { v.push(fact("off", "", .Note, columns_of(mut c, k)?[off].id)) }
+    if k is .Uat { at } {
+        for i in 0..c.u32(at + ws.at_of.epan_uat_ncols) {
+            let f = field_at(c, at, i)
+            let one = fact("help.${text_at(c, c.u32(f + ws.at_of._uat_field_t_name))}", "", .Note, "")
+            one.help = text_at(c, c.u32(f + ws.at_of._uat_field_t_desc))
+            v.push(move one)
+        }
+    }
+    if k is .Tags {
+        let p = c.enter(16)?
+        let _ = c.tag_rules_get_prefs(p)?
+        let sep = c.u8(p)
+        v.push(fact("separator", "Separator", .Line, if sep == 0 { "" } else { std.text.from_utf8_lossy([sep].to_vec()) }))
+        let size = c.u32(p + ws.at_of.tag_prefs_t_emoji_size)
+        v.push(fact("emoji_size", "Emoji size", .Choice { names: ["100%", "90%", "80%", "70%", "60%", "50%"] }, "${if size == 0 { 100u32 } else { size }}%"))
+        v.push(fact("link_click", "Follow link", .Choice { names: LINK_CLICKS.to_vec() }, match c.u32(p + ws.at_of.tag_prefs_t_link_click) { ws.at_of.TAG_LINK_CLICK_SINGLE => LINK_CLICKS[1], ws.at_of.TAG_LINK_CLICK_NONE => LINK_CLICKS[2], _ => LINK_CLICKS[0] }.clone()))
+        c.leave(p)
+    }
+    vamptap.data.Form { title: file_of(c, k), items: move v, ok: "OK" }
+}
+/// The row that "Add" makes.
+@overflow(wrap)
+priv fn blank_of(mut c: rt.Cx, k: Kind) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    match k {
+        .Names => []
+        .Colours => ["TRUE", "New coloring rule", "", "#000000", "#ffffff"]
+        .Tags => ["TRUE", "New tagging rule", "", "", "", ""]
+        .Filters { list } => if list == ws.at_of.DMACROS_LIST { ["eq_example_com", "$$1 == host.example.com"] } else if list == ws.at_of.CFILTER_LIST { ["New capture filter", "ip host host.example.com"] } else { ["New display filter", "ip.host == host.example.com"] }
+        .Uat { .. } => {
+            let off = off_column(c, k)
+            let v: Vec<str> = []
+            for x in columns_of(mut c, k)? {
+                v.push(match x.cell { .Switch => yes(v.len() == off), .Choice { names } => if names.is_empty() { "" } else { names[0].clone() }, _ => "" })
+            }
+            v
+        }
+    }
+}
+pub const LINK_CLICKS: [str; 3] = ["Shift+Command+Click", "Click", "Right-click only"]
+
+/// What is wrong with a row: the column and why.
+@overflow(wrap)
+priv fn faults_of(mut c: rt.Cx, k: Kind, cells: Vec<str>) -> Vec<(u16, str)> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<(u16, str)> = []
+    match k {
+        .Names => {}
+        .Uat { at } => {
+            let rec = record_of(mut c, at, cells, mut v)?
+            free_record(mut c, at, rec)?
+        }
+        .Colours | .Tags => {
+            // A rule that is off may be anything.
+            if cells[0] == "TRUE" && fault_in(mut c, cells[2])? is .Some(e) { v.push((2u16, e)) }
+            if k is .Colours && cells[1].contains("@") { v.push((1u16, "A name cannot have “@” in it.")) }
+        }
+        .Filters { list } => {
+            let macros = list == ws.at_of.DMACROS_LIST
+            if cells[0].trim().is_empty() { v.push((0u16, "The name is missing.")) } else if cells[0].contains("\"") { v.push((0u16, "A name cannot have a quote in it.")) } else if macros {
+                for b in std.bytes.of_str(cells[0]) { if !(b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { v.push((0u16, "The name of a macro is made of letters, digits and _.")); break } }
+            }
+            if cells[1].trim().is_empty() { v.push((1u16, if macros { "The macro is missing." } else { "The filter is missing." })) } else if list == ws.at_of.DFILTER_LIST { if fault_in(mut c, cells[1])? is .Some(e) { v.push((1u16, e)) } }
+        }
+    }
+    v
+}
+@overflow(wrap)
+priv fn fault_in(mut c: rt.Cx, filter: str) -> Option<str> needs { rt.World } fails { rt.Thrown } {
+    if filter.trim().is_empty() { return .None }
+    let fp = c.enter(16)?
+    let p = give_text(mut c, filter)
+    c.set_u32(fp, 0)
+    c.set_u32(fp + 4, 0)
+    let ok = c.dfilter_compile_full(p, fp, fp + 4, 6, CF)?
+    c.free(p)
+    let e: Option<str> = .None
+    if ok { c.dfilter_free(c.u32(fp))? } else if c.u32(fp + 4) != 0 {
+        e = .Some(text_at(c, c.u32(c.u32(fp + 4) + ws.at_of.df_error_t_msg)))
+        c.df_error_free(fp + 4)?
+    }
+    c.leave(fp)
+    e
+}
+
+/// Makes a record of a user table out of text, and says what the table thinks of it.
+@overflow(wrap)
+priv fn record_of(mut c: rt.Cx, at: u32, cells: Vec<str>, mut wrong: Vec<(u16, str)>) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let rec = c.g_malloc0(c.u32(at + ws.at_of.epan_uat_record_size))?
+    let e = c.enter(16)?
+    for i in 0..std.num.min(cells.len().to_u32(), c.u32(at + ws.at_of.epan_uat_ncols)) {
+        let f = field_at(c, at, i)
+        let hex = c.u32(f + ws.at_of._uat_field_t_mode) == ws.at_of.PT_TXTMOD_HEXBYTES
+        let b = if hex { hex_bytes(cells[i.to_u64()]) } else { std.bytes.of_str(cells[i.to_u64()]) }
+        let p = give_bytes(mut c, b)
+        let n = b.len()
+        let data = c.u32(f + ws.at_of._uat_field_t_fld_data)
+        let chk = c.u32(f + ws.at_of._uat_field_t_cb_chk)
+        c.set_u32(e, 0)
+        if chk != 0 && (c.call(chk, [rec.to_u64(), p.to_u64(), n, c.u32(f + ws.at_of._uat_field_t_cbdata_chk).to_u64(), data.to_u64(), e.to_u64()])? & 255) == 0 { wrong.push((i.to_u16(), take_text(mut c, c.u32(e)))) }
+        let _ = c.call(c.u32(f + ws.at_of._uat_field_t_cb_set), [rec.to_u64(), p.to_u64(), n, c.u32(f + ws.at_of._uat_field_t_cbdata_set).to_u64(), data.to_u64()])?
+        c.free(p)
+    }
+    // Only when each value is right is it asked whether they go together.
+    let check = c.u32(at + ws.at_of.epan_uat_update_cb)
+    c.set_u32(e, 0)
+    if wrong.is_empty() && check != 0 && (c.call(check, [rec.to_u64(), e.to_u64()])? & 255) == 0 { wrong.push((0u16, take_text(mut c, c.u32(e)))) }
+    c.leave(e)
+    rec
+}
+priv fn free_record(mut c: rt.Cx, at: u32, rec: u32) needs { rt.World } fails { rt.Thrown } {
+    let f = c.u32(at.wrapping_add(ws.at_of.epan_uat_free_cb))
+    if f != 0 { let _ = c.call(f, [rec.to_u64()])? }
+    c.g_free(rec)?
+}
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let half: Option<u8> = .None
+    for b in std.bytes.of_str(s) {
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { continue }
+        match half { .Some(h) => { v.push(h * 16 + d); half = .None }, .None => { half = .Some(d) } }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// What the window asks
+// ---------------------------------------------------------------------------
+
+fn table_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let k = match kind_of(mut c, r.name)? { .Some(k) => k, .None => { return .Nothing } }
+    match verb {
+        // For the pages of the preferences: src/gui/desk/forms.blood.
+        "all" | "column types" => settings_do(mut c, mut r, verb, keys, value)?
+        "apply" => {
+            let (form, rows) = cut_in_two(value)
+            apply_table(mut c, mut r, k, pairs_in(form), rows_in(rows))?
+        }
+        "check" => {
+            let v: Vec<Vec<str>> = []
+            let rows = rows_in(value)
+            for i in 0..std.num.min(rows.len(), keys.len()) { for (at, text) in faults_of(mut c, k, rows[i])? { v.push(["${keys[i]}", "$at", text.clone()]) } }
+            .Text { text: rows_text(v) }
+        }
+        "from" => {
+            let (rows, why) = rows_from(mut c, k, value)?
+            if why.is_empty() || !rows.is_empty() { .Text { text: rows_text(rows) } } else { .Wrong { text: why } }
+        }
+        "parent" => .Text { text: rows_text(if value == "1" { rows_of_parents(mut c, k)? } else { rows_from(mut c, k, default_path(mut c, file_of(c, k))?)?.0 }) }
+        "export" => {
+            let (path, rows) = cut_in_two(value)
+            let why = export_rows(mut c, k, path, rows_in(rows))?
+            if why.is_empty() { .Text { text: path } } else { .Wrong { text: why } }
+        }
+        _ => .Nothing
+    }
+}
+
+/// Where the row with this key is, the number of rows if there is none.
+pub fn place_of(rows: Vec<Row>, key: u64) -> u64 {
+    for i in 0..rows.len() { if rows[i].key == key { return i } }
+    rows.len()
+}
+
+/// A `color_filter_t` or a `tag_rule_t` out of the cells, `from` being the profile it comes from.
+@overflow(wrap)
+priv fn rule_of(mut c: rt.Cx, k: Kind, cells: Vec<str>, from: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let given: Vec<u32> = []
+    for t in cells { given.push(give_text(mut c, t)) }
+    let rule = 0u32
+    let source = 0u32
+    if k is .Colours {
+        let fp = c.enter(16)?
+        put_colour(mut c, fp, cells[4])
+        put_colour(mut c, fp + 8, cells[3])
+        rule = c.color_filter_new(given[1], given[2], fp, fp + 8, cells[0] == "TRUE")?
+        source = rule + ws.at_of.color_filter_t_source_profile
+        c.leave(fp)
+    } else {
+        rule = c.tag_rule_new(given[1], given[2], given[3], given[4], given[5])?
+        c.set_bool(rule + ws.at_of.tag_rule_t_disabled, cells[0] != "TRUE")
+        source = rule + ws.at_of.tag_rule_t_source_profile
+    }
+    for p in given { c.free(p) }
+    if !from.is_empty() { let p = give_text(mut c, from); c.set_u32(source, c.g_strdup(p)?); c.free(p) }
+    rule
+}
+@overflow(wrap)
+priv fn export_rows(mut c: rt.Cx, k: Kind, path: str, rows: Vec<Vec<str>>) -> str needs { rt.World } fails { rt.Thrown } {
+    if !(k is .Colours || k is .Tags) { return "" }
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    c.set_u32(e + 4, 0)
+    for w in rows { c.set_u32(e + 4, c.g_slist_append(c.u32(e + 4), rule_of(mut c, k, w, "")?)?) }
+    let p = give_text(mut c, path)
+    let ok = if k is .Colours { c.color_filters_export(p, c.u32(e + 4), false, c.application_flavor_name_proper()?, e)? } else { c.tag_rules_export_list(c.u32(e + 4), p, e)? }
+    c.free(p)
+    drop_rules(mut c, k, c.u32(e + 4))?
+    let why = if ok { "" } else { take_text(mut c, c.u32(e)) }
+    c.leave(e)
+    why
+}
+priv fn drop_rules(mut c: rt.Cx, k: Kind, list: u32) needs { rt.World } fails { rt.Thrown } {
+    for f in list_at(c, list) { if k is .Colours { c.color_filter_delete(f)? } else { c.tag_rule_delete(f)? } }
+    c.g_slist_free(list)?
+}
+
+/// Puts all rows into the library, if none is wrong, and writes the file.
+@overflow(wrap)
+priv fn apply_table(mut c: rt.Cx, mut r: Report, k: Kind, form: Vec<(str, str)>, rows: Vec<Vec<str>>) -> Done needs { rt.World } fails { rt.Thrown } {
+    for w in rows { for (_, text) in faults_of(mut c, k, w)? { return .Settle { effect: 0, said: "${if w.len() > 1 && !(k is .Uat { .. } || k is .Filters { .. }) { w[1] } else { w[0] }}: $text" } } }
+    let prefix = c.application_configuration_environment_prefix()?
+    let file = file_of(c, k)
+    let effect = 0u32
+    let said = ""
+    let with_parents = if value_in(form, "parent").is_empty() { has_parent_rows(mut c, file)? } else { value_in(form, "parent") == "TRUE" }
+    // No rows are written only where they take the place of some: a profile without a file goes on with those that came with the
+    // program, or its parent's.
+    let own = file_facts(mut c, file, if k is .Colours { "colorfilters" } else { "" }, is_in_profile(c, k))?[0].value.clone()
+    let there = is_there(mut c, own)?
+    let writes = !rows.is_empty() || (if there { !rows_from(mut c, k, own)?.0.is_empty() } else { !with_parents && is_there(mut c, default_path(mut c, file)?)? })
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    match k {
+        .Names => {}
+        .Uat { at } => {
+            c.uat_clear(at)?
+            for w in rows {
+                let wrong: Vec<(u16, str)> = []
+                let rec = record_of(mut c, at, w, mut wrong)?
+                let _ = c.uat_add_record(at, rec, wrong.is_empty())?
+                free_record(mut c, at, rec)?
+            }
+            c.uat_own_records_edited(at)?
+            c.set_bool(at + ws.at_of.epan_uat_changed, true)
+            if writes { c.set_bool(at + ws.at_of.epan_uat_own_read, true) }
+            if !c.uat_save(at, prefix, fp)? { said = take_text(mut c, c.u32(fp)) }
+            let why = keep_parent_rows(mut c, file, with_parents)?
+            if said.is_empty() { said = why }
+            // Read back, so that the rows of parent profiles are behind them again.
+            why = load_again(mut c, at)?
+            if said.is_empty() { said = why }
+            let flags = c.u32(at + ws.at_of.epan_uat_flags)
+            if (flags & 1) != 0 || file == "rsa_keys" { effect = EFFECT_PACKETS }
+            if (flags & 2) != 0 { effect = effect | EFFECT_FIELDS }
+        }
+        .Colours => {
+            // The colours that last until the program ends stay in front.
+            let lasting = 0u32
+            c.color_filters_clone(fp, ws.f.cb_note_rule)?
+            for f in list_at(c, c.u32(fp)) { if is_lasting(c, f) { lasting = c.g_slist_append(lasting, f)? } else { c.color_filter_delete(f)? } }
+            c.g_slist_free(c.u32(fp))?
+            let all = 0u32
+            for w in rows { all = c.g_slist_append(all, rule_of(mut c, k, w, "")?)? }
+            if with_parents {
+                let ids = ["enabled", "name", "filter"].to_vec()
+                for w in rows_of_parents(mut c, k)? {
+                    let hidden = false
+                    for o in rows { if is_same(o, w, ids, true, ["name", "filter"].to_vec()) { hidden = true; break } }
+                    if !hidden { all = c.g_slist_append(all, rule_of(mut c, k, w, w[5])?)? }
+                }
+            }
+            c.set_u32(fp, 0)
+            if !c.color_filters_apply(lasting, all, fp)? { said = take_text(mut c, c.u32(fp)) }
+            c.set_u32(fp, 0)
+            if writes && !c.color_filters_write(all, c.application_flavor_name_proper()?, prefix, fp)? { said = take_text(mut c, c.u32(fp)) }
+            drop_rules(mut c, k, all)?
+            drop_rules(mut c, k, lasting)?
+            if said.is_empty() { said = keep_parent_rows(mut c, file, with_parents)? }
+        }
+        .Tags => {
+            let _ = c.tag_rules_get_prefs(fp)?
+            let was = bytes_at(c, fp, 12).to_vec()
+            for (id, v) in form {
+                match id {
+                    "separator" => { c.set_u8(fp, if v.is_empty() { 0u8 } else { v.byte(0) }) }
+                    "emoji_size" => { c.set_u32(fp + ws.at_of.tag_prefs_t_emoji_size, (std.num.parse_u64(v.replace("%", "")) ?? 100u64).to_u32()) }
+                    "link_click" => { c.set_u32(fp + ws.at_of.tag_prefs_t_link_click, if v == LINK_CLICKS[1] { ws.at_of.TAG_LINK_CLICK_SINGLE } else if v == LINK_CLICKS[2] { ws.at_of.TAG_LINK_CLICK_NONE } else { ws.at_of.TAG_LINK_CLICK_CTRL }) }
+                    _ => {}
+                }
+            }
+            if !rows.is_empty() || bytes_at(c, fp, 12) != was || (there && writes) {
+                let all = 0u32
+                for w in rows { all = c.g_slist_append(all, rule_of(mut c, k, w, "")?)? }
+                let e = c.enter(16)?
+                c.set_u32(e, 0)
+                let made = c.create_persconffile_dir(prefix, e + 4)?
+                if made == -1 { c.g_free(c.u32(e + 4))? }
+                let p = give_text(mut c, own)
+                if !c.tag_rules_write_path(all, p, fp, e)? { said = take_text(mut c, c.u32(e)) }
+                c.free(p)
+                c.leave(e)
+                drop_rules(mut c, k, all)?
+            }
+            if said.is_empty() { said = keep_parent_rows(mut c, file, with_parents)? }
+            c.tag_rules_set_prefs(fp)?
+            c.tag_rules_reload()?
+        }
+        .Filters { list } => {
+            if writes {
+                let l = c.g_malloc0(8)?
+                c.set_u32(l, list)
+                // The library has the last one first, and writes them the other way round again.
+                for i in 0..rows.len() {
+                    let w = rows[rows.len() - 1 - i]
+                    let name = give_text(mut c, w[0].trim())
+                    let text = give_text(mut c, w[1].replace("\r", "").replace("\n", " "))
+                    c.ws_filter_list_add(l, name, text)?
+                    c.free(name)
+                    c.free(text)
+                }
+                c.ws_filter_list_write(l, prefix)?
+                c.ws_filter_list_free(l)?
+            }
+            said = keep_parent_rows(mut c, file, with_parents)?
+            if list == ws.at_of.DMACROS_LIST { c.dfilter_macro_reload(prefix)?; effect = EFFECT_FIELDS }
+        }
+    }
+    c.leave(fp)
+    // As the library has them now.
+    if said.is_empty() { load_rows(mut c, mut r, k)? }
+    .Settle { effect, said: move said }
+}
+
+// ---------------------------------------------------------------------------
+// For the graphs, whose rows change here and not in the window
+// ---------------------------------------------------------------------------
+
+/// All rows of a user table, those of the parent profiles behind.
+@overflow(wrap)
+priv fn rows_of(mut c: rt.Cx, k: Kind) -> Vec<Row> needs { rt.World } fails { rt.Thrown } {
+    if !(k is .Uat { .. }) { return own_rows(mut c, k)? }
+    let v: Vec<Row> = []
+    if k is .Uat { at } { for i in 0..c.u32(c.u32(at + ws.at_of.epan_uat_raw_data) + 4) { v.push(Row { key: i.to_u64(), cells: record_cells(mut c, at, i)?, fixed: c.uat_record_is_inherited(at, i)? }) } }
+    v
+}
+
+priv fn first_value(k: vamptap.data.Column) -> str {
+    match k.cell {
+        .Switch => "TRUE"
+        .Colour => if k.id == "bg" { "#ffffff" } else { "#000000" }
+        .Choice { names } => if names.is_empty() { "" } else { names[0].clone() }
+        _ => ""
+    }
+}
+
+pub fn change_rows(mut r: Report, columns: Vec<vamptap.data.Column>, verb: str, keys: Vec<u64>, value: str) {
+    let end = r.rows.len()
+    match verb {
+        "cell" => {
+            let i = if keys.is_empty() { end } else { place_of(r.rows, keys[0]) }
+            let tab = std.bytes.find_byte(std.bytes.of_str(value), 0, value.len(), 9)
+            if i == end || r.rows[i].fixed || tab == value.len() { return }
+            for j in 0..columns.len() { if columns[j].id == value[0..tab] { r.rows[i].cells[j] = value[tab + 1..value.len()].clone() } }
+        }
+        "add" | "copy" => {
+            let i = if keys.is_empty() { end } else { place_of(r.rows, keys[0]) }
+            let cells: Vec<str> = []
+            if verb == "copy" {
+                if i == end { return }
+                cells = r.rows[i].cells.clone()
+                i = i + 1
+            } else { for k in columns { cells.push(first_value(k)) } }
+            // Rows of a parent profile are always the last.
+            while i > 0 && r.rows[i - 1].fixed { i = i - 1 }
+            r.rows.insert(i, Row { key: r.next_key, cells: move cells }) ?? ()
+            r.next_key = r.next_key + 1
+        }
+        "remove" => { r.rows.retain({ w => w.fixed || !keys.contains(w.key) }) }
+        "move" => {
+            let moved: Vec<Row> = []
+            for w in r.rows { if !w.fixed && keys.contains(w.key) { moved.push(w.clone()) } }
+            r.rows.retain({ w => w.fixed || !keys.contains(w.key) })
+            let i = if value.is_empty() { r.rows.len() } else { place_of(r.rows, std.num.parse_u64(value) ?? 0xFFFFFFFFu64) }
+            while i > 0 && r.rows[i - 1].fixed { i = i - 1 }
+            for w in moved { r.rows.insert(i, w.clone()) ?? (); i = i + 1 }
+        }
+        _ => {}
+    }
+}

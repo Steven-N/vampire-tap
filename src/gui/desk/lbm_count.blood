@@ -1,0 +1,101 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// 29West: what the sources and receivers of a transport have sent
+// ============================================================================
+//
+// Plain counting, without the library. From Wireshark's ui/qt/lbm_lbtrm_transport_dialog.cpp and lbm_lbtru_transport_dialog.cpp,
+//   Copyright (c) 2005-2014 Informatica Corporation. All Rights Reserved.
+
+/// What a packet is. The first five come from a source, the others from a receiver.
+pub const LBM_DATA: u32 = 0
+pub const LBM_AGAIN: u32 = 1
+pub const LBM_NCF: u32 = 2
+pub const LBM_SM: u32 = 3
+pub const LBM_RST: u32 = 4
+pub const LBM_NAK: u32 = 5
+pub const LBM_ACK: u32 = 6
+pub const LBM_CREQ: u32 = 7
+
+/// Of each kind: packets, bytes, and the sequence numbers they name. Times are nanoseconds since 1970.
+struct LbmSum { frames: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0], bytes: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0], named: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0], first: i64 = 0, last: i64 = 0, any: bool = false }
+
+fn LbmSum.add(mut s: LbmSum, kind: u32, bytes: u32, named: u32, at: i64) {
+    let k = kind.to_u64()
+    s.frames[k] += 1
+    s.bytes[k] += bytes.to_u64()
+    s.named[k] += named.to_u64()
+    if !s.any || at < s.first { s.first = at }
+    if at > s.last { s.last = at }
+    s.any = true
+}
+/// Bits a second, over the time of all kinds together.
+fn LbmSum.rate(s: LbmSum, kind: u32) -> f64 {
+    let bytes = s.bytes[kind.to_u64()]
+    if bytes == 0 || s.last <= s.first { 0.0 } else { (bytes * 8).to_f64() / ((s.last - s.first).to_f64() / 1000000000.0) }
+}
+
+/// A sequence number, or a reason, in a packet. `reason` is only used where a number is refused.
+@derive(Copy) struct LbmHit { number: u32, reason: u32, frame: u32 }
+@derive(Copy, Eq) enum LbmWhat { Number, Reason, Frame }
+/// A row of the tree with the numbers. `frame` is 0 when the rows below it have the packets.
+struct LbmLine { depth: u8, what: LbmWhat, value: u32, count: u64, frame: u32 }
+
+/// Numbers in their order; below them the reasons, and below these the packets. A single packet stands in the row itself.
+fn lbm_tree(move hits: Vec<LbmHit>, reasons: bool) -> Vec<LbmLine> {
+    hits.sort_by(|a, b| -> std.Ordering { if a.number != b.number { a.number.cmp(b.number) } else if reasons && a.reason != b.reason { a.reason.cmp(b.reason) } else { a.frame.cmp(b.frame) } })
+    let out: Vec<LbmLine> = []
+    let i: u64 = 0
+    while i < hits.len() {
+        let end = i
+        while end < hits.len() && hits[end].number == hits[i].number { end += 1 }
+        if !reasons { lbm_frames(mut out, hits[i..end], 0, .Number, hits[i].number) } else {
+            out.push(LbmLine { depth: 0, what: .Number, value: hits[i].number, count: end - i, frame: 0 })
+            while i < end {
+                let stop = i
+                while stop < end && hits[stop].reason == hits[i].reason { stop += 1 }
+                lbm_frames(mut out, hits[i..stop], 1, .Reason, hits[i].reason)
+                i = stop
+            }
+        }
+        i = end
+    }
+    out
+}
+/// One row for all of these, and one for each packet if there are several.
+priv fn lbm_frames(mut out: Vec<LbmLine>, hits: [LbmHit], depth: u8, what: LbmWhat, value: u32) {
+    let one = hits[0].frame == hits[hits.len() - 1].frame
+    out.push(LbmLine { depth, what, value, count: hits.len(), frame: if one { hits[0].frame } else { 0 } })
+    if one { return }
+    for k in 0..hits.len() { if k == 0 || hits[k].frame != hits[k - 1].frame { out.push(LbmLine { depth: depth + 1, what: .Frame, value: hits[k].frame, count: 0, frame: hits[k].frame }) } }
+}
+
+fn lbm_refusal(reason: u32) -> str { match reason { 0 => "No Retry", 1 => "Ignored", 2 => "Retransmit Delay", 3 => "Shed", _ => "Unknown ($reason)" } }
+fn lbm_reset(reason: u32) -> str { if reason == 0 { "Default" } else { "Unknown ($reason)" } }
+fn lbm_request(kind: u32) -> str { if kind == 0 { "SYN" } else { "Unknown ($kind)" } }
+
+test "sums and rates" {
+    let s = LbmSum {}
+    s.add(LBM_DATA, 1000, 0, 2000000000)
+    s.add(LBM_NCF, 90, 5, 2500000000)
+    assert s.rate(LBM_DATA) == 16000.0 && s.rate(LBM_NCF) == 1440.0 && s.rate(LBM_SM) == 0.0 && s.named[2] == 5
+    let one = LbmSum {}
+    one.add(LBM_SM, 60, 0, 5)
+    assert one.rate(LBM_SM) == 0.0
+}
+
+test "numbers with their reasons and packets" {
+    let hits: Vec<LbmHit> = [LbmHit { number: 9, reason: 1, frame: 4 }, LbmHit { number: 7, reason: 2, frame: 3 }, LbmHit { number: 7, reason: 0, frame: 5 }, LbmHit { number: 7, reason: 2, frame: 6 }]
+    let t = lbm_tree(hits.clone(), true)
+    let said: str = ""
+    for l in t { said = "$said${l.depth}:${l.value}x${l.count}@${l.frame} " }
+    assert said == "0:7x3@0 1:0x1@5 1:2x2@0 2:3x0@3 2:6x0@6 0:9x1@0 1:1x1@4 "
+    let u = lbm_tree(move hits, false)
+    said = ""
+    for l in u { said = "$said${l.depth}:${l.value}x${l.count}@${l.frame} " }
+    assert said == "0:7x3@0 1:3x0@3 1:5x0@5 1:6x0@6 0:9x1@4 "
+    assert lbm_refusal(3) == "Shed" && lbm_refusal(8) == "Unknown (8)" && lbm_reset(0) == "Default" && lbm_request(0) == "SYN"
+}

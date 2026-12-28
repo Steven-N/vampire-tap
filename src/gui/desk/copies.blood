@@ -1,0 +1,238 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/packet_list.cpp, ui/qt/wireshark_main_window_slots.cpp
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.desk
+
+// ============================================================================
+// Rows of the packet list, and the value of a field, for the clipboard
+// ============================================================================
+//
+//     list.copy    keys: the packets, in the order shown
+//                  value: `text`, `csv`, `yaml`, `html`, or `key` for the form that the settings have for the keyboard;
+//                  a space; what goes with it: `heads` for a line with the headings, `sole` for the menu of the list;
+//                  a space; for HTML the colours of ignored and marked packets: background and text of the one, then of the other
+//                  Answered with Text `copy`, for HTML with `copy.html`: the page, a zero, and the same as plain text
+//     copy.value   key: the line of the details. Answered with Text `copy`
+
+@overflow(wrap)
+fn copy_rows(mut c: rt.Cx, mut s: Lib, out: Post, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let words = value.split(" ")
+    let how = CopyHow { form: words[0].clone(), heads: words.contains("heads"), sole: words.contains("sole"), file: text_at(c, c.u32(CF + ws.at_of.capture_file_filename)) }
+    if how.form == "key" { how.form = match c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_packet_list_copy_format_options_for_keyboard_shortcut) { 1 => "csv", 2 => "yaml", 3 => "html", _ => "text" } }
+    how.aligned = c.bool(ws.g.prefs + ws.at_of.e_prefs_gui_packet_list_copy_text_with_aligned_columns)
+    let cols: Vec<u64> = []
+    let heads: Vec<str> = []
+    let sides: Vec<u8> = []
+    for i in 0..c.i32(CF + ws.at_of.capture_file_cinfo + ws.at_of.epan_column_info_num_cols) {
+        if !c.get_column_visible(i)? { continue }
+        cols.push(i.to_u64())
+        heads.push(text_at(c, c.get_column_title(i)?))
+        let x = c.recent_get_column_xalign(i)?.to_u8()
+        sides.push(if x == 'L' || x == 'C' || x == 'R' { x } else if c.right_justify_column(i, CF)? { 'R' } else { 'L' })
+    }
+    let paints = how.form == "html" && c.bool(ws.g.recent + ws.at_of.recent_settings_tag_packet_list_colorize)
+    let inks = [w.clone() for w in words if w.starts_with("#")]
+    let rows: Vec<CopyRow> = []
+    if !lines_for_copy(mut c, mut s, out, keys, |l| {
+        let r = CopyRow { frame: l.frame, cells: [if k < l.cells.len() { l.cells[k].clone() } else { "" } for k in cols] }
+        if how.form == "html" && inks.len() == 4 {
+            if (l.flags & LINE_IGNORED) != 0 { r.bg = inks[0].clone(); r.fg = inks[1].clone() }
+            else if (l.flags & LINE_MARKED) != 0 { r.bg = inks[2].clone(); r.fg = inks[3].clone() }
+            else if paints && l.inks.len() > 0 { if l.inks[0] is .Exact { fg, bg } { r.bg = web_colour(bg); r.fg = web_colour(fg) } }
+        }
+        rows.push(move r)
+    })? { return }
+    let plain = rows_plain(how, heads, sides, rows)
+    if how.form != "html" { tell(mut c, out, .Text { win: 0, verb: "copy", text: move plain }); return }
+    tell(mut c, out, .Text { win: 0, verb: "copy.html", text: "${rows_page(how, heads, sides, rows)}\0$plain" })
+}
+
+/// Builds uncached rows for clipboard copy in parallel across CoW worker threads without touching `s: Lib`.
+priv fn fetch_missing_lines_for_copy(mut c: rt.Cx, out: Post, frames: [u32], missing: [u64], mut made: Vec<Option<Line>>) -> bool needs { rt.World } {
+    let miss_n = frames.len().to_u32()
+    let origin = vamptap.over.prepare_wtap_origin(c, c.u32(file_of_file()))
+    let fname = c.u32(CF.wrapping_add(ws.at_of.capture_file_filename))
+    let go_on = true
+    let done: u32 = 0u32
+    let _ = vamptap.over.on_copies(mut c, miss_n, ROWS_AT_ONCE, |mut w, h| {
+        if !vamptap.over.reopen_wtap_for_worker(mut w, origin, fname) { return }
+        while h.next() is .Some(first) {
+            let o = std.bytes.Bytes.with_capacity(ROWS_AT_ONCE.to_u64() * 200u64)
+            for i in first..std.num.min(first + ROWS_AT_ONCE, miss_n + 1u32) {
+                put_line_for_copy(mut o, line_or_none_worker(mut w, frames[(i - 1u32).to_u64()]))
+            }
+            h.say(first, o.view_of())
+        }
+        vamptap.over.close_wtap_for_worker(mut w, origin)
+    }, |mut c, first, b| {
+        if first == vamptap.over.TICK {
+            go_on = !vamptap.over.is_halted(mut c)
+            if go_on { tell_progress(mut c, out, (done.to_f64() / miss_n.to_f64()).to_f32(), "Copying …") }
+        } else {
+            let at: u64 = 0u64
+            let mi = (first - 1u32).to_u64()
+            while at < b.len() && mi < missing.len() {
+                let dst = missing[mi]
+                made[dst] = line_for_copy(b, mut at)
+                mi = mi + 1u64
+                done = done + 1u32
+            }
+        }
+        go_on
+    })
+    go_on
+}
+
+/// Gives each packet's line to `take`, in order. Cached rows come directly from `s.lines` on the
+/// parent thread; uncached rows are built in parallel across CoW worker threads without ever
+/// touching `s: Lib` off the parent thread. False when it was given up.
+@overflow(wrap)
+priv fn lines_for_copy(mut c: rt.Cx, mut s: Lib, out: Post, keys: Vec<u64>, take: |Line|) -> bool needs { rt.World } fails { rt.Thrown } {
+    row_cache_sync(mut c, mut s)
+    let n = keys.len().to_u32()
+    let made: Vec<Option<Line>> = Vec.with_capacity(keys.len())
+    let missing: Vec<u64> = []
+    let frames: Vec<u32> = []
+    for idx in 0u64..keys.len() {
+        let frame = keys[idx].to_u32()
+        let hit: Option<Line> = if frame == ROW_CACHE_SENTINEL {
+            .Some(Line { frame: 0u32, cells: [], inks: [], flags: 0u16, related: 0u8 })
+        } else {
+            try { .Some(s.lines.get(frame)?.clone()) } catch { std.NotFound { .. } => .None }
+        }
+        match move hit {
+            .Some(l) => { made.push(.Some(move l)) }
+            .None => {
+                made.push(.None)
+                missing.push(idx)
+                frames.push(frame)
+            }
+        }
+    }
+    if frames.len().to_u32() > FEW_ROWS {
+        if !fetch_missing_lines_for_copy(mut c, out, frames.view_of(), missing.view_of(), mut made) { return false }
+    }
+    let told = now()
+    for i in 0u64..made.len() {
+        let line = if std.mem.replace(mut made[i], Option<Line>.None) is .Some(l) { l } else { line_of(mut c, mut s, keys[i].to_u32())? }
+        take(line)
+        if now() - told > 100000000u64 {
+            told = now()
+            if vamptap.over.is_halted(mut c) { return false }
+            tell_progress(mut c, out, (i.to_f64() / n.to_f64()).to_f32(), "Copying …")
+        }
+    }
+    true
+}
+/// More uncached packets than this are made on all cores.
+priv const FEW_ROWS: u32 = 400
+priv const ROWS_AT_ONCE: u32 = 32
+
+priv fn line_or_none_worker(mut c: rt.Cx, frame: u32) -> Option<Line> needs { rt.World } {
+    let k = c.mark()
+    try { .Some(make_line(mut c, frame, .None)?) } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        .None
+    } }
+}
+
+/// A line on its way from one process to another: its number, its flags, its first colours, and its cells.
+@overflow(wrap)
+priv fn put_line_for_copy(mut o: std.bytes.Bytes, l: Option<Line>) {
+    let .Some(l) = l else { o.push_u32_le(0); return }
+    o.push_u32_le(l.frame)
+    o.push_u32_le(l.flags.to_u32())
+    if l.inks.len() > 0 && l.inks[0] is .Exact { fg, bg } { o.push_u32_le(1); o.push_u32_le(fg); o.push_u32_le(bg) } else { o.push_u32_le(0) }
+    o.push_u32_le(l.cells.len().to_u32())
+    for t in l.cells { o.push_u32_le(t.len().to_u32()); o.push_str(t) }
+}
+@overflow(wrap)
+priv fn line_for_copy(b: [u8], mut at: u64) -> Option<Line> {
+    let frame = b.load_u32_le(at)
+    at = at + 4
+    if frame == 0 { return .None }
+    let l = Line { frame, cells: [], inks: [], flags: b.load_u32_le(at).to_u16(), related: 0 }
+    let painted = b.load_u32_le(at + 4) == 1
+    at = at + 8
+    if painted { l.inks.push(.Exact { fg: b.load_u32_le(at), bg: b.load_u32_le(at + 4) }); at = at + 8 }
+    let n = b.load_u32_le(at)
+    at = at + 4
+    for _ in 0..n {
+        let size = b.load_u32_le(at).to_u64()
+        l.cells.push(std.text.from_utf8_lossy(b[at + 4..at + 4 + size]))
+        at = at + 4 + size
+    }
+    .Some(l)
+}
+
+/// The rows as a page. The texts go in as they are, as in Wireshark.
+fn rows_page(how: CopyHow, heads: Vec<str>, sides: Vec<u8>, rows: Vec<CopyRow>) -> str {
+    let o = std.bytes.Bytes.with_capacity(rows.len() * 400 + 400)
+    o.push_str("<style>table{font-family:Menlo;font-size:12pt;}th{background-color:#000000;color:#ffffff;text-align:left;}th,td{padding:6pt}</style>\n<table>\n")
+    if how.heads {
+        o.push_str("<tr>")
+        for h in heads { o.push_str("<th>"); o.push_str(h); o.push_str("</th>") }
+        o.push_str("</tr>\n")
+    }
+    for r in rows {
+        o.push_str("<tr style=\"background-color:${r.bg};color:${r.fg};\">")
+        for k in 0..r.cells.len() {
+            o.push_str(match sides[k] { 'R' => "<td style=\"text-align:right;\">", 'C' => "<td style=\"text-align:center;\">", _ => "<td style=\"text-align:left;\">" })
+            o.push_str(r.cells[k])
+            o.push_str("</td>")
+        }
+        o.push_str("</tr>\n")
+    }
+    o.push_str("</table>")
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+priv fn web_colour(rgb: u32) -> str {
+    let digits = b"0123456789abcdef"
+    let v: Vec<u8> = ['#']
+    for k in 0..6u32 { v.push(digits[((rgb >> (20 - k * 4)) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(v[..])
+}
+
+/// What the library makes of the value of a field: a text without its quotes, a number with its name, bytes as hex.
+@overflow(wrap)
+fn copy_value(mut c: rt.Cx, s: Lib, out: Post, keys: Vec<u64>) needs { rt.World } fails { rt.Thrown } {
+    let edt = c.u32(CF + ws.at_of.capture_file_edt)
+    if edt == 0 || keys.is_empty() || keys[0] >= s.fields.len() { return }
+    let p = c.get_node_field_value(s.fields[keys[0]], edt)?
+    let text = if p == 0 { "" } else { text_at(c, p) }
+    if p != 0 { c.g_free(p)? }
+    tell(mut c, out, .Text { win: 0, verb: "copy", text: if text.is_empty() { "(null)" } else { text } })
+}
+
+test "rows go to the clipboard as Wireshark writes them" {
+    let heads: Vec<str> = ["No.", "Info"]
+    let sides: Vec<u8> = ['R', 'L']
+    let rows: Vec<CopyRow> = [CopyRow { frame: 9, cells: ["9", "a"], bg: "#e7e6ff", fg: "#12272e" }, CopyRow { frame: 10, cells: ["10", "löng"] }]
+    assert rows_plain(CopyHow { form: "text", heads: true }, heads, sides, rows) == "No.\tInfo\n9\ta\n10\tlöng\n"
+    assert rows_plain(CopyHow { form: "csv" }, heads, sides, rows) == "\"9\",\"a\"\n\"10\",\"löng\"\n"
+    assert rows_plain(CopyHow { form: "yaml", file: "/x.pcap" }, heads, sides, rows) == "----\n# Packet 9 from /x.pcap\n- 9\n- a\n----\n# Packet 10 from /x.pcap\n- 10\n- löng\n"
+    assert rows_plain(CopyHow { form: "yaml", sole: true, file: "/x.pcap" }, heads, sides, rows).contains("- a\n\n----")
+    assert rows_plain(CopyHow { form: "text", heads: true, aligned: true }, heads, sides, rows) == "No.  Info\n  9  a\n 10  löng\n"
+    assert rows_plain(CopyHow { form: "text", aligned: true }, heads, sides, rows) == " 9  a\n10  löng\n"
+    let page = rows_page(CopyHow { form: "html", heads: true }, heads, sides, rows)
+    assert page.contains("<table>\n<tr><th>No.</th><th>Info</th></tr>\n<tr style=\"background-color:#e7e6ff;color:#12272e;\"><td style=\"text-align:right;\">9</td><td style=\"text-align:left;\">a</td></tr>\n")
+    assert page.ends_with("</tr>\n</table>")
+    assert web_colour(0xE7E6FF) == "#e7e6ff"
+}
+
+test "a line goes from one process to another" {
+    let l = Line { frame: 7, cells: ["7", "ü", ""], inks: [.Exact { fg: 1, bg: 2 }], flags: LINE_MARKED, related: 0 }
+    let o = std.bytes.Bytes.with_capacity(64)
+    put_line_for_copy(mut o, .None)
+    put_line_for_copy(mut o, .Some(l))
+    let at: u64 = 0
+    assert line_for_copy(o.view_of(), mut at) is .None
+    let .Some(x) = line_for_copy(o.view_of(), mut at) else { assert false; return }
+    assert x.frame == 7 && x.cells == ["7", "ü", ""] && x.flags == LINE_MARKED && x.inks.len() == 1 && at == o.view_of().len()
+}

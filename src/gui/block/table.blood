@@ -1,0 +1,474 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The table and the tree: one block for some forty windows (docs/ui/DESIGN.md, 5.1).
+//
+// HOW TO USE IT
+//
+//   The screen keeps two things: the data, a `vamptap.data.Sheet`, and what the reader did, a `Table`.
+//
+//       let t = vamptap.table.Table.new()           // then set what the window needs: the first part of `Table`
+//       t.use_layout(kept)                          // if you kept the columns from the last time: `t.layout()` gives them
+//       t.sized(w, h)                               // whenever its place in the window changes
+//       t.fill(s)                                   // whenever `s` was replaced or changed by you
+//       vamptap.table.draw(mut v, "rows", s, t, l, |move a| Act.Rows { a })
+//       vamptap.table.draw_menu(mut v, s, t, l, |move a| Act.Rows { a })     // as the LAST thing in the window's outermost stack
+//       for w in move t.hear(mut s, a) { … }        // for each `Act.Rows { a }`; see `Wish`
+//       if t.focus(scope, "rows") is .Some(id) { …Effect.Focus { id } }      // after each hear
+//       t.cursor                                    // the shape of the pointer
+//
+//   `scope` is the `ui.Id` of the group in which `draw` was called: `ui.key("root").child("body")`.
+//   All work that grows with the number of rows is in `fill` and `hear`. `draw` costs the rows on the screen.
+//   `sized`, `fill` and `hear` may be called in any order.
+//
+// THE DATA (table_sheet.blood helps to fill a Sheet)
+//
+//   - `keys` names each row for good, and `Column.id` each column. Everything in `Table`, `Act` and `Wish` uses these,
+//     never a position, so a Sheet can be replaced at any time and what was selected or unfolded stays so.
+//   - A column with `num` is sorted by it, any other by its text: 10.0.0.9 before 10.0.0.10. Percent goes from 0 to 100.
+//     A column with `num` alone is printed by the window: `1,234`, `14 kB`, `12.34%`. With both, `text` is what is shown.
+//     A port or a stream number is `Real { digits: 0 }`: at the right, but without commas.
+//   - A tree is a Sheet with `depth`: children follow their parent, one deeper.
+//   - `Column.width` left at 120 means: as wide as its content.
+//   - `Column.cell` says how a cell is changed: `Note` not at all, `Switch` a check mark (1 or 0; TRUE and FALSE are kept if
+//     the sheet has them), `Choice` a list, `Colour` a colour (#rrggbb), `Filter` with completion, `File` and `Folder` with a
+//     button, any other a line of text. A Choice without names asks for them: `Wish.Choices`, answer with `offer`.
+//   - `faults` marks a cell, and says why when its row is the current one. `fixed` rows can be copied, not changed.
+//   - `ink`: `Level` tints a row by severity (tree.blood's SEV_), `Exact` lets it wear its own colours, `Series` and `Kind`
+//     give it a coloured edge.
+//
+// ROWS THAT CAN BE EDITED: set `rows_change`. The order of the rows is then theirs, so there is no sorting; they are dragged, and
+//   added, removed, copied and moved with the verbs below. The Sheet is changed at once, letter by letter, and `Wish.Changed`
+//   says how: so the Sheet is always what the window shows, and faults can come while the reader is typing.
+//
+// VERBS. A button of the window or a menu entry is `Act.Do { verb }`:
+//     add remove copy up down clear            rows that can be edited
+//     edit                                     the current cell
+//     expand collapse                          every row; expand.row and collapse.row the current one with all below it
+//     go                                       to the packet of the row
+//     copy.text copy.csv copy.yaml copy.json copy.xml copy.html      the whole table, as this window's `copies` says
+//     copy.rows                                what is selected, as text (this is what ⌘C does)
+//     raw                                      numbers in full in copies, or as shown
+//     all none                                 select
+//     fit                                      each column as wide as its content
+//     order                                    back to the order of the sheet
+//     show:COLUMN                              shows a column, or hides it
+//     sort.up sort.down                        by the current column, `t.column`
+//     limit.less limit.greater limit.equal     only rows whose number there is so: a field opens for it; limit.none ends it
+//     col.left col.right                       moves it
+//     col.wide col.narrow col.fit              its width
+//     in:COLUMN:VERB                           one of these last three kinds for the column named: `in:bytes:sort.down`
+//     apply.KIND prepare.KIND find.KIND colorize.KIND     with KIND one of: is not and or andnot ornot;
+//                                              for conversations with the direction behind it: `apply.is.A->B`
+//   These names are taken, also in a window without editing. Any other verb comes back as `Wish.Do` with the selected rows,
+//   so a screen can put its own entries into `more`.
+//   To write the table to a file: `t.export(s, .Csv)`.
+
+namespace vamptap.table
+
+/// What the window shall do now.
+pub enum Wish {
+    /// To this packet: `Effect.Go`.
+    Go { frame: u32 }
+    /// Return or a double-click on a row that has no packet and no cell to edit.
+    Open { key: u64 }
+    /// Something about these rows that only the desk can do: send it on as `Ask.Do { win, verb, keys, value }`.
+    /// For filters `verb` is `apply.andnot` and so on, and `value` the direction, as `A<->B`, or `stream`, or empty.
+    /// The current row is the first key.
+    Do { verb: str, keys: Vec<u64>, value: str }
+    /// For the clipboard.
+    Copy { text: str }
+    /// The Sheet was changed, and how.
+    Changed { how: Change }
+    /// The names a cell can have are wanted: call `offer`.
+    Choices { key: u64, column: str }
+    /// The button of a file or folder cell. Set the cell with `write`.
+    Browse { key: u64, column: str }
+    /// The colour of a cell was clicked. Set the cell with `write`.
+    PickColour { key: u64, column: str }
+    /// Another row is the current one, or more or fewer are selected.
+    Selected
+}
+
+pub enum Change {
+    Cell { key: u64, column: str, text: str }
+    /// A new, empty row, now at place `at`.
+    Added { key: u64, at: u32 }
+    /// A copy of row `of`.
+    Copied { key: u64, of: u64, at: u32 }
+    Removed { keys: Vec<u64> }
+    /// These rows, which are neighbours, now start at place `at`.
+    Moved { keys: Vec<u64>, at: u32 }
+}
+
+pub enum Act {
+    // From the window.
+    /// Shows only rows with this text, and the branches they are in.
+    Find { text: str }
+    /// Sorts by a column. The columns sorted by before decide between equal rows.
+    Sort { column: str, down: bool }
+    Show { column: str, on: bool }
+    /// Shows only rows whose cell is less than, greater than or equal to something.
+    Limit { to: Option<Limit> }
+    Do { verb: str }
+    /// Ends editing: with what was typed, or with what was there before.
+    EndEdit { keep: bool }
+    // From the pointer and the keyboard, made by `draw`.
+    /// `home` is the table's own corner in the window, for the menu.
+    Down { x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods, home: Corner = Corner {} }
+    Move { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Leave
+    Wheel { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods, home: Corner = Corner {} }
+    /// The open menu.
+    Menu { act: vamptap.menu.Act }
+    /// Letters typed on the table itself: they find, or start editing.
+    Letters { text: str }
+    Focus { on: bool }
+    /// The field in a cell has the keyboard, or lost it.
+    FieldFocus { on: bool }
+    /// All that stands in the field of a cell.
+    /// The field in a cell: with what was done in it, or with all of its text.
+    Field { change: ui.FieldChange }
+    Typed { text: str }
+}
+
+/// How the table is copied and saved: the same table looks different in Wireshark's different windows.
+@derive(Copy, Eq)
+pub enum Copies {
+    /// Conversations and endpoints.
+    Traffic
+    /// Tables of counters: `Title - File:`, then rows.
+    Report
+    /// Statistics trees, as `tshark -z http,tree` prints them.
+    Stats
+    /// Protocol Hierarchy.
+    Hierarchy
+    /// Packets, as the packet list copies them.
+    Packets
+    /// Lists of streams and calls: numbers in full, and in YAML only the values.
+    Values
+    /// Columns side by side, each at least as wide as said, as Wireshark's Bluetooth windows copy them. Rows and cells can
+    /// be marked in these, and one cell copied.
+    Padded { widths: [u8; 10] }
+}
+
+@derive(Copy, Eq)
+pub enum Form { Text, Csv, Yaml, Json, Xml, Html }
+
+/// Which entries the row menu has for making filters.
+pub struct Offers {
+    /// Apply as Filter, Prepare as Filter.
+    filter: bool = false
+    /// Find, Colorize.
+    find: bool = false
+    /// Each of them for the traffic from A to B, from B to A and so on, as conversations have it.
+    sides: bool = false
+    /// `Filter on stream id`, for conversations that have one.
+    stream: bool = false
+    /// Find and Colorize also with `Not Selected`.
+    not: bool = true
+}
+
+/// A bar over two neighbouring columns, from when something started for as long as it took.
+pub struct Span { start: str, length: str }
+
+/// Where a column is and how wide; 0 for as wide as its content.
+pub struct Place { id: str, w: f32, shown: bool }
+
+pub struct Table {
+    // ---- What the window sets, once, before the first `fill` ----
+    /// Columns with a quiet bar behind the number, as long as its part of the largest one.
+    bars: Vec<str>
+    span: Option<Span>
+    /// Columns added up in a last line. With several rows selected it adds up those.
+    totals: Vec<str>
+    /// The column that takes the space left over. Empty: the first one of a tree, the last text column of a table with rows to edit,
+    /// otherwise none.
+    wide: str
+    /// Columns searched. Empty: all.
+    find_in: Vec<str>
+    /// How deep a tree is open at first, 255 for all of it. Without it as Wireshark does: all of a tree
+    /// with fewer than 100 rows, otherwise the first level.
+    open_to: Option<u8>
+    rows_change: bool
+    /// The list of an open cell lies over the whole window and not only over the table: for one that is not high. `draw_menu` draws it.
+    list_over: bool
+    /// New rows and copies go on top, as in Coloring Rules; otherwise below the current one.
+    new_on_top: bool
+    /// The column that is edited first in a new row. Empty: the first one that can be typed in.
+    new_column: str
+    /// The packet of a row is gone to as soon as the row is selected, as in Expert Information.
+    go_on_pick: bool
+    /// Several rows can be selected.
+    many: bool
+    offers: Offers
+    /// The window's own entries of the row menu, at its end.
+    more: Vec<Entry>
+    copies: Copies
+    /// Columns that copies and files have at their end though they are not on show.
+    copy_more: Vec<str>
+    /// For copies: `HTTP / Packet Counter`, and the name of the capture.
+    title: str
+    file: str
+    /// Said in place of rows when there are none.
+    empty: str
+    /// Shows the word that is looked for in a corner of the table. Off if the window has its own field for it.
+    shows_word: bool
+    /// Rows in heavier letters.
+    strong: std.Set<u64>
+
+    // ---- What the reader did: read it freely, change it with `hear` ----
+    raw: bool
+    places: Vec<Place>
+    sort: Vec<Sort>
+    find: str
+    limit: Option<Limit>
+    /// The selected rows; some may not be in the sheet now. See `selection`.
+    picked: std.Set<u64>
+    /// Marked cells: the key of the row, a space and the id of the column.
+    tinted: std.Set<str>
+    current: Option<u64>
+    /// The column of the current cell, in a table that can be edited.
+    column: str
+    focused: bool
+    cursor: ui.PointerCursor
+    w: f32
+    h: f32
+    /// Points scrolled.
+    top: f64
+    left: f32
+    edit: Option<Edit>
+    menu: Option<MenuAt>
+    board: vamptap.menu.State
+    /// How many rows there are, how many match, how many of those are selected.
+    rows: u64
+    found: u64
+    chosen: u64
+
+    // ---- Worked out by `fill`, or while something is going on ----
+    tree: bool
+    order: Vec<u32>
+    marks: Vec<u8>
+    seen: Vec<u32>
+    hay: Hay
+    slots: Vec<Slot>
+    /// The slot that takes the space left over, and the width of all columns without it.
+    stretch: Option<u64>
+    natural: f32
+    widest: Vec<f32>
+    most: Vec<f64>
+    sums: Vec<f64>
+    /// From the first start to the last end, for `span`.
+    reach: (f64, f64)
+    at: Option<u64>
+    open_now: Option<u8>
+    /// Rows that are folded or unfolded against `open_now`.
+    turned: std.Set<u64>
+    /// Rows folded while something is looked for.
+    shut: std.Set<u64>
+    anchor: Option<u64>
+    hold: Hold
+    over: Option<Spot>
+    want: Option<u8>
+    /// Where the pointer was last.
+    pointer: (f32, f32)
+    /// The corner of the table in the window.
+    home: Corner
+}
+
+/// A cell that is being changed.
+pub struct Edit {
+    key: u64
+    column: str
+    text: str
+    /// The same with its caret. All of it is selected when the cell opens, so that typing replaces it.
+    field: ui.TextField
+    /// What was there before.
+    was: str
+    /// There is a field; otherwise only a list.
+    typed: bool
+    names: Vec<str>
+    /// For filters: what each name is about, and the whole filter with it.
+    about: Vec<str>
+    full: Vec<str>
+    marked: Option<u64>
+    /// The first name on show.
+    first: u64
+    away: bool = false
+}
+
+/// A point of the window.
+@derive(Copy)
+pub struct Corner { x: f32 = 0.0, y: f32 = 0.0 }
+
+/// What the open menu is for: a row, or the heads.
+pub struct MenuAt { head: bool, column: str }
+
+/// A shown column. `x` is from the left end of the rows.
+@derive(Copy)
+pub struct Slot { column: u32, x: f32, w: f32 }
+
+/// What is at a place of the table.
+@derive(Copy, Eq)
+pub enum Spot { None, Head { slot: u32 }, Edge { slot: u32 }, Row { at: u32, slot: u32 }, Foot, Down, Along }
+
+pub const NO_SLOT: u32 = 0xFFFFFFFFu32
+
+/// What the pressed button is doing.
+@derive(Copy)
+pub enum Hold {
+    None
+    /// Selects rows.
+    Sweep
+    /// Moves rows; `to` is the place they would go to. `y0` is where the button went down.
+    Carry { y0: f32, to: Option<u32> }
+    /// Makes a column wider.
+    Edge { slot: u32, x0: f32, w0: f32 }
+    /// Sorts by a column, or moves it once the pointer has gone a little way.
+    Head { slot: u32, x0: f32, x: f32, to: Option<u32> }
+    /// Holds a scroll bar at this place.
+    Down { grab: f32 }
+    Along { grab: f32 }
+}
+
+pub const FOOT_H: f32 = 24.0
+/// Kept free at the right for the scroll bar.
+pub const EDGE: f32 = 12.0
+
+pub fn Table.new() -> Table {
+    Table {
+        bars: [], span: .None, totals: [], wide: "", find_in: [], open_to: .None, rows_change: false, list_over: false, new_on_top: false, new_column: "", go_on_pick: false, many: true
+        offers: Offers {}, more: [], copies: .Traffic, copy_more: [], title: "", file: "", empty: "Nothing here.", shows_word: true, strong: std.Set.new()
+        raw: true, places: [], sort: [], find: "", limit: .None, picked: std.Set.new(), tinted: std.Set.new(), current: .None, column: "", focused: false, cursor: .Default
+        w: 0.0, h: 0.0, top: 0.0, left: 0.0, edit: .None, menu: .None, board: vamptap.menu.State.new(), rows: 0u64, found: 0u64, chosen: 0u64
+        tree: false, order: [], marks: [], seen: [], hay: Hay.none(), slots: [], stretch: .None, natural: 0.0, widest: [], most: [], sums: [], reach: (0.0, 0.0)
+        at: .None, open_now: .None, turned: std.Set.new(), shut: std.Set.new(), anchor: .None, hold: .None, over: .None, want: .None, pointer: (-1.0, -1.0), home: Corner {}
+    }
+}
+
+/// Gives the table its room, in points.
+pub fn Table.sized(mut t: Table, w: f32, h: f32) {
+    if t.w == w && t.h == h { return }
+    t.w = w
+    t.h = h
+    t.set_slots_again()
+    t.bound()
+}
+
+/// Works out everything that depends on the data. Call it whenever the Sheet is another one.
+pub fn Table.fill(mut t: Table, s: vamptap.data.Sheet) {
+    t.rows = s.len()
+    t.tree = s.is_tree()
+    t.hay = Hay.none()
+    if t.open_now is .None && t.rows > 0u64 { t.open_now = .Some(t.open_to ?? (if t.rows < 100u64 { 255u8 } else { 1u8 })) }
+    if t.open_now is .Some(d) && t.open_to is .Some(e) && d != e { t.open_now = t.open_to }
+    t.add_places(s)
+    t.widest = widths_of(s)
+    t.most = []
+    t.sums = []
+    for c in 0u64..s.columns.len() {
+        t.most.push(if t.bars.contains(s.columns[c].id) { most_of(s, c) } else { 0.0 })
+        t.sums.push(0.0)
+        // The sum in the last line has more digits than any of its numbers.
+        if t.totals.contains(s.columns[c].id) {
+            let sum: f64 = 0.0
+            if t.tree { for r in 0u64..s.len() { if s.deep(r) == 0u64 && !std.f64.is_nan(s.num(r, c)) { sum += s.num(r, c) } } } else { for n in s.cells[c].num { if !std.f64.is_nan(n) { sum += n } } }
+            t.widest[c] = fmax(t.widest[c], (width_of(std.bytes.of_str(s.columns[c].unit.words(sum))) + 2.0 * PAD).ceil())
+        }
+    }
+    if t.span is .Some(p) { t.reach = reach_of(s, p) }
+    t.put_slots(s)
+    t.put_order(s)
+    t.put_rows(s)
+    // A cell whose row is gone cannot be edited any longer.
+    if t.edit is .Some(e) && t.cell_box(s, e.key, e.column) is .None { t.close_edit(); t.want = .Some(WANT_TABLE) }
+}
+
+/// The selected rows of this sheet, in the order they are shown, the current one first.
+pub fn Table.selection(t: Table, s: vamptap.data.Sheet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if t.current is .Some(k) && t.picked.contains(k) { for x in s.keys { if x == k { out.push(k); break } } }
+    for r in t.seen { let k = s.keys[r.to_u64()]; if t.picked.contains(k) && !(t.current is .Some(c) && c == k) { out.push(k) } }
+    out
+}
+
+/// Selects one row and brings it into view, unfolding what it is in.
+pub fn Table.select(mut t: Table, s: vamptap.data.Sheet, key: u64) {
+    t.picked.clear()
+    t.picked.insert(key)
+    t.current = .Some(key)
+    t.anchor = .Some(key)
+    if t.tree { t.open_above(s, key) }
+    t.put_rows(s)
+    t.reveal()
+}
+
+/// The names for the cell that is being edited, as `Wish.Choices` asked.
+pub fn Table.offer(mut t: Table, key: u64, column: str, move names: Vec<str>) {
+    let .Some(e) = std.mem.replace(mut t.edit, Option<Edit>.None) else { return }
+    if e.key == key && e.column == column {
+        e.marked = .None
+        for k in 0u64..names.len() { if names[k] == e.text { e.marked = .Some(k) } }
+        e.names = move names
+    }
+    t.edit = .Some(move e)
+}
+
+/// Writes a cell, as after `Wish.Browse` or `Wish.PickColour`.
+pub fn Table.write(mut t: Table, mut s: vamptap.data.Sheet, key: u64, column: str, text: str) -> Vec<Wish> {
+    let out: Vec<Wish> = []
+    t.put_cell(mut s, key, column, text, mut out)
+    // The words a new row begins with are typed over.
+    if std.mem.replace(mut t.edit, Option<Edit>.None) is .Some(e) { if e.key == key && e.column == column && e.typed { e.field.select_all() }; t.edit = .Some(move e) }
+    out
+}
+
+/// The control that shall have the keyboard now, if that has changed. `scope` is the group in which the table is drawn.
+pub fn Table.focus(mut t: Table, scope: ui.Id, key: str) -> Option<ui.Id> {
+    let want = std.mem.replace(mut t.want, Option<u8>.None)
+    if want is .Some(w) { .Some(match w { 1u8 => scope.child(key).child("cell").child("text"), 2u8 => scope.child(key).child("word").child("place").child("limit"), _ => scope.child(key) }) } else { .None }
+}
+
+/// Wants the keyboard, as when its window opens.
+pub fn Table.want_focus(mut t: Table) { t.want = .Some(WANT_TABLE) }
+
+pub const WANT_TABLE: u8 = 0u8
+pub const WANT_FIELD: u8 = 1u8
+pub const WANT_LIMIT: u8 = 2u8
+
+/// Which columns are shown, their order and widths, to be kept until the window is opened again: `addr=0,port=-80`.
+pub fn Table.layout(t: Table) -> str {
+    let o = std.bytes.Bytes.with_capacity(64u64)
+    for p in t.places {
+        if o.len() > 0u64 { o.push_byte(44u8) }
+        o.push_str(p.id)
+        o.push_str(if p.shown { "=" } else { "=-" })
+        o.push_u64(p.w.to_f64().to_u64())
+    }
+    o.into_str_lossy()
+}
+
+/// What `layout` gave. Call it before `fill`, which puts it to use.
+pub fn Table.use_layout(mut t: Table, text: str) {
+    t.places = []
+    for part in text.split(",") {
+        let at: u64 = part.len()
+        for k in 0u64..part.len() { if part.byte(k) == 61u8 { at = k } }
+        if at + 1u64 >= part.len() { continue }
+        let hidden = part.byte(at + 1u64) == 45u8
+        let w: f64 = try { std.num.parse_f64(part[(if hidden { at + 2u64 } else { at + 1u64 })..part.len()])? } catch { _ => 0.0 }
+        t.places.push(Place { id: part[0u64..at].clone(), w: w.to_f32(), shown: !hidden })
+    }
+}
+
+/// The whole table as text, for the clipboard or a file: all rows that match, in the order they are shown.
+pub fn Table.export(t: Table, s: vamptap.data.Sheet, form: Form) -> str {
+    let rows: Vec<u32> = []
+    for r in t.order { if t.marks.len() == 0u64 || t.marks[r.to_u64()] != 0u8 { rows.push(r) } }
+    let columns: Vec<u32> = []
+    for x in t.slots { columns.push(x.column) }
+    for id in t.copy_more { if s.column(id) is .Some(c) && !columns.contains(c.to_u32()) { columns.push(c.to_u32()) } }
+    write_table(s, columns, rows, t.copies, form, t.raw, t.title, t.file)
+}

@@ -1,0 +1,152 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Groups and columns as in Wireshark's ui/qt/models/expert_info_model.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// What is odd in the file: `expert[,error|warn|note|chat|comment][,FILTER]`
+// ============================================================================
+//
+// One row for each kind of finding, and under it the packets. A key is the place of the finding in the list, for a
+// kind that of its first finding, with KIND added.
+//
+//     apart     value: 1 to group by protocol and group only, 0 (as it starts) by the summary as well
+//     filter    answers with the name of the field that the first key stands for
+
+/// A finding in the machine's memory: packet, group, severity, field, protocol, summary, the packet's Info column.
+priv const SIZE: u32 = 28
+/// `r.data`: a GArray of findings, a GStringChunk for their texts, and the least severity wanted.
+priv const TEXTS: u32 = 4
+priv const LEAST: u32 = 8
+pub const KIND: u64 = 0x100000000
+priv const APART: u32 = 1
+
+@overflow(wrap)
+fn expert_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (first, rest) = cut_at_comma(args)
+    let least = match first.lower() {
+        "error" => 0x00800000u32
+        "warn" => 0x00600000
+        "note" => 0x00400000
+        "chat" => 0x00200000
+        "comment" => 0x00100000
+        _ => 0
+    }
+    if r.filter.is_empty() { r.filter = if least == 0 { args.clone() } else { rest } }
+    r.data = c.g_malloc0(12)?
+    c.set_u32(r.data, c.g_array_new(0, 0, SIZE)?)
+    c.set_u32(r.data + TEXTS, c.g_string_chunk_new(4096)?)
+    c.set_u32(r.data + LEAST, least)
+    let tap = give_text(mut c, "expert")
+    // The Info column says what the packet is about.
+    let e = listen(mut c, mut r, tap, 2, ws.f.cb_expert_reset, ws.f.cb_expert_packet)?
+    c.free(tap)
+    e
+}
+@overflow(wrap)
+fn expert_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.g_array_free(c.u32(r.data), 1)?
+    c.g_string_chunk_free(c.u32(r.data + TEXTS))?
+    c.g_free(r.data)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_expert_reset(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    c.g_string_chunk_free(c.u32(data + TEXTS))?
+    c.set_u32(data + TEXTS, c.g_string_chunk_new(4096)?)
+    let _ = c.g_array_set_size(c.u32(data), 0)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_expert_packet(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, ei: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let severity = c.u32(ei + ws.at_of.expert_info_t_severity)
+    if severity < c.u32(data + LEAST) { return 0 }
+    let texts = c.u32(data + TEXTS)
+    let fp = c.enter(SIZE)?
+    c.set_u32(fp, c.u32(ei + ws.at_of.expert_info_t_packet_num))
+    c.set_u32(fp + 4, c.u32(ei + ws.at_of.expert_info_t_group))
+    c.set_u32(fp + 8, severity)
+    c.set_u32(fp + 12, c.u32(ei + ws.at_of.expert_info_t_hf_index))
+    c.set_u32(fp + 16, c.g_string_chunk_insert_const(texts, c.u32(ei + ws.at_of.expert_info_t_protocol))?)
+    c.set_u32(fp + 20, c.g_string_chunk_insert_const(texts, c.u32(ei + ws.at_of.expert_info_t_summary))?)
+    let info = c.col_get_text(c.u32(pinfo + ws.at_of.packet_info_cinfo), ws.at_of.COL_INFO.to_i32())?
+    c.set_u32(fp + 24, if info == 0 { 0u32 } else { c.g_string_chunk_insert_const(texts, info)? })
+    let _ = c.g_array_append_vals(c.u32(data), fp, 1)?
+    c.leave(fp)
+    1
+}
+
+@overflow(wrap)
+fn expert_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let rows = c.u32(c.u32(r.data))
+    let n = c.u32(c.u32(r.data) + 4)
+    let apart = (r.flags & APART) != 0
+    // The kinds, in the order they were found, and the findings of each.
+    let kinds: Map<str, u64> = Map.new<str, u64>()
+    let found: Vec<Vec<u32>> = []
+    for i in 0..n {
+        let p = rows + i * SIZE
+        let kind = "${c.u32(p + 8)}|${c.u32(p + 4)}|${text_at(c, c.u32(p + 16))}|${if apart { "" } else { text_at(c, c.u32(p + 20)) }}"
+        let at = kinds.get(kind) ?? found.len()
+        if at == found.len() { kinds.insert(kind, at); found.push([]) }
+        found[at].push(i)
+    }
+    let f = Filler.new([col("severity", "Severity", .Text), col("summary", "Summary", .Text), col("group", "Group", .Text), col("protocol", "Protocol", .Text), col("count", "Count", .Count), col("packet", "Packet", .Count)
+        // What a filter for the finding would name, and what Wireshark's search looks in beside the summary.
+        vamptap.data.Column { shown: false, ..col("field", "Field", .Text) }, vamptap.data.Column { shown: false, ..col("info", "Info", .Text) }])
+    for list in found {
+        let p = rows + list[0] * SIZE
+        let severity = c.u32(p + 8)
+        let level = text_at(c, c.val_to_str_const(severity, ws.g.expert_severity_vals, 0)?)
+        let group = text_at(c, c.val_to_str_const(c.u32(p + 4), ws.g.expert_group_vals, 0)?)
+        let protocol = text_at(c, c.u32(p + 16))
+        let field = field_name(mut c, c.i32(p + 12))?
+        f.leaf(KIND + list[0].to_u64(), 0, 0)
+        f.sheet.ink.push(.Level { severity: severity_of(severity) })
+        f.both(level, severity.to_f64())
+        f.text(if apart { text_at(c, c.proto_registrar_get_name(c.i32(p + 12))?) } else { text_at(c, c.u32(p + 20)) })
+        f.text(group)
+        f.text(protocol)
+        f.num(list.len().to_f64())
+        f.none()
+        f.text(field)
+        f.text(text_at(c, c.u32(p + 24)))
+        for i in list {
+            let q = rows + i * SIZE
+            f.leaf(i.to_u64(), c.u32(q), 1)
+            f.sheet.ink.push(.Level { severity: severity_of(severity) })
+            f.both(level, severity.to_f64())
+            f.text(text_at(c, if apart { c.u32(q + 20) } else { c.u32(q + 24) }))
+            f.text(group)
+            f.text(protocol)
+            f.num(1.0)
+            f.num(c.u32(q).to_f64())
+            // Kinds that are only alike in group and protocol have several fields.
+            f.text(if apart { field_name(mut c, c.i32(q + 12))? } else { field.clone() })
+            f.text(text_at(c, c.u32(q + 24)))
+        }
+    }
+    f.sheet.note = r.filter.clone()
+    [.Sheet { of: f.sheet }]
+}
+
+priv fn field_name(mut c: rt.Cx, hf: i32) -> str needs { rt.World } fails { rt.Thrown } { if hf < 0 { "" } else { text_at(c, c.proto_registrar_get_abbrev(hf)?) } }
+
+@overflow(wrap)
+priv fn field_of(mut c: rt.Cx, r: Report, keys: Vec<u64>) -> Done needs { rt.World } fails { rt.Thrown } {
+    if keys.is_empty() { return .Nothing }
+    let i = (keys[0] & 0xFFFFFFFF).to_u32()
+    if i >= c.u32(c.u32(r.data) + 4) { return .Nothing }
+    let hf = c.i32(c.u32(c.u32(r.data)) + i * SIZE + 12)
+    if hf < 0 { .Nothing } else { .Text { text: text_at(c, c.proto_registrar_get_abbrev(hf)?) } }
+}
+fn expert_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "apart" => { r.flags = if value == "1" { APART } else { 0 }; .Draw }
+        "filter" => field_of(mut c, r, keys)?
+        _ => .Nothing
+    }
+}

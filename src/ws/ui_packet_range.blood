@@ -1,0 +1,651 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's ui/packet_range.c by port/. Do not edit.
+//   packet_range.c
+//   Packet range routines (save, print, ...)
+//
+//   Dick Gooris <gooris@lucent.com>
+//   Ulf Lamping <ulf.lamping@web.de>
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.ui_packet_range
+
+const S: u32 = ws.at.ui_packet_range_ro
+const D: u32 = ws.at.ui_packet_range_rw
+const F: u32 = ws.at.ui_packet_range_fn
+
+const K_range_process_all: u32 = 0
+const K_range_process_user_range: u32 = 4
+const K_range_process_selected: u32 = 1
+const CVT_NO_ERROR: u32 = 0
+const K_range_process_next: u32 = 1
+const K_range_process_marked: u32 = 2
+const K_range_process_marked_range: u32 = 3
+const K_range_processing_finished: u32 = 2
+const K_range_process_this: u32 = 0
+
+/// init the range struct
+@overflow(wrap)
+pub fn rt.Cx.packet_range_init(mut c: rt.Cx, range: u32, cf: u32) needs { rt.World } fails { rt.Thrown } {
+    c.memset(range, 0, 176)
+    c.set_u32(range, K_range_process_all)
+    c.set_u32(range + 8, 0)
+    c.set_u32(range + 16, 0)
+    c.set_u32(range + 24, cf)
+    c.set_u32(range + 136, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 140, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 144, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 148, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 152, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 156, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 160, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    c.set_u32(range + 164, c.g_hash_table_new(ws.f.g_direct_hash, ws.f.g_direct_equal)?)
+    // calculate all packet range counters
+    packet_range_calc(mut c, range)?
+    packet_range_calc_user(mut c, range)?
+    packet_range_calc_selection(mut c, range)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.packet_range_cleanup(mut c: rt.Cx, range: u32) needs { rt.World } fails { rt.Thrown } {
+    c.wmem_free(0, c.u32(range + 8))?
+    c.wmem_free(0, c.u32(range + 16))?
+    c.g_hash_table_destroy(c.u32(range + 136))?
+    c.g_hash_table_destroy(c.u32(range + 140))?
+    c.g_hash_table_destroy(c.u32(range + 144))?
+    c.g_hash_table_destroy(c.u32(range + 148))?
+    c.g_hash_table_destroy(c.u32(range + 152))?
+    c.g_hash_table_destroy(c.u32(range + 156))?
+    c.g_hash_table_destroy(c.u32(range + 160))?
+    c.g_hash_table_destroy(c.u32(range + 164))?
+}
+
+/// check whether the packet range is OK
+@overflow(wrap)
+pub fn rt.Cx.packet_range_check(mut c: rt.Cx, range: u32) -> u32 needs { rt.World } {
+    if c.u32(range) == K_range_process_user_range && c.u32(range + 8) == 0 {
+        // Not valid - return the error.
+        return c.u32(range + 12)
+    }
+    if c.u32(range) == K_range_process_selected && c.u32(range + 16) == 0 {
+        return c.u32(range + 20)
+    }
+    return CVT_NO_ERROR
+}
+
+/// init the processing run
+@overflow(wrap)
+pub fn rt.Cx.packet_range_process_init(mut c: rt.Cx, range: u32) needs { rt.World } {
+    // Check that, if an explicit range was selected, it's valid.
+    // "enumeration" values
+    c.set_bool(range + 168, false)
+    if rt.int(c.bool(range + 4)) == 0 {
+        c.set_u32(range + 172, c.u32(range + 28))
+    } else {
+        c.set_u32(range + 172, c.u32(range + 88))
+    }
+}
+
+/// do we have to process all packets?
+@overflow(wrap)
+pub fn rt.Cx.packet_range_process_all(mut c: rt.Cx, range: u32) -> bool needs { rt.World } {
+    return c.u32(range) == K_range_process_all && !c.bool(range + 4) && !c.bool(range + 5)
+}
+
+/// do we have to process this packet?
+@overflow(wrap)
+pub fn rt.Cx.packet_range_process_packet(mut c: rt.Cx, range: u32, fdata: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    // For ignored packets, since we don't dissect them, we don't know
+    // anything about packets they depend upon, which is helpful as we
+    // don't have to calculate more counts based on interaction terms. If
+    // someone wants to include those, then don't ignore the packet.
+    if c.bool(range + 5) && c.bits(fdata + 84, 4, 6, 1).to_u32() != 0 {
+        return K_range_process_next
+    }
+    if c.bool(range + 6) {
+        return packet_range_process_packet_include_depends(mut c, range, fdata)?
+    }
+    match c.u32(range) {
+        K_range_process_all => {}
+        K_range_process_selected => {
+            if rt.int(c.value_is_in_range(c.u32(range + 16), c.u32(fdata))) == 0 {
+                return K_range_process_next
+            }
+        }
+        K_range_process_marked => {
+            if c.bits(fdata + 84, 4, 4, 1).to_u32().to_i32() == 0 {
+                return K_range_process_next
+            }
+        }
+        K_range_process_marked_range => {
+            if c.u32(range + 172) == 0 {
+                return K_range_processing_finished
+            }
+            if c.bits(fdata + 84, 4, 4, 1).to_u32().to_i32() == 1 {
+                c.set_bool(range + 168, true)
+            }
+            if rt.int(c.bool(range + 168)) == 0 {
+                return K_range_process_next
+            }
+            if !c.bool(range + 4) || (c.bool(range + 4) && c.bits(fdata + 84, 4, 0, 1).to_u32().to_i32() == 1) {
+                c.set_u32(range + 172, c.u32(range + 172) - 1)
+            }
+        }
+        K_range_process_user_range => {
+            if rt.int(c.value_is_in_range(c.u32(range + 8), c.u32(fdata))) == 0 {
+                return K_range_process_next
+            }
+        }
+        _ => {
+            c.ws_log_fatal_full(S, 7, S + 1, 462, S + 19, S + 47, c.va(rt.NO_ARGS))?; return 0  // "", "ui/packet_range.c", "assertion \"not reached\" failed"
+        }
+    }
+    // This packet has to pass the display filter but didn't?
+    // Try next (if we're including dependent packets we called the
+    // other function above).
+    if c.bool(range + 4) && c.bits(fdata + 84, 4, 0, 1).to_u32().to_i32() == 0 {
+        return K_range_process_next
+    }
+    // We fell through the conditions above, so we accept this packet
+    return K_range_process_this
+}
+
+/// Converts a range string to a user range.
+/// The parameter 'es' points to the string to be converted, and is defined in
+/// the Save/Print-As widget.
+@overflow(wrap)
+pub fn rt.Cx.packet_range_convert_str(mut c: rt.Cx, range: u32, es: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let new_range = fp
+    let ret: u32 = 0
+    if c.u32(range + 8) != 0 {
+        c.wmem_free(0, c.u32(range + 8))?
+    }
+    ret = c.range_convert_str(0, new_range, es, c.u32(c.u32(range + 24) + 52))?
+    if ret != CVT_NO_ERROR {
+        // range isn't valid
+        c.set_u32(range + 8, 0)
+        c.set_u32(range + 12, ret)
+        c.set_u32(range + 32, 0)
+        c.set_u32(range + 48, 0)
+        c.set_u32(range + 68, 0)
+        c.set_u32(range + 92, 0)
+        c.set_u32(range + 128, 0)
+        c.set_u32(range + 104, 0)
+        c.leave(fp)
+        return
+    }
+    c.set_u32(range + 8, c.u32(new_range))
+    c.g_hash_table_remove_all(c.u32(range + 152))?
+    c.g_hash_table_remove_all(c.u32(range + 156))?
+    // calculate new user specified packet range counts
+    packet_range_calc_user(mut c, range)?
+    c.leave(fp)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.packet_range_convert_selection_str(mut c: rt.Cx, range: u32, es: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let new_range = fp
+    let ret: u32 = 0
+    if c.u32(range + 16) != 0 {
+        c.wmem_free(0, c.u32(range + 16))?
+    }
+    ret = c.range_convert_str(0, new_range, es, c.u32(c.u32(range + 24) + 52))?
+    if ret != CVT_NO_ERROR {
+        // range isn't valid
+        c.set_u32(range + 16, 0)
+        c.set_u32(range + 20, ret)
+        c.set_u32(range + 36, 0)
+        c.set_u32(range + 52, 0)
+        c.set_u32(range + 72, 0)
+        c.set_u32(range + 108, 0)
+        c.set_u32(range + 112, 0)
+        c.set_u32(range + 132, 0)
+        c.leave(fp)
+        return
+    }
+    c.set_u32(range + 16, c.u32(new_range))
+    c.g_hash_table_remove_all(c.u32(range + 160))?
+    c.g_hash_table_remove_all(c.u32(range + 164))?
+    // calculate new user specified packet range counts
+    packet_range_calc_selection(mut c, range)?
+    c.leave(fp)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.packet_range_count(mut c: rt.Cx, range: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let count: u32 = 0
+    match c.u32(range) {
+        K_range_process_all => {
+            if c.bool(range + 4) {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 80)
+                } else {
+                    count = c.u32(range + 76)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 116)
+                }
+            } else {
+                count = c.u32(c.u32(range + 24) + 52)
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 56)
+                }
+            }
+        }
+        K_range_process_selected => {
+            if c.bool(range + 4) {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 112)
+                } else {
+                    count = c.u32(range + 108)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 132)
+                }
+            } else {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 52)
+                } else {
+                    count = c.u32(range + 36)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 72)
+                }
+            }
+        }
+        K_range_process_marked => {
+            if c.bool(range + 4) {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 96)
+                } else {
+                    count = c.u32(range + 84)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 120)
+                }
+            } else {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 40)
+                } else {
+                    count = c.u32(c.u32(range + 24) + 72)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 60)
+                }
+            }
+        }
+        K_range_process_marked_range => {
+            if c.bool(range + 4) {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 100)
+                } else {
+                    count = c.u32(range + 88)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 124)
+                }
+            } else {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 44)
+                } else {
+                    count = c.u32(range + 28)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 64)
+                }
+            }
+        }
+        K_range_process_user_range => {
+            if c.bool(range + 4) {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 104)
+                } else {
+                    count = c.u32(range + 92)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 128)
+                }
+            } else {
+                if c.bool(range + 6) {
+                    count = c.u32(range + 48)
+                } else {
+                    count = c.u32(range + 32)
+                }
+                if c.bool(range + 5) {
+                    count -= c.u32(range + 68)
+                }
+            }
+        }
+        _ => {
+            c.ws_log_fatal_full(S, 7, S + 1, 653, S + 78, S + 47, c.va(rt.NO_ARGS))?; return 0  // "", "ui/packet_range.c", "assertion \"not reached\" failed"
+        }
+    }
+    return count
+}
+
+@overflow(wrap)
+pub fn rt.Cx.packet_range_iter_init(mut c: rt.Cx, iter: u32, range: u32) needs { rt.World } {
+    c.packet_range_process_init(range)
+    c.set_u32(iter, range)
+    c.set_u32(iter + 4, 1)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.packet_range_iter_next(mut c: rt.Cx, iter: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fdata: u32 = 0
+    let process_current: u32 = 0
+    while true {
+        fdata = c.frame_data_sequence_find(c.u32(c.u32(c.u32(iter) + 24) + 192), c.u32(iter + 4))?
+        if fdata == 0 {
+            return 0
+        }
+        c.set_u32(iter + 4, c.u32(iter + 4) + 1)
+        process_current = c.packet_range_process_packet(c.u32(iter), fdata)?
+        if !(process_current == K_range_process_next) { break }
+    }
+    return if process_current == K_range_processing_finished { 0u32 } else { fdata }
+}
+
+@overflow(wrap)
+fn depended_frames_add(mut c: rt.Cx, depended_table: u32, frames: u32, frame: u32, depth: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(28)?
+    let iter = fp
+    let key = fp + 24
+    if depth > c.u32(ws.g.prefs + 80) {
+        c.leave(fp)
+        return
+    }
+    if c.g_hash_table_add(depended_table, c.u32(frame))? != 0 && c.u32(frame + 28) != 0 {
+        let depended_fd: u32 = 0
+        c.g_hash_table_iter_init(iter, c.u32(frame + 28))?
+        while c.g_hash_table_iter_next(iter, key, 0)? != 0 {
+            depended_fd = c.frame_data_sequence_find(frames, c.u32(key))?
+            depended_frames_add(mut c, depended_table, frames, depended_fd, depth + 1)?
+        }
+    }
+    c.leave(fp)
+}
+
+/// (re-)calculate the packet counts (except the user specified range)
+@overflow(wrap)
+fn packet_range_calc(mut c: rt.Cx, range: u32) needs { rt.World } fails { rt.Thrown } {
+    let framenum: u32 = 0
+    let mark_low: u32 = 0
+    let mark_high: u32 = 0
+    let displayed_mark_low: u32 = 0
+    let displayed_mark_high: u32 = 0
+    let packet: u32 = 0
+    mark_low = 0
+    mark_high = 0
+    c.set_u32(range + 28, 0)
+    c.set_u32(range + 56, 0)
+    c.set_u32(range + 72, 0)
+    c.set_u32(range + 60, 0)
+    c.set_u32(range + 64, 0)
+    c.set_u32(range + 68, 0)
+    displayed_mark_low = 0
+    displayed_mark_high = 0
+    c.set_u32(range + 76, 0)
+    c.set_u32(range + 84, 0)
+    c.set_u32(range + 88, 0)
+    c.set_u32(range + 80, 0)
+    c.set_u32(range + 100, 0)
+    c.set_u32(range + 116, 0)
+    c.set_u32(range + 132, 0)
+    c.set_u32(range + 120, 0)
+    c.set_u32(range + 124, 0)
+    c.set_u32(range + 128, 0)
+    // XXX - this doesn't work unless you have a full set of frame_data
+    // structures for all packets in the capture, which is not,
+    // for example, the case when TShark is doing a one-pass
+    // read of a file or a live capture.
+    //
+    // It's also horribly slow on large captures, causing it to
+    // take a long time for the Save As dialog to pop up, for
+    // example.  We should really keep these statistics in
+    // the capture_file structure, updating them whenever we
+    // filter the display, etc..
+    if c.u32(c.u32(range + 24) + 192) != 0 {
+        // The next for-loop is used to obtain the amount of packets
+        // to be processed and is used to present the information in
+        // the Save/Print As widget.
+        // We have different types of ranges: All the packets, the number
+        // of packets of a marked range, a single packet, and a user specified
+        // packet range. The last one is not calculated here since this
+        // data must be entered in the widget by the user.
+        framenum = 1
+        while framenum <= c.u32(c.u32(range + 24) + 52) {
+            packet = c.frame_data_sequence_find(c.u32(c.u32(range + 24) + 192), framenum)?
+            if c.u32(c.u32(range + 24) + 244) == packet && c.u32(range + 16) == 0 {
+                let _ = c.range_add_value(0, range + 16, framenum)?
+            }
+            if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                c.set_u32(range + 76, c.u32(range + 76) + 1)
+            }
+            if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 || c.bits(packet + 84, 4, 1, 1).to_u32() != 0 {
+                c.set_u32(range + 80, c.u32(range + 80) + 1)
+            }
+            if c.bits(packet + 84, 4, 4, 1).to_u32() != 0 {
+                if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                    c.set_u32(range + 60, c.u32(range + 60) + 1)
+                }
+                if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                    c.set_u32(range + 84, c.u32(range + 84) + 1)
+                    if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                        c.set_u32(range + 120, c.u32(range + 120) + 1)
+                    }
+                    if displayed_mark_low == 0 {
+                        displayed_mark_low = framenum
+                    }
+                    if framenum > displayed_mark_high {
+                        displayed_mark_high = framenum
+                    }
+                    depended_frames_add(mut c, c.u32(range + 140), c.u32(c.u32(range + 24) + 192), packet, 0)?
+                }
+                if mark_low == 0 {
+                    mark_low = framenum
+                }
+                if framenum > mark_high {
+                    mark_high = framenum
+                }
+                depended_frames_add(mut c, c.u32(range + 136), c.u32(c.u32(range + 24) + 192), packet, 0)?
+            }
+            if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                c.set_u32(range + 56, c.u32(range + 56) + 1)
+                if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                    c.set_u32(range + 116, c.u32(range + 116) + 1)
+                }
+            }
+            framenum += 1
+        }
+        framenum = 1
+        while framenum <= c.u32(c.u32(range + 24) + 52) {
+            packet = c.frame_data_sequence_find(c.u32(c.u32(range + 24) + 192), framenum)?
+            if framenum >= mark_low && framenum <= mark_high {
+                c.set_u32(range + 28, c.u32(range + 28) + 1)
+                if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                    c.set_u32(range + 64, c.u32(range + 64) + 1)
+                }
+                depended_frames_add(mut c, c.u32(range + 144), c.u32(c.u32(range + 24) + 192), packet, 0)?
+            }
+            if framenum >= displayed_mark_low && framenum <= displayed_mark_high {
+                if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                    c.set_u32(range + 88, c.u32(range + 88) + 1)
+                    if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                        c.set_u32(range + 124, c.u32(range + 124) + 1)
+                    }
+                }
+                depended_frames_add(mut c, c.u32(range + 148), c.u32(c.u32(range + 24) + 192), packet, 0)?
+            }
+            framenum += 1
+        }
+        c.set_u32(range + 40, c.g_hash_table_size(c.u32(range + 136))?)
+        c.set_u32(range + 96, c.g_hash_table_size(c.u32(range + 140))?)
+        c.set_u32(range + 44, c.g_hash_table_size(c.u32(range + 144))?)
+        c.set_u32(range + 100, c.g_hash_table_size(c.u32(range + 148))?)
+    }
+}
+
+/// (re-)calculate the user specified packet range counts
+@overflow(wrap)
+fn packet_range_calc_user(mut c: rt.Cx, range: u32) needs { rt.World } fails { rt.Thrown } {
+    let framenum: u32 = 0
+    let packet: u32 = 0
+    c.set_u32(range + 32, 0)
+    c.set_u32(range + 68, 0)
+    c.set_u32(range + 92, 0)
+    c.set_u32(range + 104, 0)
+    c.set_u32(range + 128, 0)
+    // XXX - this doesn't work unless you have a full set of frame_data
+    // structures for all packets in the capture, which is not,
+    // for example, the case when TShark is doing a one-pass
+    // read of a file or a live capture.
+    //
+    // It's also horribly slow on large captures, causing it to
+    // take a long time for the Save As dialog to pop up, for
+    // example.  This obviously can't be kept in the capture_file
+    // structure and recalculated whenever we filter the display
+    // or mark frames as ignored, as the results of this depend
+    // on what the user specifies.  In some cases, limiting the
+    // frame_data structures at which we look to the ones specified
+    // by the user might help, but if most of the frames are in
+    // the range, that won't help.  In that case, if we could
+    // examine the *complement* of the range, and *subtract* them
+    // from the statistics for the capture as a whole, that might
+    // help, but if the user specified about *half* the packets in
+    // the range, that won't help, either.
+    if c.u32(c.u32(range + 24) + 192) != 0 {
+        framenum = 1
+        while framenum <= c.u32(c.u32(range + 24) + 52) {
+            packet = c.frame_data_sequence_find(c.u32(c.u32(range + 24) + 192), framenum)?
+            if c.value_is_in_range(c.u32(range + 8), framenum) {
+                c.set_u32(range + 32, c.u32(range + 32) + 1)
+                if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                    c.set_u32(range + 68, c.u32(range + 68) + 1)
+                }
+                depended_frames_add(mut c, c.u32(range + 152), c.u32(c.u32(range + 24) + 192), packet, 0)?
+                if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                    c.set_u32(range + 92, c.u32(range + 92) + 1)
+                    if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                        c.set_u32(range + 128, c.u32(range + 128) + 1)
+                    }
+                    depended_frames_add(mut c, c.u32(range + 156), c.u32(c.u32(range + 24) + 192), packet, 0)?
+                }
+            }
+            framenum += 1
+        }
+        c.set_u32(range + 48, c.g_hash_table_size(c.u32(range + 152))?)
+        c.set_u32(range + 104, c.g_hash_table_size(c.u32(range + 156))?)
+    }
+}
+
+@overflow(wrap)
+fn packet_range_calc_selection(mut c: rt.Cx, range: u32) needs { rt.World } fails { rt.Thrown } {
+    let framenum: u32 = 0
+    let packet: u32 = 0
+    c.set_u32(range + 36, 0)
+    c.set_u32(range + 72, 0)
+    c.set_u32(range + 108, 0)
+    c.set_u32(range + 132, 0)
+    if c.u32(c.u32(range + 24) + 192) != 0 {
+        framenum = 1
+        while framenum <= c.u32(c.u32(range + 24) + 52) {
+            packet = c.frame_data_sequence_find(c.u32(c.u32(range + 24) + 192), framenum)?
+            if c.value_is_in_range(c.u32(range + 16), framenum) {
+                c.set_u32(range + 36, c.u32(range + 36) + 1)
+                if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                    c.set_u32(range + 72, c.u32(range + 72) + 1)
+                }
+                depended_frames_add(mut c, c.u32(range + 160), c.u32(c.u32(range + 24) + 192), packet, 0)?
+                if c.bits(packet + 84, 4, 0, 1).to_u32() != 0 {
+                    c.set_u32(range + 108, c.u32(range + 108) + 1)
+                    if c.bits(packet + 84, 4, 6, 1).to_u32() != 0 {
+                        c.set_u32(range + 132, c.u32(range + 132) + 1)
+                    }
+                    depended_frames_add(mut c, c.u32(range + 164), c.u32(c.u32(range + 24) + 192), packet, 0)?
+                }
+            }
+            framenum += 1
+        }
+        c.set_u32(range + 52, c.g_hash_table_size(c.u32(range + 160))?)
+        c.set_u32(range + 112, c.g_hash_table_size(c.u32(range + 164))?)
+    }
+}
+
+@overflow(wrap)
+fn packet_range_process_packet_include_depends(mut c: rt.Cx, range: u32, fdata: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    match c.u32(range) {
+        K_range_process_all => {
+            if c.bool(range + 4) {
+                if rt.int(c.bits(fdata + 84, 4, 0, 1).to_u32() != 0 || c.bits(fdata + 84, 4, 1, 1).to_u32() != 0) == 0 {
+                    return K_range_process_next
+                }
+            }
+        }
+        K_range_process_selected => {
+            if c.bool(range + 4) {
+                if c.g_hash_table_contains(c.u32(range + 164), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            } else {
+                if c.g_hash_table_contains(c.u32(range + 160), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            }
+        }
+        K_range_process_marked => {
+            if c.bool(range + 4) {
+                if c.g_hash_table_contains(c.u32(range + 140), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            } else {
+                if c.g_hash_table_contains(c.u32(range + 136), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            }
+        }
+        K_range_process_marked_range => {
+            if c.bool(range + 4) {
+                if c.g_hash_table_contains(c.u32(range + 148), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            } else {
+                if c.g_hash_table_contains(c.u32(range + 144), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            }
+        }
+        K_range_process_user_range => {
+            if c.bool(range + 4) {
+                if c.g_hash_table_contains(c.u32(range + 156), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            } else {
+                if c.g_hash_table_contains(c.u32(range + 152), c.u32(fdata))? == 0 {
+                    return K_range_process_next
+                }
+            }
+        }
+        _ => {
+            c.ws_log_fatal_full(S, 7, S + 1, 402, S + 97, S + 47, c.va(rt.NO_ARGS))?; return 0  // "", "ui/packet_range.c", "assertion \"not reached\" failed"
+        }
+    }
+    // We fell through the conditions above, so we accept this packet
+    return K_range_process_this
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

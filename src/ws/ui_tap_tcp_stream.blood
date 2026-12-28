@@ -1,0 +1,455 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's ui/tap-tcp-stream.c by port/. Do not edit.
+//   tap-tcp-stream.c
+//   TCP stream statistics
+//   Originally from tcp_graph.c by Pavel Mores <pvl@uh.cz>
+//   Win32 port:  rwh@unifiedtech.com
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.ui_tap_tcp_stream
+
+const S: u32 = ws.at.ui_tap_tcp_stream_ro
+const D: u32 = ws.at.ui_tap_tcp_stream_rw
+const F: u32 = ws.at.ui_tap_tcp_stream_fn
+
+const ESD_TYPE_ERROR: u32 = 3
+const ESD_BTN_OK: i32 = 1
+const COMPARE_CURR_DIR: i32 = 0
+const UINT32_MAX: u32 = 4294967295
+const AT_NONE: i32 = 0
+const TH_SYN: i32 = 2
+const TH_ACK: i32 = 16
+const COMPARE_ANY_DIR: i32 = 1
+const TAP_PACKET_DONT_REDRAW: u32 = 0
+const MAX_SUPPORTED_TCP_HEADERS: i32 = 8
+const fn_tapall_tcpip_reset: u32 = F + 0
+const fn_tapall_tcpip_packet: u32 = F + 1
+const fn_tap_tcpip_packet: u32 = F + 2
+
+@inline(always) @overflow(wrap)
+fn clear_address(mut c: rt.Cx, addr: u32) needs { rt.World } {
+    c.set_i32(addr, AT_NONE)
+    c.set_i32(addr + 4, 0)
+    c.set_u32(addr + 8, 0)
+    c.set_u32(addr + 12, 0)
+}
+
+@inline @overflow(wrap)
+fn alloc_address_wmem(mut c: rt.Cx, scope: u32, addr: u32, addr_type: i32, addr_len: i32, addr_data: u32) needs { rt.World } fails { rt.Thrown } {
+    clear_address(mut c, addr)
+    c.set_i32(addr, addr_type)
+    if addr_len == 0 {
+        return
+    }
+    c.set_u32(addr + 8, { let _1: u32 = c.wmem_memdup(scope, addr_data, addr_len.to_u32())?; c.set_u32(addr + 12, _1); _1 })
+    c.set_i32(addr + 4, addr_len)
+}
+
+@inline @overflow(wrap)
+fn cmp_address(mut c: rt.Cx, addr1: u32, addr2: u32) -> i32 needs { rt.World } {
+    if c.i32(addr1) > c.i32(addr2) {
+        return 1
+    }
+    if c.i32(addr1) < c.i32(addr2) {
+        return -1
+    }
+    if c.i32(addr1 + 4) > c.i32(addr2 + 4) {
+        return 1
+    }
+    if c.i32(addr1 + 4) < c.i32(addr2 + 4) {
+        return -1
+    }
+    if c.i32(addr1 + 4) == 0 {
+        return 0
+    }
+    return c.memcmp(c.u32(addr1 + 8), c.u32(addr2 + 8), c.i32(addr1 + 4).to_u32())
+}
+
+@inline(always) @overflow(wrap)
+fn copy_address_wmem(mut c: rt.Cx, scope: u32, to: u32, from: u32) needs { rt.World } fails { rt.Thrown } {
+    alloc_address_wmem(mut c, scope, to, c.i32(from), c.i32(from + 4), c.u32(from + 8))?
+}
+
+@inline(always) @overflow(wrap)
+fn copy_address(mut c: rt.Cx, to: u32, from: u32) needs { rt.World } fails { rt.Thrown } {
+    copy_address_wmem(mut c, 0, to, from)?
+}
+
+@inline @overflow(wrap)
+fn free_address_wmem(mut c: rt.Cx, scope: u32, addr: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.i32(addr) != AT_NONE && c.i32(addr + 4) > 0 && c.u32(addr + 12) != 0 {
+        c.wmem_free(scope, c.u32(addr + 12))?
+    }
+    clear_address(mut c, addr)
+}
+
+@inline(always) @overflow(wrap)
+fn free_address(mut c: rt.Cx, addr: u32) needs { rt.World } fails { rt.Thrown } {
+    free_address_wmem(mut c, 0, addr)?
+}
+
+/// here we collect all the external data we will ever need
+@overflow(wrap)
+pub fn rt.Cx.graph_segment_list_get(mut c: rt.Cx, cf: u32, tg: u32) needs { rt.World } fails { rt.Thrown } {
+    let error_string: u32 = 0
+    if cf == 0 || tg == 0 {
+        return
+    }
+    // rescan all the packets and pick up all interesting tcp headers.
+    // we only filter for TCP here for speed and do the actual compare
+    // in the tap listener
+    error_string = c.register_tap_listener(S, tg, S, 0, fn_tapall_tcpip_reset, fn_tapall_tcpip_packet, 0, 0)?  // "tcp"
+    if error_string != 0 {
+        c.simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, S + 4, c.va([c.u32(error_string).to_u64()]))  // "wireshark: Couldn't register tcp_graph tap: %s\n"
+        c.g_string_free(error_string, 1)?
+        return
+    }
+    c.cf_retap_packets(cf)?
+    c.remove_tap_listener(tg)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.graph_segment_list_free(mut c: rt.Cx, tg: u32) needs { rt.World } fails { rt.Thrown } {
+    let segment: u32 = 0
+    free_address(mut c, tg + 8)?
+    free_address(mut c, tg + 28)?
+    while c.u32(tg + 52) != 0 {
+        segment = c.u32(c.u32(tg + 52))
+        free_address(mut c, c.u32(tg + 52) + 56)?
+        free_address(mut c, c.u32(tg + 52) + 72)?
+        c.g_free(c.u32(tg + 52))?
+        c.set_u32(tg + 52, segment)
+    }
+    c.set_u32(tg + 56, 0)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.compare_headers(mut c: rt.Cx, saddr1: u32, daddr1: u32, sport1: u16, dport1: u16, saddr2: u32, daddr2: u32, sport2: u16, dport2: u16, dir: i32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let dir1: i32 = 0
+    let dir2: i32 = 0
+    dir1 = rt.int(cmp_address(mut c, saddr1, saddr2) == 0 && cmp_address(mut c, daddr1, daddr2) == 0 && sport1.to_i32() == sport2.to_i32() && dport1.to_i32() == dport2.to_i32())
+    if dir == COMPARE_CURR_DIR {
+        return dir1
+    } else {
+        dir2 = rt.int(cmp_address(mut c, saddr1, daddr2) == 0 && cmp_address(mut c, daddr1, saddr2) == 0 && sport1.to_i32() == dport2.to_i32() && dport1.to_i32() == sport2.to_i32())
+        return rt.int(dir1 != 0 || dir2 != 0)
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn rt.Cx.get_num_dsegs(mut c: rt.Cx, tg: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let count: i32 = 0
+    let tmp: u32 = c.u32(tg + 52); count = 0
+    while tmp != 0 {
+        if c.compare_headers(tg + 8, tg + 28, c.u16(tg + 24), c.u16(tg + 44), tmp + 56, tmp + 72, c.u16(tmp + 52), c.u16(tmp + 54), COMPARE_CURR_DIR)? != 0 {
+            count += 1
+        }
+        tmp = c.u32(tmp)
+    }
+    return count
+}
+
+@overflow(wrap)
+pub fn rt.Cx.get_num_acks(mut c: rt.Cx, tg: u32, num_sack_ranges: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let count: i32 = 0
+    let tmp: u32 = c.u32(tg + 52); count = 0
+    while tmp != 0 {
+        if c.compare_headers(tg + 8, tg + 28, c.u16(tg + 24), c.u16(tg + 44), tmp + 56, tmp + 72, c.u16(tmp + 52), c.u16(tmp + 54), COMPARE_CURR_DIR)? == 0 {
+            count += 1
+            c.set_i32(num_sack_ranges, c.i32(num_sack_ranges) + c.u8(tmp + 89).to_i32())
+        }
+        tmp = c.u32(tmp)
+    }
+    return count
+}
+
+/// XXX should be enhanced so that if we have multiple TCP layers in the trace
+/// then present the user with a dialog where the user can select WHICH tcp
+/// session to graph.
+@overflow(wrap)
+pub fn rt.Cx.select_tcpip_session(mut c: rt.Cx, cf: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(380)?
+    let edt = fp
+    let sfcode = fp + 336
+    let df_err = fp + 340
+    let th = fp + 344
+    let fdata: u32 = 0
+    let th_stream: u32 = 0
+    let error_string: u32 = 0
+    c.zero(th, 36)
+    if cf == 0 {
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    // no real filter yet
+    if !c.dfilter_compile_full(S, sfcode, df_err, 6, S + 52)? {
+        c.simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, S + 73, c.va([c.u32(c.u32(df_err) + 4).to_u64()]))  // "tcp", "%s"
+        c.df_error_free(df_err)?
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    // dissect the current record
+    if !c.cf_read_current_record(cf)? {
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    // error reading the record
+    fdata = c.u32(cf + 244)
+    error_string = c.register_tap_listener(S, th, 0, 0, 0, fn_tap_tcpip_packet, 0, 0)?  // "tcp"
+    if error_string != 0 {
+        c.fprintf(c.u32(ws.g.stderr), S + 4, c.va([c.u32(error_string).to_u64()]))  // "wireshark: Couldn't register tcp_graph tap: %s\n"
+        c.g_string_free(error_string, 1)?
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    c.epan_dissect_init(edt, c.u32(cf), true, false)?
+    c.epan_dissect_prime_with_dfilter(edt, c.u32(sfcode))?
+    c.epan_dissect_run_with_taps(edt, c.u16(cf + 32).to_i32(), cf + 256, fdata, 0)?
+    c.epan_dissect_cleanup(edt)?
+    c.remove_tap_listener(th)?
+    c.dfilter_free(c.u32(sfcode))?
+    if c.i32(th) == 0 {
+        // This "shouldn't happen", as our menu items shouldn't
+        // even be enabled if the selected packet isn't a TCP
+        // segment, as tcp_graph_selected_packet_enabled() is used
+        // to determine whether to enable any of our menu items.
+        c.simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, S + 76, c.va(rt.NO_ARGS))  // "Selected packet isn't a TCP segment or is truncated"
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    // XXX fix this later, we should show a dialog allowing the user
+    // to select which session he wants here
+    if c.i32(th) > 1 {
+        // can only handle a single tcp layer yet
+        c.simple_dialog(ESD_TYPE_ERROR, ESD_BTN_OK, S + 128, c.va(rt.NO_ARGS))  // "The selected packet has more than one TCP unique conver..."
+        c.leave(fp)
+        return UINT32_MAX
+    }
+    // For now, still always choose the first/only one
+    th_stream = c.u32(c.u32(th + 4) + 36)
+    let n: i32 = 0
+    while n < c.i32(th) {
+        free_address(mut c, c.u32(th + n.to_u32() * 4 + 4) + 40)?
+        free_address(mut c, c.u32(th + n.to_u32() * 4 + 4) + 56)?
+        c.g_free(c.u32(th + n.to_u32() * 4 + 4))?
+        n += 1
+    }
+    c.leave(fp)
+    return th_stream
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtt_is_retrans(mut c: rt.Cx, list: u32, seqno: u32) -> bool needs { rt.World } {
+    let u: u32 = list
+    while u != 0 {
+        if tcp_seq_eq_or_after(mut c, seqno, c.u32(u + 16)) != 0 && tcp_seq_before(mut c, seqno, c.u32(u + 20)) != 0 {
+            return true
+        }
+        u = c.u32(u)
+    }
+    return false
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtt_get_new_unack(mut c: rt.Cx, time_val: f64, seqno: u32, seglen: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let u: u32 = c.g_malloc_n(1, 24)?
+    c.set_u32(u, 0)
+    c.set_f64(u + 8, time_val)
+    c.set_u32(u + 16, seqno)
+    c.set_u32(u + 20, seqno + seglen)
+    return u
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtt_put_unack_on_list(mut c: rt.Cx, l: u32, new_unack: u32) needs { rt.World } {
+    let u: u32 = 0
+    let list: u32 = c.u32(l)
+    u = list
+    while u != 0 {
+        if c.u32(u) == 0 {
+            break
+        }
+        u = c.u32(u)
+    }
+    if u != 0 {
+        c.set_u32(u, new_unack)
+    } else {
+        c.set_u32(l, new_unack)
+    }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtt_delete_unack_from_list(mut c: rt.Cx, l: u32, dead: u32) needs { rt.World } fails { rt.Thrown } {
+    let u: u32 = 0
+    let list: u32 = c.u32(l)
+    if dead == 0 || list == 0 {
+        return
+    }
+    if dead == list {
+        c.set_u32(l, c.u32(list))
+        c.g_free(list)?
+    } else {
+        u = list
+        while u != 0 {
+            if c.u32(u) == dead {
+                c.set_u32(u, c.u32(c.u32(u)))
+                c.g_free(dead)?
+                break
+            }
+            u = c.u32(u)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.rtt_destroy_unack_list(mut c: rt.Cx, l: u32) needs { rt.World } fails { rt.Thrown } {
+    while c.u32(l) != 0 {
+        let head: u32 = c.u32(l)
+        c.set_u32(l, c.u32(head))
+        c.g_free(head)?
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn tcp_seq_before(mut c: rt.Cx, s1: u32, s2: u32) -> i32 needs { rt.World } {
+    return rt.int((s1 - s2).to_i32() < 0)
+}
+
+@inline(always) @overflow(wrap)
+fn tcp_seq_eq_or_after(mut c: rt.Cx, s1: u32, s2: u32) -> i32 needs { rt.World } {
+    return rt.int(tcp_seq_before(mut c, s1, s2) == 0)
+}
+
+@overflow(wrap)
+fn tapall_tcpip_reset(mut c: rt.Cx, tapdata: u32) needs { rt.World } fails { rt.Thrown } {
+    let tg: u32 = tapdata
+    c.graph_segment_list_free(tg)?
+}
+
+@overflow(wrap)
+fn tapall_tcpip_packet(mut c: rt.Cx, pct: u32, pinfo: u32, edt: u32, vip: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let tg: u32 = pct
+    let tcphdr: u32 = vip
+    if c.u32(tg + 48) == c.u32(tcphdr + 36) && (c.i32(tg + 8) == AT_NONE || c.i32(tg + 28) == AT_NONE) {
+        // We only know the stream number. Fill in our connection data.
+        // We assume that the server response is more interesting.
+        let server_is_src: bool = false
+        if c.u16(tcphdr + 34).to_i32() & TH_SYN != 0 {
+            if c.u16(tcphdr + 34).to_i32() & TH_ACK != 0 {
+                // SYN-ACK packet, so the server is the source.
+                server_is_src = true
+            } else {
+                // SYN packet, so the server is the destination.
+                server_is_src = false
+            }
+        } else {
+            // Fallback to assuming the lower numbered port is the server.
+            server_is_src = c.u16(tcphdr + 28).to_i32() < c.u16(tcphdr + 30).to_i32()
+        }
+        if server_is_src {
+            copy_address(mut c, tg + 8, tcphdr + 40)?
+            c.set_u16(tg + 24, c.u16(tcphdr + 28))
+            copy_address(mut c, tg + 28, tcphdr + 56)?
+            c.set_u16(tg + 44, c.u16(tcphdr + 30))
+        } else {
+            copy_address(mut c, tg + 8, tcphdr + 56)?
+            c.set_u16(tg + 24, c.u16(tcphdr + 30))
+            copy_address(mut c, tg + 28, tcphdr + 40)?
+            c.set_u16(tg + 44, c.u16(tcphdr + 28))
+        }
+    }
+    if c.compare_headers(tg + 8, tg + 28, c.u16(tg + 24), c.u16(tg + 44), tcphdr + 40, tcphdr + 56, c.u16(tcphdr + 28), c.u16(tcphdr + 30), COMPARE_ANY_DIR)? != 0 && c.u32(tg + 48) == c.u32(tcphdr + 36) {
+        let segment: u32 = c.g_malloc_n(1, 128)?
+        c.set_u32(segment, 0)
+        c.set_u32(segment + 4, c.u32(pinfo + 12))
+        c.nstime_copy(segment + 8, pinfo + 32)
+        // Currently unused
+        // nstime_copy(&segment->abs_ts, &pinfo->abs_ts.secs);
+        // tcphdr->th_rawseq is always the absolute sequence number.
+        // tcphdr->th_seq is either the relative or absolute sequence number
+        // depending on the TCP dissector preferences.
+        // The sack entries are also either the relative or absolute sequence
+        // number depending on the TCP dissector preferences.
+        // The TCP stream graphs have their own action / button press to
+        // switch between relative and absolute sequence numbers on the fly;
+        // if the TCP dissector hasn't calculated the relative sequence numbers,
+        // the tap will do so. (XXX - The calculation is cheap enough that we
+        // could do it here and store the offsets at the graph level to save
+        // memory. The TCP dissector could include its calculated base seq in
+        // the tap information to ensure consistency.)
+        c.set_u32(segment + 24, c.u32(tcphdr + 4))
+        c.set_u32(segment + 28, c.u32(tcphdr + 12))
+        c.set_u32(segment + 32, c.u32(tcphdr))
+        c.set_u32(segment + 36, c.u32(tcphdr + 8))
+        c.set_u32(segment + 44, c.u32(tcphdr + 24))
+        c.set_u16(segment + 40, c.u16(tcphdr + 34))
+        c.set_u16(segment + 52, c.u16(tcphdr + 28))
+        c.set_u16(segment + 54, c.u16(tcphdr + 30))
+        c.set_u32(segment + 48, c.u32(tcphdr + 20))
+        copy_address(mut c, segment + 56, tcphdr + 40)?
+        copy_address(mut c, segment + 72, tcphdr + 56)?
+        c.set_bool(segment + 88, c.bool(tcphdr + 16))
+        c.set_u8(segment + 89, (if 4 < c.u8(tcphdr + 17).to_i32() { 4i32 } else { c.u8(tcphdr + 17).to_i32() }).to_u8())
+        if c.u8(segment + 89).to_i32() > 0 {
+            // Copy entries in the order they happen
+            c.memcpy(segment + 92, tcphdr + 72, 16)
+            let _ = c.memcpy(segment + 108, tcphdr + 88, 16)
+        }
+        if c.u32(tg + 52) != 0 {
+            c.set_u32(c.u32(tg + 56), segment)
+        } else {
+            c.set_u32(tg + 52, segment)
+        }
+        c.set_u32(tg + 56, segment)
+    }
+    return TAP_PACKET_DONT_REDRAW
+}
+
+@overflow(wrap)
+fn tap_tcpip_packet(mut c: rt.Cx, pct: u32, pinfo: u32, edt: u32, vip: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let n: i32 = 0
+    let is_unique: bool = true
+    let th: u32 = pct
+    let header: u32 = vip
+    // Check new header details against any/all stored ones
+    n = 0
+    while n < c.i32(th) {
+        let stored: u32 = c.u32(th + n.to_u32() * 4 + 4)
+        if c.compare_headers(stored + 40, stored + 56, c.u16(stored + 28), c.u16(stored + 30), header + 40, header + 56, c.u16(header + 28), c.u16(stored + 30), COMPARE_CURR_DIR)? != 0 {
+            is_unique = false
+            break
+        }
+        n += 1
+    }
+    // Add address if unique and have space for it
+    if is_unique && c.i32(th) < MAX_SUPPORTED_TCP_HEADERS {
+        // Need to take a deep copy of the tap struct, it may not be valid
+        // to read after this function returns?
+        let _1: u32 = c.g_malloc_n(1, 116)?
+        c.set_u32(th + c.i32(th).to_u32() * 4 + 4, _1)
+        c.copy_to(c.u32(th + c.i32(th).to_u32() * 4 + 4), header, 116)
+        copy_address(mut c, c.u32(th + c.i32(th).to_u32() * 4 + 4) + 40, header + 40)?
+        copy_address(mut c, c.u32(th + c.i32(th).to_u32() * 4 + 4) + 56, header + 56)?
+        c.set_i32(th, c.i32(th) + 1)
+    }
+    return TAP_PACKET_DONT_REDRAW
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => { tapall_tcpip_reset(mut c, rt.arg(a, 0).to_u32())?; 0u64 }
+        1u32 => tapall_tcpip_packet(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?.to_u64()
+        2u32 => tap_tcpip_packet(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?.to_u64()
+        _ => c.bad_call()?
+    }
+}

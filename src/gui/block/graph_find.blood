@@ -1,0 +1,174 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What is under the pointer: which point, which packet, and what every line says there.
+
+namespace vamptap.graph
+
+/// The point the cross stands on.
+@derive(Copy) pub struct Found { pane: u64, curve: u64, point: u64, x: f64, frame: u32 }
+
+/// One line of the card at the pointer.
+pub struct Said { curve: u64, point: u64, value: str }
+
+/// Signs and spans are met only when the pointer is this near.
+priv const NEAR: f64 = 24.0
+/// More points than this around the pointer are not all looked at.
+priv const MOST_NEAR: u64 = 40000
+
+priv fn sparse(mark: vamptap.data.Mark) -> bool { match mark { .Line | .Steps | .Bar | .StackedBar | .Impulse => false, _ => true } }
+
+/// The point the pointer means: the sign next to it, or else the values of the lines above and below it.
+pub fn State.found(s: State) -> Option<Found> {
+    let .Some(p) = s.pointer else { return .None }
+    if p.pane >= s.panes.len() { return .None }
+    let pane = s.panes[p.pane]
+    let f = s.frame(pane, false, s.w, s.h)
+    let g = s.frame(pane, true, s.w, s.h)
+    let r = f.x
+    let at = r.lo + r.size() * p.x / s.w
+    let best: Option<Found> = .None
+    let best_way: f64 = 1.0e300
+    // 0 for signs that are really near, 1 for lines, 2 for signs far away.
+    let best_rank: u8 = 9u8
+    for k in 0u64..pane.curves.len() {
+        let c = pane.curves[k]
+        if !c.shown || c.line.len() == 0u64 { continue }
+        let map = (if c.right { g } else { f }).map()
+        let l = c.line
+        let .Some(i) = l.nearest(at) else { continue }
+        let rank: u8 = 1u8
+        let way = (map.px(l.x[i]) - p.x).abs() * 1000.0 + (map.py(l.y[i]) - p.y).abs()
+        if sparse(c.mark) {
+            rank = 2u8
+            let reach = NEAR / map.sx
+            let from = l.first_at(at - reach, 0u64)
+            let end = l.first_at(at + reach, from)
+            if end - from > MOST_NEAR {
+                from = std.num.max(from, i - std.num.min(i, MOST_NEAR / 2u64))
+                end = std.num.min(end, i + MOST_NEAR / 2u64)
+            }
+            let near: f64 = NEAR * NEAR
+            let spans = l.to.len() == l.len()
+            for j in from..end {
+                let dx = map.px(l.x[j]) - p.x
+                let y = map.py(l.y[j])
+                if spans {
+                    // Anywhere along a span is on it.
+                    let other = map.py(l.to[j])
+                    y = std.num.clamp(p.y, std.num.min(y, other), std.num.max(y, other))
+                }
+                let d = dx * dx + (y - p.y) * (y - p.y)
+                if d < near { near = d; i = j; rank = 0u8; way = d }
+            }
+        } else if c.mark is .Steps && l.x[i] > at && i > 0u64 {
+            // A step holds from its point on.
+            i -= 1u64
+            way = (map.py(l.y[i]) - p.y).abs()
+        }
+        if rank < best_rank || (rank == best_rank && way < best_way) {
+            best_rank = rank
+            best_way = way
+            best = .Some(Found { pane: p.pane, curve: k, point: i, x: l.x[i], frame: if i < l.frame.len() { l.frame[i] } else { 0u32 } })
+        }
+    }
+    best
+}
+
+/// What each line of the pane says at the cross.
+pub fn State.said(s: State, at: Found) -> Vec<Said> {
+    let pane = s.panes[at.pane]
+    let r = s.across(s.w)
+    let each = r.size() / s.w
+    let o: Vec<Said> = []
+    for k in 0u64..pane.curves.len() {
+        let c = pane.curves[k]
+        if !c.shown || c.line.len() == 0u64 { continue }
+        let l = c.line
+        let i: u64 = 0u64
+        if k == at.curve { i = at.point } else {
+            let .Some(near) = l.nearest(at.x) else { continue }
+            i = near
+            if c.mark is .Steps {
+                if l.x[i] > at.x { if i == 0u64 { continue }; i -= 1u64 }
+            } else {
+                let reach = if sparse(c.mark) { each * 0.75 } else { std.num.max(each * 8.0, l.step / 2.0) }
+                if (l.x[i] - at.x).abs() > reach { continue }
+            }
+        }
+        o.push(Said { curve: k, point: i, value: c.said(i, if c.right { if pane.right is .Some(a) { a.unit.clone() } else { pane.up.unit.clone() } } else { pane.up.unit.clone() }) })
+    }
+    o
+}
+
+fn Curve.said(c: Curve, i: u64, unit: vamptap.data.Unit) -> str {
+    if i < c.raw.len() { return value_text(c.raw[i], unit) }
+    if c.line.to.len() == c.line.len() { let (a, b) = (c.line.y[i], c.line.to[i]); return "${value_text(std.num.min(a, b), unit.clone())} – ${value_text(std.num.max(a, b), unit)}" }
+    value_text(c.line.y[i], unit)
+}
+
+/// The value of a point, as it was given.
+pub fn Curve.value(c: Curve, i: u64) -> f64 { if i < c.raw.len() { c.raw[i] } else { c.line.y[i] } }
+
+/// How the axis at the bottom is written.
+pub fn State.script(s: State) -> Script {
+    let a = if s.panes.len() > 0u64 { s.panes[0u64].across.clone() } else { vamptap.data.Axis { title: "" } }
+    Script { unit: a.unit.clone(), log: false, clock: s.clock || a.clock, origin_ns: s.origin_ns, zone_s: s.zone_s, short: s.short }
+}
+
+/// A value axis is logarithmic because the reader wants it, or because the report says so.
+fn State.script_up(s: State, a: vamptap.data.Axis) -> Script { Script { unit: a.unit.clone(), log: s.log, short: s.short } }
+
+/// The sentence for the foot.
+pub fn State.hint(s: State) -> str {
+    if s.grab is .Box { x, y, to_x, to_y, .. } {
+        let (across, up) = box_sides(x, y, to_x, to_y)
+        if !across && !up { return "Unable to select range." }
+        let r = s.across(s.w)
+        let o = "Release to zoom"
+        let step = r.size() / 1000.0
+        if across {
+            let a = r.lo + r.size() * std.num.min(x, to_x) / s.w
+            let b = r.lo + r.size() * std.num.max(x, to_x) / s.w
+            o.push(", x = ${place_text(a, s.script(), step)} to ${place_text(b, s.script(), step)}")
+        }
+        if up { if s.up_range_text() is .Some(t) { o.push(t) } }
+        return o
+    }
+    let .Some(f) = s.found() else { return if s.zooms { "Click to select a portion of the graph." } else { "Hover over the graph for details." } }
+    let c = s.panes[f.pane].curves[f.curve]
+    let r = s.across(s.w)
+    let at = place_text(f.x, s.script(), r.size() / 1000.0)
+    let unit = if c.right { if s.panes[f.pane].right is .Some(a) { a.unit.clone() } else { s.panes[f.pane].up.unit.clone() } } else { s.panes[f.pane].up.unit.clone() }
+    if f.frame == 0u32 { return if c.line.frame.len() > 0u64 { "No packets in interval ($at)." } else { "$at = ${c.said(f.point, unit)}" } }
+    "Click to select packet ${vamptap.commas(f.frame.to_u64())} ($at = ${c.said(f.point, unit)})."
+}
+
+fn State.up_range_text(s: State) -> Option<str> {
+    if s.grab is .Box { pane, y, to_y, .. } {
+        if pane >= s.panes.len() { return .None }
+        let m = s.frame(s.panes[pane], false, s.w, s.h)
+        let a = m.value_at(std.num.max(y, to_y))
+        let b = m.value_at(std.num.min(y, to_y))
+        let unit = s.panes[pane].up.unit.clone()
+        return .Some(", y = ${value_text(rounded(a, b - a), unit.clone())} to ${value_text(rounded(b, b - a), unit)}")
+    }
+    .None
+}
+
+/// Without digits that the pointer cannot mean.
+priv fn rounded(v: f64, size: f64) -> f64 {
+    let step = round_step(size.abs() / 1000.0)
+    if step > 0.0 { std.f64.round(v / step) * step } else { v }
+}
+
+/// The part of the graph that is seen, and how large it is on the screen.
+pub fn State.frame(s: State, p: Pane, at_right: bool, w: f64, h: f64) -> vamptap.mesh.Frame {
+    vamptap.mesh.Frame { x: s.across(w), y: if at_right { s.up_right(p, h) } else { s.up(p, h) }, log: s.log, w, h, edge: vamptap.mesh.edge_here() }
+}
+
+/// The value at a height in points from the top.
+pub fn vamptap.mesh.Frame.value_at(f: vamptap.mesh.Frame, y: f64) -> f64 {
+    let share = 1.0 - y / f.h
+    if f.log && f.y.lo > 0.0 { f.y.lo * std.f64.pow(f.y.hi / f.y.lo, share) } else { f.y.lo + f.y.size() * share }
+}

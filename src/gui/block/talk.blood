@@ -1,0 +1,452 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A stream of bytes as text, with two sides: Follow Stream, Show Packet Bytes, and windows of plain text.
+//
+// How a screen uses it
+//
+//     let s = vamptap.talk.State.new(.Follow)       // .Bytes for Show Packet Bytes, .Text for plain text
+//     s.load(data)                                  // each time the desk sends another `Talk`
+//     s.sized(data, w, h)                           // before each draw: the room the block has
+//     v.scope("talk", |move a: vamptap.talk.Act| -> Msg { .Talk(move a) }) { mut v =>
+//         vamptap.talk.draw(mut v, "text", data, s, look)
+//     }
+//     s.hear(data, act)                             // the block's own messages, and those the screen's buttons send
+//     let w = s.take_wants()                        // after each `hear`: what only the window can do
+//
+// `data` is a `vamptap.data.Talk` that the screen keeps. `sides[0]` is the client and `sides[1]` the server, as tshark writes
+// them (`10.0.0.1:80`, `[fe80::1]:80`). `note` is the filter of the stream. For .Bytes and .Text one turn is enough, or none.
+//
+// Long work (finding the rows, find, copy) is done in pieces of a few milliseconds. While `s.busy()`, and while `Wants.tick` is
+// set, the window sends `Act.Tick` about each 16 ms, with `sh.every`. Otherwise nothing has to wake up.
+//
+// `is_picture(bytes)` says whether Show Packet Bytes should begin with `Image`, as Wireshark does. A picture has to be loaded by the
+// window: see `Wants.picture`.
+//
+// `Save` writes a form to a file piece by piece. For .Follow it is what `tshark -z follow,PROTO,FORM,N` prints, to the byte.
+
+namespace vamptap.talk
+
+/// What the text is, which decides the look of the forms and their names.
+@derive(Copy, Eq) pub enum Kind { Follow, Bytes, Text }
+
+/// Wireshark's `Show as`.
+@derive(Copy, Eq) pub enum Form { Ascii, Control, CArray, Ebcdic, Hex, Html, Image, Json, Raw, Rust, Utf8, Unescaped, Yaml, Page { n: u8 } }
+
+/// Wireshark's `No delta times`, `Turn delta times`, `All delta times`.
+@derive(Copy, Eq) pub enum Delta { None, Turns, All }
+
+/// Which side is shown.
+@derive(Copy, Eq) pub enum Who { Both, Client, Server }
+
+pub enum Act {
+    // From the screen's own controls.
+    Show { form: Form }
+    Side { who: Who }
+    Times { delta: Delta }
+    Numbers { on: bool }
+    /// Wrap long lines at the window's edge. On at the start.
+    Wrap { on: bool }
+    /// What to look for; `exact` keeps to upper and lower case, `pattern` reads it as a regular expression. An empty text ends it.
+    Find { text: str, exact: bool, pattern: bool }
+    Next
+    Previous
+    Copy
+    All
+    /// The window has loaded the picture that `Wants.picture` asked for.
+    Loaded { image: ui.ImageId }
+    /// Bring this packet into view.
+    Packet { frame: u32 }
+    Tick
+    // From the text itself.
+    Step { step: f32 }
+    Down { x: f32, y: f32, clicks: u32, shift: bool }
+    Drag { x: f32, y: f32 }
+    Up
+    Over { x: f32, y: f32 }
+    Out
+    Wheel { dx: f32, dy: f32 }
+    Menu { x: f32, y: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Focus { on: bool }
+}
+
+/// What the block can not do itself. The screen does it and forgets it.
+pub struct Wants {
+    /// For the clipboard.
+    copy: Option<str>
+    /// A click: select this packet in the main window.
+    go: Option<u32>
+    /// A right click, in points from the block's corner.
+    menu: Option<(f32, f32)>
+    /// Keep sending `Act.Tick`.
+    tick: bool
+    /// `/` or ⌘F was pressed: give the keyboard to the find field.
+    find: bool
+    /// `Image` is shown: load this with `Window.upload_image`, and answer with `Act.Loaded`.
+    picture: Option<Pixels>
+}
+
+/// What the foot says.
+@derive(Copy) pub struct Facts { packets: [u32; 2], bytes: [u64; 2], turns: u32, over: u32, hits: u64, hit: u64, finding: bool }
+
+pub fn Wants.none() -> Wants { Wants { copy: .None, go: .None, menu: .None, tick: false, find: false, picture: .None } }
+
+/// The forms a window of this kind offers, in Wireshark's order, with their names. The code pages follow.
+pub fn forms(kind: Kind) -> Vec<(Form, str)> {
+    match kind {
+        .Follow => [(.Ascii, "ASCII"), (.CArray, "C Arrays"), (.Ebcdic, "EBCDIC"), (.Hex, "Hex Dump"), (.Raw, "Raw"), (.Utf8, "UTF-8"), (.Yaml, "YAML")]
+        .Bytes => [
+            (.Ascii, "ASCII"), (.Control, "ASCII & Control"), (.CArray, "C Array"), (.Ebcdic, "EBCDIC"), (.Hex, "Hex Dump"), (.Html, "HTML"), (.Image, "Image")
+            (.Json, "JSON"), (.Raw, "Raw"), (.Rust, "Rust Array"), (.Utf8, "UTF-8"), (.Unescaped, "UTF-8 Unescaped"), (.Yaml, "YAML")
+        ]
+        .Text => [(.Utf8, "UTF-8")]
+    }
+}
+
+/// What the reader did. `wants` is for the screen, the rest is the block's own.
+pub struct State {
+    pub wants: Wants = Wants.none()
+    book: Book
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The width of a character. The first time the pointer moves it is set right.
+    step: f32 = STEP_X
+    numbers: bool = false
+    /// Points scrolled away above, once the rows down to there are known. Until then `held` is the row at the top.
+    top: f64 = 0.0
+    held: Option<Spot> = .None
+    /// Points scrolled away at the left.
+    across: f32 = 0.0
+    // What is selected lies between `fixed` and `head`.
+    fixed: Spot = Spot {}
+    head: Spot = Spot {}
+    picked: bool = false
+    /// The word or the line that a double or triple click took first.
+    grain: Grain = .Letter
+    first: Spot = Spot {}
+    last: Spot = Spot {}
+    grab: Grab = .None
+    /// Where in the thumb it was taken.
+    grip: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    moved: bool = false
+    /// The column that going up and down keeps to.
+    aim: Option<f32> = .None
+    /// The packet under the pointer.
+    over: u32 = 0u32
+    focused: bool = false
+    hunt: Hunt = Hunt {}
+    copying: Option<Copying> = .None
+    packets: [u32; 2] = [0u32; 2]
+    sizes: [u64; 2] = [0u64; 2]
+    turns: u32 = 0u32
+    picture: Picture = Picture {}
+    /// The stream that was loaded, and how long it was.
+    note: str = ""
+    long: u64 = 0u64
+}
+
+@derive(Copy, Eq) priv enum Grain { Letter, Word, Line }
+@derive(Copy, Eq) priv enum Grab { None, Text, Bar }
+
+pub const ROW: f32 = 18.0
+/// Above the first row and under the last.
+priv const PAD: f32 = 10.0
+priv const STEP_X: f32 = 7.42
+/// Bytes to go through at once: a few milliseconds. What is slower takes less of them.
+priv const PIECE: u64 = 1500000u64
+
+pub fn State.new(kind: Kind) -> State { let s = State { book: Book.new(kind) }; if kind == .Text { s.book.form = .Utf8 }; s }
+
+pub fn State.form(s: State) -> Form { s.book.form }
+pub fn State.who(s: State) -> Who { s.book.who }
+pub fn State.times(s: State) -> Delta { s.book.times }
+pub fn State.numbered(s: State) -> bool { s.numbers }
+pub fn State.wrapped(s: State) -> bool { s.book.wrap }
+/// The words that are looked for, and why a pattern can not be used.
+pub fn State.sought(s: State) -> (str, str) { (s.hunt.text.clone(), s.hunt.fault.clone()) }
+
+/// Whether there is work left that `Act.Tick` goes on with.
+pub fn State.busy(s: State) -> bool { !s.book.done || !s.hunt.done || s.copying is .Some(_) }
+
+pub fn State.facts(s: State) -> Facts {
+    Facts { packets: s.packets, bytes: s.sizes, turns: s.turns, over: s.over, hits: s.hunt.count(), hit: s.hunt.now, finding: !s.hunt.done }
+}
+
+pub fn State.take_wants(mut s: State) -> Wants {
+    let w = std.mem.replace(mut s.wants, Wants.none())
+    w.tick = s.busy() || s.pulls()
+    w
+}
+
+/// Takes new data. If it is the same stream, only longer, the selection and the place at the top stay.
+pub fn State.load(mut s: State, d: vamptap.data.Talk) {
+    s.packets = [0u32; 2]
+    s.sizes = [0u64; 2]
+    s.turns = 0u32
+    let last: u32 = 0u32
+    let was: u64 = 0u64
+    for t in d.turns {
+        let side: u64 = if t.side != 0u8 { 1u64 } else { 0u64 }
+        s.sizes[side] += t.len
+        if last == 0u32 { was = side }
+        if t.frame != last {
+            last = t.frame
+            s.packets[side] += 1u32
+            if was != side { was = side; s.turns += 1u32 }
+        }
+    }
+    if d.turns.len() == 0u64 { s.sizes[0u64] = d.bytes.len() }
+    let same = d.note == s.note && d.bytes.len() >= s.long && s.long > 0u64
+    s.note = d.note.clone()
+    s.long = d.bytes.len()
+    s.recut(d, same)
+}
+
+/// Says how much room there is.
+pub fn State.sized(mut s: State, d: vamptap.data.Talk, w: f32, h: f32) {
+    if w == s.w && h == s.h { return }
+    s.w = w
+    s.h = h
+    s.fit(d)
+    s.settle(d)
+}
+
+/// How many characters fit in a row now. If that is another number than before, the rows are found again.
+fn State.fit(mut s: State, d: vamptap.data.Talk) {
+    let room = std.num.max(((s.w - s.left() - 18.0) / s.step).to_f64(), 16.0).to_u64()
+    if room == s.book.wide { return }
+    if !s.book.wrap || !s.book.folds() { s.book.wide = room; return }
+    // First the place at the top, because the rows are walked with the old width.
+    s.hold(d)
+    s.book.wide = room
+    s.book.again()
+    s.go_on(d)
+}
+
+/// Where the text begins.
+fn State.left(s: State) -> f32 { if s.numbers { 26.0 + 14.0 + std.num.max(digits_of(s.book.lines), 3u64).to_f64().to_f32() * 7.0 } else { 26.0 } }
+
+priv fn digits_of(v: u64) -> u64 { let n: u64 = 1u64; let x = v; while x >= 10u64 { x = x / 10u64; n += 1u64 }; n }
+
+/// Cuts the text again, after it or the way to show it has changed.
+fn State.recut(mut s: State, d: vamptap.data.Talk, keep: bool) {
+    if keep { s.hold(d) } else { s.picked = false; s.top = 0.0; s.held = .None; s.across = 0.0 }
+    s.copying = .None
+    s.book.cut(d)
+    s.look_at(d)
+    s.hunt.again()
+    s.go_on(d)
+    s.settle(d)
+}
+
+/// Remembers the row at the top by its place in the text.
+fn State.hold(mut s: State, d: vamptap.data.Talk) {
+    if s.held is .Some(_) || s.top <= 0.0 { return }
+    if s.book.row(d, (std.num.max(s.top - PAD.to_f64(), 0.0) / ROW.to_f64()).to_u64()) is .Some(r) { s.held = .Some(r.spot()) }
+}
+
+/// Goes on with what is not finished: finding the rows, the words, the text to copy.
+fn State.go_on(mut s: State, d: vamptap.data.Talk) {
+    let quick = s.book.read == .Ascii || !s.book.form.flows()
+    if !s.book.done { let _ = s.book.grow(d, if quick { PIECE } else { PIECE / 3u64 }) }
+    if s.held is .Some(p) {
+        if p.part.to_u64() >= s.book.parts.len() { s.held = .None; s.top = 0.0 }
+        else if s.book.find(d, p) is .Some((n, _)) && (s.book.done || n + (s.h / ROW).to_f64().to_u64() + 2u64 < s.book.rows) { s.top = if n == 0u64 { 0.0 } else { n.to_f64() * ROW.to_f64() + PAD.to_f64() }; s.held = .None }
+        else if s.book.done { s.held = .None }
+    }
+    if !s.hunt.done {
+        let none = s.hunt.now == 0u64
+        let _ = s.hunt.grow(s.book, d, if s.hunt.pattern { PIECE / 4u64 } else if quick { PIECE } else { PIECE / 3u64 })
+        if none { s.first_hit(d) }
+    }
+    s.copy_on(d)
+}
+
+/// The height of all rows.
+fn State.tall(s: State) -> f64 { s.book.rows.to_f64() * ROW.to_f64() + (PAD * 2.0).to_f64() }
+
+/// Keeps the scrolling inside the text.
+fn State.settle(mut s: State, d: vamptap.data.Talk) {
+    s.top = std.num.max(std.num.min(s.top, s.tall() - s.h.to_f64()), 0.0)
+    if s.across > 0.0 { s.across = std.num.max(std.num.min(s.across, s.widest(d) * s.step + s.left() + 24.0 - s.w), 0.0) }
+}
+
+/// Characters in the longest row on the screen.
+fn State.widest(s: State, d: vamptap.data.Talk) -> f32 {
+    if s.book.wrap && s.book.folds() { return 0.0 }
+    let most: u64 = 0u64
+    let cells: Vec<Cell> = Vec.new()
+    s.each_row(d) { r, _ => s.book.cells(d, r, mut cells); if cells.len() > 0u64 { let c: Cell = cells[cells.len() - 1u64]; most = std.num.max(most, (c.x + c.wide).to_u64()) } }
+    most.to_f64().to_f32()
+}
+
+/// Calls `f` for each row on the screen, with its upper edge.
+fn State.each_row(s: State, d: vamptap.data.Talk, f: |Row, f32| -> ()) {
+    let y: f32 = PAD
+    let r: Row = if s.held is .Some(p) && p.part.to_u64() < s.book.parts.len() {
+        // The place may lie in the middle of a row, until all rows before it are known.
+        y = 0.0
+        if p.zone != DATA { Row { part: p.part, zone: p.zone, at: p.at, to: p.at, next: p.at + 1u64, fresh: true } } else { s.book.data_row(d, p.part.to_u64(), std.num.min(p.at, s.book.parts[p.part.to_u64()].len), true) }
+    } else {
+        let above = std.num.max(s.top - PAD.to_f64(), 0.0)
+        let n = (above / ROW.to_f64()).to_u64()
+        let .Some(r) = s.book.row(d, n) else { return }
+        y = (n.to_f64() * ROW.to_f64() - s.top).to_f32() + PAD
+        r
+    }
+    while y < s.h {
+        f(r, y)
+        y += ROW
+        let .Some(n) = s.book.next(d, r) else { return }
+        r = n
+    }
+}
+
+/// The row at this height, the first or last one if it is above or below them.
+fn State.row_at(s: State, d: vamptap.data.Talk, y: f32) -> Option<Row> {
+    let out: Option<Row> = .None
+    s.each_row(d) { r, top => if out is .None || top <= y { out = .Some(r) } }
+    out
+}
+
+/// The place in the text at a point of the block.
+fn State.spot(s: State, d: vamptap.data.Talk, x: f32, y: f32) -> Option<Spot> {
+    let .Some(r) = s.row_at(d, y) else { return .None }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    .Some(s.book.spot_at(r, cells, (x - s.left() + s.across) / s.step))
+}
+
+/// The packet at a point of the block, 0 for none.
+fn State.frame_at(s: State, d: vamptap.data.Talk, x: f32, y: f32) -> u32 {
+    if x < 0.0 || y < 0.0 || x >= s.w - BAR || y >= s.h { return 0u32 }
+    let hit: Option<Row> = .None
+    s.each_row(d) { r, top => if top <= y && y < top + ROW { hit = .Some(r) } }
+    let .Some(r) = hit else { return 0u32 }
+    if r.zone == LEAD && s.book.parts[r.part.to_u64()].gap && r.at == 0u64 { return 0u32 }
+    let at = r.at
+    if s.book.form.flows() && r.zone == DATA {
+        let cells: Vec<Cell> = Vec.new()
+        s.book.cells(d, r, mut cells)
+        at = std.num.min(s.book.spot_at(r, cells, (x - s.left() + s.across) / s.step - 0.5).at, if r.to > r.at { r.to - 1u64 } else { r.at })
+    }
+    if s.book.turn_at(d, r.part.to_u64(), if r.zone == DATA { at } else { 0u64 }) is .Some(t) { s.book.frame_of(d, t.to_u32()) } else { 0u32 }
+}
+
+/// Brings a place into view, in the middle if it was far away.
+fn State.show(mut s: State, d: vamptap.data.Talk, p: Spot, middle: bool) {
+    let .Some((n, r)) = s.book.find(d, p) else {
+        // Not known yet: it stands at the top until it is.
+        s.held = .Some(Spot { part: p.part, zone: p.zone, at: if p.zone == DATA && !s.book.form.flows() { p.at / s.book.per_row() * s.book.per_row() } else { p.at }, col: 0u32 })
+        return
+    }
+    s.held = .None
+    let y = n.to_f64() * ROW.to_f64()
+    let edge = if middle { ROW.to_f64() } else { 0.0 }
+    if y + PAD.to_f64() - edge < s.top || y + (PAD + ROW).to_f64() + edge > s.top + s.h.to_f64() {
+        s.top = if middle { y - (s.h / 3.0).to_f64() } else if y < s.top { y } else { y + (PAD * 2.0 + ROW).to_f64() - s.h.to_f64() }
+    }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    let x = column_of(cells, p).to_f64().to_f32() * s.step
+    let room = s.w - s.left() - 24.0
+    if x < s.across { s.across = std.num.max(x - 40.0, 0.0) } else if x > s.across + room { s.across = x - room + 40.0 }
+    s.settle(d)
+}
+
+// ----------------------------------------------------------------------------
+// What was done
+// ----------------------------------------------------------------------------
+
+pub fn State.hear(mut s: State, d: vamptap.data.Talk, move act: Act) {
+    match act {
+        .Show { form } => if form != s.book.form { s.book.form = form; s.recut(d, false) }
+        .Side { who } => if who != s.book.who { s.book.who = who; s.recut(d, false) }
+        .Times { delta } => if delta != s.book.times { s.book.times = delta; s.recut(d, false) }
+        .Numbers { on } => { s.numbers = on; s.fit(d); s.settle(d) }
+        .Wrap { on } => if on != s.book.wrap { s.hold(d); s.book.wrap = on; s.across = 0.0; s.book.again(); s.go_on(d); s.settle(d) }
+        .Find { text, exact, pattern } => {
+            if text == s.hunt.text && exact == s.hunt.exact && pattern == s.hunt.pattern { return }
+            // The first hit is looked for from what is on the screen, or from the hit that was shown.
+            let from: Option<Spot> = if s.hunt.now > 0u64 { .Some(s.hunt.hits[s.hunt.now - 1u64].from()) } else if s.row_at(d, 0.0) is .Some(r) { .Some(r.spot()) } else { .None }
+            s.hunt.begin(text, exact, pattern)
+            s.hunt.from = from
+            s.go_on(d)
+        }
+        .Next => s.step_hit(d, true)
+        .Previous => s.step_hit(d, false)
+        .Copy => s.copy_out(d)
+        .All => {
+            let .Some(r) = s.book.start(d, 0u64, LEAD) else { return }
+            s.fixed = r.spot()
+            s.head = Spot { part: (s.book.parts.len() - 1u64).to_u32(), zone: END, at: 0u64, col: 0u32 }
+            s.picked = true
+        }
+        .Packet { frame } => {
+            let turns = s.book.turns(d)
+            for k in 0u64..turns.len() {
+                if turns[k].frame != frame { continue }
+                let at = turns[k].at
+                let lo: u64 = 0u64
+                let hi = s.book.parts.len()
+                while hi > lo + 1u64 { let m = (lo + hi) / 2u64; if s.book.parts[m].at <= at { lo = m } else { hi = m } }
+                if hi > 0u64 { let part = lo.to_u32(); let from = at - s.book.parts[lo].at; s.show(d, Spot { part, zone: DATA, at: from, col: 0u32 }, true) }
+                return
+            }
+        }
+        .Loaded { image } => s.picture.id = .Some(image)
+        .Tick => {
+            s.go_on(d)
+            if s.pulls() {
+                // The pointer is above or below the text while it selects.
+                let far = if s.y < 0.0 { s.y } else { s.y - s.h }
+                s.top += (std.num.max(std.num.min(far, 160.0), -160.0) * 0.3).to_f64()
+                s.settle(d)
+                s.pull(d)
+            }
+            s.settle(d)
+        }
+        .Step { step } => { s.step = step; s.fit(d); s.settle(d) }
+        .Down { x, y, clicks, shift } => s.press(d, x, y, clicks, shift)
+        .Drag { x, y } => {
+            s.moved = s.moved || std.f32.abs(x - s.x) > 2.0 || std.f32.abs(y - s.y) > 2.0
+            if !s.moved { return }
+            s.x = x
+            s.y = y
+            match s.grab {
+                .Text => s.pull(d)
+                .Bar => { let (_, tall) = s.thumb(); let room = s.h - 4.0 - tall; if room > 0.0 { s.held = .None; s.top = ((y - 2.0 - s.grip) / room).to_f64() * (s.tall() - s.h.to_f64()); s.settle(d) } }
+                .None => {}
+            }
+        }
+        .Up => {
+            // A click that selects nothing goes to the packet.
+            if s.grab == .Text && !s.moved && s.grain == .Letter && s.fixed == s.head { let f = s.frame_at(d, s.x, s.y); if f != 0u32 { s.wants.go = .Some(f) } }
+            s.grab = .None
+        }
+        .Over { x, y } => s.over = s.frame_at(d, x, y)
+        .Out => s.over = 0u32
+        .Wheel { dx, dy } => {
+            if s.held is .Some(_) { return }
+            s.top += dy.to_f64()
+            if dx != 0.0 { s.across = std.num.max(s.across + dx, 0.0) }
+            s.settle(d)
+            if s.grab == .Text { s.pull(d) }
+        }
+        .Menu { x, y } => { s.over = s.frame_at(d, x, y); s.wants.menu = .Some((x, y)) }
+        .Key { key, mods } => s.key(d, key, mods)
+        .Focus { on } => s.focused = on
+    }
+}
+
+/// Upper edge and height of the thumb of the scroll bar.
+fn State.thumb(s: State) -> (f32, f32) {
+    let all = s.tall()
+    let room = s.h - 4.0
+    if all <= s.h.to_f64() || room <= 0.0 { return (0.0, 0.0) }
+    let tall = std.num.min(std.num.max((s.h.to_f64() / all).to_f32() * room, 28.0), room)
+    (2.0 + (s.top / (all - s.h.to_f64())).to_f32() * (room - tall), tall)
+}

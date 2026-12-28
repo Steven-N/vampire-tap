@@ -1,0 +1,159 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Sockets, all of them inside this computer.
+
+/// The address 127.0.0.1 and a port, as C has it.
+fn loopback(mut c: rt.Cx, port: u16) -> u32 {
+    let a = c.calloc(1, 128)
+    c.set_u8(a, 16)
+    c.set_u8(a + 1, 2)
+    c.set_u16(a + 2, c.htons(port))
+    c.set_u32(a + 4, 0x0100007f)
+    a
+}
+fn port_at(mut c: rt.Cx, a: u32) -> u16 { c.ntohs(c.u16(a + 2)) }
+
+test "a server and a client over TCP" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let len = c.malloc(8)
+        let one = c.malloc(8)
+        c.set_i32(one, 1)
+        let s = c.socket(2, 1, 0)
+        assert s >= 0
+        assert c.setsockopt(s, 0xffff, 4, one, 4) == 0
+        let a = loopback(mut c, 0)
+        assert c.bind(s, a, 16) == 0
+        assert c.listen(s, 5) == 0
+        c.set_u32(len, 128)
+        assert c.getsockname(s, a, len) == 0 && c.u32(len) == 16
+        let port = port_at(mut c, a)
+        assert port != 0 && c.u8(a) == 16 && c.u8(a + 1) == 2 && c.u32(a + 4) == 0x0100007f
+        let t = c.socket(2, 1, 6)
+        assert c.connect(t, a, 16) == 0
+        let from = c.calloc(1, 128)
+        c.set_u32(len, 128)
+        let u = c.accept(s, from, len)?
+        assert u >= 0 && c.u32(len) == 16 && c.u32(from + 4) == 0x0100007f
+        assert c.getsockname(t, a, len) == 0
+        assert port_at(mut c, a) == port_at(mut c, from)
+        // Both ways, in pieces.
+        let hello = put(mut c, "hello, world")
+        let b = c.calloc(1, 100)
+        assert c.send(t, hello, 12, 0) == 12
+        assert c.recv(u, b, 5, 0)? == 5 && get(c, b) == "hello"
+        assert c.recv(u, b, 100, 0)? == 7
+        assert c.write(u, hello, 5) == 5
+        assert c.read(t, b, 100)? == 5
+        // Nothing there: at once, or after the time that was set.
+        assert c.recv(t, b, 10, 0x80)? == -1 && c.errno() == rt.EAGAIN
+        let time = c.calloc(1, 16)
+        c.set_i32(time + 8, 30000)
+        assert c.setsockopt(t, 0xffff, 0x1006, time, 16) == 0
+        let before = rt.Os.ticks()
+        assert c.recv(t, b, 10, 0)? == -1 && c.errno() == rt.EAGAIN
+        assert rt.Os.ticks() - before >= 29000000
+        // All of it, however it comes.
+        assert c.send(u, hello, 4, 0) == 4 && c.send(u, hello, 4, 0) == 4
+        assert c.recv(t, b, 8, 0x40)? == 8
+        c.set_u32(len, 4)
+        assert c.getsockopt(t, 0xffff, 0x1007, b, len) == 0 && c.u32(len) == 4 && c.i32(b) == 0
+        // The end of one side.
+        assert c.shutdown(t, 1) == 0
+        assert c.recv(u, b, 10, 0)? == 0
+        assert c.close(u) == 0
+        assert c.recv(t, b, 10, 0)? == 0
+        for fd in [t, s] { assert c.close(fd) == 0 }
+        // Nobody listens there any more.
+        let t = c.socket(2, 1, 0)
+        let a = loopback(mut c, port)
+        assert c.connect(t, a, 16) == -1 && c.errno() == 61
+        assert c.close(t) == 0
+        assert c.recv(t, b, 10, 0)? == -1 && c.errno() == rt.EBADF
+        assert c.connect(0, a, 1) == -1 && c.errno() == rt.EINVAL
+        assert !c.fault
+    }
+}
+
+test "packets over UDP, IPv4 and IPv6" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let len = c.malloc(8)
+        let b = c.calloc(1, 100)
+        let hello = put(mut c, "packet")
+        for six in [false, true] {
+            let size: u32 = if six { 28 } else { 16 }
+            let family: i32 = if six { 30 } else { 2 }
+            let a = loopback(mut c, 0)
+            if six { let _ = c.memset(a, 0, 28); c.set_u8(a, 28); c.set_u8(a + 1, 30); c.set_u8(a + 23, 1) }
+            let s = c.socket(family, 2, 0)
+            // A computer without IPv6 has nothing to try here.
+            if six && c.bind(s, a, size) != 0 { let _ = c.close(s); continue }
+            if !six { assert c.bind(s, a, size) == 0 }
+            c.set_u32(len, 128)
+            assert c.getsockname(s, a, len) == 0 && c.u32(len) == size
+            let t = c.socket(family, 2, 17)
+            assert c.sendto(t, hello, 6, 0, a, size) == 6
+            assert c.sendto(t, hello, 0, 0, a, size) == 0
+            let from = c.calloc(1, 128)
+            c.set_u32(len, 128)
+            // What does not fit is lost.
+            assert c.recvfrom(s, b, 4, 0, from, len)? == 4 && get(c, b) == "pack"
+            assert c.u32(len) == size && c.u8(from) == size.to_u8() && c.u8(from + 1) == family.to_u8()
+            assert c.memcmp(from + (if six { 8u32 } else { 4u32 }), a + (if six { 8u32 } else { 4u32 }), if six { 16 } else { 4 }) == 0
+            assert c.recvfrom(s, b, 4, 0, 0, 0)? == 0
+            // The answer goes back to where it came from.
+            assert c.sendto(s, hello, 3, 0, from, size) == 3
+            assert c.recv(t, b, 100, 0)? == 3
+            for fd in [s, t] { assert c.close(fd) == 0 }
+        }
+        assert !c.fault
+    }
+}
+
+test "UNIX sockets and pairs" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let dir = put(mut c, "/tmp/rt_socketsXXXXXX")
+        assert c.mkdtemp(dir) == dir
+        // The path starts where the machine is.
+        assert c.chdir(dir) == 0
+        let a = c.calloc(1, 128)
+        c.set_u8(a, 106)
+        c.set_u8(a + 1, 1)
+        let name = put(mut c, "s")
+        let _ = c.strcpy(a + 2, name)
+        let s = c.socket(1, 1, 0)
+        assert c.bind(s, a, 106) == 0 && c.listen(s, 1) == 0
+        let t = c.socket(1, 1, 0)
+        assert c.connect(t, a, 106) == 0
+        let u = c.accept(s, 0, 0)?
+        assert u >= 0
+        assert c.send(t, name, 1, 0) == 1 && c.recv(u, a + 50, 10, 0)? == 1
+        for fd in [s, t, u] { assert c.close(fd) == 0 }
+        assert c.unlink(name) == 0
+        assert c.rmdir(dir) == 0
+        let p = c.malloc(8)
+        assert c.socketpair(1, 1, 0, p) == 0
+        let (x, y) = (c.i32(p), c.i32(p + 4))
+        assert c.write(x, name, 1) == 1 && c.read(y, a, 10)? == 1
+        assert c.write(y, dir, 5) == 5 && c.read(x, a, 10)? == 5
+        assert c.close(x) == 0
+        assert c.read(y, a, 10)? == 0
+        // To write to somebody who has gone is an error and no more: AF_UNIX socketpair fails EPIPE at once,
+        // while loopback TCP fails on the second write after RST.
+        let r = c.write(y, dir, 5)
+        if r == 5 {
+            assert c.usleep(20000)? == 0
+            assert c.write(y, dir, 5) == -1 && (c.errno() == rt.EPIPE || c.errno() == 54)
+        } else {
+            assert r == -1 && (c.errno() == rt.EPIPE || c.errno() == 54)
+        }
+        let _ = c.close(y)
+        assert c.socketpair(1, 2, 0, p) == -1
+        assert !c.fault
+    }
+}

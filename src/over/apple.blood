@@ -1,0 +1,160 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// The little that Wireshark asks of macOS' CoreFoundation and SystemConfiguration
+// ============================================================================
+//
+// It wants the version of macOS and the names people know the network interfaces by ("Wi-Fi").
+// Both are in property lists that anyone may read, so they are read as what they are: XML.
+//
+// A CFString is a C string here, and a dictionary is a record {MAGIC, text of the plist}.
+
+priv const MAGIC: u32 = 0x43464454u32
+priv const VERSION_LIST: str = "/System/Library/CoreServices/SystemVersion.plist"
+priv const INTERFACES: str = "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist"
+/// The settings: also the interfaces that are made of others, as the bridge of the Thunderbolt sockets.
+priv const SETTINGS: str = "/Library/Preferences/SystemConfiguration/preferences.plist"
+
+// These variables hold a pointer to the text that comes after them.
+pub const var_kSCNetworkInterfaceTypeIEEE80211: u32 = 0xf100u32
+pub const var_kSCNetworkInterfaceTypeBluetooth: u32 = 0xf120u32
+pub const var_kSCNetworkInterfaceTypeModem: u32 = 0xf140u32
+pub const var_kSCNetworkInterfaceTypePPP: u32 = 0xf160u32
+pub const var_kSCNetworkInterfaceTypeWWAN: u32 = 0xf180u32
+pub const var_kCFAllocatorDefault: u32 = 0xf1a0u32
+
+/// A whole file, or nothing.
+priv fn file_text(path: [u8]) -> Vec<u8> needs { Os } {
+    let out: Vec<u8> = []
+    let fd = Os.open(path, 0i32, 0u32)
+    if fd < 0i32 { return out }
+    let part = Vec.filled<u8>(65536u64, 0u8)
+    while true {
+        let n = Os.read(fd, mut part)
+        if n <= 0i64 { break }
+        out.push_bytes(part[0u64..n.to_u64()])
+    }
+    let _ = Os.close(fd)
+    out
+}
+
+priv fn text_at(c: Cx, p: u32) -> Vec<u8> { c.m[p.to_u64()..p.to_u64() + text_len(c, p).to_u64()].to_vec() }
+
+/// What stands between `<string>` and `</string>` after `<key>NAME</key>`, before `end`.
+priv fn value_of(list: str, name: str, from: u64, end: u64) -> Option<str> {
+    let at = list.find_from("<key>$name</key>", from) catch { NotFound => { return .None } }
+    if at >= end { return .None }
+    let open = list.find_from("<string>", at) catch { NotFound => { return .None } }
+    let close = list.find_from("</string>", open) catch { NotFound => { return .None } }
+    .Some(list[open + 8u64..close].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&"))
+}
+
+// ---------------------------------------------------------------------------
+// Files and property lists
+// ---------------------------------------------------------------------------
+
+pub fn Cx.CFURLCreateFromFileSystemRepresentation(mut c: Cx, how: u32, path: u32, len: i32, folder: u8) -> u32 {
+    let s = c.m[path.to_u64()..path.to_u64() + len.to_u64()].to_vec()
+    new_text(mut c, s)
+}
+pub fn Cx.CFReadStreamCreateWithFile(mut c: Cx, how: u32, url: u32) -> u32 { let s = text_at(c, url); new_text(mut c, s) }
+pub fn Cx.CFReadStreamOpen(mut c: Cx, stream: u32) -> u8 needs { Os } { if file_text(text_at(c, stream)).is_empty() { 0u8 } else { 1u8 } }
+pub fn Cx.CFReadStreamClose(mut c: Cx, stream: u32) {}
+pub fn Cx.CFRelease(mut c: Cx, p: u32) {
+    if c.u32(p) == MAGIC { let t = c.u32(p + 4u32); c.free(t) }
+    c.free(p)
+}
+
+pub fn Cx.CFPropertyListCreateWithStream(mut c: Cx, how: u32, stream: u32, len: i32, options: u32, format: u32, error: u32) -> u32 needs { Os } {
+    let list = file_text(text_at(c, stream))
+    if list.is_empty() { return 0u32 }
+    let t = new_text(mut c, list)
+    let p = c.malloc(8u32)
+    c.set_u32(p, MAGIC)
+    c.set_u32(p + 4u32, t)
+    p
+}
+pub fn Cx.CFGetTypeID(mut c: Cx, p: u32) -> u32 { if c.u32(p) == MAGIC { 1u32 } else { 2u32 } }
+pub fn Cx.CFDictionaryGetTypeID(mut c: Cx) -> u32 { 1u32 }
+pub fn Cx.CFStringGetTypeID(mut c: Cx) -> u32 { 2u32 }
+pub fn Cx.CFDictionaryGetValue(mut c: Cx, dict: u32, key: u32) -> u32 {
+    let list = std.text.from_utf8_lossy(text_at(c, c.u32(dict + 4u32)))
+    let name = std.text.from_utf8_lossy(text_at(c, key))
+    if value_of(list, name, 0u64, list.len()) is .Some(v) { return new_text(mut c, std.bytes.of_str(v)) }
+    0u32
+}
+
+/// The system's zlib, which Wireshark names beside its own.
+pub fn Cx.zlibVersion(mut c: Cx) -> u32 { new_text(mut c, b"1.2.12") }
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+pub fn Cx.__CFStringMakeConstantString(mut c: Cx, s: u32) -> u32 { s }
+pub fn Cx.CFStringCreateWithCString(mut c: Cx, how: u32, s: u32, encoding: u32) -> u32 { let t = text_at(c, s); new_text(mut c, t) }
+pub fn Cx.CFStringGetLength(mut c: Cx, s: u32) -> i32 { c.strlen(s).to_i32() }
+pub fn Cx.CFStringGetMaximumSizeForEncoding(mut c: Cx, n: i32, encoding: u32) -> i32 { n * 3i32 }
+pub fn Cx.CFStringGetCString(mut c: Cx, s: u32, to: u32, room: i32, encoding: u32) -> u8 {
+    let n = c.strlen(s) + 1u32
+    if n.to_i32() > room { return 0u8 }
+    c.copy_to(to, s, n)
+    1u8
+}
+pub fn Cx.CFStringCompare(mut c: Cx, a: u32, b: u32, options: u32) -> i32 { let r = c.strcmp(a, b); if r < 0i32 { -1i32 } else if r > 0i32 { 1i32 } else { 0i32 } }
+
+// ---------------------------------------------------------------------------
+// Network interfaces: an array is {count, records of three strings}
+// ---------------------------------------------------------------------------
+
+/// Every interface that has a name, a type or both.
+pub fn Cx.SCNetworkInterfaceCopyAll(mut c: Cx) -> u32 needs { Os } {
+    for (at, s) in [(var_kSCNetworkInterfaceTypeIEEE80211, "IEEE80211"), (var_kSCNetworkInterfaceTypeBluetooth, "Bluetooth"), (var_kSCNetworkInterfaceTypeModem, "Modem"), (var_kSCNetworkInterfaceTypePPP, "PPP"), (var_kSCNetworkInterfaceTypeWWAN, "WWAN")] {
+        c.set_u32(at, at + 4u32)
+        let b = std.bytes.of_str(s)
+        for i in 0u64..b.len() { c.set_u8(at + 4u32 + i.to_u32(), b[i]) }
+        c.set_u8(at + 4u32 + b.len().to_u32(), 0u8)
+    }
+    let list = std.text.from_utf8_lossy(file_text(std.bytes.of_str(INTERFACES)))
+    let found: Vec<(str, str, str)> = []
+    let at = list.find("<key>BSD Name</key>") catch { NotFound => list.len() }
+    while at < list.len() {
+        let next = list.find_from("<key>BSD Name</key>", at + 1u64) catch { NotFound => list.len() }
+        let name = value_of(list, "BSD Name", at, next) ?? ""
+        found.push((name, value_of(list, "UserDefinedName", at, next) ?? "", value_of(list, "SCNetworkInterfaceType", at, next) ?? ""))
+        at = next
+    }
+    let made = std.text.from_utf8_lossy(file_text(std.bytes.of_str(SETTINGS)))
+    let from = made.find("<key>VirtualNetworkInterfaces</key>") catch { NotFound => made.len() }
+    at = made.find("<key>DeviceName</key>") catch { NotFound => made.len() }
+    while at < made.len() {
+        let end = made.find_from("</dict>", at) catch { NotFound => made.len() }
+        let name = value_of(made, "DeviceName", at, end) ?? ""
+        let there = made.find_from("<key>$name</key>", from) catch { NotFound => made.len() }
+        let known = false
+        for f in found { if f.0 == name { known = true } }
+        if there < made.len() && !known { found.push((name, value_of(made, "UserDefinedName", at, end) ?? "", value_of(made, "Type", at, end) ?? "")) }
+        at = made.find_from("<key>DeviceName</key>", end) catch { NotFound => made.len() }
+    }
+    let p = c.malloc(4u32 + found.len().to_u32() * 12u32)
+    c.set_u32(p, found.len().to_u32())
+    for i in 0u64..found.len() {
+        let (name, shown, kind) = found[i].clone()
+        let q = p + 4u32 + i.to_u32() * 12u32
+        let a = new_text(mut c, std.bytes.of_str(name))
+        let b = if shown.is_empty() { 0u32 } else { new_text(mut c, std.bytes.of_str(shown)) }
+        let d = new_text(mut c, std.bytes.of_str(kind))
+        c.set_u32(q, a)
+        c.set_u32(q + 4u32, b)
+        c.set_u32(q + 8u32, d)
+    }
+    p
+}
+pub fn Cx.CFArrayGetCount(mut c: Cx, list: u32) -> i32 { c.i32(list) }
+pub fn Cx.CFArrayGetValueAtIndex(mut c: Cx, list: u32, i: i32) -> u32 { list + 4u32 + i.to_u32() * 12u32 }
+pub fn Cx.SCNetworkInterfaceGetBSDName(mut c: Cx, p: u32) -> u32 { c.u32(p) }
+pub fn Cx.SCNetworkInterfaceGetLocalizedDisplayName(mut c: Cx, p: u32) -> u32 { c.u32(p + 4u32) }
+pub fn Cx.SCNetworkInterfaceGetInterfaceType(mut c: Cx, p: u32) -> u32 { c.u32(p + 8u32) }

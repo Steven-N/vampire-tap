@@ -1,0 +1,221 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.talk
+
+// ============================================================================
+// Finding words in the stream
+// ============================================================================
+//
+// What is searched is the text as the window shows it: letters in a text form, digits in a hex dump. The search goes over a
+// piece at a time and keeps the place of each hit.
+
+/// More hits are counted, but not kept.
+priv const HITS: u64 = 1000000u64
+/// Marks beside the scroll bar.
+pub const TICKS: u64 = 200u64
+
+/// Where the text was found. In a text form `end` is a byte, in a laid out one a column.
+@derive(Copy) pub struct Hit { part: u32, zone: u8, col: u32, at: u64, end: u64 }
+
+pub struct Hunt {
+    text: str = ""
+    exact: bool = false
+    pattern: bool = false
+    /// Why a pattern can not be used.
+    fault: str = ""
+    letters: Vec<u32> = []
+    compiled: Option<vamptap.Pattern> = .None
+    hits: Vec<Hit> = []
+    more: u64 = 0u64
+    /// The hit that is shown, counted from 1.
+    now: u64 = 0u64
+    /// Where to begin when the first hit is not yet shown.
+    from: Option<Spot> = .None
+    part: u64 = 0u64
+    row: Option<Row> = .None
+    done: bool = true
+    ticks: Vec<bool> = []
+}
+
+priv fn folded(ch: u32) -> u32 {
+    if ch < 128u32 { return if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch } }
+    if std.text.Char.check(ch) is .Some(c) { let f: u32 = std.text.fold_char(c); f } else { ch }
+}
+
+fn Hunt.begin(mut h: Hunt, text: str, exact: bool, pattern: bool) {
+    h.text = text.clone()
+    h.exact = exact
+    h.pattern = pattern
+    h.fault = ""
+    h.letters.clear()
+    h.compiled = .None
+    if pattern && text.len() > 0u64 {
+        match vamptap.read_pattern(std.bytes.of_str(if exact { "(?-i)$text" } else { text.clone() })) { .Ok(p) => { h.compiled = .Some(move p) }, .Err(why) => { h.fault = why } }
+    }
+    let letters = std.bytes.of_str(text)
+    let at: u64 = 0u64
+    while at < text.len() { let s = utf8_at(letters, at, text.len()); h.letters.push(if exact { s.ch } else { folded(s.ch) }); at += s.len }
+    h.again()
+}
+
+/// Starts over with the same words, after the text has changed.
+fn Hunt.again(mut h: Hunt) {
+    h.hits.clear()
+    h.more = 0u64
+    h.now = 0u64
+    h.part = 0u64
+    h.row = .None
+    h.ticks.clear()
+    h.done = h.letters.len() == 0u64 || h.fault.len() > 0u64
+}
+
+pub fn Hunt.count(h: Hunt) -> u64 { h.hits.len() + h.more }
+
+fn Hunt.keep(mut h: Hunt, x: Hit, place: f64) {
+    if h.hits.len() >= HITS { h.more += 1u64; return }
+    if h.ticks.len() == 0u64 { h.ticks = Vec.filled(TICKS, false) }
+    h.ticks[std.num.min((place * TICKS.to_f64()).to_u64(), TICKS - 1u64)] = true
+    h.hits.push(x)
+}
+
+/// Goes over about `room` bytes. True when there is more to do.
+fn Hunt.grow(mut h: Hunt, b: Book, d: vamptap.data.Talk, room: u64) -> bool {
+    if h.done { return false }
+    if b.form.flows() { h.grow_text(b, d, room) } else { h.grow_rows(b, d, room) }
+    !h.done
+}
+
+/// In text: the bytes of each part, across the rows but not across lines.
+fn Hunt.grow_text(mut h: Hunt, b: Book, d: vamptap.data.Talk, room: u64) {
+    let x = b.bytes(d)
+    let whole = std.num.max(x.len(), 1u64).to_f64()
+    let left = room
+    let at: u64 = if h.row is .Some(r) { r.at } else { 0u64 }
+    // The quick way is for plain letters that stand for themselves.
+    let quick = !h.pattern && (b.read == .Ascii || b.read == .Utf8 || b.read == .Dotted)
+    for ch in h.letters { if ch >= 128u32 || ch < 32u32 || (ch == '.' && b.read == .Ascii) || (ch == ' ' && b.read == .Dotted) { quick = false; break } }
+    while h.part < b.parts.len() {
+        let p: Part = b.parts[h.part]
+        let end = p.at + p.len
+        let k = p.at + at
+        let stop = std.num.min(end, k + left)
+        if quick {
+            let lo = h.letters[0u64].to_u8()
+            let hi = if !h.exact && lo >= 'a' && lo <= 'z' { lo - 32u8 } else { lo }
+            let n = h.letters.len()
+            while k < stop {
+                k = std.bytes.find_byte2(x, k, stop, lo, hi)
+                if k >= stop { break }
+                let same = k + n <= end
+                let i: u64 = 1u64
+                while same && i < n { let c = x[k + i].to_u32(); if (if h.exact { c } else { folded(c) }) != h.letters[i] { same = false }; i += 1u64 }
+                if same { h.keep(Hit { part: h.part.to_u32(), zone: DATA, col: 0u32, at: k - p.at, end: k - p.at + n }, k.to_f64() / whole); k += n } else { k += 1u64 }
+            }
+        } else if h.pattern {
+            k = h.lines(b, x, p, k, stop, whole)
+        } else {
+            while k < stop {
+                let s = b.read.sign(b.chart, x, k, end)
+                if (if h.exact { s.ch } else { folded(s.ch) }) == h.letters[0u64] {
+                    let e = k + s.len
+                    let i: u64 = 1u64
+                    while i < h.letters.len() && e < end { let t = b.read.sign(b.chart, x, e, end); if (if h.exact { t.ch } else { folded(t.ch) }) != h.letters[i] { break }; i += 1u64; e += t.len }
+                    if i == h.letters.len() { h.keep(Hit { part: h.part.to_u32(), zone: DATA, col: 0u32, at: k - p.at, end: e - p.at }, k.to_f64() / whole); k = e; continue }
+                }
+                k += s.len
+            }
+        }
+        k = std.num.max(k, stop)
+        if k < end { h.row = .Some(Row { part: h.part.to_u32(), zone: DATA, at: k - p.at, to: k - p.at, next: k - p.at, fresh: true }); return }
+        left -= std.num.min(left, k - p.at - at + 1u64)
+        at = 0u64
+        h.part += 1u64
+        h.row = .None
+        if left == 0u64 { return }
+    }
+    h.done = true
+}
+
+/// A pattern is tried on each line by itself, as in Wireshark. A line longer than 64 kB is taken in pieces.
+fn Hunt.lines(mut h: Hunt, b: Book, x: [u8], p: Part, from: u64, stop: u64, whole: f64) -> u64 {
+    let end = p.at + p.len
+    let k = from
+    let text = std.bytes.Bytes.new()
+    let place: Vec<u64> = Vec.new()
+    while k < stop {
+        text.truncate(0u64)
+        place.clear()
+        while k < end && text.len() < 65536u64 {
+            let s = b.read.sign(b.chart, x, k, end)
+            if s.ch == '\n' || s.ch == '\r' { break }
+            let was = text.len()
+            text.push_scalar(s.ch)
+            for _ in was..text.len() { place.push(k) }
+            k += s.len
+        }
+        place.push(k)
+        if k < end && text.len() < 65536u64 { k += b.read.sign(b.chart, x, k, end).len }
+        let part = h.part.to_u32()
+        for (a, z) in h.found(text.view_of()) { h.keep(Hit { part, zone: DATA, col: 0u32, at: place[a] - p.at, end: place[z] - p.at }, place[a].to_f64() / whole) }
+    }
+    k
+}
+
+/// All places in one line where the pattern fits.
+fn Hunt.found(h: Hunt, line: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let .Some(p) = h.compiled else { return out }
+    if !p.finds(line) { return out }
+    let at: u64 = 0u64
+    while at <= line.len() {
+        let .Some((a, z)) = p.place(line, at) else { break }
+        if z > a { out.push((a, z)); at = z } else { at = a + 1u64 }
+    }
+    out
+}
+
+/// In a form that we lay out: the text of each row.
+fn Hunt.grow_rows(mut h: Hunt, b: Book, d: vamptap.data.Talk, room: u64) {
+    let left = room / 16u64
+    let whole = std.num.max(b.all, 1u64).to_f64()
+    let o = std.bytes.Bytes.with_capacity(128u64)
+    let line: Vec<u32> = Vec.new()
+    while left > 0u64 {
+        let r: Row = if h.row is .Some(l) { let .Some(n) = b.next(d, l) else { h.done = true; return }; n } else { let .Some(n) = b.start(d, 0u64, LEAD) else { h.done = true; return }; n }
+        h.row = .Some(r)
+        o.truncate(0u64)
+        put_laid(mut o, b, d, r)
+        let t = o.view_of()
+        left -= std.num.min(left, t.len() / 16u64 + 1u64)
+        let place = (b.parts[r.part.to_u64()].at + r.at).to_f64() / whole
+        if h.pattern {
+            for (a, z) in h.found(t) { h.keep(Hit { part: r.part, zone: r.zone, col: letters_in(t[0u64..a]).to_u32(), at: r.at, end: letters_in(t[0u64..z]) }, place) }
+            continue
+        }
+        line.clear()
+        let k: u64 = 0u64
+        while k < t.len() { let s = utf8_at(t, k, t.len()); line.push(if h.exact { s.ch } else { folded(s.ch) }); k += s.len }
+        let n = h.letters.len()
+        let i: u64 = 0u64
+        while i + n <= line.len() {
+            let same = true
+            for j in 0u64..n { if line[i + j] != h.letters[j] { same = false; break } }
+            if same { h.keep(Hit { part: r.part, zone: r.zone, col: i.to_u32(), at: r.at, end: i + n }, place); i += n } else { i += 1u64 }
+        }
+    }
+}
+
+priv fn letters_in(t: [u8]) -> u64 { let n: u64 = 0u64; for c in t { if (c & 0xC0u8) != 0x80u8 { n += 1u64 } }; n }
+
+@inline pub fn Hit.from(h: Hit) -> Spot { Spot { part: h.part, zone: h.zone, at: h.at, col: h.col } }
+/// The place behind the last letter.
+pub fn Hit.to(h: Hit, b: Book) -> Spot { if b.form.flows() { Spot { part: h.part, zone: h.zone, at: h.end, col: 0u32 } } else { Spot { part: h.part, zone: h.zone, at: h.at, col: h.end.to_u32() } } }
+
+/// The first hit that starts at `s` or after it; the number of hits if there is none.
+pub fn Hunt.after(h: Hunt, s: Spot) -> u64 {
+    let lo: u64 = 0u64
+    let hi = h.hits.len()
+    while lo < hi { let m = (lo + hi) / 2u64; if h.hits[m].from().before(s) { lo = m + 1u64 } else { hi = m } }
+    lo
+}

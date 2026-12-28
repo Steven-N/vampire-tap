@@ -1,0 +1,297 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// strftime follows Apple's strftime.c and asctime.c, which come from the public domain tz code and
+// from BSD: Copyright (c) 1989 The Regents of the University of California. All rights reserved.
+// strptime follows FreeBSD's strptime.c: Copyright (c) 2014 Gary Mills, Copyright 2011 Nexenta
+// Systems, Inc., Copyright (c) 1994 Powerdog Industries. All rights reserved. The BSD licence's
+// conditions and its disclaimer of any warranty hold for these parts.
+
+namespace rt
+
+// ============================================================================
+// time.h
+// ============================================================================
+
+priv const TM_LOCAL: u32 = 0x4a80
+priv const TM_UTC: u32 = 0x4ac0
+priv const TIME_TEXT: u32 = 0x4b00
+
+priv fn start_time(mut c: Cx) {
+    put_bytes(mut c, UTC_NAME, std.bytes.of_str("UTC\0"))
+    put_bytes(mut c, NO_NAME, std.bytes.of_str("   \0"))
+}
+
+pub fn Cx.time(mut c: Cx, to: u32) -> i64 needs { Os } {
+    let t = floor_div(Os.now(), 1000000000)
+    if to != 0 { c.set_i64(to, t) }
+    t
+}
+@overflow(wrap) pub fn Cx.gettimeofday(mut c: Cx, to: u32, zone: u32) -> i32 needs { Os } {
+    let now = Os.now()
+    let s = floor_div(now, 1000000000)
+    if to != 0 { c.set_i64(to, s); c.set_i32(to + 8, ((now - s * 1000000000) / 1000).to_i32()) }
+    if zone != 0 { c.set_u64(zone, 0) }
+    0
+}
+@overflow(wrap) priv fn put_timespec(mut c: Cx, to: u32, ns: i64) {
+    let s = floor_div(ns, 1000000000)
+    c.set_i64(to, s)
+    c.set_i32(to + 8, (ns - s * 1000000000).to_i32())
+}
+/// 0 is the time of day; the others count from some start.
+pub fn Cx.clock_gettime(mut c: Cx, clock: i32, to: u32) -> i32 needs { Os } {
+    if clock != 0 && clock != 4 && clock != 5 && clock != 6 && clock != 8 && clock != 9 && clock != 12 && clock != 16 { c.set_errno(EINVAL); return -1 }
+    put_timespec(mut c, to, if clock == 0 { Os.now() } else { Os.ticks() })
+    0
+}
+pub fn Cx.clock_getres(mut c: Cx, clock: i32, to: u32) -> i32 { if to != 0 { put_timespec(mut c, to, 1000) }; 0 }
+pub fn Cx.clock_settime(mut c: Cx, clock: i32, from: u32) -> i32 { c.set_errno(EPERM); -1 }
+pub fn Cx.timespec_get(mut c: Cx, to: u32, base: i32) -> i32 needs { Os } { put_timespec(mut c, to, Os.now()); base }
+/// Microseconds. Counts all the time that passes, not only this program's.
+pub fn Cx.clock(mut c: Cx) -> u32 needs { Os } { (Os.ticks() / 1000).to_u32() }
+pub fn Cx.difftime(mut c: Cx, a: i64, b: i64) -> f64 { a.wrapping_sub(b).to_f64() }
+
+
+pub fn Cx.gmtime_r(mut c: Cx, t: u32, to: u32) -> u32 { if put_tm(mut c, to, c.i64(t), 0, false, UTC_NAME) { to } else { 0 } }
+pub fn Cx.gmtime(mut c: Cx, t: u32) -> u32 { c.gmtime_r(t, TM_UTC) }
+pub fn Cx.localtime_r(mut c: Cx, t: u32, to: u32) -> u32 needs { Os } {
+    let z = zone(mut c)
+    if local_tm(mut c, z, c.i64(t), to) { to } else { 0 }
+}
+pub fn Cx.localtime(mut c: Cx, t: u32) -> u32 needs { Os } { c.localtime_r(t, TM_LOCAL) }
+
+// ---------------------------------------------------------------------------
+// Names of days and months
+// ---------------------------------------------------------------------------
+
+priv const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// The words and formats of LC_TIME, or 0 for C's: a list of the addresses of the lines that
+/// /usr/share/locale has for it.
+priv const TIME_LIST: u32 = 0x1028
+priv const SHORT_MONTHS: u32 = 0
+priv const LONG_MONTHS: u32 = 12
+priv const SHORT_DAYS: u32 = 24
+priv const LONG_DAYS: u32 = 31
+priv const TIME_FORMAT: u32 = 38
+priv const DATE_FORMAT: u32 = 39
+priv const BOTH_FORMAT: u32 = 40
+priv const AM_WORD: u32 = 41
+priv const PM_WORD: u32 = 42
+priv const LONG_FORMAT: u32 = 43
+priv const DATE_ORDER: u32 = 56
+priv const AMPM_FORMAT: u32 = 57
+
+/// The address of one of them, or 0.
+@inline @overflow(wrap) priv fn time_word(c: Cx, i: u32) -> u32 { let list = c.u32(TIME_LIST); if list == 0 || c.i32(THREAD_LOCALE) != -1 { 0 } else { c.u32(list + i * 4) } }
+priv fn time_format(c: Cx, i: u32, plain: str) -> Vec<u8> {
+    let p = time_word(c, i)
+    let v: Vec<u8> = []
+    if p == 0 { v.push_bytes(std.bytes.of_str(plain)) } else { v.push_bytes(text(c, p)) }
+    v
+}
+priv fn put_time_word(mut c: Cx, mut o: Out, i: u32, plain: str, most: u64) {
+    let p = time_word(c, i)
+    if p == 0 { put_str(mut c, mut o, plain, most) } else { let n = text_len(c, p); put_from(mut c, mut o, p, n) }
+}
+priv fn put_day(mut c: Cx, mut o: Out, d: i32, long: bool) {
+    if d < 0 || d > 6 { put(mut c, mut o, '?') } else { put_time_word(mut c, mut o, d.to_u32().wrapping_add(if long { LONG_DAYS } else { SHORT_DAYS }), day_name(d), if long { 99 } else { 3 }) }
+}
+priv fn put_month(mut c: Cx, mut o: Out, m: i32, long: bool) {
+    if m < 0 || m > 11 { put(mut c, mut o, '?') } else { put_time_word(mut c, mut o, m.to_u32().wrapping_add(if long { LONG_MONTHS } else { SHORT_MONTHS }), month_name(m), if long { 99 } else { 3 }) }
+}
+
+/// The whole name, or its first three letters. "?" if there is none.
+@inline priv fn day_name(d: i32) -> str { if d < 0 || d > 6 { "?" } else { DAYS[d.to_u64()] } }
+@inline priv fn month_name(m: i32) -> str { if m < 0 || m > 11 { "?" } else { MONTHS[m.to_u64()] } }
+priv fn put_str(mut c: Cx, mut o: Out, s: str, most: u64) {
+    let n = std.num.min(s.len(), most)
+    for i in 0u64..n { put(mut c, mut o, s.byte(i)) }
+}
+
+// ---------------------------------------------------------------------------
+// strftime
+// ---------------------------------------------------------------------------
+
+/// A number with at least `n` digits; `space`: filled up with spaces.
+@inline @overflow(wrap) priv fn put_n(mut c: Cx, mut o: Out, v: i32, n: u32, space: bool) {
+    let v = v
+    let neg = v < 0
+    let u = if neg { (0i64 - v.to_i64()).to_u64() } else { v.to_u64() }
+    let have = count_digits(u) + (if neg { 1u32 } else { 0u32 })
+    let fill_n = if n > have { (n - have).to_i64() } else { 0i64 }
+    if space { pad(mut c, mut o, ' ', fill_n) }
+    if neg { put(mut c, mut o, '-') }
+    if !space { pad(mut c, mut o, '0', fill_n) }
+    put_decimal(mut c, mut o, u)
+}
+/// The same with what `%-d`, `%_d` and `%0d` ask for: `how` is '-', '_', '0' or 0.
+@inline priv fn put_padded(mut c: Cx, mut o: Out, v: i32, n: u32, space: bool, how: u8) {
+    if how == '-' { put_n(mut c, mut o, v, 0, false) } else { put_n(mut c, mut o, v, n, how == '_' || (space && how != '0')) }
+}
+
+/// The year, or its two halves.
+@overflow(wrap) priv fn put_year(mut c: Cx, mut o: Out, a: i32, b: i32, top: bool, low: bool) {
+    let trail = a % 100 + b % 100
+    let lead = a / 100 + b / 100 + trail / 100
+    trail = trail % 100
+    if trail < 0 && lead > 0 { trail = trail + 100; lead = lead - 1 } else if lead < 0 && trail > 0 { trail = trail - 100; lead = lead + 1 }
+    if top { if lead == 0 && trail < 0 { put(mut c, mut o, '-'); put(mut c, mut o, '0') } else { put_n(mut c, mut o, lead, 2, false) } }
+    if low { put_n(mut c, mut o, if trail < 0 { 0 - trail } else { trail }, 2, false) }
+}
+
+/// ISO week, and the year it belongs to (as an addition to `tm.year`).
+@overflow(wrap) priv fn iso_week(t: Tm) -> (i32, i32) {
+    let base = 1900i32
+    let yday = t.yday
+    while true {
+        let len = year_days(t.year.to_i64() + base.to_i64()).to_i32()
+        let bot = (yday + 11 - t.wday) % 7 - 3
+        let top = bot - len % 7
+        if top < -3 { top = top + 7 }
+        top = top + len
+        if yday >= top { return (1, base + 1) }
+        if yday >= bot { return (1 + (yday - bot) / 7, base) }
+        base = base - 1
+        yday = yday + year_days(t.year.to_i64() + base.to_i64()).to_i32()
+        if yday < 0 && base < -400 { break }
+    }
+    (0, base)
+}
+
+@overflow(wrap) priv fn put_time(mut c: Cx, mut o: Out, f: [u8], p: u32, t: Tm) needs { Os } {
+    let i = 0u64
+    while i < f.len() {
+        let ch = f[i]
+        i = i + 1
+        if ch != '%' { put(mut c, mut o, ch); continue }
+        let how = 0u8
+        let alt = false
+        while i < f.len() {
+            let k = f[i]
+            if (k == 'E' || k == 'O') && !alt { alt = true; i = i + 1 }
+            else if (k == '-' || k == '_' || k == '0') && how == 0 { how = k; i = i + 1 }
+            else { break }
+        }
+        if i >= f.len() {
+            // The format ends in the middle: what is there stands for itself.
+            put(mut c, mut o, f[i - 1])
+            return
+        }
+        ch = f[i]
+        i = i + 1
+        let h12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+        match ch {
+            'A' => put_day(mut c, mut o, t.wday, true)
+            'a' => put_day(mut c, mut o, t.wday, false)
+            'B' => put_month(mut c, mut o, t.mon, true)
+            'b' | 'h' => put_month(mut c, mut o, t.mon, false)
+            'C' => put_year(mut c, mut o, t.year, 1900, true, false)
+            'c' => { let f = time_format(c, BOTH_FORMAT, "%a %b %e %H:%M:%S %Y"); put_time(mut c, mut o, f, p, t) }
+            'D' => put_time(mut c, mut o, std.bytes.of_str("%m/%d/%y"), p, t)
+            'd' => put_padded(mut c, mut o, t.mday, 2, false, how)
+            'e' => put_padded(mut c, mut o, t.mday, 2, true, how)
+            'F' => put_time(mut c, mut o, std.bytes.of_str("%Y-%m-%d"), p, t)
+            'H' => put_padded(mut c, mut o, t.hour, 2, false, how)
+            'I' => put_padded(mut c, mut o, h12, 2, false, how)
+            'j' => put_padded(mut c, mut o, t.yday + 1, 3, false, how)
+            'k' => put_padded(mut c, mut o, t.hour, 2, true, how)
+            'l' => put_padded(mut c, mut o, h12, 2, true, how)
+            'M' => put_padded(mut c, mut o, t.min, 2, false, how)
+            'm' => put_padded(mut c, mut o, t.mon + 1, 2, false, how)
+            'n' => put(mut c, mut o, '\n')
+            'p' => if t.hour >= 12 { put_time_word(mut c, mut o, PM_WORD, "PM", 2) } else { put_time_word(mut c, mut o, AM_WORD, "AM", 2) }
+            'R' => put_time(mut c, mut o, std.bytes.of_str("%H:%M"), p, t)
+            'r' => { let f = time_format(c, AMPM_FORMAT, "%I:%M:%S %p"); put_time(mut c, mut o, f, p, t) }
+            'S' => put_padded(mut c, mut o, t.sec, 2, false, how)
+            's' => {
+                let copy_at = c.malloc(44)
+                copy(mut c, copy_at, p, 44)
+                let v = c.mktime(copy_at)
+                c.free(copy_at)
+                if v < 0 { put(mut c, mut o, '-') }
+                put_decimal(mut c, mut o, if v < 0 { (0 - v).to_u64() } else { v.to_u64() })
+            }
+            'T' => put_time(mut c, mut o, std.bytes.of_str("%H:%M:%S"), p, t)
+            'X' => { let f = time_format(c, TIME_FORMAT, "%H:%M:%S"); put_time(mut c, mut o, f, p, t) }
+            't' => put(mut c, mut o, '\t')
+            'U' => put_padded(mut c, mut o, (t.yday + 7 - t.wday) / 7, 2, false, how)
+            'u' => put_n(mut c, mut o, if t.wday == 0 { 7 } else { t.wday }, 1, false)
+            'V' => put_padded(mut c, mut o, iso_week(t).0, 2, false, how)
+            'G' => put_year(mut c, mut o, t.year, iso_week(t).1, true, true)
+            'g' => put_year(mut c, mut o, t.year, iso_week(t).1, false, true)
+            'v' => put_time(mut c, mut o, std.bytes.of_str("%e-%b-%Y"), p, t)
+            'W' => put_padded(mut c, mut o, (t.yday + 7 - (if t.wday != 0 { t.wday - 1 } else { 6 })) / 7, 2, false, how)
+            'w' => put_n(mut c, mut o, t.wday, 1, false)
+            'x' => { let f = time_format(c, DATE_FORMAT, "%m/%d/%y"); put_time(mut c, mut o, f, p, t) }
+            'y' => put_year(mut c, mut o, t.year, 1900, false, true)
+            'Y' => put_year(mut c, mut o, t.year, 1900, true, true)
+            'Z' => {
+                let name = c.u32(p + 40)
+                if name == 0 && t.dst >= 0 { name = c.u32(var_tzname + (if t.dst != 0 { 4u32 } else { 0u32 })) }
+                if name != 0 { put_from(mut c, mut o, name, text_len(c, name)) }
+            }
+            'z' => if t.dst >= 0 {
+                // As C99 has it: only `tm_isdst` counts, not the offset in the `struct tm`.
+                let off = 0i32 - (if t.dst == 0 { c.i32(var_timezone) } else { c.i32(ALTZONE) })
+                put(mut c, mut o, if off < 0 { '-' } else { '+' })
+                let m = (if off < 0 { 0 - off } else { off }) / 60
+                put_padded(mut c, mut o, m / 60 * 100 + m % 60, 4, false, how)
+            }
+            '+' => { let f = time_format(c, LONG_FORMAT, "%a %b %e %H:%M:%S %Z %Y"); put_time(mut c, mut o, f, p, t) }
+            _ => put(mut c, mut o, ch)
+        }
+    }
+}
+
+@overflow(wrap) pub fn Cx.strftime(mut c: Cx, to: u32, room: u32, fmt: u32, p: u32) -> u32 needs { Os } {
+    let _ = zone(mut c)
+    let f: Vec<u8> = []
+    if fmt == 0 { f.push_bytes(std.bytes.of_str("%c")) } else { f.push_bytes(text(c, fmt)) }
+    if room == 0 || !writable(mut c, to, 1) { return 0 }
+    let end = std.num.min(to.to_u64() + room.to_u64(), c.m.len())
+    let o = Out { at: to.to_u64(), end }
+    put_time(mut c, mut o, f, p, get_tm(c, p))
+    if o.at >= end { return 0 }
+    c.set_u8(o.at.to_u32(), 0)
+    (o.at - to.to_u64()).to_u32()
+}
+pub fn Cx.strftime_l(mut c: Cx, to: u32, room: u32, fmt: u32, p: u32, loc: u32) -> u32 needs { Os } { c.strftime(to, room, fmt, p) }
+
+/// "Wed Jun 30 21:49:08 1993\n". The buffer needs 26 bytes; longer texts are refused.
+pub fn Cx.asctime_r(mut c: Cx, p: u32, to: u32) -> u32 { put_asctime(mut c, p, to, 26) }
+pub fn Cx.asctime(mut c: Cx, p: u32) -> u32 { put_asctime(mut c, p, TIME_TEXT, 128) }
+@overflow(wrap) priv fn put_asctime(mut c: Cx, p: u32, to: u32, room: u32) -> u32 {
+    let t = get_tm(c, p)
+    let at = TIME_TEXT + (if to == TIME_TEXT { 0u32 } else { 64u32 })
+    let o = Out { at: at.to_u64(), end: at.to_u64() + 64 }
+    put_str(mut c, mut o, if t.wday < 0 || t.wday > 6 { "???" } else { day_name(t.wday) }, 3)
+    put(mut c, mut o, ' ')
+    put_str(mut c, mut o, if t.mon < 0 || t.mon > 11 { "???" } else { month_name(t.mon) }, 3)
+    put_n(mut c, mut o, t.mday, 3, true)
+    put(mut c, mut o, ' ')
+    put_n(mut c, mut o, t.hour, 2, false)
+    put(mut c, mut o, ':')
+    put_n(mut c, mut o, t.min, 2, false)
+    put(mut c, mut o, ':')
+    put_n(mut c, mut o, t.sec, 2, false)
+    let y = o.at
+    put(mut c, mut o, ' ')
+    put_year(mut c, mut o, t.year, 1900, true, true)
+    if o.at - y > 5 {
+        // Four spaces more before a year that stands out.
+        o.at = y
+        put_str(mut c, mut o, "     ", 5)
+        put_year(mut c, mut o, t.year, 1900, true, true)
+    }
+    put(mut c, mut o, '\n')
+    put(mut c, mut o, 0)
+    let n = o.at.to_u32() - at
+    if n > room { c.set_errno(EOVERFLOW); return 0 }
+    copy(mut c, to, at, n)
+    to
+}
+pub fn Cx.ctime(mut c: Cx, t: u32) -> u32 needs { Os } { let p = c.localtime(t); if p == 0 { 0 } else { c.asctime(p) } }
+pub fn Cx.ctime_r(mut c: Cx, t: u32, to: u32) -> u32 needs { Os } { let p = c.localtime(t); if p == 0 { 0 } else { c.asctime_r(p, to) } }

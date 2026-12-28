@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Unit tests for `pkg/audio` (`namespace audio`).
+namespace audio_tests
+
+test "valid_format enforces rate and channel bounds" {
+    assert !audio.valid_format(0u32, 2u32)
+    assert !audio.valid_format(999u32, 2u32)
+    assert audio.valid_format(audio.MIN_RATE, 1u32)
+    assert audio.valid_format(8000u32, 2u32)
+    assert audio.valid_format(48000u32, 2u32)
+    assert audio.valid_format(audio.MAX_RATE, 2u32)
+    assert !audio.valid_format(384001u32, 2u32)
+    assert !audio.valid_format(44100u32, 0u32)
+    assert !audio.valid_format(44100u32, 3u32)
+}
+
+test "Host.Null is a silent no-op host" {
+    provide { audio.Host.Null } {
+        assert audio.outputs().is_empty()
+        assert !audio.open("", 8000u32, 2u32)
+        assert !audio.open("Default", 48000u32, 1u32)
+        let samples: [i16; 4] = [100i16, -100i16, 200i16, -200i16]
+        assert audio.put(samples, 0u64) == 0u64
+        assert !audio.run(true)
+        assert !audio.run(false)
+        assert audio.done() == 0u64
+        audio.close()
+        assert audio.done() == 0u64
+    }
+}
+
+test "Host.Memory lists devices, resolves default and named outputs, and validates formats" {
+    provide { audio.Host.Memory } {
+        assert audio.outputs() == ["Default"]
+        assert audio.open("", 8000u32, 2u32)
+        assert audio.MemoryAudioCtrl.is_open()
+        assert audio.MemoryAudioCtrl.active_device() == "Default"
+        assert audio.MemoryAudioCtrl.active_rate() == 8000u32
+        assert audio.MemoryAudioCtrl.active_channels() == 2u32
+        assert audio.MemoryAudioCtrl.open_count() == 1u64
+
+        // Configure multiple devices.
+        audio.MemoryAudioCtrl.set_devices(["Built-in Speakers", "Headphones"])
+        assert audio.outputs() == ["Built-in Speakers", "Headphones"]
+
+        // Empty name selects the first (default) device and closes prior stream.
+        assert audio.open("", 48000u32, 2u32)
+        assert audio.MemoryAudioCtrl.close_count() == 1u64
+        assert audio.MemoryAudioCtrl.active_device() == "Built-in Speakers"
+        assert audio.MemoryAudioCtrl.active_rate() == 48000u32
+
+        // Explicit named device selection.
+        assert audio.open("Headphones", 44100u32, 1u32)
+        assert audio.MemoryAudioCtrl.active_device() == "Headphones"
+        assert audio.MemoryAudioCtrl.active_channels() == 1u32
+
+        // Unknown device name fails and leaves stream closed.
+        assert !audio.open("Missing Output", 44100u32, 2u32)
+        assert !audio.MemoryAudioCtrl.is_open()
+        assert audio.MemoryAudioCtrl.active_device() == ""
+
+        // Invalid rates and channel counts fail.
+        assert !audio.open("", 0u32, 2u32)
+        assert !audio.open("", 999u32, 2u32)
+        assert !audio.open("", 384001u32, 2u32)
+        assert !audio.open("", 8000u32, 0u32)
+        assert !audio.open("", 8000u32, 3u32)
+        assert !audio.MemoryAudioCtrl.is_open()
+
+        // Invalid open closes any previously active stream.
+        assert audio.open("Headphones", 16000u32, 1u32)
+        assert audio.MemoryAudioCtrl.is_open()
+        assert !audio.open("Headphones", 500u32, 1u32)
+        assert !audio.MemoryAudioCtrl.is_open()
+
+        // No available devices disables open.
+        audio.MemoryAudioCtrl.set_devices([])
+        assert audio.outputs().is_empty()
+        assert !audio.open("", 8000u32, 2u32)
+    }
+}
+
+test "Host.Memory enforces ring clamping, offset slicing, and whole-frame rounding" {
+    provide { audio.Host.Memory } {
+        // Put fails cleanly while closed.
+        let sample_buf: [i16; 6] = [1i16, 2i16, 3i16, 4i16, 5i16, 6i16]
+        assert audio.put(sample_buf, 0u64) == 0u64
+
+        // Small odd capacity (7 samples) with stereo (2 channels) -> max 6 samples (3 frames).
+        audio.MemoryAudioCtrl.set_ring_capacity(7u64)
+        assert audio.open("", 8000u32, 2u32)
+
+        // Odd input slice (5 samples) rounds down to 4 samples (2 stereo frames).
+        assert audio.put(sample_buf[0u64..5u64], 0u64) == 4u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 4u64
+
+        // Remaining ring room is 3 samples -> stereo whole-frame rounding takes 2 samples (1 frame).
+        assert audio.put(sample_buf, 4u64) == 2u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 6u64
+
+        // Only 1 sample of room left -> 0 stereo frames fit.
+        assert audio.put(sample_buf, 0u64) == 0u64
+
+        // Offset at or past slice length returns 0.
+        assert audio.put(sample_buf, 6u64) == 0u64
+        assert audio.put(sample_buf, 99u64) == 0u64
+
+        // Drain 2 frames (4 samples) while running -> room increases to 5 samples -> stereo takes 4 samples.
+        assert audio.run(true)
+        assert audio.MemoryAudioCtrl.drain(2u64) == 2u64
+        assert audio.done() == 2u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 2u64
+        assert audio.put(sample_buf, 0u64) == 4u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 6u64
+
+        // Mono accepts odd sample counts exactly up to ring capacity.
+        assert audio.open("", 8000u32, 1u32)
+        assert audio.put(sample_buf[0u64..5u64], 0u64) == 5u64
+        assert audio.put(sample_buf, 0u64) == 2u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 7u64
+        assert audio.put(sample_buf, 0u64) == 0u64
+    }
+}
+
+test "Host.Memory tracks pause, resume, drain, and played PCM samples" {
+    provide { audio.Host.Memory } {
+        assert !audio.run(true)
+        assert !audio.run(false)
+
+        assert audio.open("", 8000u32, 2u32)
+        let pcm: [i16; 10] = [10i16, -10i16, 20i16, -20i16, 30i16, -30i16, 40i16, -40i16, 50i16, -50i16]
+        assert audio.put(pcm, 0u64) == 10u64
+        assert !audio.MemoryAudioCtrl.is_running()
+        assert audio.done() == 0u64
+
+        // Before run(true), drain consumes nothing.
+        assert audio.MemoryAudioCtrl.drain(3u64) == 0u64
+        assert audio.done() == 0u64
+
+        // Start playback and drain 2 stereo frames (4 samples).
+        assert audio.run(true)
+        assert audio.MemoryAudioCtrl.is_running()
+        assert audio.MemoryAudioCtrl.drain(2u64) == 2u64
+        assert audio.done() == 2u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 6u64
+        assert audio.MemoryAudioCtrl.played_samples() == [10i16, -10i16, 20i16, -20i16]
+
+        // Pause: drain consumes nothing and done() holds steady.
+        assert audio.run(false)
+        assert !audio.MemoryAudioCtrl.is_running()
+        assert audio.MemoryAudioCtrl.drain(10u64) == 0u64
+        assert audio.done() == 2u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 6u64
+
+        // Resume and drain past end: consumes only remaining 3 frames.
+        assert audio.run(true)
+        assert audio.MemoryAudioCtrl.drain(10u64) == 3u64
+        assert audio.done() == 5u64
+        assert audio.MemoryAudioCtrl.buffered_samples() == 0u64
+        assert audio.MemoryAudioCtrl.played_samples() == [10i16, -10i16, 20i16, -20i16, 30i16, -30i16, 40i16, -40i16, 50i16, -50i16]
+        assert audio.MemoryAudioCtrl.run_history() == [true, false, true]
+    }
+}
+
+test "Host.Memory resets cleanly on close, reopen, reset, and across provide scopes" {
+    provide { audio.Host.Memory } {
+        assert audio.open("", 16000u32, 2u32)
+        let pcm: [i16; 4] = [7i16, 8i16, 9i16, 10i16]
+        assert audio.put(pcm, 0u64) == 4u64
+        assert audio.run(true)
+        assert audio.MemoryAudioCtrl.drain(2u64) == 2u64
+        assert audio.done() == 2u64
+
+        // Close resets stream state and done() to 0, preserving played_samples for post-close inspection.
+        audio.close()
+        assert !audio.MemoryAudioCtrl.is_open()
+        assert !audio.MemoryAudioCtrl.is_running()
+        assert audio.done() == 0u64
+        assert audio.MemoryAudioCtrl.active_rate() == 0u32
+        assert audio.MemoryAudioCtrl.active_channels() == 0u32
+        assert audio.MemoryAudioCtrl.buffered_samples() == 0u64
+        assert audio.MemoryAudioCtrl.close_count() == 1u64
+        assert audio.MemoryAudioCtrl.played_samples() == [7i16, 8i16, 9i16, 10i16]
+
+        // Repeated close is a safe no-op.
+        audio.close()
+        assert audio.MemoryAudioCtrl.close_count() == 1u64
+
+        // Reopen clears played_samples and starts fresh.
+        assert audio.open("", 8000u32, 1u32)
+        assert audio.done() == 0u64
+        assert audio.MemoryAudioCtrl.played_samples().is_empty()
+        assert audio.MemoryAudioCtrl.open_count() == 2u64
+
+        // Reset restores defaults.
+        audio.MemoryAudioCtrl.set_devices(["Custom"])
+        audio.MemoryAudioCtrl.set_ring_capacity(16u64)
+        audio.MemoryAudioCtrl.reset()
+        assert !audio.MemoryAudioCtrl.is_open()
+        assert audio.outputs() == ["Default"]
+        assert audio.MemoryAudioCtrl.open_count() == 0u64
+        assert audio.MemoryAudioCtrl.close_count() == 0u64
+        assert audio.MemoryAudioCtrl.run_history().is_empty()
+
+        // Mutate state before leaving scope to verify isolation below.
+        assert audio.open("", 8000u32, 2u32)
+    }
+
+    provide { audio.Host.Memory } {
+        assert !audio.MemoryAudioCtrl.is_open()
+        assert audio.MemoryAudioCtrl.open_count() == 0u64
+        assert audio.outputs() == ["Default"]
+    }
+}
+
+test "Host.Live smoke test enumerates outputs and enforces guards safely" {
+    provide { audio.AudioSys } { provide { audio.Host.Live } {
+        // Safe when closed.
+        audio.close()
+        assert audio.done() == 0u64
+        assert !audio.run(true)
+        let silence: [i16; 5] = [0i16, 0i16, 0i16, 0i16, 0i16]
+        assert audio.put(silence, 0u64) == 0u64
+
+        // Output enumeration succeeds without crashing (may be empty on headless runners).
+        let devs = audio.outputs()
+        for d in devs {
+            assert !d.is_empty()
+        }
+
+        // Invalid formats are always rejected by the native backend.
+        assert !audio.open("", 0u32, 2u32)
+        assert !audio.open("", 999u32, 2u32)
+        assert !audio.open("", 384001u32, 2u32)
+        assert !audio.open("", 8000u32, 0u32)
+        assert !audio.open("", 8000u32, 3u32)
+        assert audio.done() == 0u64
+
+        // If the host has an active audio device, verify open -> silent ring put -> close lifecycle.
+        if !devs.is_empty() {
+            if audio.open("", 8000u32, 2u32) {
+                defer audio.close()
+                // 5 stereo samples round down to 4 (2 whole frames).
+                assert audio.put(silence, 0u64) == 4u64
+                assert audio.done() == 0u64
+            }
+            assert audio.done() == 0u64
+        }
+    } }
+}

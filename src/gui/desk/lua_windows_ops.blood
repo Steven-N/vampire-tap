@@ -1,0 +1,354 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What the library's Lua asks of a window: the 28 functions of C's `funnel_ops_t`, and what they remember.
+//   From ui/qt/funnel_statistics.cpp, funnel_text_dialog.cpp and funnel_string_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// A script may call them at any time: while packets are dissected, while the library starts. So they only note what is
+// wanted, and [[lua_after]] does it when the library has returned. The notes are behind the table of functions, where
+// `ops_id` points.
+
+namespace vamptap.desk
+
+// The notes
+/// GPtrArrays: text windows and dialogs; the entry for number n is at n - 1, and 0 when it is gone. Menu entries and
+/// consoles in the same way.
+const LUA_WINDOWS: u32 = 0
+const LUA_MENUS: u32 = 4
+const LUA_MENUS_NEW: u32 = 8
+/// A GPtrArray of texts: a letter for what is wanted, and what goes with it.
+const LUA_WANTS: u32 = 12
+/// The filter as it stands in the filter field, and the one a script put there.
+const LUA_TYPED: u32 = 16
+const LUA_PREPARED: u32 = 20
+/// 1: the window has been told of some entries.
+const LUA_MENUS_TOLD: u32 = 24
+/// A GPtrArray of the toolbars that external capture programs brought, and 1 when that list has changed. See src/gui/desk/toolbar.blood.
+const TOOLBARS: u32 = 28
+const TOOLBARS_NEW: u32 = 32
+/// 1: there are other interfaces than those in the list. See src/gui/desk/interfaces_new.blood.
+const ADAPTERS_NEW: u32 = 36
+priv const NOTES: u32 = 40
+
+// A text window or a dialog
+/// Not 0: the text or the buttons are others than those shown.
+const LW_CHANGED: u32 = 0
+const LW_DIALOG: u32 = 4
+const LW_TITLE: u32 = 8
+/// Whether the window was told to open, and whether the script closed it.
+const LW_SHOWN: u32 = 12
+const LW_GONE: u32 = 16
+/// What to call when it closes, or when the dialog is answered.
+const LW_CALL: u32 = 20
+const LW_DATA: u32 = 24
+/// A GString.
+const LW_TEXT: u32 = 28
+const LW_EDITABLE: u32 = 32
+/// GPtrArrays: `funnel_bt_t` and their words; for a dialog the values and names of its fields.
+const LW_BUTTONS: u32 = 36
+const LW_LABELS: u32 = 40
+const LW_FREE: u32 = 44
+priv const LW_SIZE: u32 = 48
+
+// A menu entry
+const LM_KIND: u32 = 0
+const LM_NAME: u32 = 4
+/// C's register_stat_group_t.
+const LM_GROUP: u32 = 8
+/// The fields a packet must have, as text.
+const LM_FIELDS: u32 = 12
+const LM_CALL: u32 = 16
+const LM_DATA: u32 = 20
+const LM_OPEN: u32 = 24
+const LM_CLOSE: u32 = 28
+/// What a console said, a GString; 0 while it is closed.
+const LM_SAID: u32 = 32
+const LM_CHANGED: u32 = 36
+priv const LM_SIZE: u32 = 40
+
+const LM_IS_MENU: u32 = 1
+const LM_IS_PACKET: u32 = 2
+const LM_IS_CONSOLE: u32 = 3
+
+/// Makes the table and gives it to the library. Before `epan_init`, because scripts are run there.
+@overflow(wrap)
+fn lua_begin(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let ops = c.g_malloc0((ws.at_of.size__funnel_ops_t + NOTES))?
+    let at = ops + ws.at_of.size__funnel_ops_t
+    for k in [LUA_WINDOWS, LUA_MENUS, LUA_WANTS, TOOLBARS] { c.set_u32(at + k, c.g_ptr_array_new()?) }
+    for k in [LUA_TYPED, LUA_PREPARED] { c.set_u32(at + k, give_text(mut c, "")) }
+    c.set_u32(ops, at)
+    let f = [
+        ws.f.cb_lua_new_window, ws.f.cb_lua_set_text, ws.f.cb_lua_append, ws.f.cb_lua_prepend, ws.f.cb_lua_clear, ws.f.cb_lua_text, ws.f.cb_lua_on_close
+        ws.f.cb_lua_editable, ws.f.cb_lua_destroy, ws.f.cb_lua_button, ws.f.cb_lua_dialog, ws.f.cb_lua_close_dialogs, ws.f.cb_lua_retap, ws.f.cb_lua_copy
+        ws.f.cb_lua_filter, ws.f.cb_lua_set_filter, ws.f.cb_lua_colour, ws.f.cb_lua_set_colour, ws.f.cb_lua_open_file, ws.f.cb_lua_reload
+        ws.f.cb_lua_redissect, ws.f.cb_lua_reload_plugins, ws.f.cb_lua_apply_filter, ws.f.cb_lua_browse, ws.f.cb_lua_browse_file
+        ws.f.cb_lua_progress, ws.f.cb_lua_progress_at, ws.f.cb_lua_progress_end
+    ]
+    for i in 0..f.len() { c.set_u32(ops + 4 + i.to_u32() * 4, f[i]) }
+    c.funnel_set_funnel_ops(ops)?
+    c.iface_toolbar_register_cb(ws.f.cb_toolbar_new, ws.f.cb_toolbar_gone)?
+}
+
+/// Where the notes are, 0 if there are none.
+fn lua_notes(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let ops = c.funnel_get_funnel_ops()?
+    if ops == 0 { 0u32 } else { c.u32(ops) }
+}
+
+/// Notes that something is wanted.
+@overflow(wrap)
+priv fn want(mut c: rt.Cx, what: str, with: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    let head = std.bytes.of_str(what)
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes(head)
+    b.push_bytes(raw_at(c, with))
+    c.g_ptr_array_add(c.u32(at + LUA_WANTS), give_bytes(mut c, b.view_of()))?
+}
+
+// ---------------------------------------------------------------------------
+// Text windows
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn new_lua_window(mut c: rt.Cx, title: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    let w = c.g_malloc0(LW_SIZE)?
+    c.set_u32(w + LW_TITLE, c.g_strdup(title)?)
+    c.set_u32(w + LW_BUTTONS, c.g_ptr_array_new()?)
+    c.set_u32(w + LW_LABELS, c.g_ptr_array_new()?)
+    c.set_u32(w + LW_CHANGED, 1)
+    if at != 0 { c.g_ptr_array_add(c.u32(at + LUA_WINDOWS), w)? }
+    w
+}
+
+pub fn rt.Cx.cb_lua_new_window(mut c: rt.Cx, _id: u32, title: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let w = new_lua_window(mut c, title)?
+    c.set_u32(w.wrapping_add(LW_TEXT), c.g_string_new(0)?)
+    w
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_set_text(mut c: rt.Cx, w: u32, text: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 { return }
+    let _ = if text == 0 { c.g_string_truncate(c.u32(w + LW_TEXT), 0)? } else { c.g_string_assign(c.u32(w + LW_TEXT), text)? }
+    c.set_u32(w + LW_CHANGED, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_append(mut c: rt.Cx, w: u32, text: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 || text == 0 { return }
+    let _ = c.g_string_append(c.u32(w + LW_TEXT), text)?
+    c.set_u32(w + LW_CHANGED, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_prepend(mut c: rt.Cx, w: u32, text: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 || text == 0 { return }
+    let _ = c.g_string_prepend(c.u32(w + LW_TEXT), text)?
+    c.set_u32(w + LW_CHANGED, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_clear(mut c: rt.Cx, w: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 { return }
+    let _ = c.g_string_truncate(c.u32(w + LW_TEXT), 0)?
+    c.set_u32(w + LW_CHANGED, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_text(mut c: rt.Cx, w: u32) -> u32 { if w == 0 { 0u32 } else { c.u32(c.u32(w + LW_TEXT)) } }
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_on_close(mut c: rt.Cx, w: u32, call: u32, data: u32) {
+    if w == 0 { return }
+    c.set_u32(w + LW_CALL, call)
+    c.set_u32(w + LW_DATA, data)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_editable(mut c: rt.Cx, w: u32, on: bool) {
+    if w == 0 { return }
+    c.set_u32(w + LW_EDITABLE, if on { 1u32 } else { 0u32 })
+    c.set_u32(w + LW_CHANGED, 1)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_button(mut c: rt.Cx, w: u32, button: u32, label: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 { return }
+    c.g_ptr_array_add(c.u32(w + LW_BUTTONS), button)?
+    c.g_ptr_array_add(c.u32(w + LW_LABELS), c.g_strdup(label)?)?
+    c.set_u32(w + LW_CHANGED, 1)
+}
+/// The script closes its window. As with Qt, the function for that is called at once.
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_destroy(mut c: rt.Cx, w: u32) needs { rt.World } fails { rt.Thrown } {
+    if w == 0 || c.u32(w + LW_GONE) != 0 { return }
+    lua_window_ends(mut c, w)?
+    c.set_u32(w + LW_CHANGED, 1)
+    // A window that was never shown has nobody else who frees it.
+    if c.u32(w + LW_SHOWN) == 0 { lua_window_free(mut c, w)? }
+}
+
+/// Calls what is to be called when a window closes, and frees what its buttons need.
+@overflow(wrap)
+fn lua_window_ends(mut c: rt.Cx, w: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(w + LW_GONE) != 0 { return }
+    c.set_u32(w + LW_GONE, 1)
+    if c.u32(w + LW_DIALOG) != 0 {
+        if c.u32(w + LW_FREE) != 0 { let _ = c.call(c.u32(w + LW_FREE), [c.u32(w + LW_DATA).to_u64()])? }
+        return
+    }
+    if c.u32(w + LW_CALL) != 0 { let _ = c.call(c.u32(w + LW_CALL), [c.u32(w + LW_DATA).to_u64()])? }
+    for b in array_at(c, c.u32(w + LW_BUTTONS)) {
+        if c.u32(b + ws.at_of.funnel_bt_t_free_data_fcn) != 0 { let _ = c.call(c.u32(b + ws.at_of.funnel_bt_t_free_data_fcn), [c.u32(b + ws.at_of.funnel_bt_t_data).to_u64()])? }
+        if c.u32(b + ws.at_of.funnel_bt_t_free_fcn) != 0 { let _ = c.call(c.u32(b + ws.at_of.funnel_bt_t_free_fcn), [b.to_u64()])? }
+    }
+    c.g_ptr_array_set_size(c.u32(w + LW_BUTTONS), 0)?
+}
+
+/// Frees the notes on a window that is closed on both sides.
+@overflow(wrap)
+fn lua_window_free(mut c: rt.Cx, w: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at != 0 {
+        let all = c.u32(at + LUA_WINDOWS)
+        let v = array_at(c, all)
+        for i in 0..v.len() { if v[i] == w { c.set_u32(c.u32(all) + i.to_u32() * 4, 0) } }
+    }
+    let dialog = c.u32(w + LW_DIALOG) != 0
+    if dialog { for p in array_at(c, c.u32(w + LW_BUTTONS)) { c.g_free(p)? } }
+    for p in array_at(c, c.u32(w + LW_LABELS)) { c.g_free(p)? }
+    let _ = c.g_ptr_array_free(c.u32(w + LW_BUTTONS), 1)?
+    let _ = c.g_ptr_array_free(c.u32(w + LW_LABELS), 1)?
+    if c.u32(w + LW_TEXT) != 0 { let _ = c.g_string_free(c.u32(w + LW_TEXT), 1)? }
+    c.g_free(c.u32(w + LW_TITLE))?
+    c.g_free(w)?
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+/// `names` ends with NULL. `values` may be NULL, or end early.
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_dialog(mut c: rt.Cx, _id: u32, title: u32, names: u32, values: u32, call: u32, data: u32, free: u32) needs { rt.World } fails { rt.Thrown } {
+    let w = new_lua_window(mut c, title)?
+    c.set_u32(w + LW_DIALOG, 1)
+    c.set_u32(w + LW_CALL, call)
+    c.set_u32(w + LW_DATA, data)
+    c.set_u32(w + LW_FREE, free)
+    let i: u32 = 0
+    while c.u32(names + i * 4) != 0 {
+        c.g_ptr_array_add(c.u32(w + LW_LABELS), c.g_strdup(c.u32(names + i * 4))?)?
+        let v = if values == 0 { 0u32 } else { c.u32(values + i * 4) }
+        c.g_ptr_array_add(c.u32(w + LW_BUTTONS), if v == 0 { give_text(mut c, "") } else { c.g_strdup(v)? })?
+        i = i + 1
+    }
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_close_dialogs(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    for w in array_at(c, c.u32(at + LUA_WINDOWS)) {
+        if w == 0 || c.u32(w + LW_DIALOG) == 0 { continue }
+        lua_window_ends(mut c, w)?
+        c.set_u32(w + LW_CHANGED, 1)
+        if c.u32(w + LW_SHOWN) == 0 { lua_window_free(mut c, w)? }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The main window
+// ---------------------------------------------------------------------------
+
+pub fn rt.Cx.cb_lua_retap(mut c: rt.Cx, _id: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "t", 0)? }
+pub fn rt.Cx.cb_lua_copy(mut c: rt.Cx, text: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "c", c.u32(text))? }
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_filter(mut c: rt.Cx, id: u32) -> u32 { if id == 0 { 0u32 } else { c.u32(id + LUA_TYPED) } }
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_set_filter(mut c: rt.Cx, id: u32, text: u32) needs { rt.World } fails { rt.Thrown } {
+    if id == 0 { return }
+    for k in [LUA_PREPARED, LUA_TYPED] { c.g_free(c.u32(id + k))?; c.set_u32(id + k, c.g_strdup(text)?) }
+    want(mut c, "p", text)?
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_apply_filter(mut c: rt.Cx, id: u32) needs { rt.World } fails { rt.Thrown } { if id != 0 { want(mut c, "a", c.u32(id + LUA_PREPARED))? } }
+pub fn rt.Cx.cb_lua_colour(mut c: rt.Cx, no: u8) -> u32 needs { rt.World } fails { rt.Thrown } { c.color_filters_get_tmp(no)? }
+pub fn rt.Cx.cb_lua_set_colour(mut c: rt.Cx, no: u8, text: u32) needs { rt.World } fails { rt.Thrown } {
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    if c.color_filters_set_tmp(no, text, true, e)? { want(mut c, "l", 0)? } else { want(mut c, "!", c.u32(e))?; c.g_free(c.u32(e))? }
+    c.leave(e)
+}
+pub fn rt.Cx.cb_lua_open_file(mut c: rt.Cx, _id: u32, name: u32, filter: u32, _error: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    want(mut c, "o", name)?
+    if filter != 0 && c.u8(filter) != 0 { want(mut c, "a", filter)? }
+    true
+}
+pub fn rt.Cx.cb_lua_reload(mut c: rt.Cx, _id: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "r", 0)? }
+pub fn rt.Cx.cb_lua_redissect(mut c: rt.Cx, _id: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "d", 0)? }
+pub fn rt.Cx.cb_lua_reload_plugins(mut c: rt.Cx, _id: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "R", 0)? }
+pub fn rt.Cx.cb_lua_browse(mut c: rt.Cx, url: u32) -> bool needs { rt.World } fails { rt.Thrown } { want(mut c, "u", url)?; true }
+pub fn rt.Cx.cb_lua_browse_file(mut c: rt.Cx, name: u32) needs { rt.World } fails { rt.Thrown } { want(mut c, "f", name)? }
+
+pub fn rt.Cx.cb_lua_progress(mut c: rt.Cx, _id: u32, title: u32, item: u32, stop: bool, flag: u32) -> u32 needs { rt.World } fails { rt.Thrown } { c.create_progress_dlg(0, title, item, stop, flag) }
+pub fn rt.Cx.cb_lua_progress_at(mut c: rt.Cx, dlg: u32, share: f32, text: u32) needs { rt.World } fails { rt.Thrown } { c.update_progress_dlg(dlg, share, text) }
+pub fn rt.Cx.cb_lua_progress_end(mut c: rt.Cx, dlg: u32) needs { rt.World } fails { rt.Thrown } { c.destroy_progress_dlg(dlg) }
+
+// ---------------------------------------------------------------------------
+// Menu entries and consoles
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn new_menu(mut c: rt.Cx, kind: u32, name: u32, call: u32, data: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    let m = c.g_malloc0(LM_SIZE)?
+    c.set_u32(m + LM_KIND, kind)
+    c.set_u32(m + LM_NAME, c.g_strdup(name)?)
+    c.set_u32(m + LM_CALL, call)
+    c.set_u32(m + LM_DATA, data)
+    if at != 0 { c.g_ptr_array_add(c.u32(at + LUA_MENUS), m)?; c.set_u32(at + LUA_MENUS_NEW, 1) }
+    m
+}
+pub fn rt.Cx.cb_lua_menu(mut c: rt.Cx, name: u32, group: u32, call: u32, data: u32, _retap: bool) needs { rt.World } fails { rt.Thrown } {
+    let m = new_menu(mut c, LM_IS_MENU, name, call, data)?
+    c.set_u32(m.wrapping_add(LM_GROUP), group)
+}
+pub fn rt.Cx.cb_lua_packet_menu(mut c: rt.Cx, name: u32, fields: u32, call: u32, data: u32, _retap: bool) needs { rt.World } fails { rt.Thrown } {
+    let m = new_menu(mut c, LM_IS_PACKET, name, call, data)?
+    c.set_u32(m.wrapping_add(LM_FIELDS), c.g_strdup(fields)?)
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_console(mut c: rt.Cx, name: u32, call: u32, open: u32, close: u32, data: u32) needs { rt.World } fails { rt.Thrown } {
+    let m = new_menu(mut c, LM_IS_CONSOLE, name, call, data)?
+    c.set_u32(m + LM_OPEN, open)
+    c.set_u32(m + LM_CLOSE, close)
+}
+/// The entries that call this are no more.
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_menu_gone(mut c: rt.Cx, call: u32) needs { rt.World } fails { rt.Thrown } { lua_menus_drop(mut c, LM_IS_MENU, call)? }
+
+/// Drops the entries of a kind; those with one function only, if `call` is not 0.
+@overflow(wrap)
+fn lua_menus_drop(mut c: rt.Cx, kind: u32, call: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = lua_notes(mut c)?
+    if at == 0 { return }
+    let all = c.u32(at + LUA_MENUS)
+    let v = array_at(c, all)
+    for i in 0..v.len() {
+        let m = v[i]
+        if m == 0 || c.u32(m + LM_KIND) != kind || (call != 0 && c.u32(m + LM_CALL) != call) { continue }
+        c.set_u32(c.u32(all) + i.to_u32() * 4, 0)
+        c.g_free(c.u32(m + LM_NAME))?
+        c.g_free(c.u32(m + LM_FIELDS))?
+        c.g_free(m)?
+    }
+    c.set_u32(at + LUA_MENUS_NEW, 1)
+}
+
+/// What a console prints. `data` is its entry.
+@overflow(wrap)
+pub fn rt.Cx.cb_lua_print(mut c: rt.Cx, text: u32, data: u32) needs { rt.World } fails { rt.Thrown } {
+    if text == 0 || c.u32(data + LM_SAID) == 0 { return }
+    // Each time a line of its own.
+    let said = c.u32(data + LM_SAID)
+    if c.u32(said + 4) != 0 { let _ = c.g_string_append_c(said, 10)? }
+    let _ = c.g_string_append(said, text)?
+    c.set_u32(data + LM_CHANGED, 1)
+}

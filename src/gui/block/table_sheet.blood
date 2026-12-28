@@ -1,0 +1,226 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Filling a Sheet, reading it, and changing its rows. No ui here, so the library's thread can use it too.
+// The words for sizes follow Wireshark's wsutil/str_util.c, Copyright 1998 Gerald Combs and others.
+
+namespace vamptap.data
+
+// ----------------------------------------------------------------------------
+// Filling
+// ----------------------------------------------------------------------------
+
+pub fn Cells.new() -> Cells { Cells { ends: [], text: [], num: [] } }
+
+pub fn Sheet.new(move columns: Vec<Column>) -> Sheet {
+    let cells: Vec<Cells> = Vec.with_capacity(columns.len())
+    for _ in 0u64..columns.len() { cells.push(Cells.new()) }
+    Sheet { columns: move columns, cells: move cells, keys: [], depth: [], ink: [], frame: [], note: "" }
+}
+
+/// Starts a row of a flat table. Then `push_text`, `push_num` or `push_both` once for every column.
+pub fn Sheet.add(mut s: Sheet, key: u64) { s.keys.push(key) }
+
+/// Starts a row of a tree, in the order of the tree: a row's children follow it, one deeper.
+pub fn Sheet.add_at(mut s: Sheet, key: u64, depth: u8) { s.keys.push(key); s.depth.push(depth) }
+
+/// What the library printed. A column filled with this alone is sorted by its text.
+pub fn Sheet.push_text(mut s: Sheet, column: u64, text: str) { s.cells[column].push_text(text) }
+
+/// A number alone: the window prints it by the column's unit.
+pub fn Sheet.push_num(mut s: Sheet, column: u64, num: f64) { s.cells[column].num.push(num) }
+
+/// Text to show and a number to sort by. Give NaN where a row has no number.
+pub fn Sheet.push_both(mut s: Sheet, column: u64, text: str, num: f64) { s.cells[column].push_text(text); s.cells[column].num.push(num) }
+
+pub fn Cells.push_text(mut c: Cells, text: str) {
+    c.text.push_str(text)
+    c.ends.push(c.text.len().to_u32())
+}
+
+// ----------------------------------------------------------------------------
+// Reading
+// ----------------------------------------------------------------------------
+
+@inline pub fn Sheet.len(s: Sheet) -> u64 { s.keys.len() }
+
+/// Whether any row has rows below it.
+pub fn Sheet.is_tree(s: Sheet) -> bool {
+    for d in s.depth { if d > 0u8 { return true } }
+    false
+}
+
+pub fn Sheet.column(s: Sheet, id: str) -> Option<u64> {
+    for k in 0u64..s.columns.len() { if s.columns[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// The text the library gave for a cell; empty if it gave only a number.
+pub fn Sheet.bytes(s: Sheet, row: u64, column: u64) -> [u8] from { s } { s.cells[column].bytes(row) }
+
+@inline pub fn Cells.bytes(c: Cells, row: u64) -> [u8] from { c } {
+    if row >= c.ends.len() { return c.text.view_of()[0u64..0u64] }
+    let from = if row == 0u64 { 0u64 } else { c.ends[row - 1u64].to_u64() }
+    c.text.view_of()[from..c.ends[row].to_u64()]
+}
+
+/// The number of a cell, or NaN.
+@inline pub fn Sheet.num(s: Sheet, row: u64, column: u64) -> f64 {
+    let c = s.cells[column]
+    if row < c.num.len() { c.num[row] } else { std.f64.from_bits(0x7ff8000000000000u64) }
+}
+
+/// What a cell shows. `raw`: numbers in full, as `1234` in place of `1,234 bytes`.
+pub fn Sheet.words(s: Sheet, row: u64, column: u64, raw: bool = false) -> str {
+    let o = std.bytes.Bytes.with_capacity(24u64)
+    s.put_words(mut o, row, column, raw)
+    o.into_str_lossy()
+}
+
+pub fn Sheet.put_words(s: Sheet, mut o: std.bytes.Bytes, row: u64, column: u64, raw: bool) {
+    let unit = s.columns[column].unit
+    let n = s.num(row, column)
+    let printed = s.bytes(row, column)
+    if printed.len() > 0u64 && !(raw && !(unit is .Text) && !std.f64.is_nan(n)) { o.push_bytes(printed); return }
+    if std.f64.is_nan(n) { return }
+    unit.put(mut o, n, raw)
+}
+
+// ----------------------------------------------------------------------------
+// Numbers in words
+// ----------------------------------------------------------------------------
+
+/// Whether a column of this unit holds numbers, written at the right.
+pub fn Unit.is_number(u: Unit) -> bool { !(u is .Text) }
+
+/// Prints a number. A Share is given in percent: 12.5 for one part in eight.
+pub fn Unit.put(u: Unit, mut o: std.bytes.Bytes, n: f64, raw: bool) {
+    if std.f64.is_nan(n) { return }
+    if raw { match u { .Share => put_plain(mut o, (n * 100.0).round() / 100.0), _ => put_plain(mut o, n) }; return }
+    match u {
+        .Text => put_plain(mut o, n)
+        .Count => put_grouped(mut o, n)
+        .Bytes => put_size(mut o, n, " bytes", "B")
+        .BitsPerSecond => put_size(mut o, n, " bits/s", "bps")
+        .Seconds => o.push_str(std.text.fmt_f64_fixed_ties_even(n, 6u64))
+        .Share => { o.push_str(std.text.fmt_f64_fixed_ties_even(n, 2u64)); o.push_byte(37u8) }
+        .Real { digits } => o.push_str(std.text.fmt_f64_fixed_ties_even(n, digits.to_u64()))
+    }
+}
+
+pub fn Unit.words(u: Unit, n: f64, raw: bool = false) -> str {
+    let o = std.bytes.Bytes.with_capacity(24u64)
+    u.put(mut o, n, raw)
+    o.into_str_lossy()
+}
+
+/// As short as the number allows: 4.902792, 695.
+priv fn put_plain(mut o: std.bytes.Bytes, n: f64) {
+    if n.abs() < 9007199254740992.0 && n == n.to_i64().to_f64() { o.push_i64(n.to_i64()); return }
+    let t: str = ""
+    std.text.push_f64_shortest_compact(mut t, n)
+    o.push_str(t)
+}
+
+priv fn put_grouped(mut o: std.bytes.Bytes, n: f64) {
+    if n < 0.0 { o.push_byte(45u8) }
+    let v = n.abs().to_u64()
+    let step: u64 = 1u64
+    while v / step >= 1000u64 { step *= 1000u64 }
+    o.push_u64(v / step)
+    while step > 1u64 {
+        let part = v % step
+        step /= 1000u64
+        let three = part / step
+        o.push_byte(44u8)
+        o.push_byte(48u8 + (three / 100u64).to_u8())
+        o.push_byte(48u8 + (three / 10u64 % 10u64).to_u8())
+        o.push_byte(48u8 + (three % 10u64).to_u8())
+    }
+}
+
+/// `5,202 bytes`, `14 kB`: a larger unit from ten of it on, cut and not rounded, as format_size() does.
+priv fn put_size(mut o: std.bytes.Bytes, n: f64, small: str, large: str) {
+    let v = n.abs().to_u64()
+    let scale: u64 = 1u64
+    let k: u64 = 0u64
+    while k < 5u64 && v / scale >= 10000u64 { scale *= 1000u64; k += 1u64 }
+    if n < 0.0 { o.push_byte(45u8) }
+    put_grouped(mut o, (v / scale).to_f64())
+    if k == 0u64 { o.push_str(small); return }
+    o.push_byte(32u8)
+    o.push_byte(b" kMGTP"[k])
+    o.push_str(large)
+}
+
+// ----------------------------------------------------------------------------
+// Changing
+// ----------------------------------------------------------------------------
+
+/// Stands for a new, empty row in `arrange`.
+pub const NEW_ROW: u32 = 0xFFFFFFFFu32
+
+/// Writes a cell. A number that was there for sorting is read again from the text.
+pub fn Sheet.set(mut s: Sheet, row: u64, column: u64, text: str) {
+    let n = s.keys.len()
+    let c = s.cells[column].clone()
+    let out = Cells.new()
+    let old_text = c.ends.len() > 0u64
+    for k in 0u64..n {
+        if k == row { out.text.push_str(text) } else if old_text { out.text.push_bytes(c.bytes(k)) } else { out.text.push_str(s.words(k, column, true)) }
+        out.ends.push(out.text.len().to_u32())
+    }
+    if c.num.len() == n && s.columns[column].unit.is_number() {
+        out.num = c.num.clone()
+        out.num[row] = try { std.num.parse_f64(text)? } catch { _ => std.f64.from_bits(0x7ff8000000000000u64) }
+    }
+    s.cells[column] = move out
+    let kept: Vec<Fault> = []
+    for f in s.faults { if !(f.row.to_u64() == row && f.column.to_u64() == column) { kept.push(f.clone()) } }
+    s.faults = move kept
+}
+
+/// Puts the rows in another order. A row may be left out, or named twice; NEW_ROW gives an empty one.
+/// New rows and second copies get keys that no row has had.
+pub fn Sheet.arrange(mut s: Sheet, rows: [u32]) {
+    let old = s.keys.len()
+    let next: u64 = 1u64
+    for k in s.keys { if k >= next { next = k + 1u64 } }
+    for c in 0u64..s.cells.len() {
+        let was = std.mem.replace(mut s.cells[c], Cells.new())
+        let has_text = was.ends.len() > 0u64 || was.num.len() == 0u64
+        let has_num = was.num.len() > 0u64
+        for r in rows {
+            let r = r.to_u64()
+            if has_text {
+                if r < old { s.cells[c].text.push_bytes(was.bytes(r)) }
+                s.cells[c].ends.push(s.cells[c].text.len().to_u32())
+            }
+            if has_num { s.cells[c].num.push(if r < was.num.len() { was.num[r] } else { std.f64.from_bits(0x7ff8000000000000u64) }) }
+        }
+    }
+    let keys: Vec<u64> = []
+    let depth: Vec<u8> = []
+    let ink: Vec<Ink> = []
+    let frame: Vec<u32> = []
+    let fixed: Vec<bool> = []
+    let faults: Vec<Fault> = []
+    let seen: Vec<bool> = Vec.filled(old, false)
+    for at in 0u64..rows.len() {
+        let r = rows[at].to_u64()
+        let is_new = r >= old || seen[r]
+        if is_new { keys.push(next); next += 1u64 } else { keys.push(s.keys[r]); seen[r] = true }
+        if s.depth.len() > 0u64 { depth.push(if r < old { s.depth[r] } else { 0u8 }) }
+        if s.ink.len() > 0u64 { ink.push(if r < old { s.ink[r].clone() } else { .Plain }) }
+        if s.frame.len() > 0u64 { frame.push(if r < old { s.frame[r] } else { 0u32 }) }
+        // A copy of a row that cannot be changed can be.
+        if s.fixed.len() > 0u64 { fixed.push(!is_new && s.fixed[r]) }
+        for f in s.faults { if f.row.to_u64() == r { faults.push(Fault { row: at.to_u32(), column: f.column, text: f.text.clone() }) } }
+    }
+    s.keys = move keys
+    s.depth = move depth
+    s.ink = move ink
+    s.frame = move frame
+    s.fixed = move fixed
+    s.faults = move faults
+}

@@ -1,0 +1,677 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Loading: every packet parsed, grouped into conversations and analysed, in parallel
+// ============================================================================
+
+/// One TCP or UDP conversation.
+pub struct Conv {
+    key: Key
+    v6: bool
+    /// Where its packets are listed in [[Capture.order]].
+    lo: u64
+    hi: u64
+    /// Its first packet, counted from 0.
+    first: u64
+    /// An earlier conversation used the same addresses and ports.
+    reused: bool
+    side: [Side; 2]
+    complete: u8
+    rtt: u64
+    closer: u8
+    resetter: u8
+    ace: bool
+}
+
+/// A duplicate acknowledgement: which packet it repeats, and how often that has happened.
+@derive(Copy)
+pub struct Dup { pkt: u64, of: u32, num: u32 }
+
+pub struct Capture {
+    pages: Vec<Page>
+    count: u64
+    ifaces: Vec<Iface>
+    cut_short: bool
+    format: str
+    tcp: Vec<Conv>
+    udp: Vec<Conv>
+    /// Packet numbers grouped by conversation; each group is in capture order.
+    order: Vec<std.sync.Atomic<u32>>
+    /// Sorted by packet.
+    dups: Vec<Dup>
+    pings: Vec<Ping>
+    /// The places in `order` of the UDP packets that an ICMP error quotes, in order.
+    quotes: Vec<u64>
+    talks: Vec<Talk>
+    twins: Vec<Twin>
+    /// The address pairs, numbered separately for Ethernet, IPv4 and IPv6.
+    eths: Keys
+    ip4s: Keys
+    ip6s: Keys
+}
+
+/// An ICMP echo request or reply, and the number of the packet it was matched with.
+@derive(Copy)
+pub struct Ping { pkt: u64, other: u32 }
+
+@inline pub fn Capture.pkt(c: Capture, i: u64) -> Pkt { c.pages[i / PAGE].pkts[i % PAGE] }
+
+/// The packet at place `at` of [[Capture.order]].
+@inline pub fn Capture.nth(c: Capture, at: u64) -> u64 { cell(c.order, at) }
+
+@inline priv fn set_cell(v: [std.sync.Atomic<u32>], i: u64, x: u64) { v[i].store(x.to_u32(), .Relaxed) }
+@inline fn cell(v: [std.sync.Atomic<u32>], i: u64) -> u64 { v[i].load(.Relaxed).to_u64() }
+
+/// The captured bytes of packet `p`.
+@inline pub fn bytes_of(d: [u8], p: Pkt) -> [u8] { d[p.off..(p.off + p.cap.to_u64())] }
+
+pub fn Capture.conv_of(c: Capture, p: Pkt) -> Option<view Conv> {
+    if p.conv == NO_CONV { return .None }
+    if (p.dir & D_UDP) != 0u8 { .Some(c.udp[p.conv.to_u64()]) } else { .Some(c.tcp[p.conv.to_u64()]) }
+}
+
+pub fn Capture.dup_of(c: Capture, i: u64) -> Option<Dup> {
+    let lo: u64 = 0u64
+    let hi = c.dups.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c.dups[mid].pkt < i { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < c.dups.len() && c.dups[lo].pkt == i { .Some(c.dups[lo]) } else { .None }
+}
+
+/// How many of the UDP packets listed from `lo` up to `hi` are only quoted by an ICMP error.
+pub fn Capture.quoted(c: Capture, lo: u64, hi: u64) -> u64 { lower(c.quotes, hi) - lower(c.quotes, lo) }
+
+/// How many entries of the sorted list `v` are below `x`.
+fn lower(v: [u64], x: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if v[mid] < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// The number of the reply to echo request `i`, or of the request it answers.
+pub fn Capture.ping_of(c: Capture, i: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = c.pings.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c.pings[mid].pkt < i { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < c.pings.len() && c.pings[lo].pkt == i { .Some(c.pings[lo].other.to_u64()) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing one packet
+// ---------------------------------------------------------------------------
+
+/// The endpoints of a packet, most significant address half first.
+@derive(Copy)
+pub struct Ends { s0: u64, s1: u64, d0: u64, d1: u64 }
+
+/// The real destination of an IPv4 packet: the last hop of a source route, when it has one.
+pub fn ip4_dst(b: [u8], l3: u64, ihl: u64) -> u64 {
+    let dst = r32(b, l3 + 16u64)
+    let i = l3 + 20u64
+    let to = l3 + ihl
+    while i < to {
+        let k = r8(b, i)
+        if k == 0u64 { return dst }
+        if k == 1u64 { i += 1u64; continue }
+        if i + 2u64 > to { return dst }
+        let n = r8(b, i + 1u64)
+        if n < 2u64 || i + n > to { return dst }
+        if (k == 131u64 || k == 137u64) && n >= 7u64 && r8(b, i + 2u64) <= n { return r32(b, i + n - 4u64) }
+        i += n
+    }
+    dst
+}
+
+/// The endpoints of the IP header at `l3`, which must be captured in full.
+pub fn ends_at(b: [u8], l3: u64, net: u8) -> Ends {
+    if net == 4u8 {
+        let ihl = (r8(b, l3) & 15u64) * 4u64
+        Ends { s0: 0u64, s1: r32(b, l3 + 12u64), d0: 0u64, d1: ip4_dst(b, l3, ihl) }
+    } else {
+        Ends { s0: r64(b, l3 + 8u64), s1: r64(b, l3 + 16u64), d0: r64(b, l3 + 24u64), d1: r64(b, l3 + 32u64) }
+    }
+}
+
+/// Whether the source is the greater endpoint, by address and then by port.
+@inline pub fn src_is_high(e: Ends, sport: u64, dport: u64) -> bool {
+    if e.s0 != e.d0 { return e.s0 > e.d0 }
+    if e.s1 != e.d1 { return e.s1 > e.d1 }
+    sport > dport
+}
+
+@inline priv fn flow_key(e: Ends, sport: u64, dport: u64, high: bool, kind: u64) -> Key {
+    if high {
+        Key { a0: e.s0, a1: e.s1, b0: e.d0, b1: e.d1, ports: (kind << 32u64) | (sport << 16u64) | dport }
+    } else {
+        Key { a0: e.d0, a1: e.d1, b0: e.s0, b1: e.s1, ports: (kind << 32u64) | (dport << 16u64) | sport }
+    }
+}
+
+@inline priv fn pair_key(e: Ends, kind: u64) -> Key {
+    if src_is_high(e, 0u64, 0u64) {
+        Key { a0: e.s0, a1: e.s1, b0: e.d0, b1: e.d1, ports: kind }
+    } else {
+        Key { a0: e.d0, a1: e.d1, b0: e.s0, b1: e.s1, ports: kind }
+    }
+}
+
+/// The key of an Ethernet frame's address pair.
+@inline pub fn eth_key(b: [u8]) -> Key {
+    let e = Ends { s0: 0u64, s1: (r32(b, 6u64) << 16u64) | r16(b, 10u64), d0: 0u64, d1: (r32(b, 0u64) << 16u64) | r16(b, 4u64) }
+    pair_key(e, 1u64)
+}
+
+/// The key of an IP header's address pair.
+@inline pub fn ip_key(e: Ends, net: u8) -> Key { pair_key(e, net.to_u64()) }
+
+priv const KIND_TCP: u64 = 1u64
+priv const KIND_UDP: u64 = 2u64
+priv const KIND_V6: u64 = 4u64
+
+/// Offset of the address an IPv6 packet is finally bound for: its destination, or the last stop of a
+/// routing header that is still in use.
+pub fn ip6_dst_at(b: [u8], l3: u64) -> u64 {
+    let next = r8(b, l3 + 6u64)
+    let at = l3 + 40u64
+    while next == 0u64 || next == 43u64 || next == 60u64 {
+        if at + 8u64 > b.len() { break }
+        let n = (r8(b, at + 1u64) + 1u64) * 8u64
+        if next == 43u64 && r8(b, at + 3u64) > 0u64 && n >= 24u64 && at + n <= b.len() {
+            let kind = r8(b, at + 2u64)
+            if kind == 0u64 { return at + n - 16u64 }
+            if kind == 2u64 || kind == 4u64 { return at + 8u64 }
+        }
+        next = r8(b, at)
+        at += n
+    }
+    l3 + 24u64
+}
+
+/// The addresses a conversation is kept under.
+pub fn flow_ends(b: [u8], l3: u64, net: u8) -> Ends {
+    let e = ends_at(b, l3, net)
+    if net == 6u8 {
+        let at = ip6_dst_at(b, l3)
+        if at != l3 + 24u64 { e.d0 = r64(b, at); e.d1 = r64(b, at + 8u64) }
+    }
+    e
+}
+
+/// Where the bytes of an IP packet stop: at the length in its header, or where the capture does.
+pub fn ip_end(b: [u8], l3: u64, net: u8) -> u64 {
+    if net == 6u8 { return min64(b.len(), l3 + 40u64 + ip6_len(b, l3)) }
+    let said = r16(b, l3 + 2u64)
+    if said == 0u64 { b.len() } else { min64(b.len(), l3 + said) }
+}
+
+/// The payload length of an IPv6 packet; packets over 64 KB have it in an option.
+pub fn ip6_len(b: [u8], l3: u64) -> u64 {
+    let said = r16(b, l3 + 4u64)
+    let at = l3 + 40u64
+    if said != 0u64 || r8(b, l3 + 6u64) != 0u64 || at + 2u64 > b.len() { return said }
+    let end = at + (r8(b, at + 1u64) + 1u64) * 8u64
+    let i = at + 2u64
+    while i < end && i + 6u64 <= b.len() {
+        let kind = r8(b, i)
+        if kind == 0u64 { i += 1u64; continue }
+        let n = r8(b, i + 1u64)
+        if kind == 0xc2u64 && n == 4u64 { let v = r32(b, i + 2u64); return if v > 65535u64 { v } else { 0u64 } }
+        i += n + 2u64
+    }
+    0u64
+}
+
+/// Offset of the packet an ICMPv6 message quotes, or 0. A redirect quotes it in an option.
+fn icmp6_quote(b: [u8], l4: u64) -> u64 {
+    if l4 + 8u64 > b.len() { return 0u64 }
+    let kind = r8(b, l4)
+    if kind >= 1u64 && kind <= 4u64 { return l4 + 8u64 }
+    if kind != 137u64 { return 0u64 }
+    let at = l4 + 40u64
+    while at + 8u64 <= b.len() {
+        let n = r8(b, at + 1u64) * 8u64
+        if n == 0u64 { break }
+        if r8(b, at) == 4u64 && n > 8u64 { return at + 8u64 }
+        at += n
+    }
+    0u64
+}
+
+/// Whether ICMP `kind` quotes the packet that caused it.
+pub fn icmp_quotes(kind: u64) -> bool { kind == 3u64 || kind == 4u64 || kind == 5u64 || kind == 11u64 || kind == 12u64 }
+
+/// Finds the headers of one packet and adds its conversation to the page's list.
+priv fn parse_pkt(b: [u8], link: u64, mut p: Pkt, mut flows: Keys, mut counts: Vec<u32>, mut pairs: Keys) {
+    let n = b.len()
+    // Where the innermost IP packet stops.
+    let end = n
+    if link == LINK_ETHER && n >= 14u64 { pairs.note(eth_key(b)) }
+    let (et, at) = find_l3(b, link)
+    let quoted = false
+    if et == 0x0806u64 {
+        p.net = NET_ARP
+        p.l3 = at.to_u16()
+        return
+    }
+    for _ in 0u64..8u64 {
+        let proto: u64 = 0u64
+        let l4: u64 = 0u64
+        let net: u8 = 0u8
+        let frag = false
+        if et == 0x0800u64 {
+            if at + 20u64 > n || (r8(b, at) >> 4u64) != 4u64 { return }
+            let ihl = (r8(b, at) & 15u64) * 4u64
+            if ihl < 20u64 || at + ihl > n { return }
+            net = 4u8
+            proto = r8(b, at + 9u64)
+            l4 = at + ihl
+            let bits = r16(b, at + 6u64) & 0x3fffu64
+            let total = r16(b, at + 2u64)
+            if total != 0u64 && total < ihl { return }
+            end = min64(end, ip_end(b, at, net))
+            // A first fragment that is cut short cannot be put together, so it is read as it stands.
+            let whole = at + total <= n
+            pairs.note(ip_key(ends_at(b, at, net), net))
+            frag = (bits & 0x1fffu64) != 0u64 || (bits != 0u64 && whole)
+        } else if et == 0x86ddu64 {
+            if at + 40u64 > n || (r8(b, at) >> 4u64) != 6u64 { return }
+            net = 6u8
+            end = min64(end, ip_end(b, at, net))
+            pairs.note(ip_key(ends_at(b, at, net), net))
+            let (next, to, cut) = skip_ip6_ext(b, at)
+            proto = next
+            l4 = to
+            frag = cut
+        } else { return }
+        if l4 > 65000u64 { return }
+        if !quoted {
+            p.net = net
+            p.l3 = at.to_u16()
+            p.l4 = l4.to_u16()
+            p.tp = TP_OTHER
+        }
+        if frag { if !quoted { p.tp = TP_FRAG }; return }
+        if proto == 6u64 || proto == 17u64 {
+            let tcp = proto == 6u64
+            if !quoted { p.tp = if tcp { TP_TCP } else { TP_UDP } }
+            if l4 + (if tcp { 14u64 } else { 8u64 }) > end { if !quoted { p.tp = TP_CUT }; return }
+            let ulen = r16(b, l4 + 4u64)
+            if !tcp && ulen < 8u64 && !(ulen == 0u64 && net == 6u8) { return }
+            let e = flow_ends(b, at, net)
+            let sport = r16(b, l4)
+            let dport = r16(b, l4 + 2u64)
+            let high = src_is_high(e, sport, dport)
+            let kind = (if tcp { KIND_TCP } else { KIND_UDP }) | (if net == 6u8 { KIND_V6 } else { 0u64 })
+            let id = flows.add(flow_key(e, sport, dport, high, kind))
+            if id == counts.len() { counts.push(0u32) }
+            counts[id] += 1u32
+            p.conv = id.to_u32()
+            p.dir = (p.dir & D_INNER) | (if high { D_HI } else { 0u8 }) | (if quoted { D_ERR } else { 0u8 }) | (if tcp { 0u8 } else { D_UDP })
+            return
+        }
+        if proto == 1u64 && net == 4u8 {
+            if quoted { return }
+            p.tp = TP_ICMP
+            if l4 + 8u64 > n || !icmp_quotes(r8(b, l4)) { return }
+            quoted = true
+            at = l4 + 8u64
+            et = if at < n && (r8(b, at) >> 4u64) == 6u64 { 0x86ddu64 } else { 0x0800u64 }
+        } else if proto == 58u64 && net == 6u8 {
+            if quoted { return }
+            p.tp = TP_ICMP6
+            let inner = icmp6_quote(b[0u64..end], l4)
+            if inner == 0u64 { return }
+            quoted = true
+            et = 0x86ddu64
+            at = inner
+        } else if proto == 4u64 || proto == 41u64 {
+            if !quoted { p.dir |= D_INNER }
+            et = if proto == 4u64 { 0x0800u64 } else { 0x86ddu64 }
+            at = l4
+        } else { return }
+    }
+}
+
+priv fn parse_page(d: [u8], links: Vec<u64>, mut pg: Page) {
+    for i in 0u64..pg.pkts.len() {
+        let old: Pkt = pg.pkts[i]
+        let p: Pkt = old
+        let b = bytes_of(d, old)
+        parse_pkt(b, links[old.iface.to_u64()], mut p, mut pg.flows, mut pg.counts, mut pg.pairs)
+        if (p.tp == TP_ICMP || p.tp == TP_ICMP6) && is_echo(b, p) { pg.echoes.push(i.to_u32()) }
+        if p.net == NET_ARP { pg.arps.push(i.to_u32()) }
+        pg.pkts[i] = p
+    }
+}
+
+/// The length of the transport header and its payload, as the IP header gives it.
+pub fn l4_len(b: [u8], p: Pkt) -> u64 {
+    let l3 = p.l3.to_u64()
+    let l4 = p.l4.to_u64()
+    let room = sat_sub(p.len.to_u64(), l3)
+    let said: u64 = if p.net == 4u8 { r16(b, l3 + 2u64) } else { 40u64 + ip6_len(b, l3) }
+    let total = if said == 0u64 { room } else { min64(said, room) }
+    sat_sub(total, l4 - l3)
+}
+
+/// Offset of the transport header a conversation refers to: the packet's own, or the one an ICMP
+/// error quotes.
+pub fn conv_l4(b: [u8], p: Pkt) -> u64 {
+    let l4 = p.l4.to_u64()
+    if (p.dir & D_ERR) == 0u8 { return l4 }
+    let at = if p.net == 6u8 { icmp6_quote(b, l4) } else { l4 + 8u64 }
+    for _ in 0u64..8u64 {
+        if (r8(b, at) >> 4u64) == 4u64 {
+            let next = r8(b, at + 9u64)
+            at += (r8(b, at) & 15u64) * 4u64
+            if next != 4u64 && next != 41u64 { return at }
+        } else {
+            let (next, to, _) = skip_ip6_ext(b, at)
+            at = to
+            if next != 4u64 && next != 41u64 { return at }
+        }
+    }
+    at
+}
+
+/// Reads the TCP header of packet `i`, which belongs to a TCP conversation.
+pub fn read_seg(d: [u8], p: Pkt, i: u64) -> Seg {
+    let b = bytes_of(d, p)
+    let err = (p.dir & D_ERR) != 0u8
+    let at = conv_l4(b, p)
+    let cap = b.len() - at
+    let hlen = (r8(b, at + 12u64) >> 4u64) * 4u64
+    let size: u64 = if err { 0u64 } else { l4_len(b, p) }
+    Seg {
+        num: (i + 1u64).to_u32(), ts: p.ts
+        seq: r32(b, at + 4u64).to_u32(), ack: r32(b, at + 8u64).to_u32()
+        len: sat_sub(size, hlen).to_u32(), has_len: !err && size >= hlen
+        flags: r16(b, at + 12u64) & 4095u64
+        win: (if cap >= 16u64 { r16(b, at + 14u64) } else { 0u64 }).to_u32()
+        hlen, cap, at: p.off + at, dir: (p.dir & D_HI).to_u64(), err, v6: p.net == 6u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole file
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Job { lo: u64, hi: u64 }
+
+priv struct JobOut { convs: Vec<Conv>, dups: Vec<Dup>, quotes: Vec<u64> }
+
+pub fn load(d: [u8]) -> Result<Capture, str> needs { std.tasks.Tasks } {
+    let idx = match index_file(d) { .Ok(x) => move x, .Err(e) => { return .Err(move e) } }
+    let Index { pages, count, ifaces, cut_short, format } = move idx
+    let links: Vec<u64> = Vec.new()
+    for f in ifaces { links.push(f.link) }
+
+    std.tasks.par_for_chunks_mut(mut pages, 1u64, |_, mut run: [Page]| {
+        parse_page(d, links, mut run[0u64])
+    })
+
+    // Number the address pairs.
+    let eths = Keys.empty()
+    let ip4s = Keys.empty()
+    let ip6s = Keys.empty()
+    for pg in mut pages {
+        for k in pg.pairs.list {
+            if k.ports == 1u64 { eths.add(k) } else if k.ports == 4u64 { ip4s.add(k) } else { ip6s.add(k) }
+        }
+        pg.pairs = Keys.empty()
+    }
+
+    // Number the flows, and turn each page's counts into places in the order.
+    let flows = Keys.empty()
+    let sizes: Vec<u64> = Vec.new()
+    let ids: Vec<Vec<u32>> = Vec.with_capacity(pages.len())
+    for pg in mut pages {
+        let map: Vec<u32> = Vec.with_capacity(pg.counts.len())
+        for k in 0u64..pg.flows.list.len() {
+            let id = flows.add(pg.flows.list[k])
+            if id == sizes.len() { sizes.push(0u64) }
+            let had = sizes[id]
+            sizes[id] = had + pg.counts[k].to_u64()
+            pg.counts[k] = had.to_u32()
+            map.push(id.to_u32())
+        }
+        ids.push(move map)
+        pg.flows = Keys.empty()
+    }
+    let starts: Vec<u64> = Vec.with_capacity(sizes.len() + 1u64)
+    let total: u64 = 0u64
+    for n in sizes { starts.push(total); total += n }
+    starts.push(total)
+
+    let order = Vec.zeroed_atomic_u32(total)
+    let marks = Vec.zeroed_atomic_u32(count)
+    std.tasks.par_for_chunks_mut(mut pages, 1u64, |pi, mut run: [Page]| {
+        for i in 0u64..run[0u64].pkts.len() {
+            let c = run[0u64].pkts[i].conv
+            if c == NO_CONV { continue }
+            let k = c.to_u64()
+            let id = ids[pi][k]
+            let slot = run[0u64].counts[k]
+            run[0u64].counts[k] = slot + 1u32
+            set_cell(order, starts[id.to_u64()] + slot.to_u64(), pi * PAGE + i)
+            run[0u64].pkts[i].conv = id
+        }
+        run[0u64].counts = Vec.new()
+    })
+
+    // Walk each flow. Long flows get a job of their own.
+    let jobs: Vec<Job> = Vec.new()
+    let lo: u64 = 0u64
+    for i in 0u64..flows.count() {
+        if starts[i + 1u64] - starts[lo] >= 4096u64 || i + 1u64 == flows.count() {
+            jobs.push(Job { lo, hi: i + 1u64 })
+            lo = i + 1u64
+        }
+    }
+    let outs: Vec<JobOut> = std.tasks.par_map_dynamic(jobs.view_of(), 1u64, |j: Job| -> JobOut {
+        let out = JobOut { convs: Vec.new(), dups: Vec.new(), quotes: Vec.new() }
+        for i in j.lo..j.hi { walk_flow(d, pages, order, marks, flows.list[i], starts[i], starts[i + 1u64], mut out) }
+        out
+    })
+
+    // Number the conversations by their first packet.
+    let all: Vec<Conv> = Vec.new()
+    let dups: Vec<Dup> = Vec.new()
+    let quotes: Vec<u64> = Vec.new()
+    for o in outs {
+        dups.append_copy(o.dups)
+        quotes.append_copy(o.quotes)
+    }
+    for o in move outs {
+        let JobOut { convs, dups: _, quotes: _ } = move o
+        for c in move convs { all.push(move c) }
+    }
+    let by_first: Vec<u64> = Vec.with_capacity(all.len())
+    for i in 0u64..all.len() { by_first.push((all[i].first << 32u64) | i) }
+    by_first.sort_u64()
+    let numbers: Vec<u32> = Vec.filled(all.len(), 0u32)
+    let tcp_n: u32 = 0u32
+    let udp_n: u32 = 0u32
+    for v in by_first {
+        let i = v & 4294967295u64
+        if is_udp(all[i].key) { numbers[i] = udp_n; udp_n += 1u32 } else { numbers[i] = tcp_n; tcp_n += 1u32 }
+    }
+    // The first conversation of every flow; a flow's conversations are next to each other.
+    let heads: Vec<u32> = Vec.filled(flows.count() + 1u64, 0u32)
+    let fi: u64 = 0u64
+    for i in 0u64..all.len() {
+        if all[i].lo == starts[fi] { heads[fi] = i.to_u32(); fi += 1u64 }
+    }
+    heads[fi] = all.len().to_u32()
+
+    std.tasks.par_for_chunks_mut(mut pages, 1u64, |pi, mut run: [Page]| {
+        for i in 0u64..run[0u64].pkts.len() {
+            let flow = run[0u64].pkts[i].conv
+            if flow == NO_CONV { continue }
+            let no = pi * PAGE + i
+            let a = heads[flow.to_u64()].to_u64()
+            let z = heads[flow.to_u64() + 1u64].to_u64()
+            while a + 1u64 < z {
+                let mid = (a + z) / 2u64
+                if all[mid].first <= no { a = mid } else { z = mid }
+            }
+            run[0u64].pkts[i].conv = numbers[a]
+            run[0u64].pkts[i].ana = cell(marks, no).to_u16()
+        }
+    })
+
+    let tcp: Vec<Conv> = Vec.with_capacity(tcp_n.to_u64())
+    let udp: Vec<Conv> = Vec.with_capacity(udp_n.to_u64())
+    let slots: Vec<Option<Conv>> = Vec.with_capacity(all.len())
+    for c in move all { slots.push(.Some(move c)) }
+    for v in by_first {
+        match std.mem.replace(mut slots[v & 4294967295u64], .None) {
+            .Some(c) => { if is_udp(c.key) { udp.push(move c) } else { tcp.push(move c) } }
+            .None => {}
+        }
+    }
+    dups.sort_unstable_by(|x, y| x.pkt.cmp(y.pkt))
+    let pings = match_pings(d, pages)
+    let talks = match_talks(d, pages, udp, order)
+    let twins = match_twins(d, pages)
+    .Ok(Capture { pages, count, ifaces, cut_short, format, tcp, udp, order, dups, pings, quotes, talks, twins, eths, ip4s, ip6s })
+}
+
+priv fn is_echo(b: [u8], p: Pkt) -> bool {
+    let l4 = p.l4.to_u64()
+    if (p.dir & D_ERR) != 0u8 || l4 + 8u64 > b.len() { return false }
+    let kind = r8(b, l4)
+    if p.tp == TP_ICMP { kind == 8u64 || kind == 0u64 } else { kind == 128u64 || kind == 129u64 }
+}
+
+/// Folds a sum to 16 bits and complements it.
+pub fn fold16(sum: u64) -> u64 {
+    let v = sum
+    while v > 0xffffu64 { v = (v & 0xffffu64) + (v >> 16u64) }
+    v ^ 0xffffu64
+}
+
+/// Pairs each echo reply with the last unanswered request that has its addresses, id, sequence
+/// number and data. The checksums tell whether the data agrees.
+priv fn match_pings(d: [u8], pages: Vec<Page>) -> Vec<Ping> {
+    let out: Vec<Ping> = Vec.new()
+    let seen = Keys.empty()
+    // The last request with each key, counted from 1, and whether it was answered.
+    let last: Vec<u32> = Vec.new()
+    let answered: Vec<bool> = Vec.new()
+    for pi in 0u64..pages.len() {
+        for at in pages[pi].echoes {
+            let p: Pkt = pages[pi].pkts[at.to_u64()]
+            let b = bytes_of(d, p)
+            let l4 = p.l4.to_u64()
+            let v6 = p.tp == TP_ICMP6
+            let kind = r8(b, l4)
+            let sum = r16(b, l4 + 2u64)
+            let request = kind == 8u64 || kind == 128u64
+            // Turn the checksum of one kind into the checksum the other would have.
+            let shift: u64 = if v6 { 0x0100u64 } else { 0x0800u64 }
+            let tag = if request != v6 { fold16((sum ^ 0xffffu64) + (shift ^ 0xffffu64)) } else if sum == 0xffffu64 { 0u64 } else { sum }
+            let e = flow_ends(b, p.l3.to_u64(), p.net)
+            let ports = ((if v6 { 9u64 } else { 8u64 }) << 48u64) | (tag << 32u64) | r32(b, l4 + 4u64)
+            let high = src_is_high(e, 0u64, 0u64)
+            let key = if high { Key { a0: e.s0, a1: e.s1, b0: e.d0, b1: e.d1, ports } } else { Key { a0: e.d0, a1: e.d1, b0: e.s0, b1: e.s1, ports } }
+            let no = pi * PAGE + at.to_u64() + 1u64
+            if request {
+                let id = seen.add(key)
+                if id == last.len() { last.push(0u32); answered.push(false) }
+                last[id] = no.to_u32()
+                answered[id] = false
+            } else if seen.find(key) is .Some(id) {
+                if answered[id] { continue }
+                answered[id] = true
+                out.push(Ping { pkt: last[id].to_u64() - 1u64, other: no.to_u32() })
+                out.push(Ping { pkt: no - 1u64, other: last[id] })
+            }
+        }
+    }
+    out.sort_unstable_by(|x, y| x.pkt.cmp(y.pkt))
+    out
+}
+
+@inline priv fn is_udp(k: Key) -> bool { ((k.ports >> 32u64) & KIND_UDP) != 0u64 }
+
+priv fn new_conv(key: Key, lo: u64, first: u64, reused: bool) -> Conv {
+    Conv {
+        key, v6: ((key.ports >> 32u64) & KIND_V6) != 0u64, lo, hi: lo, first, reused, side: [Side {}, Side {}]
+        complete: 0u8, rtt: 0u64, closer: 0u8, resetter: 0u8, ace: false
+    }
+}
+
+priv fn close_conv(mut c: Conv, w: TcpWalk, hi: u64) {
+    c.hi = hi
+    c.side = w.side
+    c.complete = w.complete
+    c.rtt = w.rtt
+    c.closer = w.closer
+    c.resetter = w.resetter
+    c.ace = (w.ace_syn && w.ace_synack) || w.ace_opt
+}
+
+/// Splits one flow into conversations and labels its packets.
+priv fn walk_flow(
+    d: [u8], pages: Vec<Page>, order: [std.sync.Atomic<u32>], marks: [std.sync.Atomic<u32>]
+    key: Key, lo: u64, hi: u64, mut out: JobOut
+) {
+    let first = cell(order, lo)
+    let c = new_conv(key, lo, first, false)
+    if is_udp(key) {
+        for at in lo..hi {
+            let i = cell(order, at)
+            let p: Pkt = pages[i / PAGE].pkts[i % PAGE]
+            let s = (p.dir & D_HI).to_u64()
+            c.side[s].packets += 1u64
+            c.side[s].bytes += p.len.to_u64()
+            if (p.dir & D_ERR) != 0u8 { out.quotes.push(at) }
+        }
+        c.hi = hi
+        out.convs.push(move c)
+        return
+    }
+    let w = TcpWalk.start(pages[first / PAGE].pkts[first % PAGE].ts, false)
+    for at in lo..hi {
+        let i = cell(order, at)
+        let s = read_seg(d, pages[i / PAGE].pkts[i % PAGE], i)
+        let fresh = at == c.lo
+        if !fresh && w.restarts(s) {
+            close_conv(mut c, w, at)
+            out.convs.push(std.mem.replace(mut c, new_conv(key, at, i, true)))
+            w = TcpWalk.start(s.ts, false)
+            fresh = true
+        }
+        let t = w.step(d, s, fresh, fresh && c.reused)
+        if t.flags != 0u16 { marks[i].store(t.flags.to_u32(), .Relaxed) }
+        if t.dup_num != 0u32 { out.dups.push(Dup { pkt: i, of: t.dup_of, num: t.dup_num }) }
+    }
+    close_conv(mut c, w, hi)
+    out.convs.push(move c)
+}
+
+/// The analysis of every packet of TCP conversation `c`, in the order of its packets, and the walk
+/// that made it.
+pub fn walk_conv(d: [u8], cap: Capture, c: Conv) -> (Vec<Ta>, TcpWalk) {
+    let w = TcpWalk.start(cap.pkt(c.first).ts, true)
+    let out: Vec<Ta> = Vec.with_capacity(c.hi - c.lo)
+    for at in c.lo..c.hi {
+        let i = cap.nth(at)
+        out.push(w.step(d, read_seg(d, cap.pkt(i), i), at == c.lo, at == c.lo && c.reused))
+    }
+    (move out, move w)
+}

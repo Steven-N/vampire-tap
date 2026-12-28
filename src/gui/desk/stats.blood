@@ -1,0 +1,89 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// As ui/cli/tap-stats_tree.c, in the order it prints.
+//   Copyright 2004, Luis E. G. Ontanon
+
+namespace vamptap.desk
+
+// ============================================================================
+// Statistics trees: `NAME,tree[,FILTER]`, such as `http,tree`
+// ============================================================================
+//
+// Keys are the numbers the library gives to the nodes, in the order they were made.
+
+/// Places in C's `stats_tree_cfg`, which has no name in `ws.at_of`: it is declared as an opaque type first.
+priv const CFG_TAP: u32 = 12
+priv const CFG_INIT: u32 = 32
+priv const CFG_FLAGS: u32 = 40
+/// C's ST_FLG_SORT_DESC, in `stats_tree.st_flags`.
+priv const DOWN: u32 = 0x00800000
+/// C's ST_FLG_SORT_TOP.
+priv const TOP: i32 = 0x00400000
+
+fn tree_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = cut_at_comma(r.name).0
+    if r.filter.is_empty() && args.len() > 5 { r.filter = args[5..args.len()].clone() }
+    let p = give_text(mut c, name)
+    let cfg = c.stats_tree_get_cfg_by_abbr(p)?
+    c.free(p)
+    if cfg == 0 { return "There is no statistics tree “$name”." }
+    let f = if r.filter.is_empty() { 0u32 } else { give_text(mut c, r.filter) }
+    r.data = c.stats_tree_new(cfg, 0, f)?
+    c.free(f)
+    // Not stats_tree_reset: that forgets which nodes stay on top.
+    let e = listen(mut c, mut r, c.u32(cfg.wrapping_add(CFG_TAP)), c.u32(cfg.wrapping_add(CFG_FLAGS)), ws.f.stats_tree_reinit, ws.f.stats_tree_packet)?
+    if e.is_empty() && c.u32(cfg.wrapping_add(CFG_INIT)) != 0 { let _ = c.call(c.u32(cfg.wrapping_add(CFG_INIT)), [r.data.to_u64()])? }
+    e
+}
+fn tree_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { c.stats_tree_free(r.data)? }
+
+@overflow(wrap)
+fn tree_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let n = c.i32(r.data + ws.at_of.stats_tree_num_columns)
+    let columns: Vec<vamptap.data.Column> = []
+    let ids = ["name", "count", "average", "min", "max", "rate", "percent", "burst", "burst_time"]
+    for i in 0..n {
+        columns.push(col(if i < 9 { ids[i.to_u64()] } else { "column$i" }, text_at(c, c.stats_tree_get_column_name(c.u32(r.data + ws.at_of.stats_tree_cfg), i)?), .Text))
+    }
+    let f = Filler.new(move columns)
+    let sort = c.stats_tree_get_default_sort_col(r.data)?
+    let down = (c.u32(r.data + ws.at_of.stats_tree_st_flags) & DOWN) != 0
+    leaves(mut c, mut f, r.data + ws.at_of.stats_tree_root, 0, n, sort, down)?
+    f.sheet.note = r.filter.clone()
+    [.Sheet { of: f.sheet }]
+}
+
+@overflow(wrap)
+priv fn leaves(mut c: rt.Cx, mut f: Filler, parent: u32, depth: u8, n: i32, sort: i32, down: bool) needs { rt.World } fails { rt.Thrown } {
+    let nodes: Vec<u32> = []
+    let at = c.u32(parent + ws.at_of.stat_node_children)
+    while at != 0 {
+        // Few enough to put each in its place. Those of the first level stay as they are, as in tshark.
+        let i = nodes.len()
+        nodes.push(at)
+        while depth > 0 && i > 0 && c.stats_tree_sort_compare(nodes[i - 1], at, sort, down)? > 0 { nodes[i] = nodes[i - 1]; i = i - 1 }
+        nodes[i] = at
+        at = c.u32(at + ws.at_of.stat_node_next)
+    }
+    for p in nodes {
+        f.leaf(c.u32(p + ws.at_of.stat_node_id).to_u64(), 0, depth)
+        f.sheet.top.push((c.i32(p + ws.at_of.stat_node_st_flags) & TOP) != 0)
+        let v = c.stats_tree_get_values_from_node(p)?
+        for i in 0..n {
+            let q = c.u32(v + i.to_u32() * 4)
+            let t = text_at(c, q)
+            if i == 0 { f.text(t) } else { f.both(t, number_in(t)) }
+            c.g_free(q)?
+        }
+        c.g_free(v)?
+        leaves(mut c, mut f, p, depth + 1, n, sort, down)?
+    }
+}
+
+/// The number a cell begins with, for sorting: `12.50%`, `-`. An empty cell has none, and stays empty in the window.
+priv fn number_in(s: str) -> f64 {
+    if s.len() == 0 { return std.f64.NAN }
+    let t = if s.ends_with("%") { s[0..s.len() - 1] } else { s }
+    std.num.parse_f64(t) ?? 0.0
+}

@@ -1,0 +1,724 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Conversations and endpoints, 27 kinds of each. Ledger: D-STAT-32 to 47. Made of: Table.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about`: conv, endpoints, or with the kind to begin with: conv,tcp.
+// The table's columns are made in traffic_sheet.blood, filters in traffic_filter.blood.
+//
+// Follows Wireshark's ui/qt/conversation_dialog.cpp, endpoint_dialog.cpp, traffic_table_dialog.cpp and widgets/traffic_*.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.traffic
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "TrafficTableDialog"
+
+/// A kind that has a tab, with what the desk counted for it.
+pub struct Tab { id: str, came: bool = false, all: vamptap.data.Sheet, long: bool = false, subnets: bool = false }
+
+priv fn new_tab(id: str) -> Tab { Tab { id: id.clone(), all: no_rows() } }
+
+pub struct State {
+    /// Endpoints; otherwise conversations.
+    ends: bool
+    /// The filter name of the kind on show.
+    kind: str
+    /// Optional trailing display filter passed via `-z conv,TYPE,FILTER` / `-z endpoints,TYPE,FILTER` (X-WS-40).
+    filter: str = ""
+    tabs: Vec<Tab>
+    /// What is shown of the kind on show.
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    want: Wanted = Wanted {}
+    names: bool = false
+    absolute: bool = false
+    /// The subnets alone, not the addresses in them.
+    joined: bool = false
+    /// What the settings allow to be resolved.
+    mac: bool = true
+    network: bool = false
+    transport: bool = false
+    /// The settings were heard once: from then on the reader decides.
+    settled: bool = false
+    find: ui.TextField = ui.TextField {}
+    /// The list of protocols is open.
+    choosing: bool = false
+    search: ui.TextField = ui.TextField {}
+    menu: vamptap.menu.State
+    which: Which = .Tabs
+    trouble: str = ""
+    /// Dates in full, for raw copies: the column of the start as it came.
+    whole: Vec<vamptap.data.Cells> = []
+    /// A map goes to a file of the reader's: it is not opened.
+    saving: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Which { Tabs, Options, Copy, Map }
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Tab { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Find { change: ui.FieldChange }
+    GoFind
+    Search { change: ui.FieldChange }
+    Toggle { id: str }
+    Done
+}
+
+priv const FIND_W: f32 = 200.0
+priv const LIST_ROW: f32 = 28.0
+priv const LIST_H: f32 = 280.0
+
+priv fn no_rows() -> vamptap.data.Sheet { vamptap.data.Sheet.new([]) }
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let (what, tail) = vamptap.desk.cut_at_comma(about)
+    let (first, flt) = vamptap.desk.cut_at_comma(tail)
+    let ends = what == "endpoints"
+    let t = vamptap.table.Table.new()
+    t.offers = vamptap.table.Offers { filter: true, find: true, sides: !ends, stream: false, not: true }
+    t.find_in = if ends { ["address", "port"] } else { ["address_a", "port_a", "address_b", "port_b", "stream"] }
+    t.sort = if ends { [vamptap.table.Sort { column: "address" }, vamptap.table.Sort { column: "port" }] } else { [vamptap.table.Sort { column: "address_a" }, vamptap.table.Sort { column: "address_b" }, vamptap.table.Sort { column: "port_a" }] }
+    t.bars = if ends { ["packets", "bytes"] } else { ["packets", "bytes"] }
+    if !ends { t.span = .Some(vamptap.table.Span { start: "start", length: "duration" }) }
+    t.shows_word = false
+    t.copies = .Traffic
+    t.title = if ends { "Endpoints" } else { "Conversations" }
+    t.file = here.file.clone()
+    let s = State { ends, kind: "eth", filter: flt.clone(), tabs: [], sheet: no_rows(), table: move t, menu: vamptap.menu.State.new() }
+    for id in ["eth", "ip", "ipv6", "tcp", "udp"] { s.tabs.push(new_tab(id)) }
+    if first.len() > 0u64 { s.kind = first.clone(); s.settled = true; s.add_tab(first) }
+    s.want.only = flt.len() == 0u64 && here.filter.trim().len() > 0u64
+    s.fit(here.w, here.h)
+    let opened = vamptap.windows.Opened { state: move s, title: if ends { "Endpoints" } else { "Conversations" }, w: 1100.0, h: 600.0 }
+    opened.report = opened.state.report()
+    if flt.len() > 0u64 { opened.filter = flt }
+    if opened.state.want.only { opened.first = [opened.state.switch_to(here, "shown", true)] }
+    opened
+}
+
+/// The report for all tabs together, so that each can say how many there are, and one is as quickly there as the other.
+priv fn State.report(s: State) -> str {
+    let all = ""
+    for t in s.tabs { all = if all.len() == 0u64 { t.id.clone() } else { "$all+${t.id}" } }
+    if s.ends { "endpoints,$all" } else { "conv,$all" }
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.table.sized(w, vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H, 60.0)) }
+
+/// Puts a kind among the tabs, by the alphabet of their names.
+priv fn State.add_tab(mut s: State, id: str) {
+    for t in s.tabs { if t.id == id { return } }
+    s.tabs.push(new_tab(id))
+    let list = std.mem.replace(mut s.tabs, [])
+    list.sort_by { a, b => vamptap.lower_case(words_of(a.id)).cmp(vamptap.lower_case(words_of(b.id))) }
+    s.tabs = move list
+}
+
+/// Says to the desk that a switch is set.
+priv fn State.switch_to(s: State, here: vamptap.windows.Here, verb: str, on: bool) -> vamptap.windows.Effect {
+    .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: if on { "1" } else { "0" } } }
+}
+
+/// Whether names can be shown for the kind on show.
+priv fn State.can_name(s: State) -> bool { has_names(s.kind, s.mac, s.network, s.transport) }
+
+/// Asks for every tab, with every switch as it is.
+priv fn State.watch(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    let out: Vec<vamptap.windows.Effect> = [.Ask { ask: .Watch { win: here.win, report: s.report(), filter: s.filter.clone() } }]
+    if s.want.only { out.push(s.switch_to(here, "shown", true)) }
+    if s.names { out.push(s.switch_to(here, "names", true)) }
+    if s.absolute { out.push(s.switch_to(here, "absolute", true)) }
+    if s.joined { out.push(s.switch_to(here, "joined", true)) }
+    out
+}
+
+/// Shows another kind, and remembers which tabs there are, the last one first, as Wireshark does.
+priv fn State.go_to(mut s: State, id: str) -> Vec<vamptap.windows.Effect> {
+    if s.kind == id { return [] }
+    s.kind = id.clone()
+    s.table.picked.clear()
+    s.table.current = .None
+    s.table.limit = .None
+    s.show()
+    let out: Vec<vamptap.windows.Effect> = [s.keep_tabs()]
+    if s.sheet.len() > 0u64 { s.table.want_focus(); if s.table.focus(vamptap.window.inside(), "rows") is .Some(f) { out.push(.Focus { id: f }) } }
+    out
+}
+
+/// The tab on show.
+priv fn State.tab(s: State) -> Option<u64> { for k in 0u64..s.tabs.len() { if s.tabs[k].id == s.kind { return .Some(k) } }; .None }
+priv fn State.came(s: State) -> bool { if s.tab() is .Some(k) { s.tabs[k].came } else { false } }
+
+priv fn State.keep_tabs(s: State) -> vamptap.windows.Effect {
+    let list = words_of(s.kind)
+    for t in s.tabs { if t.id != s.kind { list = "$list,${words_of(t.id)}" } }
+    .Ask { ask: .Set { name: if s.ends { "gui.endpoint_tabs" } else { "gui.conversation_tabs" }, value: list } }
+}
+
+/// Makes the table from what came.
+priv fn State.show(mut s: State) {
+    s.sheet = if s.tab() is .Some(k) { ready(s.tabs[k].all.clone(), s.kind, s.want, s.tabs[k].long) } else { no_rows() }
+    s.whole = []
+    if s.absolute && s.tab() is .Some(k) && !s.tabs[k].long && s.tabs[k].all.column("start") is .Some(c) { s.whole = [s.tabs[k].all.cells[c].clone()] }
+    s.table.offers.stream = !s.ends && has_stream(s.kind)
+    s.table.fill(s.sheet)
+}
+
+priv fn State.pills(s: State) -> Vec<vamptap.window.Pill> {
+    [vamptap.window.Pill { id: t.id.clone(), words: words_of(t.id), count: if t.came { vamptap.commas(t.all.len()) } else { "" } } for t in s.tabs]
+}
+
+/// The rows a button is for: those selected, or the first.
+priv fn State.rows(s: State) -> Vec<u64> {
+    let keys = s.table.selection(s.sheet)
+    if keys.len() == 0u64 && s.table.seen.len() > 0u64 { keys.push(s.sheet.keys[s.table.seen[0u64].to_u64()]) }
+    let out: Vec<u64> = []
+    for k in keys { for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == k { out.push(r); break } } }
+    out
+}
+
+/// The number of the conversation in a row.
+priv fn State.stream(s: State, row: u64) -> Option<u64> {
+    if s.sheet.column("stream") is .Some(c) { let n = s.sheet.num(row, c); if n >= 0.0 { return .Some(n.to_u64()) } }
+    .None
+}
+
+/// The number of the one conversation a button is for.
+priv fn State.one(s: State) -> Option<u64> { let r = s.rows(); if r.len() == 1u64 { s.stream(r[0u64]) } else { .None } }
+
+/// The menu that is open.
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    match s.which {
+        .Tabs => vamptap.window.behind(s.pills().view_of(), s.kind)
+        .Options => [
+            vamptap.menu.Entry { words: "Name resolution", what: 0u32, mark: .Tick, on: s.names && s.can_name(), enabled: s.can_name() }
+            if s.ends { vamptap.menu.Entry { words: "Hide aggregated", what: 3u32, mark: .Tick, on: s.joined, enabled: s.has_subnets() } } else { vamptap.menu.Entry { words: "Absolute start time", what: 1u32, mark: .Tick, on: s.absolute } }
+            vamptap.menu.Entry { words: "Display raw data", what: 2u32, mark: .Tick, on: s.want.plain }
+        ]
+        .Map => [vamptap.menu.entry("Open in browser", 0u32), vamptap.menu.entry("Save As…", 1u32)]
+        .Copy => {
+            let on = s.table.found > 0u64
+            [
+                vamptap.menu.Entry { words: "as CSV", what: 0u32, enabled: on }, vamptap.menu.Entry { words: "as YAML", what: 1u32, enabled: on }, vamptap.menu.Entry { words: "as JSON", what: 2u32, enabled: on }
+                vamptap.menu.line(), vamptap.menu.Entry { words: "Save data as raw", what: 3u32, mark: .Tick, on: s.table.raw }
+            ]
+        }
+    }
+}
+
+/// Whether addresses are joined to subnets here.
+priv fn State.has_subnets(s: State) -> bool { if s.tab() is .Some(k) { s.tabs[k].subnets && s.kind == "ip" } else { false } }
+
+priv fn State.what(s: State) -> str { if s.ends { "endpoints" } else { "conversations" } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let n = s.sheet.len()
+    let facts: Vec<str> = []
+    if s.came() {
+        let one = if s.ends { "endpoint" } else { "conversation" }
+        facts.push(if s.table.found < n { "${vamptap.commas(s.table.found)} of ${vamptap.commas(n)} ${s.what()}" } else if n == 1u64 { "1 $one" } else { "${vamptap.commas(n)} ${s.what()}" })
+        if s.table.chosen > 1u64 { facts.push("${vamptap.commas(s.table.chosen)} selected") }
+    }
+    let filtered = here.filter.trim().len() > 0u64
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.switch("only", vamptap.window.ONLY, s.want.only, filtered || s.want.only)]
+    if !s.ends {
+        let rows = s.rows()
+        if follows(s.kind) { actions.push(vamptap.window.press("follow", "Follow Stream…", rows.len() == 1u64)) }
+        if s.kind == "tcp" { actions.push(vamptap.window.press("graph", "Graph…", rows.len() == 1u64)) }
+        if has_stream(s.kind) { actions.push(vamptap.window.press("io", "I/O Graphs", rows.len() > 0u64)) }
+    }
+    if s.ends && (s.kind == "ip" || s.kind == "ipv6") { actions.push(vamptap.window.menu("map", "Map", has_places(s.sheet))) }
+    actions.push(vamptap.window.menu("copy", "Copy", n > 0u64))
+    actions.push(vamptap.window.menu("options", "Options"))
+    actions.push(vamptap.window.press("protocols", "Protocols…"))
+    let pills = s.pills()
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .GoFind)
+        vamptap.window.pills(mut v, "tabs", l, here.w, pills.view_of(), s.kind, FIND_W, |id, at| -> Act { .Tab { id: id.clone(), at } }) { mut v =>
+            vamptap.window.field(mut v, "find", if s.ends { "Find an address" } else { "Find an address or a port" }, s.find, FIND_W, l, |move change| -> Act { .Find { change } })
+        }
+        if n == 0u64 {
+            let empty_msg = if here.file.len() > 0u64 && !s.came() && s.trouble.len() == 0u64 {
+                "Counting…"
+            } else if here.file.len() > 0u64 && s.filter.trim().len() > 0u64 {
+                "No ${words_of(s.kind)} ${s.what()} in what the filter shows."
+            } else {
+                vamptap.window.none(here, "${words_of(s.kind)} ${s.what()}", s.want.only)
+            }
+            vamptap.window.empty(mut v, "none", l, empty_msg)
+        } else { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+    }, |mut v: ui.View<Act>| -> () {
+        if n > 0u64 { vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+        if s.choosing { s.draw_list(mut v, l) }
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+priv fn has(s: str, part: str) -> bool { std.bytes.find(std.bytes.of_str(s), 0u64, s.len(), std.bytes.of_str(part)) < s.len() }
+
+/// The protocols that match what is looked for.
+priv fn State.matching(s: State) -> Vec<Sort> {
+    let want = vamptap.lower_case(s.search.value.trim())
+    [x.clone() for x in sorts() if want.len() == 0u64 || has(vamptap.lower_case(x.words), want) || has(x.id, want)]
+}
+
+priv fn State.is_tab(s: State, id: str) -> bool { for t in s.tabs { if t.id == id { return true } }; false }
+
+/// Which protocols have a tab.
+priv fn State.draw_list(s: State, mut v: ui.View<Act>, l: vamptap.Look) {
+    let list = s.matching()
+    vamptap.window.sheet(mut v, "protocols", "Protocols with a tab", 340.0, l) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Done)
+        v.key(.Enter, ui.Mods {}, .Done)
+        vamptap.window.field(mut v, "search", "Search the list of protocols", s.search, 300.0, l, |move change| -> Act { .Search { change } })
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed(LIST_H), style: v.style(ui.Style { bg: .Some(vamptap.parts.well(l)), border_w: 1.0, border: .Some(l.edge), radius: 6.0 }) }) { mut v =>
+            for k in 0u64..list.len() {
+                let on = s.is_tab(list[k].id)
+                v.row("p-${list[k].id}", ui.Box { w: .Fill, h: .Fixed(LIST_ROW), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(l.hover) }) }) { mut v =>
+                    vamptap.window.tick(mut v, "tick", list[k].words, on, l, Act.Toggle { id: list[k].id.clone() }, !on || s.tabs.len() > 1u64)
+                }
+            }
+            if list.len() == 0u64 { vamptap.window.empty(mut v, "none", l, "No protocol with this name.") }
+        }
+        v.row("end", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("count", "${s.tabs.len()} of 27", v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            vamptap.parts.button(mut v, "done", "Done", .Main, true, l, Act.Done)
+        }
+    }
+}
+
+/// The row with this key.
+priv fn State.row(s: State, key: u64) -> Option<u64> { for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == key { return .Some(r) } }; .None }
+
+/// A verb of the table that only the desk can do, or that needs the filter.
+priv fn State.wish(mut s: State, here: vamptap.windows.Here, verb: str, move keys: Vec<u64>, value: str) -> Vec<vamptap.windows.Effect> {
+    if !is_filter(verb) || keys.len() == 0u64 {
+        if verb == "names" { s.names = !s.names; return [s.switch_to(here, "names", s.names)] }
+        return []
+    }
+    if value == "stream" {
+        // Its number is in the table: no need to ask.
+        if s.row(keys[0u64]) is .Some(r) && s.stream(r) is .Some(n) { return use_filter(here, verb, "${s.kind}.stream eq $n") }
+        return []
+    }
+    [.Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } }]
+}
+
+/// Has the endpoints on show put on a map, in a file at this path, or in a new temporary one.
+priv fn State.map(s: State, here: vamptap.windows.Here, path: str) -> Vec<vamptap.windows.Effect> {
+    let .Some(k) = s.tab() else { return [] }
+    [.Ask { ask: .Do { win: here.win, verb: "map", keys: [], value: "$path\n${places(s.tabs[k].all, s.sheet, s.table.seen.view_of())}" } }]
+}
+
+/// The dates in full go into the table while something is copied raw, and back out of it.
+priv fn State.swap_dates(mut s: State) {
+    if s.whole.len() == 0u64 || !s.table.raw { return }
+    if s.sheet.column("start") is .Some(c) { let old = s.sheet.cells[c].clone(); s.sheet.cells[c] = std.mem.replace(mut s.whole[0u64], move old) }
+}
+
+/// Does what an entry of the table's own menu or a button says.
+priv fn State.table_does(mut s: State, here: vamptap.windows.Here, move act: vamptap.table.Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let copies = if act is .Do { verb } { verb.starts_with("copy.") } else { s.table.menu is .Some(_) }
+    if copies { s.swap_dates() }
+    let wishes = s.table.hear(mut s.sheet, move act)
+    if copies { s.swap_dates() }
+    for w in move wishes {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Do { verb, keys, value } => {
+                let base = verb.clone()
+                let v = value.clone()
+                // The direction may still be a part of the verb: `apply.is.A->B`.
+                if is_filter(verb) && v.len() == 0u64 {
+                    let parts = [p.clone() for p in verb.split(".")]
+                    if parts.len() > 2u64 { base = "${parts[0u64]}.${parts[1u64]}"; v = parts[2u64].clone() }
+                }
+                out.append_move(s.wish(here, base, move keys, v))
+            }
+            _ => {}
+        }
+    }
+    if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+/// The stream graphs start with the conversation selected here, and Wireshark shows its packets as well.
+priv fn State.graph(s: State) -> Vec<vamptap.windows.Effect> {
+    if s.one() is .Some(n) { [.Filter { text: "tcp.stream eq $n", apply: true }, .Open { kind: .TcpGraphs, about: "tcp,graph,tcptrace,$n" }] } else { [] }
+}
+
+/// One graph for each conversation selected, a filter a line.
+priv fn State.graphs(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let all = ""
+    for r in s.rows() {
+        if s.stream(r) is .Some(n) {
+            let f = "${s.kind}.stream eq $n"
+            if s.want.only && here.filter.trim().len() > 0u64 { f = "(${here.filter}) && ($f)" }
+            all = if all.len() == 0u64 { f } else { "$all\n$f" }
+        }
+    }
+    if all.len() > 0u64 { [.Open { kind: .IoGraph, about: all }] } else { [] }
+}
+
+priv fn State.toggle(mut s: State, here: vamptap.windows.Here, id: str) -> Vec<vamptap.windows.Effect> {
+    if !s.is_tab(id) { s.add_tab(id); let out = s.watch(here); out.push(s.keep_tabs()); return out }
+    if s.tabs.len() < 2u64 { return [] }
+    s.tabs = [t.clone() for t in s.tabs if t.id != id]
+    if s.kind == id { let next = s.tabs[0u64].id.clone(); return s.go_to(next) }
+    [s.keep_tabs()]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => s.table_does(here, move act)
+        .Tab { id, at } => { if id == "more" { s.which = .Tabs; s.menu.open_under(at); [] } else { s.go_to(id) } }
+        .Foot { id, at } => match id {
+            "only" => { s.want.only = !s.want.only; [s.switch_to(here, "shown", s.want.only)] }
+            "follow" => if s.one() is .Some(n) { [.Open { kind: .Follow, about: "follow,${s.kind},ascii,$n" }] } else { [] }
+            "graph" => s.graph()
+            "io" => s.graphs(here)
+            "copy" => { s.which = .Copy; s.menu.open_under(at); [] }
+            "options" => { s.which = .Options; s.menu.open_under(at); [] }
+            "map" => { s.which = .Map; s.menu.open_under(at); [] }
+            "protocols" => { s.choosing = true; s.search = ui.TextField {}; [.Focus { id: vamptap.window.ask_field(ui.key("window"), "protocols") }] }
+            _ => []
+        }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(k) = s.menu.hear(list.view_of(), act) else { return [] }
+            match s.which {
+                .Tabs => { if k.to_u64() < s.tabs.len() { let id = s.tabs[k.to_u64()].id.clone(); return s.go_to(id) } }
+                .Options => match k {
+                    0u32 => { s.names = !s.names; return [s.switch_to(here, "names", s.names)] }
+                    1u32 => { s.absolute = !s.absolute; return [s.switch_to(here, "absolute", s.absolute)] }
+                    3u32 => { s.joined = !s.joined; return [s.switch_to(here, "joined", s.joined)] }
+                    _ => { s.want.plain = !s.want.plain; s.show() }
+                }
+                .Map => { if k == 0u32 { s.saving = false; return s.map(here, "") } else { return [.Choose { verb: "map.save", save: true, name: "ipmap.html" }] } }
+                .Copy => return s.table_does(here, .Do { verb: ["copy.csv", "copy.yaml", "copy.json", "raw"][k.to_u64()].clone() })
+            }
+            []
+        }
+        .Find { change } => {
+            s.find.apply_change(change)
+            let _ = s.table.hear(mut s.sheet, .Find { text: s.find.value.trim() })
+            []
+        }
+        .GoFind => [.Focus { id: vamptap.window.inside().child("tabs").child("find") }]
+        .Search { change } => { s.search.apply_change(change); [] }
+        .Toggle { id } => s.toggle(here, id)
+        .Done => { s.choosing = false; s.table.want_focus(); if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) && s.sheet.len() > 0u64 { [.Focus { id }] } else { [] } }
+    }
+}
+
+/// Settings that this window begins with. Tabs are kept by the short names of the protocols, the last one looked at first.
+priv fn State.settings(mut s: State, here: vamptap.windows.Here, of: Vec<vamptap.desk.Setting>) -> Vec<vamptap.windows.Effect> {
+    let before = s.report()
+    let tabs = if s.ends { "gui.endpoint_tabs" } else { "gui.conversation_tabs" }
+    for x in of {
+        let on = x.value.trim() == "TRUE"
+        match x.name {
+            "nameres.mac_name" => { s.mac = on }
+            "nameres.network_name" => { s.network = on }
+            "nameres.transport_name" => { s.transport = on }
+            "conv.machine_readable" | "statistics.conv.machine_readable" => { if !s.came() { s.want.plain = on } }
+            _ => {}
+        }
+        if x.name != tabs || s.settled { continue }
+        let list: Vec<str> = []
+        for part in x.value.split(",") {
+            let words = vamptap.lower_case(part.trim())
+            for k in sorts() { if vamptap.lower_case(k.words) == words || k.id == words { list.push(k.id.clone()) } }
+        }
+        if list.len() == 0u64 { continue }
+        s.kind = list[0u64].clone()
+        s.tabs = []
+        for id in list { s.add_tab(id) }
+    }
+    s.settled = true
+    if s.report() != before { s.show(); s.watch(here) } else { [] }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                // It says which kind it is: a tab may have come or gone since it was asked for.
+                let says = [x.clone() for x in of.note.split(",")]
+                let at: Option<u64> = .None
+                for k in 0u64..s.tabs.len() { if s.tabs[k].id == says[0u64] { at = .Some(k) } }
+                let .Some(k) = at else { return [] }
+                let first = !s.tabs[k].came
+                s.tabs[k].came = true
+                s.tabs[k].long = says.contains("long")
+                s.tabs[k].subnets = says.contains("subnets")
+                s.tabs[k].all = move of
+                s.trouble = ""
+                s.table.file = here.file.clone()
+                if s.tabs[k].id != s.kind { return [] }
+                s.show()
+                if first && !s.choosing && s.sheet.len() > 0u64 { s.table.want_focus(); if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { return [.Focus { id }] } }
+            }
+            []
+        }
+        .Text { verb, text, .. } => {
+            if verb == "sized" { s.fit(here.w, here.h); return [] }
+            if verb == "map.save" { s.saving = true; return s.map(here, text) }
+            // Where it was written: only a page in a temporary place is opened.
+            if verb == "map" { if s.saving { return [] }; return [.Page { url: text }] }
+            if is_filter(verb) { return use_filter(here, verb, text) }
+            []
+        }
+        .Settings { of } => s.settings(here, of)
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => { if name.len() == 0u64 { for k in 0u64..s.tabs.len() { s.tabs[k].came = false; s.tabs[k].all = no_rows() }; s.show() }; [] }
+        _ => []
+    }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn col(id: str, title: str, move unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit } }
+
+/// Conversations as the desk sends them. A row: A, its port, B, its port, packets and bytes to B, and back, stream, start, duration.
+priv fn talks(kind: str, rows: [(str, f64, str, f64, f64, f64, f64, f64, f64, f64, f64)]) -> vamptap.data.Sheet {
+    let t = vamptap.data.Sheet.new([
+        col("address_a", "Address A", .Text), col("port_a", "Port A", .Text), col("address_b", "Address B", .Text), col("port_b", "Port B", .Text)
+        col("packets", "Packets", .Count), col("bytes", "Bytes", .Bytes), col("stream", "Stream ID", .Real { digits: 0 }), col("total", "Total Packets", .Count)
+        col("percent", "Percent Filtered", .Share), col("packets_ab", "Packets A → B", .Count), col("bytes_ab", "Bytes A → B", .Bytes)
+        col("packets_ba", "Packets B → A", .Count), col("bytes_ba", "Bytes B → A", .Bytes), col("start", "Rel Start", .Real { digits: 6 })
+        col("duration", "Duration", .Real { digits: 4 }), col("rate_ab", "Bits/s A → B", .BitsPerSecond), col("rate_ba", "Bits/s B → A", .BitsPerSecond)
+    ])
+    let ports = kind == "tcp" || kind == "udp"
+    if !ports { t.columns[1u64].shown = false; t.columns[3u64].shown = false }
+    for i in 0u64..rows.len() {
+        let (a, pa, b, pb, n_ab, b_ab, n_ba, b_ba, stream, start, long) = rows[i].clone()
+        t.keys.push(i)
+        t.frame.push(0u32)
+        t.push_text(0u64, a)
+        t.push_both(1u64, "${pa.to_u64()}", pa)
+        t.push_text(2u64, b)
+        t.push_both(3u64, "${pb.to_u64()}", pb)
+        let nums = [n_ab + n_ba, b_ab + b_ba, stream, (n_ab + n_ba) * 2.0, 50.0, n_ab, b_ab, n_ba, b_ba, start, long, if long > 0.005 { b_ab * 8.0 / long } else { std.f64.NAN }, if long > 0.005 { b_ba * 8.0 / long } else { std.f64.NAN }]
+        for k in 0u64..nums.len() { t.push_num(4u64 + k, nums[k]) }
+    }
+    t.note = kind.clone()
+    t
+}
+
+priv fn some_tcp() -> vamptap.data.Sheet {
+    talks("tcp", [
+        ("192.168.1.24", 52344.0, "140.82.112.4", 443.0, 1842.0, 201344.0, 3120.0, 4120334.0, 0.0, 0.0, 61.2381)
+        ("192.168.1.24", 52350.0, "151.101.1.140", 443.0, 412.0, 48120.0, 803.0, 1048211.0, 1.0, 1.204411, 14.0021)
+        ("192.168.1.24", 52351.0, "151.101.1.140", 443.0, 98.0, 12011.0, 140.0, 182044.0, 2.0, 1.209880, 14.1180)
+        ("192.168.1.31", 60122.0, "10.0.0.9", 22.0, 640.0, 88012.0, 590.0, 120334.0, 3.0, 5.880012, 40.5512)
+        ("192.168.1.31", 60190.0, "10.0.0.10", 80.0, 3.0, 198.0, 0.0, 0.0, 4.0, 22.441200, 0.0000)
+        ("192.168.1.77", 49822.0, "17.253.144.10", 80.0, 12.0, 1420.0, 10.0, 8110.0, 5.0, 30.102233, 0.4480)
+    ])
+}
+priv fn some_ip() -> vamptap.data.Sheet { talks("ip", [("10.0.0.9", 0.0, "192.168.1.31", 0.0, 590.0, 120334.0, 640.0, 88012.0, 0.0, 5.880012, 40.5512), ("140.82.112.4", 0.0, "192.168.1.24", 0.0, 3120.0, 4120334.0, 1842.0, 201344.0, 1.0, 0.0, 61.2381)]) }
+priv fn part(b: vamptap.windows.Bench, k: u16, move of: vamptap.data.Sheet) -> vamptap.desk.Told { .Body { win: b.id, rev: 1u64, part: k, body: .Sheet { of } } }
+
+priv fn settings(name: str, value: str) -> vamptap.desk.Told { .Settings { of: [vamptap.desk.Setting { name: name.clone(), value: value.clone() }] } }
+
+priv fn office(filter: str) -> vamptap.windows.Bench {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 7670u32, shown: 7670u32, filter: filter.clone() }
+    let b = vamptap.windows.Bench.open_in(move here, .Traffic, "conv,tcp")
+    for (k, kind) in [(0u16, "eth"), (2u16, "ipv6"), (4u16, "udp")] { b.told(part(b, k, talks(kind, []))) }
+    b.told(part(b, 1u16, some_ip()))
+    b.told(part(b, 3u16, some_tcp()))
+    b
+}
+
+/// The middle of row N of the table.
+priv fn row_y(n: u64) -> f32 { vamptap.window.TITLE_H + vamptap.window.LINE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (n.to_f64().to_f32() + 0.5) }
+
+/// What the desk was asked last: the verb, the first key, the value.
+priv fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), if keys.len() > 0u64 { keys[0u64] } else { 0u64 }, value.clone()) } }
+    out
+}
+priv fn last_set(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Set { name, value } { out = "$name: $value" } }
+    out
+}
+/// Presses a button of the foot, or does anything else, by its name instead of its place.
+priv fn say(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Traffic { act }) { b.did.push(move e) }; b.frame() }
+priv fn does(mut b: vamptap.windows.Bench, id: str) { say(mut b, .Foot { id: id.clone(), at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }) }
+
+
+test "tabs say how many there are, and the one looked at last is kept" {
+    let b = office("")
+    assert b.asked("conv,eth+ip+ipv6+tcp+udp")
+    assert b.shows("6 conversations")
+    assert b.shows("140.82.112.4")
+    assert b.shows("Stream ID")
+    assert !b.shows("Percent Filtered")
+    say(mut b, .Tab { id: "ip", at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+    assert b.shows("2 conversations") && !b.shows("Port A")
+    assert last_set(b) == "gui.conversation_tabs: IPv4,Ethernet,IPv6,TCP,UDP"
+    say(mut b, .Toggle { id: "sctp" })
+    assert b.asked("conv,eth+ip+ipv6+sctp+tcp+udp") && last_set(b) == "gui.conversation_tabs: IPv4,Ethernet,IPv6,SCTP,TCP,UDP"
+    say(mut b, .Toggle { id: "ip" })
+    assert b.shows("No Ethernet conversations in this capture.") && !b.shows("IPv4") && last_set(b) == "gui.conversation_tabs: Ethernet,IPv6,SCTP,TCP,UDP"
+}
+
+test "tabs come from the settings unless the window was opened for one" {
+    let b = vamptap.windows.Bench.open(.Traffic, "endpoints")
+    assert b.asked("endpoints,eth+ip+ipv6+tcp+udp")
+    b.told(settings("gui.endpoint_tabs", "UDP,Ethernet,IPv4"))
+    assert b.asked("endpoints,eth+ip+udp")
+    assert b.shows("Counting…")
+    b.told(settings("gui.endpoint_tabs", "TCP"))
+    assert !b.asked("endpoints,tcp")
+}
+
+test "filters are made of the row, its direction and the filter in use" {
+    let b = office("dns")
+    b.click(60.0, row_y(3u64))
+    let at = b.did.len()
+    say(mut b, .Table { act: .Do { verb: "apply.andnot.A->B" } })
+    let (verb, key, value) = last_do(b)
+    assert verb == "apply.andnot" && key == 3u64 && value == "A->B"
+    b.told(.Text { win: b.id, verb, text: "ip.src==192.168.1.31" })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "(dns) && !(ip.src==192.168.1.31)"
+    say(mut b, .Table { act: .Do { verb: "prepare.is.stream" } })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && !apply && text == "tcp.stream eq 3"
+    assert b.did.len() > at
+}
+
+test "buttons open the windows for the row" {
+    let b = office("dns")
+    b.click(60.0, row_y(2u64))
+    does(mut b, "follow")
+    assert b.did[b.did.len() - 1u64] is .Open { kind, about } && kind is .Follow && about == "follow,tcp,ascii,2"
+    does(mut b, "graph")
+    assert b.did[b.did.len() - 2u64] is .Filter { text, apply } && apply && text == "tcp.stream eq 2"
+    assert b.did[b.did.len() - 1u64] is .Open { kind, about } && kind is .TcpGraphs && about == "tcp,graph,tcptrace,2"
+    say(mut b, .Table { act: .Do { verb: "all" } })
+    does(mut b, "io")
+    assert b.did[b.did.len() - 1u64] is .Open { kind, about } && kind is .IoGraph && about.starts_with("(dns) && (tcp.stream eq 2)\n(dns) && (tcp.stream eq 0)")
+}
+
+test "switches are told to the desk, also with new tabs" {
+    let b = office("dns")
+    assert last_do(b).0 == "shown"
+    assert b.shows("Percent Filtered")
+    assert b.shows("50.00%")
+    does(mut b, "only")
+    assert last_do(b).0 == "shown" && last_do(b).2 == "0"
+    b.told(part(b, 3u16, some_tcp()))
+    assert !b.shows("Percent Filtered") && b.shows("Stream ID")
+    b.told(settings("nameres.network_name", "TRUE"))
+    does(mut b, "options")
+    b.press(.Down); b.press(.Down); b.press(.Enter)
+    assert last_do(b).0 == "absolute" && last_do(b).2 == "1"
+    let at = b.did.len()
+    say(mut b, .Toggle { id: "usb" })
+    let again = false
+    for k in at..b.did.len() { if b.did[k] is .Ask { ask } && ask is .Do { verb, value, .. } && verb == "absolute" && value == "1" { again = true } }
+    assert again
+}
+
+test "a start is a time of day, but a raw copy has the date" {
+    let b = office("")
+    does(mut b, "options"); b.press(.Down); b.press(.Enter)
+    let s = some_tcp()
+    let .Some(c) = s.column("start") else { assert false; return }
+    s.columns[c] = col("start", "Abs Start", .Text)
+    s.cells[c] = vamptap.data.Cells { ends: [], text: [], num: [] }
+    for k in 0u64..s.len() { s.push_both(c, "2024-05-01T14:03:5$k.250", 1714586630.25 + k.to_f64()) }
+    b.told(part(b, 3u16, move s))
+    does(mut b, "options"); b.press(.Down); b.press(.Down); b.press(.Enter)
+    assert b.shows("14:03:51.250") && !b.shows("2024-05-01")
+    say(mut b, .Table { act: .Do { verb: "copy.csv" } })
+    let text = b.copied() ?? ""
+    assert text.len() > 0u64 && has(text, "2024-05-01T14:03:51.250")
+    say(mut b, .Table { act: .Do { verb: "raw" } })
+    say(mut b, .Table { act: .Do { verb: "copy.csv" } })
+    let short = b.copied() ?? ""
+    assert has(short, "14:03:51.250") && !has(short, "2024-05-01")
+}
+
+test "no file, no such traffic, and much of it" {
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Traffic, "conv")
+    assert none.shows("No capture is open.")
+    does(mut none, "follow"); does(mut none, "io"); does(mut none, "copy")
+    let b = office("")
+    say(mut b, .Tab { id: "udp", at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+    assert b.shows("No UDP conversations in this capture.")
+    b.told(.File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 })
+    assert !b.shows("6 conversations")
+}
+
+test "a window keeps what it shows when the capture is closed" {
+    let b = office("")
+    assert b.shows("6 conversations")
+    b.here.file = ""
+    b.told(.File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 })
+    assert b.shows("6 conversations") && b.shows("no capture file")
+    b.here.file = "other.pcapng"
+    b.told(.File { name: "other.pcapng", count: 5u32, shown: 5u32, dropped: 0u32 })
+    assert !b.shows("6 conversations") && !b.shows("no capture file")
+}
+
+test "many conversations are sorted and drawn in no time" {
+    let b = office("")
+    let s = some_tcp()
+    let t = vamptap.data.Sheet.new(s.columns.clone())
+    t.note = "tcp"
+    for i in 0u64..100000u64 {
+        t.keys.push(i)
+        t.frame.push(0u32)
+        t.push_text(0u64, "10.${i % 250u64}.${i / 400u64}.9")
+        t.push_both(1u64, "${i % 60000u64}", (i % 60000u64).to_f64())
+        t.push_text(2u64, "192.168.0.${i % 199u64}")
+        t.push_both(3u64, "443", 443.0)
+        for k in 4u64..17u64 { t.push_num(k, (i * k % 1000u64).to_f64()) }
+    }
+    b.told(part(b, 3u16, move t))
+    assert b.shows("100,000 conversations")
+    say(mut b, .Table { act: .Do { verb: "in:bytes:sort.down" } })
+    b.press(.End)
+    assert b.shows("100,000 conversations")
+}
+
+priv fn last_watch(b: vamptap.windows.Bench) -> (str, str) {
+    let out = ("", "")
+    for e in b.did { if e is .Ask { ask } && ask is .Watch { report, filter, .. } { out = (report.clone(), filter.clone()) } }
+    out
+}
+
+test "trailing -z filter is preserved across initial watch and tab toggles" {
+    let b = vamptap.windows.Bench.open(.Traffic, "conv,udp,ip.src==192.168.0.1")
+    let (rep, flt) = last_watch(b)
+    assert rep == "conv,eth+ip+ipv6+tcp+udp" && flt == "ip.src==192.168.0.1"
+    say(mut b, .Toggle { id: "sctp" })
+    let (rep2, flt2) = last_watch(b)
+    assert rep2 == "conv,eth+ip+ipv6+sctp+tcp+udp" && flt2 == "ip.src==192.168.0.1"
+    let e = vamptap.windows.Bench.open(.Traffic, "endpoints,tcp,tcp.port==443")
+    let (erep, eflt) = last_watch(e)
+    assert erep == "endpoints,eth+ip+ipv6+tcp+udp" && eflt == "tcp.port==443"
+    say(mut e, .Toggle { id: "sctp" })
+    let (erep2, eflt2) = last_watch(e)
+    assert erep2 == "endpoints,eth+ip+ipv6+sctp+tcp+udp" && eflt2 == "tcp.port==443"
+}

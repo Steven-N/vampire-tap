@@ -1,0 +1,315 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 3GPP MAC and RLC statistics. Ledger: D-TEL-42 to 45. Made of: Table.
+// The desk's side is src/gui/desk/lte.blood. What can be done is from Wireshark's ui/qt/lte_mac_statistics_dialog.cpp and
+//     lte_rlc_statistics_dialog.cpp, both Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.lte
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "LTEMacStatisticsDialog"
+
+pub struct State {
+    /// The channels of RLC, instead of MAC.
+    rlc: bool
+    report: str
+    pane: vamptap.pane.Pane
+    sieve: vamptap.pane.Sieve
+    menu: vamptap.menu.State
+    pick: vamptap.menu.State
+    /// What the filter of a row lets through as well, and MAC: 0 both ways, 1 only up, 2 only down.
+    sr: bool
+    rach: bool
+    side: u32
+    /// RLC: frames found in MAC frames are counted, instead of the others.
+    from_mac: bool
+    /// The numbers beside the table.
+    common: Vec<f64>
+    trouble: str
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Pick { act: vamptap.menu.Act }
+}
+
+/// `about`: `mac` or `rlc`.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let rlc = about.starts_with("rlc")
+    let p = vamptap.pane.Pane.new("rows", vamptap.window.inside())
+    p.table.copies = .Report
+    p.table.offers = vamptap.table.Offers { filter: true, find: true }
+    p.table.bars = ["ul_bytes", "dl_bytes"]
+    p.table.sort = [vamptap.table.Sort { column: if rlc { "ueid" } else { "rnti" }, down: false }]
+    let title: str = if rlc { "3GPP RLC Statistics" } else { "3GPP MAC Statistics" }
+    p.table.title = title.clone()
+    let report: str = if rlc { "rlc-3gpp,stat" } else { "mac-3gpp,stat" }
+    vamptap.windows.Opened {
+        state: State { rlc, report: report.clone(), pane: move p, sieve: vamptap.pane.Sieve.new(""), menu: vamptap.menu.State.new(), pick: vamptap.menu.State.new(), sr: false, rach: false, side: 0u32, from_mac: false, common: [], trouble: "" }
+        title, about: here.file.clone(), w: 1240.0, h: 600.0, report
+    }
+}
+
+/// Filter and choices; and what concerns the whole cell.
+priv fn lines(s: State) -> u32 { if s.rlc { 2u32 } else { 3u32 } }
+
+priv fn facts(s: State) -> Vec<str> {
+    if s.common.is_empty() { return [] }
+    let ues: u64 = 0u64
+    for d in s.pane.sheet.depth { if d == 0u8 { ues += 1u64 } }
+    let out = [vamptap.pane.counted(ues, "UE", "UEs")]
+    if s.rlc {
+        out.push(vamptap.pane.counted(s.common[1].to_u64(), "frame", "frames"))
+        if s.common[2] > 0.0 { out.push("${vamptap.data.Unit.words(.Count, s.common[2])} ${if s.from_mac { "without MAC" } else { "found in MAC frames" }} not counted") }
+    } else { out.push(vamptap.pane.counted(s.common[10].to_u64(), "frame", "frames")) }
+    out
+}
+
+/// The selected channel has data in this direction: more frames than status PDUs.
+priv fn has_data(s: State, column: u64) -> bool {
+    let .Some(key) = s.pane.table.current else { return false }
+    let t = s.pane.sheet
+    for r in 0u64..t.len() { if t.keys[r] == key { return t.depth[r] == 1u8 && t.num(r, column) > t.num(r, column + 3u64) } }
+    false
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.pane.table.rows > 0u64
+    let actions: Vec<vamptap.window.Action> = []
+    if s.rlc {
+        actions.push(vamptap.window.press("graph.0", "UL Graph", any && has_data(s, 4u64)))
+        actions.push(vamptap.window.press("graph.1", "DL Graph", any && has_data(s, 10u64)))
+    }
+    actions.push(vamptap.window.press("expand", "Expand All", any))
+    actions.push(vamptap.window.press("collapse", "Collapse All", any))
+    actions.push(vamptap.window.menu("copy", "Copy", any))
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts: facts(s), trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        s.sieve.draw(mut v, here, |move act| -> Act { .Filter { act } })
+        draw_choices(mut v, s, here)
+        if !s.rlc { draw_cell(mut v, s, here) }
+        if !any {
+            if s.rlc && s.common.len() > 2u64 && s.common[2] > 0.0 {
+                let n = vamptap.pane.counted(s.common[2].to_u64(), "RLC frame here was", "RLC frames here were")
+                if s.from_mac { vamptap.window.empty(mut v, "none", l, "$n not found in a MAC frame.", "Turn off “Only RLC from MAC frames” to count them.") } else { vamptap.window.empty(mut v, "none", l, "$n found in MAC frames.", "Turn on “Only RLC from MAC frames” to count them.") }
+                return
+            }
+            let what: str = if s.rlc { "RLC frames" } else { "MAC frames of a terminal" }
+            vamptap.window.empty(mut v, "none", l, if s.pane.filled || here.file.is_empty() { vamptap.pane.none(here, what, s.sieve.used) } else { "Counting …" })
+            return
+        }
+        let box = vamptap.window.room(here, lines(s))
+        s.pane.draw(mut v, l, box.w, box.h, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.pane.draw_menu(mut v, l, |move act| -> Act { .Table { act } })
+        v.scope("copy-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", s.pane.copy_menu(), s.menu, l) })
+        v.scope("pick-menu", |move act: vamptap.menu.Act| -> Act { .Pick { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", pick_menu(s), s.pick, l) })
+    })
+}
+
+priv const SIDES: [str; 3] = ["Both directions", "Only uplink", "Only downlink"]
+
+priv fn draw_choices(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    vamptap.window.filter_line(mut v, "choices", l, here.w, if here.w >= 720.0 { "Apply as Filter" } else { "" }, |mut v: ui.View<Act>, _w: f32| -> () {
+        vamptap.window.action(mut v, vamptap.window.switch("sr", "Include SR frames", s.sr), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.switch("rach", "Include RACH frames", s.rach), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        if s.rlc {
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            vamptap.window.action(mut v, vamptap.window.switch("from_mac", "Only RLC from MAC frames", s.from_mac, !here.file.is_empty()), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        } else { vamptap.window.action(mut v, vamptap.window.menu("side", SIDES[s.side.to_u64()]), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+    })
+}
+
+priv fn pick_menu(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    for k in 0u64..3u64 { out.push(vamptap.menu.Entry { words: SIDES[k].clone(), what: k.to_u32(), mark: .Dot, on: s.side == k.to_u32() }) }
+    out
+}
+
+priv fn said(s: State, k: u64) -> str { if s.common.len() > k { vamptap.data.Unit.words(.Count, s.common[k]) } else { "0" } }
+
+/// What everybody in the cell hears: four small texts, each below its name.
+priv fn draw_cell(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    let words = [
+        ("Most UEs in a TTI", "${said(s, 0u64)} up, ${said(s, 1u64)} down"), ("System broadcast", "${said(s, 2u64)} MIBs, ${said(s, 3u64)} SIBs (${said(s, 4u64)} bytes)")
+        ("Random access", "${said(s, 5u64)} RAR frames (${said(s, 6u64)} RARs)"), ("Paging", "${said(s, 7u64)} PCH frames (${said(s, 8u64)} bytes, ${said(s, 9u64)} IDs)")
+    ]
+    let quiet = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(11.0, ui.FACE_REGULAR) })
+    let plain = v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.5, ui.FACE_REGULAR) })
+    // Each has the room it needs; in a narrow window long numbers are cut.
+    let most = (here.w - vamptap.window.SIDE * 2.0 - 60.0) / 3.2
+    v.row("cell", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, justify: .SpaceBetween, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE, bottom: 6.0 } }) }) { mut v =>
+        for (name, what) in words {
+            v.col(name, ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("name", name, quiet)
+                v.text("what", vamptap.menu.fit(mut v, what, vamptap.face(12.5, ui.FACE_REGULAR), most), plain)
+            }
+        }
+    }
+}
+
+priv fn tell(here: vamptap.windows.Here, verb: str, n: u32) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: "$n" } } }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here, lines(s))
+    match move act {
+        .Table { act } => s.pane.hear(here, box, move act)
+        .Filter { act } => {
+            s.trouble = ""
+            let out = s.sieve.hear(here, s.report, move act)
+            with_choices(s, here, move out)
+        }
+        .Foot { id, at } => match id {
+            "copy" => { s.menu.open_under(at); [] }
+            "side" => { s.pick.open_under(at); [] }
+            "sr" => { s.sr = !s.sr; [tell(here, "set.sr", if s.sr { 1u32 } else { 0u32 })] }
+            "rach" => { s.rach = !s.rach; [tell(here, "set.rach", if s.rach { 1u32 } else { 0u32 })] }
+            "from_mac" => { s.from_mac = !s.from_mac; [tell(here, "set.from_mac", if s.from_mac { 1u32 } else { 0u32 })] }
+            "graph.0" | "graph.1" => if s.pane.table.current is .Some(key) { [.Ask { ask: .Do { win: here.win, verb: id, keys: [key], value: "" } }] } else { [] }
+            _ => s.pane.hear(here, box, .Do { verb: id })
+        }
+        .Pick { act } => {
+            let .Some(n) = s.pick.hear(pick_menu(s), act) else { return [] }
+            s.side = n
+            [tell(here, "set.side", n)]
+        }
+        .Menu { act } => s.pane.copied(here, box, mut s.menu, act, if s.rlc { "rlc-statistics" } else { "mac-statistics" })
+    }
+}
+
+/// A new count begins without the choices: they are said again behind it.
+priv fn with_choices(s: State, here: vamptap.windows.Here, move out: Vec<vamptap.windows.Effect>) -> Vec<vamptap.windows.Effect> {
+    let again = false
+    for e in out { if e is .Ask { ask } && ask is .Watch { .. } { again = true } }
+    if !again { return out }
+    if s.sr { out.push(tell(here, "set.sr", 1u32)) }
+    if s.rach { out.push(tell(here, "set.rach", 1u32)) }
+    if s.side != 0u32 { out.push(tell(here, "set.side", s.side)) }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    if s.sieve.told(here, s.report, t) is .Some(out) { return with_choices(s, here, move out) }
+    match move t {
+        .Body { part, body, .. } => {
+            if move body is .Sheet { of } {
+                if part == 1u16 {
+                    s.common = []
+                    if of.len() > 0u64 { for k in 0u64..of.columns.len() { s.common.push(of.num(0u64, k)) } }
+                    if s.rlc && s.common.len() > 0u64 { s.from_mac = s.common[0] != 0.0 }
+                    return []
+                }
+                if part > 1u16 { return [] }
+                let first = !s.pane.filled
+                s.trouble = ""
+                s.pane.take(here, vamptap.window.room(here, lines(s)), move of)
+                if first { return [s.pane.wants_focus()] }
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb.starts_with("graph.") { return [.Open { kind: .RlcGraph, about: text.clone() }] }
+            return vamptap.pane.filtered(here, verb, text)
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+/// Two terminals with their channels, as the desk gives them.
+fn made_up(rlc: bool) -> vamptap.data.Sheet {
+    let what: [str; 6] = if rlc { ["Frames", "Bytes", "Rate", "ACKs", "NACKs", "Missing"] } else { ["Frames", "Bytes", "Rate", "Padding %", "ReTX", "CRC Failed"] }
+    let ids: [str; 6] = ["frames", "bytes", "rate", "x", "y", "z"]
+    let columns: Vec<vamptap.data.Column> = [vamptap.data.Column { id: if rlc { "ueid" } else { "rnti" }, title: if rlc { "UE Id" } else { "RNTI" } }, vamptap.data.Column { id: "rat", title: "RAT" }]
+    columns.push(vamptap.data.Column { id: "mode", title: if rlc { "Mode" } else { "Type" } })
+    columns.push(vamptap.data.Column { id: "more", title: if rlc { "Priority" } else { "UEId" }, unit: .Real { digits: 0u8 } })
+    for side in 0u64..2u64 {
+        for k in 0u64..6u64 {
+            let (way, big): (str, str) = if side == 0u64 { ("ul", "UL") } else { ("dl", "DL") }
+            columns.push(vamptap.data.Column { id: "${way}_${ids[k]}", title: "$big ${what[k]}", unit: if k == 2u64 { .BitsPerSecond } else if k == 3u64 && !rlc { .Share } else { .Count } })
+        }
+    }
+    let s = vamptap.data.Sheet.new(move columns)
+    let x = std.f64.from_bits(0x7ff8000000000000u64)
+    let rows: [(u64, u8, str, str, str, [f64; 13]); 5] = if rlc { [
+        (0x1000000u64, 0u8, "1", "LTE", "", [x, 420.0, 61000.0, 812000.0, 20.0, 3.0, 1.0, 1630.0, 1840000.0, 24530000.0, 31.0, 0.0, 0.0])
+        (0x1040001u64, 1u8, "SRB-1", "", "AM", [1.0, 14.0, 1100.0, 14600.0, 6.0, 0.0, 0.0, 12.0, 1400.0, 18600.0, 6.0, 0.0, 0.0])
+        (0x1050003u64, 1u8, "DRB-3", "", "AM", [3.0, 406.0, 59900.0, 797400.0, 406.0, 3.0, 1.0, 1618.0, 1838600.0, 24511400.0, 25.0, 0.0, 0.0])
+        (0x2000000u64, 0u8, "2", "NR", "", [x, 9.0, 540.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        (0x2010000u64, 1u8, "CCCH", "", "TM", [0.0, 9.0, 540.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ] } else { [
+        (0x100u64, 0u8, "61", "LTE", "C-RNTI", [1.0, 420.0, 61000.0, 812000.0, 12.4, 3.0, 1.0, 1630.0, 1840000.0, 24530000.0, 2.0, 14.0, 5.0])
+        (0x101u64, 1u8, "CCCH", "", "", [x, 1.0, 6.0, x, x, x, x, 1.0, 40.0, x, x, x, x])
+        (0x104u64, 1u8, "LCID 3", "", "", [x, 460.0, 60994.0, x, x, x, x, 1702.0, 1839960.0, x, x, x, x])
+        (0x200u64, 0u8, "17021", "NR", "SPS-RNTI", [2.0, 9.0, 540.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        (0x221u64, 1u8, "LCID 32", "", "", [x, 9.0, 540.0, x, x, x, x, 0.0, 0.0, x, x, x, x])
+    ] }
+    for (key, depth, name, rat, mode, n) in rows {
+        s.add_at(key, depth)
+        // Terminals and channels are sorted by their numbers.
+        s.push_num(0u64, if depth == 0u8 { std.num.parse_f64(name) ?? 0.0 } else { (key & 0xFFFFFFu64).to_f64() })
+        s.push_text(0u64, name)
+        s.push_text(1u64, rat)
+        s.push_text(2u64, mode)
+        for k in 0u64..13u64 { s.push_num(k + 3u64, n[k]) }
+    }
+    s
+}
+fn numbers(list: [f64]) -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for k in 0u64..list.len() { columns.push(vamptap.data.Column { id: "n$k", title: "", unit: .Count }) }
+    let s = vamptap.data.Sheet.new(move columns)
+    s.add(1u64)
+    for k in 0u64..list.len() { s.push_num(k, list[k]) }
+    s
+}
+
+priv fn asked_do(b: vamptap.windows.Bench, verb: str) -> str {
+    let got: str = "nothing"
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb: v, value, keys, .. } && v == verb { got = if keys.is_empty() { value.clone() } else { "$value@${keys[0]}" } } }
+    got
+}
+
+test "MAC statistics: terminals, channels, the cell, and what a filter lets through" {
+    let b = vamptap.windows.Bench.open(.Lte, "mac")
+    assert b.asked("mac-3gpp,stat")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up(false) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: numbers([3.0, 2.0, 40.0, 12.0, 1320.0, 4.0, 6.0, 9.0, 360.0, 11.0, 2140.0]) } })
+    assert b.shows("2 UEs") && b.shows("2,140 frames") && b.shows("LCID 32") && b.shows("12 SIBs") && b.shows("9 PCH frames")
+    let choices = vamptap.window.inside().child("choices")
+    assert b.hit(choices.child("act-sr")) && asked_do(b, "set.sr") == "1"
+    assert b.hit(choices.child("act-rach")) && asked_do(b, "set.rach") == "1"
+    b.told(.Text { win: b.id, verb: "apply.is", text: "mac-lte.ueid==1 && mac-lte.rnti==61" })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "mac-lte.ueid==1 && mac-lte.rnti==61"
+}
+
+test "RLC statistics: the graph of a channel, and frames in MAC frames" {
+    let b = vamptap.windows.Bench.open(.Lte, "rlc")
+    assert b.asked("rlc-3gpp,stat")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up(true) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: numbers([0.0, 2059.0, 12.0]) } })
+    assert b.shows("DRB-3") && b.shows("12 found in MAC frames not counted")
+    // DRB-3 has only status PDUs in the uplink: there is a graph for the other direction only.
+    let y = vamptap.window.TITLE_H + vamptap.window.LINE_H * 2.0 + 26.0
+    b.click(60.0, y + 22.0 * 2.5)
+    let _ = b.act("graph.0")
+    assert asked_do(b, "graph.0") == "nothing"
+    assert b.act("graph.1") && asked_do(b, "graph.1") == "@${0x1050003u64}"
+    b.told(.Text { win: b.id, verb: "graph.1", text: "0,1,3,5,1,4" })
+    assert b.did[b.did.len() - 1u64] is .Open { kind, about } && kind is .RlcGraph && about == "0,1,3,5,1,4"
+    // Without any of the frames it says how to see them.
+    b.told(.Body { win: b.id, rev: 2u64, part: 0u16, body: .Sheet { of: vamptap.data.Sheet.new([]) } })
+    b.told(.Body { win: b.id, rev: 2u64, part: 1u16, body: .Sheet { of: numbers([0.0, 0.0, 12.0]) } })
+    assert b.shows("12 RLC frames here were found in MAC frames.")
+    assert b.hit(vamptap.window.inside().child("choices").child("act-from_mac")) && asked_do(b, "set.from_mac") == "1"
+}

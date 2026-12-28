@@ -1,0 +1,259 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.ladder
+
+// ============================================================================
+// The diagram as plain shapes, the same for the screen and for paper
+// ============================================================================
+
+/// The parts of the picture. Each is cut off at its own edges, and what is behind comes first.
+@derive(Copy, Eq) pub enum Zone { Ground, Times, Lanes, Notes, Head, Top }
+
+pub enum Shape {
+    Rect { zone: Zone, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color, edge: ui.Color }
+    Line { zone: Zone, x: f32, y: f32, to_x: f32, to_y: f32, width: f32, ink: ui.Color }
+    Tri { zone: Zone, a: (f32, f32), b: (f32, f32), c: (f32, f32), ink: ui.Color }
+    /// The text stands in the middle of the height. `x` and `w` are its room, `align` where it is in it.
+    Text { zone: Zone, x: f32, y: f32, w: f32, h: f32, text: str, size: f32, face: u8, ink: ui.Color, align: ui.TextAlign }
+}
+
+/// Which rows are drawn, and where.
+pub struct Plan {
+    w: f32
+    h: f32
+    time_w: f32
+    note_w: f32
+    lane: f32
+    left: f32
+    /// The first row and its upper edge, and how many follow.
+    first: u64
+    y: f32
+    rows: u64
+    row_h: f32
+    dense: bool = false
+    paper: bool = false
+}
+
+pub const LABEL: f32 = 11.5
+pub const SMALL: f32 = 9.5
+
+fn State.plan(s: State) -> Plan {
+    let row_h = s.row_h()
+    let first = (s.top / row_h.to_f64()).to_u64()
+    let y = (first.to_f64() * row_h.to_f64() - s.top).to_f32() + HEAD + 4.0
+    let rows = ((s.h - y) / row_h).to_f64().to_u64() + 1u64
+    Plan { w: s.w, h: s.h, time_w: s.time_w, note_w: s.note_w, lane: s.lane, left: s.left, first, y, row_h, dense: s.dense, rows: if first >= s.row_count() { 0u64 } else { std.num.min(rows, s.row_count() - first) } }
+}
+
+/// Where the line of an address is.
+fn Plan.at(p: Plan, lane: u16) -> f32 { p.time_w + SIDE + lane.to_u64().to_f64().to_f32() * p.lane - p.left }
+
+/// Cuts a text to its room and puts `…` at the end.
+fn cut_to(text: str, room: f32, size: f32, face: u8, measure: |str, f32, u8| -> f32) -> str {
+    // Far more than any window shows; a comment may be very long.
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    let long = n > 600u64
+    if long { n = 600u64; while n > 0u64 && (b[n] & 0xC0u8) == 0x80u8 { n -= 1u64 } }
+    // Some protocols end their words with a bar for what does not follow.
+    if !long && std.text.trim(text).ends_with(" |") { return cut_to(std.text.from_utf8_lossy(b[0u64..std.text.trim_end(text).len() - 2u64]), room, size, face, measure) }
+    if !long && measure(text, size, face) <= room { return text.clone() }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi + 1u64) / 2u64
+        while m < n && (b[m] & 0xC0u8) == 0x80u8 { m += 1u64 }
+        if m <= hi && measure("${std.text.from_utf8_lossy(b[0u64..m])}…", size, face) <= room { lo = m } else { hi = (lo + hi + 1u64) / 2u64 - 1u64 }
+    }
+    while lo > 0u64 && lo < n && (b[lo] & 0xC0u8) == 0x80u8 { lo -= 1u64 }
+    while lo > 0u64 && b[lo - 1u64] == ' ' { lo -= 1u64 }
+    if lo == 0u64 { if room > 8.0 { "…" } else { "" } } else { "${std.text.from_utf8_lossy(b[0u64..lo])}…" }
+}
+
+/// The colour of an arrow and of the ground behind it. What a colouring rule says is made to suit the page, as in the packet list.
+fn colours_of(l: vamptap.Look, a: vamptap.data.Arrow) -> (ui.Color, ui.Color) {
+    match a.ink {
+        .Plain => (l.series(a.conv.to_u64()).0, l.page)
+        .Exact { fg, bg } => { let x = l.sign(vamptap.Rule { fg: fg & 0xFFFFFFu32, bg: bg & 0xFFFFFFu32 }); (x.ink, x.ground) }
+        _ => (l.of(a.ink), l.page)
+    }
+}
+
+/// `+0.12 s` and the like: how long after the row above.
+fn since(a: f64, b: f64) -> str {
+    let d = b - a
+    if d < 0.0 { return "" }
+    if d < 0.0000005 { return "+0" }
+    if d < 0.001 { return "+${(d * 1000000.0 + 0.5).to_u64()} µs" }
+    if d < 0.01 { let v = (d * 10000.0 + 0.5).to_u64(); return "+${v / 10u64}.${v % 10u64} ms" }
+    if d < 1.0 { return "+${(d * 1000.0 + 0.5).to_u64()} ms" }
+    if d < 100.0 { let v = (d * 10.0 + 0.5).to_u64(); return "+${v / 10u64}.${v % 10u64} s" }
+    if d < 7200.0 { return "+${(d / 60.0).to_u64()} min" }
+    "+${(d / 3600.0).to_u64()} h"
+}
+
+/// All shapes of the diagram, for the rows of the plan. `measure` gives the width of a text of a size and a face.
+fn shapes(d: vamptap.data.Ladder, s: State, l: vamptap.Look, p: Plan, measure: |str, f32, u8| -> f32) -> Vec<Shape> {
+    let out: Vec<Shape> = Vec.new()
+    let none = ui.Color.clear()
+    let lanes_end = p.w - p.note_w
+    // The arrow whose ends are marked in the heading.
+    let shown: Option<u32> = if p.paper { .None } else if s.over is .Some(k) { .Some(k) } else { s.pick }
+
+    // The lines of the addresses, down to the last row or to the edge.
+    let bottom = std.num.min(p.y + p.rows.to_f64().to_f32() * p.row_h + 6.0, p.h)
+    for k in 0u64..d.lanes.len() {
+        let x = p.at(k.to_u16())
+        if x < p.time_w - 2.0 || x > lanes_end + 2.0 { continue }
+        out.push(.Rect { zone: .Lanes, x: x - 0.5, y: HEAD - 6.0, w: 1.0, h: bottom - HEAD + 6.0, radius: 0.0, fill: l.edge, edge: none })
+    }
+
+    for k in 0u64..p.rows {
+        let y = p.y + k.to_f64().to_f32() * p.row_h
+        let r = s.row(p.first + k)
+        let a = d.arrows[r.at.to_u64()]
+        let picked = !p.paper && s.pick is .Some(q) && q == r.at
+        let over = !p.paper && s.over is .Some(q) && q == r.at
+        let (own, behind) = colours_of(l, a)
+        let ground = if picked { l.red_soft } else if over { l.hover } else { behind }
+        if !picked && !over && a.ink is .Exact { .. } { out.push(.Rect { zone: .Ground, x: 0.0, y, w: p.w, h: p.row_h, radius: 0.0, fill: ground, edge: none }) }
+        if picked || over { out.push(.Rect { zone: .Ground, x: 4.0, y: y + 1.0, w: p.w - 8.0, h: p.row_h - 2.0, radius: 7.0, fill: ground, edge: none }) }
+        let ink = if picked { l.red } else { own }
+        row_times(mut out, d, s, l, p, k, r, y, picked)
+        row_arrow(mut out, d, l, p, r, y, ink, ground, picked, measure)
+        if a.comment.len() > 0u64 {
+            out.push(.Text { zone: .Notes, x: lanes_end + 14.0, y, w: p.note_w, h: p.row_h, text: cut_to(a.comment, p.note_w - 28.0, LABEL, ui.FACE_REGULAR, measure), size: LABEL, face: ui.FACE_REGULAR, ink: if picked { l.text } else { l.soft }, align: .Left })
+        }
+    }
+
+    // The heading lies over everything.
+    out.push(.Rect { zone: .Top, x: 0.0, y: HEAD - 1.0, w: p.w, h: 1.0, radius: 0.0, fill: l.line, edge: none })
+    out.push(.Rect { zone: .Ground, x: lanes_end, y: HEAD, w: 1.0, h: p.h - HEAD, radius: 0.0, fill: l.line, edge: none })
+    out.push(.Text { zone: .Top, x: 24.0, y: 0.0, w: p.time_w, h: HEAD - 1.0, text: "Time", size: LABEL, face: ui.FACE_MEDIUM, ink: l.soft, align: .Left })
+    out.push(.Text { zone: .Top, x: lanes_end + 14.0, y: 0.0, w: p.note_w, h: HEAD - 1.0, text: "Comment", size: LABEL, face: ui.FACE_MEDIUM, ink: l.soft, align: .Left })
+    for k in 0u64..d.lanes.len() {
+        let x = p.at(k.to_u16())
+        if x < p.time_w - p.lane || x > lanes_end + p.lane { continue }
+        let end = shown is .Some(q) && (d.arrows[q.to_u64()].from.to_u64() == k || d.arrows[q.to_u64()].to.to_u64() == k)
+        let room = std.num.min(p.lane - 14.0, 330.0)
+        // Before the first lane there is less room than between two.
+        if k == 0u64 && p.left < 1.0 { room = std.num.min(room, (SIDE - 4.0) * 2.0 + std.num.max(p.time_w - 60.0, 0.0)) }
+        let name = cut_to(d.lanes[k], room - 20.0, LABEL, ui.FACE_SEMIBOLD, measure)
+        let w = measure(name, LABEL, ui.FACE_SEMIBOLD) + 20.0
+        out.push(.Rect { zone: .Head, x: x - w / 2.0, y: 9.0, w, h: 25.0, radius: 7.0, fill: if end && s.over is .None { l.red_soft } else { l.head }, edge: if end { if s.over is .None { l.red } else { l.soft } } else { l.edge } })
+        out.push(.Text { zone: .Head, x: x - w / 2.0, y: 9.0, w, h: 25.0, text: name, size: LABEL, face: ui.FACE_SEMIBOLD, ink: l.text, align: .Center })
+    }
+    out
+}
+
+priv fn row_times(mut out: Vec<Shape>, d: vamptap.data.Ladder, s: State, l: vamptap.Look, p: Plan, k: u64, r: Fold, y: f32, picked: bool) {
+    let a = d.arrows[r.at.to_u64()]
+    let x: f32 = 24.0
+    out.push(.Text { zone: .Times, x, y: if p.dense { y + (p.row_h - 18.0) / 2.0 } else { y + 3.0 }, w: p.time_w, h: 18.0, text: a.time.clone(), size: 11.0, face: ui.FACE_TABULAR_MONO, ink: if picked { l.text } else { l.soft }, align: .Left })
+    let under = if r.n > 1u32 { "to ${d.arrows[r.last.to_u64()].time}" } else if p.first + k > 0u64 && seconds_of(a.time) is .Some(t) && seconds_of(d.arrows[s.row(p.first + k - 1u64).last.to_u64()].time) is .Some(b) { since(b, t) } else { "" }
+    // A pause of a second or more is easier to see.
+    let long = under.ends_with(" s") || under.ends_with("min") || under.ends_with(" h")
+    if under.len() > 0u64 && !p.dense { out.push(.Text { zone: .Times, x, y: y + 18.0, w: p.time_w, h: 14.0, text: under, size: SMALL, face: ui.FACE_REGULAR, ink: if long { l.soft } else { l.faint }, align: .Left }) }
+    // The mark that opens and closes a fold.
+    let mid = if p.dense { y + p.row_h / 2.0 } else { y + 12.0 }
+    if r.n > 1u32 { out.push(.Tri { zone: .Times, a: (10.0, mid - 4.0), b: (10.0, mid + 4.0), c: (16.0, mid), ink: l.soft }) }
+    else if r.head { out.push(.Tri { zone: .Times, a: (9.0, mid - 2.5), b: (17.0, mid - 2.5), c: (13.0, mid + 3.5), ink: l.soft }) }
+}
+
+priv fn row_arrow(mut out: Vec<Shape>, d: vamptap.data.Ladder, l: vamptap.Look, p: Plan, r: Fold, y: f32, ink: ui.Color, ground: ui.Color, picked: bool, measure: |str, f32, u8| -> f32) {
+    let a = d.arrows[r.at.to_u64()]
+    let none = ui.Color.clear()
+    let from = p.at(a.from)
+    let to = p.at(a.to)
+    let line = if p.dense { y + p.row_h / 2.0 } else { y + 26.0 }
+    let left_edge = p.time_w
+    let right_edge = p.w - p.note_w
+    // How many a fold stands for is never cut off.
+    let count = if r.n > 1u32 { "   × ${r.n}" } else { "" }
+    let count_w = if r.n > 1u32 { measure(count, LABEL, ui.FACE_REGULAR) } else { 0.0 }
+    let word = l.text
+
+    if a.from == a.to {
+        // To itself: out, down, and back.
+        if from < left_edge - 60.0 || from > right_edge + 20.0 { return }
+        let out_x = from + 26.0
+        let up = if p.dense { line - 6.0 } else { y + 10.0 }
+        let down = if p.dense { line + 6.0 } else { y + 27.0 }
+        out.push(.Line { zone: .Lanes, x: from + 3.0, y: up, to_x: out_x, to_y: up, width: 1.5, ink })
+        out.push(.Line { zone: .Lanes, x: out_x, y: up, to_x: out_x, to_y: down, width: 1.5, ink })
+        out.push(.Line { zone: .Lanes, x: from + 8.0, y: down, to_x: out_x, to_y: down, width: 1.5, ink })
+        out.push(.Tri { zone: .Lanes, a: (from + 1.5, down), b: (from + 9.5, down - 4.0), c: (from + 9.5, down + 4.0), ink })
+        out.push(.Rect { zone: .Lanes, x: from - 2.5, y: up - 2.5, w: 5.0, h: 5.0, radius: 2.5, fill: ink, edge: none })
+        let room = p.lane - 48.0
+        out.push(.Text { zone: .Lanes, x: out_x + 8.0, y: (up + down) / 2.0 - 9.0, w: room + 8.0, h: 18.0, text: "${cut_to(a.label, room - count_w, LABEL, ui.FACE_REGULAR, measure)}$count", size: LABEL, face: ui.FACE_REGULAR, ink: word, align: .Left })
+        return
+    }
+
+    let lo = std.num.min(from, to)
+    let hi = std.num.max(from, to)
+    if hi < left_edge - 60.0 || lo > right_edge + 60.0 { return }
+    let right = to > from
+    let dir: f32 = if right { 1.0 } else { 0.0 - 1.0 }
+    // The label stays in sight when the arrow is longer than the window.
+    let seen_lo = std.num.max(lo, left_edge)
+    let seen_hi = std.num.min(hi, right_edge)
+    let across = std.num.max(a.from, a.to) - std.num.min(a.from, a.to) > 1u16
+
+    if a.wide {
+        // A band with a point, for a whole stream of packets.
+        let top = y + (p.row_h - 18.0) / 2.0
+        let tall: f32 = 18.0
+        let soft = ui.Color.with_alpha(ink, 0.2)
+        let tip: f32 = 9.0
+        let flat_lo = if right { lo + 1.0 } else { lo + 1.0 + tip }
+        let flat_hi = if right { hi - 1.0 - tip } else { hi - 1.0 }
+        out.push(.Rect { zone: .Lanes, x: flat_lo, y: top, w: flat_hi - flat_lo, h: tall, radius: 0.0, fill: ground, edge: none })
+        out.push(.Rect { zone: .Lanes, x: flat_lo, y: top, w: flat_hi - flat_lo, h: tall, radius: 0.0, fill: soft, edge: none })
+        let point = if right { hi - 1.0 } else { lo + 1.0 }
+        let base = if right { flat_hi } else { flat_lo }
+        out.push(.Tri { zone: .Lanes, a: (base, top), b: (base, top + tall), c: (point, top + tall / 2.0), ink: soft })
+        out.push(.Line { zone: .Lanes, x: flat_lo, y: top, to_x: flat_hi, to_y: top, width: 1.25, ink })
+        out.push(.Line { zone: .Lanes, x: flat_lo, y: top + tall, to_x: flat_hi, to_y: top + tall, width: 1.25, ink })
+        out.push(.Line { zone: .Lanes, x: base, y: top, to_x: point, to_y: top + tall / 2.0, width: 1.25, ink })
+        out.push(.Line { zone: .Lanes, x: base, y: top + tall, to_x: point, to_y: top + tall / 2.0, width: 1.25, ink })
+        let room = seen_hi - seen_lo - 34.0
+        if room > 10.0 { out.push(.Text { zone: .Lanes, x: seen_lo + 2.0, y: top, w: seen_hi - seen_lo - 4.0, h: tall, text: cut_to(a.label, room, LABEL, ui.FACE_MEDIUM, measure), size: LABEL, face: ui.FACE_MEDIUM, ink: word, align: .Center }) }
+        ports(mut out, l, a, lo, hi, right, top + tall / 2.0, picked)
+        return
+    }
+
+    let room = seen_hi - seen_lo - (if p.dense { 46.0 } else { 18.0 })
+    let words = if room > 12.0 { "${cut_to(a.label, room - count_w, LABEL, ui.FACE_REGULAR, measure)}$count" } else { "" }
+    let middle = (seen_lo + seen_hi) / 2.0
+    let half = if words.len() > 0u64 { measure(words, LABEL, ui.FACE_REGULAR) / 2.0 } else { 0.0 }
+    let width: f32 = if picked { 2.0 } else { 1.5 }
+    // A fold shows that there is more than one under it.
+    if r.n > 1u32 && !p.dense {
+        out.push(.Line { zone: .Lanes, x: lo + 9.0, y: line + 3.5, to_x: hi - 9.0, to_y: line + 3.5, width: 1.25, ink: ui.Color.with_alpha(ink, 0.5) })
+        out.push(.Line { zone: .Lanes, x: lo + 14.0, y: line + 6.5, to_x: hi - 14.0, to_y: line + 6.5, width: 1.25, ink: ui.Color.with_alpha(ink, 0.25) })
+    }
+    if p.dense && half > 0.0 {
+        // In low rows the words stand in a gap of the arrow.
+        out.push(.Line { zone: .Lanes, x: lo + (if right { 0.0 } else { 8.0 }), y: line, to_x: middle - half - 7.0, to_y: line, width, ink })
+        out.push(.Line { zone: .Lanes, x: middle + half + 7.0, y: line, to_x: hi - (if right { 8.0 } else { 0.0 }), to_y: line, width, ink })
+    } else { out.push(.Line { zone: .Lanes, x: from, y: line, to_x: to - dir * 8.0, to_y: line, width, ink }) }
+    out.push(.Tri { zone: .Lanes, a: (to - dir * 1.0, line), b: (to - dir * 10.0, line - 4.5), c: (to - dir * 10.0, line + 4.5), ink })
+    out.push(.Rect { zone: .Lanes, x: from - 2.75, y: line - 2.75, w: 5.5, h: 5.5, radius: 2.75, fill: ink, edge: none })
+    if half > 0.0 {
+        let at = if p.dense { line - 8.5 } else { y + 4.0 }
+        // The lines of the lanes in between do not run through the letters.
+        if across { out.push(.Rect { zone: .Lanes, x: middle - half - 4.0, y: at - 1.0, w: half * 2.0 + 8.0, h: 17.0, radius: 0.0, fill: ground, edge: none }) }
+        out.push(.Text { zone: .Lanes, x: seen_lo + 4.0, y: at, w: seen_hi - seen_lo - 8.0, h: 17.0, text: words, size: LABEL, face: ui.FACE_REGULAR, ink: word, align: .Center })
+    }
+    ports(mut out, l, a, lo, hi, right, line, picked)
+}
+
+/// The ports, outside the lines of the addresses.
+priv fn ports(mut out: Vec<Shape>, l: vamptap.Look, a: vamptap.data.Arrow, lo: f32, hi: f32, right: bool, y: f32, picked: bool) {
+    if a.from_port == 0u32 && a.to_port == 0u32 { return }
+    let (left_port, right_port) = if right { (a.from_port, a.to_port) } else { (a.to_port, a.from_port) }
+    let ink = if picked { l.soft } else { l.faint }
+    out.push(.Text { zone: .Lanes, x: lo - 60.0, y: y - 8.0, w: 53.0, h: 16.0, text: "$left_port", size: SMALL, face: ui.FACE_REGULAR, ink, align: .Right })
+    out.push(.Text { zone: .Lanes, x: hi + 7.0, y: y - 8.0, w: 53.0, h: 16.0, text: "$right_port", size: SMALL, face: ui.FACE_REGULAR, ink, align: .Left })
+}

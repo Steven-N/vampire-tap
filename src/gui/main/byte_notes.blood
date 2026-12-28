@@ -1,0 +1,330 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Remarks on bytes, and the distance between two bytes. Rules and words are those of ui/qt/data_source_tab.cpp of Wireshark,
+// Copyright 1998 Gerald Combs.
+
+namespace vamptap
+
+// ============================================================================
+// Remarks. Wireshark calls them annotations and keeps them until the file is closed; so do we
+// ============================================================================
+
+/// Colours for remarks. After them comes one in digits.
+pub const NOTE_NAMES: [str; 7] = ["Green", "Yellow", "Orange", "Red", "Purple", "Blue", "Gray"]
+pub const NOTE_INKS: [u32; 7] = [0x57A773u32, 0xE8C547u32, 0xE0702Eu32, 0xC8323Cu32, 0x9A6DD7u32, 0x4C8FE0u32, 0x8A8590u32]
+/// Kept for screen/packet_window_panes.blood.
+pub const REMARK_INKS: [u32; 4] = [0xE8C547u32, 0x57A773u32, 0x4C8FE0u32, 0xE0702Eu32]
+priv const NOTE_OTHER: str = "Other…"
+/// As long as a comment can be.
+priv const NOTE_MOST: u64 = 256u64
+priv const NOTE_NONE: str = "No annotation found at the selection."
+
+/// The bytes selected one by one, one alone too: the first, and the one after the last.
+priv fn App.held_whole(s: App) -> Option<(u64, u64)> { let .Some((a, b)) = s.held else { return .None }; .Some((min64(a, b), max64(a, b) + 1u64)) }
+
+/// What a new remark would be about: the bytes selected, else the one under the pointer.
+pub fn App.note_range(s: App) -> Option<(u64, u64)> {
+    if s.held_whole() is .Some(r) { return .Some(r) }
+    if s.byte_at is .Some(at) { .Some((at, at + 1u64)) } else { .None }
+}
+
+/// The remark that is meant: under the pointer, else the newest one that touches the bytes selected.
+pub fn App.note_meant(s: App) -> Option<u64> {
+    if s.byte_at is .Some(at) && s.note_at(at) is .Some(k) { return .Some(k) }
+    let .Some((a, b)) = s.note_range() else { return .None }
+    let out: Option<u64> = .None
+    for k in 0u64..s.notes.len() { let n = s.notes[k]; if n.source == s.source && n.at < b && n.at + n.len > a { out = .Some(k) } }
+    out
+}
+
+/// Another packet is looked at: its remarks come, those of the one before are kept.
+pub fn App.notes_change(mut s: App, frame: u32) {
+    if s.notes.len() == 0u64 && s.notes_away.len() == 0u64 { return }
+    let all = [n.clone() for n in s.notes_away]
+    for n in s.notes { all.push(n.clone()) }
+    s.notes = [n.clone() for n in all if n.frame == frame]
+    s.notes_away = [n.clone() for n in all if n.frame != frame]
+}
+
+/// The first time it is said that they will be lost.
+priv fn App.note_done(mut s: App) {
+    if s.note_told { return }
+    s.note_told = true
+    s.say("Packet annotations are not saved and will be lost when the capture is closed.")
+}
+
+/// Writes a remark: a new one on these bytes, or into the one that was there.
+pub fn App.note_put(mut s: App, of: Option<u64>, from: u64, len: u64, colour: u32, text: str) {
+    let words = note_cut(text.trim())
+    if of is .Some(k) { if k >= s.notes.len() { return }; s.notes[k].colour = colour; s.notes[k].text = words } else {
+        let frame: u32 = if s.pick_at(s.row) is .Some(i) { i.to_u32() + 1u32 } else { 0u32 }
+        s.notes.push(Note { source: s.source, at: from, len, colour, text: words, frame })
+        s.note_ink = colour
+    }
+    s.note_done()
+}
+
+pub fn App.note_drop(mut s: App) { if s.note_meant() is .Some(k) { let _ = try std.Vec.remove(mut s.notes, k); s.note_done() } }
+
+/// The first 256 characters.
+priv fn note_cut(text: str) -> str {
+    let n = 0u64
+    for i in 0u64..text.len() { if (text.byte(i) & 0xC0u8) != 0x80u8 { if n == NOTE_MOST { return text[0u64..i].clone() }; n += 1u64 } }
+    text.clone()
+}
+
+priv fn note_colour(text: str) -> Option<u32> {
+    let t = if text.starts_with("#") { text[1u64..text.len()].clone() } else { text.clone() }
+    if t.len() != 6u64 { return .None }
+    let out = 0u32
+    for i in 0u64..6u64 {
+        let b = t.byte(i)
+        let d: u8 = if b >= 48u8 && b <= 57u8 { b - 48u8 } else if b >= 97u8 && b <= 102u8 { b - 87u8 } else if b >= 65u8 && b <= 70u8 { b - 55u8 } else { return .None }
+        out = out * 16u32 + d.to_u32()
+    }
+    .Some(out)
+}
+
+/// The bar for a remark.
+priv fn note_slip(old: bool, ink: u64, digits: str, text: str) -> vamptap.slip.Slip {
+    let names = [x.clone() for x in NOTE_NAMES]
+    names.push(NOTE_OTHER.clone())
+    let parts: Vec<vamptap.slip.Part> = [vamptap.slip.words(if old { "Edit Annotation" } else { "Add Annotation" }), vamptap.slip.words("Color:"), vamptap.slip.choice("ink", names, ink.to_u32())]
+    if ink >= NOTE_INKS.len() { parts.push(vamptap.slip.field("digits", "#RRGGBB", digits, 90.0, true)) }
+    parts.push(vamptap.slip.words("Comment:"))
+    parts.push(vamptap.slip.field("text", "Comment (max 256 characters)", text))
+    parts.push(vamptap.slip.press("ok", "OK"))
+    vamptap.slip.Slip.new("remark", move parts)
+}
+
+pub fn App.remark_slip(s: App, of: Option<u64>) -> vamptap.slip.Slip {
+    let ink = s.note_ink
+    let text = ""
+    if of is .Some(k) && k < s.notes.len() { ink = s.notes[k].colour; text = s.notes[k].text.clone() }
+    let at = NOTE_INKS.len()
+    for k in 0u64..NOTE_INKS.len() { if NOTE_INKS[k] == ink { at = k } }
+    note_slip(!(of is .None), at, "#${hx(ink.to_u64(), 6u64)}", text)
+}
+
+/// Another colour was chosen: for one in digits there is a field.
+pub fn App.remark_chosen(mut s: App, mut p: vamptap.slip.Slip, of: Option<u64>) {
+    let ink = p.choice("ink").to_u64()
+    if (ink >= NOTE_INKS.len()) == (p.text("digits").len() > 0u64) { return }
+    p = note_slip(!(of is .None), ink, "#${hx(s.note_ink.to_u64(), 6u64)}", p.text("text"))
+}
+
+/// True: something is wrong, and the bar stays open.
+pub fn App.remark_done(mut s: App, of: Option<u64>, from: u64, len: u64, mut p: vamptap.slip.Slip) -> bool {
+    let k = p.choice("ink").to_u64()
+    let ink = if k < NOTE_INKS.len() { NOTE_INKS[k] } else if note_colour(p.text("digits").trim()) is .Some(c) { c } else { p.wrong("digits", true); p.fault = "Invalid color."; return true }
+    s.note_put(of, from, len, ink, p.text("text"))
+    false
+}
+
+pub fn Front.annotate(mut f: Front, what: vamptap.commands.NoteAct) {
+    match what {
+        .Add => {
+            let .Some((a, b)) = f.app.note_range() else { f.alert("Packet Annotations", "Select one or more bytes first."); return }
+            f.open_slip(.Remark { of: .None, from: a, len: b - a })
+        }
+        .Edit => {
+            let .Some(k) = f.app.note_meant() else { f.alert("Packet Annotations", NOTE_NONE); return }
+            f.open_slip(.Remark { of: .Some(k), from: f.app.notes[k].at, len: f.app.notes[k].len })
+        }
+        .Remove => { if f.app.note_meant() is .None { f.alert("Packet Annotations", NOTE_NONE) } else { f.app.note_drop() } }
+    }
+}
+
+// ============================================================================
+// The distance between two bytes
+// ============================================================================
+
+/// Sets a mark, or takes both away. What comes back is for a box with the title “Compute Offset”; "" if there is nothing to say.
+pub fn App.mark_offset(mut s: App, what: vamptap.commands.OffsetAct) -> str {
+    let at = s.byte_at ?? s.cursor_byte()
+    match what {
+        .Start => { s.ends = [.Some((s.source, at)), .None]; s.say("Start byte set: $at") }
+        .Clear => { s.ends = [.None, .None]; s.say("Offset markers cleared.") }
+        .End => {
+            if s.ends[0u64] is .Some((k, start)) && k == s.source { s.ends[1u64] = .Some((s.source, at)); return s.offset_words(start, at) }
+            s.say("Set start byte first.")
+        }
+    }
+    ""
+}
+
+priv fn App.offset_words(s: App, start: u64, end: u64) -> str {
+    let far = if end >= start { end - start } else { start - end }
+    let out = "Start byte (absolute): $start\nEnd byte (absolute): $end\nDistance (absolute, bytes): $far\nDistance (signed, bytes): ${if end < start { "-" } else { "" }}$far"
+    let .Some(line) = s.line else { return out }
+    let k = line.to_u64()
+    let lit = s.lit()
+    let kind = if k < s.facts.len() { s.facts[k].kind.clone() } else if s.tree.nodes[k].depth == 0u8 { "Protocol" } else { "" }
+    let name = s.tree.field(k)
+    let (r, of) = if kind == "Protocol" { (lit.field, "selected protocol") } else if name == "tcp.segment_data" || name == "tcp.payload" { (lit.field, "selected field") } else { (lit.proto, "parent protocol") }
+    if r.1 <= r.0 { r = lit.field; of = "selected field" }
+    if r.1 <= r.0 { return out }
+    out = "$out\nReference range ($of): start ${r.0}, length ${r.1 - r.0}"
+    if start >= r.0 && start < r.1 && end >= r.0 && end < r.1 { "$out\nStart byte (relative to reference): ${start - r.0}\nEnd byte (relative to reference): ${end - r.0}" } else { "$out\nRelative to reference: n/a (outside reference range)" }
+}
+
+pub fn Front.offset(mut f: Front, what: vamptap.commands.OffsetAct) { let text = f.app.mark_offset(what); if text.len() > 0u64 { f.alert("Compute Offset", text) } }
+
+// ============================================================================
+// Where a search leads
+// ============================================================================
+
+/// The line of the details, and the bytes, that something was found in. Kept until the library's lines of that packet are here.
+pub struct Aim { frame: u32, name: str, line: u64, at: u64, len: u64 }
+
+/// `NAME#LINE@FROM+LENGTH`, as the library writes it; the last two may be missing.
+pub fn aim_in(frame: u32, text: str) -> Option<Aim> {
+    let cut = text.find("#") ?? text.len()
+    if cut == text.len() { return .None }
+    let rest = text[(cut + 1u64)..text.len()].clone()
+    let spot = rest.find("@") ?? rest.len()
+    let plus = rest.find("+") ?? rest.len()
+    .Some(Aim {
+        frame, name: text[0u64..cut].clone(), line: number(rest[0u64..spot]) ?? 0xFFFFFFFFu64
+        at: if spot < plus { number(rest[(spot + 1u64)..plus]) ?? 0u64 } else { 0u64 }, len: if plus < rest.len() { number(rest[(plus + 1u64)..rest.len()]) ?? 0u64 } else { 0u64 }
+    })
+}
+
+/// Selects it. The lines on the screen are those of the packet selected.
+pub fn App.aim_now(mut s: App) {
+    let had = std.mem.replace(mut s.aim, Option<Aim>.None)
+    if move had is .Some(a) {
+        if !s.looks_at_one() || s.pick_at(s.row) != .Some(a.frame.to_u64() - 1u64) { return }
+        if a.name.len() > 0u64 {
+            let to: Option<u64> = if a.line < s.tree.nodes.len() && s.tree.field(a.line) == a.name { .Some(a.line) } else { .None }
+            if to is .None { for j in 0u64..s.tree.nodes.len() { if !s.tree.nodes[j].hidden && s.tree.field(j) == a.name { to = .Some(j); break } } }
+            if to is .Some(j) { s.pick_line(j) }
+        }
+        // Only the bytes that were looked for are lit, not the whole field.
+        if a.len > 0u64 { s.source = 0u64; s.held = .Some((a.at, a.at + a.len - 1u64)); s.see_byte(a.at) }
+        s.settle()
+    }
+}
+
+test "a place in the details is read as the library writes it" {
+    let .Some(a) = aim_in(7u32, "http.host#41@120+4") else { assert false; return }
+    assert a.frame == 7u32 && a.name == "http.host" && a.line == 41u64 && a.at == 120u64 && a.len == 4u64
+    let .Some(b) = aim_in(7u32, "ip.src#12") else { assert false; return }
+    assert b.line == 12u64 && b.len == 0u64
+    let .Some(c) = aim_in(7u32, "#4294967295@0+3") else { assert false; return }
+    assert c.name == "" && c.len == 3u64
+    assert aim_in(7u32, "ip.src") is .None
+}
+
+test "a comment is cut after 256 characters, not in the middle of one" {
+    let long = ""
+    for _ in 0u64..300u64 { long.push("é") }
+    assert note_cut(long).len() == 512u64 && note_cut("short") == "short" && note_colour("#57a773") == .Some(0x57A773u32) && note_colour("#57a77") is .None && note_colour("57A77G") is .None
+}
+
+priv fn parity_front() -> Front needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 800.0
+    f.app.desk = true
+    f.look_at("tests/data/odd.pcap")
+    f.settle()
+    f.asks = []
+    f.jobs = []
+    f
+}
+
+test "byte annotations persist across packets and offset markers compute distances" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = parity_front()
+    f.app.byte_at = .Some(2u64)
+    f.app.held = .Some((2u64, 5u64))
+    f.annotate(.Add)
+    assert f.app.slip is .Some((.Remark { of: .None, from: 2u64, len: 4u64 }, _))
+    f.app.note_put(.None, 2u64, 4u64, NOTE_INKS[0u64], "Header bytes")
+    assert f.app.notes.len() == 1u64 && f.app.note_told && f.app.word.contains("not saved")
+    // Switching to another packet moves the annotation to notes_away, and switching back restores it.
+    let first = f.here().frame
+    f.app.go_row(bytes_in(f.book), 1u64)
+    assert f.app.notes.len() == 0u64 && f.app.notes_away.len() == 1u64
+    f.app.go_row(bytes_in(f.book), 0u64)
+    assert f.here().frame == first && f.app.notes.len() == 1u64 && f.app.notes[0u64].text == "Header bytes"
+    assert f.app.byte_words(3u64).contains("Header bytes")
+    f.app.byte_at = .Some(3u64)
+    assert f.facts_now().here.annotated
+    f.annotate(.Remove)
+    assert f.app.notes.len() == 0u64
+    // Offset markers compute absolute and signed distance.
+    f.app.byte_at = .Some(10u64)
+    f.offset(.Start)
+    assert f.app.ends[0u64] == .Some((0u64, 10u64)) && f.app.word == "Start byte set: 10"
+    f.app.byte_at = .Some(4u64)
+    f.offset(.End)
+    assert f.question is .Some(q) && q.title == "Compute Offset" && q.text.contains("Distance (absolute, bytes): 6") && q.text.contains("Distance (signed, bytes): -6")
+    assert f.app.offset_text() == "Offset -6 (0x6)"
+    f.offset(.Clear)
+    assert f.app.ends[0u64] is .None && f.app.ends[1u64] is .None
+    f.finish()
+} } }
+
+test "wiki page, field reference, pinned jump, coloring toggle, diagram jobs, and EBCDIC frame encoding" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = parity_front()
+    f.app.know_lines("frame eth ip tcp\n0:0 1:1 2:2 3:3")
+    f.app.line = .Some(3u32)
+    f.run(.WikiPage)
+    f.run(.FieldReference)
+    let urls: Vec<str> = []
+    for j in f.jobs { if j is .Page { url } { urls.push(url.clone()) } }
+    assert urls.len() == 2u64 && urls[0u64] == "https://wiki.wireshark.org/Protocols/tcp" && urls[1u64].starts_with("https://www.wireshark.org/docs/dfref/t/tcp.html")
+    // GoPinned jumps to the right-clicked pinned row.
+    f.app.pins = [2u32]
+    f.app.pinned_at = .Some(0u64)
+    f.run(.GoPinned)
+    assert f.here().frame == 3u32
+    // Diagram Save and CopyImage queue Diagram jobs.
+    f.jobs = []
+    f.run(.Diagram { what: .Save })
+    f.run(.Diagram { what: .CopyImage })
+    let saw_save = false
+    let saw_copy = false
+    for j in f.jobs { if j is .Diagram { save } { if save { saw_save = true } else { saw_copy = true } } }
+    assert saw_save && saw_copy
+    // Frame encoding EBCDIC decodes 0xC1 as 'A' when view.code is Frame.
+    f.app.view.code = .Frame
+    f.app.frame_ebcdic = true
+    let (ch, dim) = f.app.letter(b"\xC1", 0u64)
+    assert ch == 65u32 && !dim
+    // Multi-row selection clears details and turns individual marks independently.
+    f.app.turn(vamptap.desk.MARK, [1u32])
+    assert f.app.marked.has(0u64) && !f.app.marked.has(1u64)
+    f.app.turn(vamptap.desk.MARK, [1u32, 2u32])
+    assert !f.app.marked.has(0u64) && f.app.marked.has(1u64)
+    f.app.hear(bytes_in(f.book), .PickAll)
+    assert !f.app.looks_at_one() && f.app.tree.nodes.len() == 0u64
+    f.finish()
+} } }
+
+test "JSON data source renders as indented text with field highlighting and click selection" { provide { std.sys.Host, ui.WindowHost } { provide { std.tasks.PoolTasks } {
+    let raw = b"{\"event\":\"open\",\"pid\":42,\"args\":[\"a\",\"b\"]}"
+    let lines = json_source_lines(raw)
+    assert lines.len() == 8u64 && lines[0u64].text == "{" && lines[1u64].text == "  \"event\": \"open\"," && lines[2u64].text == "  \"pid\": 42,"
+    let f = parity_front()
+    let t = Tree.new()
+    t.proto("json", 0u64, raw.len(), "JSON Event")
+    t.down()
+    t.line("json.event", 1u64, 15u64, "event: open")
+    t.line("json.pid", 17u64, 8u64, "pid: 42")
+    t.up()
+    t.seal()
+    let src = vamptap.desk.Source { name: "Event JSON (${raw.len()} bytes)", bytes: raw.to_vec(), json: true }
+    let of: Vec<u8> = [0u8, 0u8, 0u8]
+    f.app.take_parts(vamptap.desk.Parts { tree: move t, sources: [move src], source_of: move of, links: [] })
+    assert f.app.is_json_source() && f.app.field_at(18u64) == .Some(2u64)
+    let sc = ui.Scene.open<Act>(1024u64, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.invalidate()
+    let _ = sc.step_outline_with(f.app, mut sh, ui.OutlineText {}, |s: App, mut v: ui.View<Act>| -> () { draw(s, bytes_in(f.book), mut v) })
+    sc.close()
+    sh.close()
+    f.finish()
+} } }

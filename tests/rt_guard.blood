@@ -1,0 +1,766 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Unit and synthetic pcap/pcapng differential soundness tests for the Wave 4B
+// conservative `may-match` display-filter guard and GUI first-pass row cache.
+
+namespace rt_tests
+
+// ============================================================================
+// Synthetic Ethernet / IP / L4 / PCAP / PCAPNG packet builders
+// ============================================================================
+
+priv fn push_be16(mut o: std.bytes.Bytes, v: u16) {
+    o.push_byte((v >> 8u16).to_u8())
+    o.push_byte((v & 0xffu16).to_u8())
+}
+
+priv fn push_be32(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte((v >> 24u32).to_u8())
+    o.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    o.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    o.push_byte((v & 0xffu32).to_u8())
+}
+
+priv fn push_eth(mut o: std.bytes.Bytes, ethertype: u16) {
+    for _ in 0u64..12u64 { o.push_byte(0x11u8) }
+    push_be16(mut o, ethertype)
+}
+
+priv fn ip4_u32(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+priv fn push_ipv4(mut o: std.bytes.Bytes, proto: u8, frag_flags_off: u16, src: u32, dst: u32, payload_len: u16) {
+    o.push_byte(0x45u8)
+    o.push_byte(0u8)
+    push_be16(mut o, 20u16 + payload_len)
+    push_be16(mut o, 0x1234u16)
+    push_be16(mut o, frag_flags_off)
+    o.push_byte(64u8)
+    o.push_byte(proto)
+    push_be16(mut o, 0u16)
+    push_be32(mut o, src)
+    push_be32(mut o, dst)
+}
+
+priv fn make_tcp_pkt(src: u32, dst: u32, sp: u16, dp: u16, payload: [u8], vlans: u64) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    for _ in 0u64..12u64 { o.push_byte(0xaau8) }
+    for v in 0u64..vlans {
+        push_be16(mut o, 0x8100u16)
+        push_be16(mut o, (100u64 + v).to_u16())
+    }
+    push_be16(mut o, 0x0800u16)
+    push_ipv4(mut o, 6u8, 0u16, src, dst, (20u64 + payload.len()).to_u16())
+    push_be16(mut o, sp)
+    push_be16(mut o, dp)
+    push_be32(mut o, 1000u32)
+    push_be32(mut o, 0u32)
+    o.push_byte(0x50u8) // data offset = 5 (20 bytes)
+    o.push_byte(0x18u8) // PSH|ACK
+    push_be16(mut o, 65535u16)
+    push_be16(mut o, 0u16)
+    push_be16(mut o, 0u16)
+    o.push_bytes(payload)
+    o.view_of().to_vec()
+}
+
+priv fn make_udp_pkt(src: u32, dst: u32, sp: u16, dp: u16, payload: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(48u64 + payload.len())
+    push_eth(mut o, 0x0800u16)
+    let ulen = (8u64 + payload.len()).to_u16()
+    push_ipv4(mut o, 17u8, 0u16, src, dst, ulen)
+    push_be16(mut o, sp)
+    push_be16(mut o, dp)
+    push_be16(mut o, ulen)
+    push_be16(mut o, 0u16)
+    o.push_bytes(payload)
+    o.view_of().to_vec()
+}
+
+priv fn make_arp_pkt() -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(42u64)
+    push_eth(mut o, 0x0806u16)
+    for _ in 0u64..28u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn make_icmp_echo(src: u32, dst: u32) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(48u64)
+    push_eth(mut o, 0x0800u16)
+    push_ipv4(mut o, 1u8, 0u16, src, dst, 8u16)
+    o.push_byte(8u8) // Echo request
+    o.push_byte(0u8)
+    for _ in 0u64..6u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn make_icmp_unreach_quoting_tcp(src: u32, dst: u32, qsrc: u32, qdst: u32, qsp: u16, qdp: u16) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(80u64)
+    push_eth(mut o, 0x0800u16)
+    push_ipv4(mut o, 1u8, 0u16, src, dst, 36u16)
+    o.push_byte(3u8) // Destination Unreachable
+    o.push_byte(3u8) // Port unreachable
+    for _ in 0u64..6u64 { o.push_byte(0u8) }
+    // Quoted inner IPv4 + first 8 bytes of TCP header
+    push_ipv4(mut o, 6u8, 0u16, qsrc, qdst, 20u16)
+    push_be16(mut o, qsp)
+    push_be16(mut o, qdp)
+    push_be32(mut o, 42u32)
+    o.view_of().to_vec()
+}
+
+priv fn make_ipv4_frag(src: u32, dst: u32, mf: bool, off_units: u16, payload: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(48u64 + payload.len())
+    push_eth(mut o, 0x0800u16)
+    let bits = (if mf { 0x2000u16 } else { 0u16 }) | (off_units & 0x1fffu16)
+    push_ipv4(mut o, 6u8, bits, src, dst, payload.len().to_u16())
+    o.push_bytes(payload)
+    o.view_of().to_vec()
+}
+
+priv fn make_gre_pkt(src: u32, dst: u32) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(64u64)
+    push_eth(mut o, 0x0800u16)
+    push_ipv4(mut o, 47u8, 0u16, src, dst, 16u16)
+    for _ in 0u64..16u64 { o.push_byte(0u8) }
+    o.view_of().to_vec()
+}
+
+priv fn make_ethertype_pkt(et: u16, body_len: u64) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(14u64 + body_len)
+    push_eth(mut o, et)
+    for _ in 0u64..body_len { o.push_byte(0x22u8) }
+    o.view_of().to_vec()
+}
+
+priv fn make_truncated_tcp(src: u32, dst: u32) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(40u64)
+    push_eth(mut o, 0x0800u16)
+    push_ipv4(mut o, 6u8, 0u16, src, dst, 20u16)
+    // Only 6 bytes of TCP header captured (truncated!)
+    push_be16(mut o, 12345u16)
+    push_be16(mut o, 443u16)
+    push_be16(mut o, 0u16)
+    o.view_of().to_vec()
+}
+
+/// Valid 1-question DNS standard query payload (matches `dissect_dns_heur`).
+priv fn make_dns_query_payload() -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(32u64)
+    push_be16(mut o, 0xabcdu16) // ID
+    push_be16(mut o, 0x0100u16) // Flags: standard query, RD=1
+    push_be16(mut o, 1u16)      // QDCOUNT = 1
+    push_be16(mut o, 0u16)      // ANCOUNT = 0
+    push_be16(mut o, 0u16)      // NSCOUNT = 0
+    push_be16(mut o, 0u16)      // ARCOUNT = 0
+    // QNAME: 7example3com0 + QTYPE=A + QCLASS=IN
+    o.push_byte(7u8); o.push_bytes(b"example")
+    o.push_byte(3u8); o.push_bytes(b"com")
+    o.push_byte(0u8)
+    push_be16(mut o, 1u16)
+    push_be16(mut o, 1u16)
+    o.view_of().to_vec()
+}
+
+priv fn make_ipv6_tcp_pkt(s_hi: u64, s_lo: u64, d_hi: u64, d_lo: u64, sp: u16, dp: u16, next_hdr: u8) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(80u64)
+    push_eth(mut o, 0x86ddu16)
+    o.push_byte(0x60u8); o.push_byte(0u8); o.push_byte(0u8); o.push_byte(0u8)
+    push_be16(mut o, 20u16) // payload len
+    o.push_byte(next_hdr)
+    o.push_byte(64u8)
+    push_be32(mut o, (s_hi >> 32u64).to_u32()); push_be32(mut o, (s_hi & 0xffffffffu64).to_u32())
+    push_be32(mut o, (s_lo >> 32u64).to_u32()); push_be32(mut o, (s_lo & 0xffffffffu64).to_u32())
+    push_be32(mut o, (d_hi >> 32u64).to_u32()); push_be32(mut o, (d_hi & 0xffffffffu64).to_u32())
+    push_be32(mut o, (d_lo >> 32u64).to_u32()); push_be32(mut o, (d_lo & 0xffffffffu64).to_u32())
+    push_be16(mut o, sp); push_be16(mut o, dp)
+    push_be32(mut o, 1u32); push_be32(mut o, 0u32)
+    o.push_byte(0x50u8); o.push_byte(0x10u8)
+    push_be16(mut o, 1024u16); push_be16(mut o, 0u16); push_be16(mut o, 0u16)
+    o.view_of().to_vec()
+}
+
+/// Builds a little-endian PCAP buffer (LINKTYPE_ETHERNET = 1).
+priv fn build_pcap_le(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(1024u64)
+    o.push_u32_le(0xa1b2c3d4u32)
+    o.push_u16_le(2u16); o.push_u16_le(4u16)
+    o.push_u32_le(0u32); o.push_u32_le(0u32)
+    o.push_u32_le(65535u32)
+    o.push_u32_le(1u32) // Ethernet
+    for i in 0u64..frames.len() {
+        let f = frames[i].view_of()
+        o.push_u32_le((1700000000u64 + i).to_u32())
+        o.push_u32_le(0u32)
+        o.push_u32_le(f.len().to_u32())
+        o.push_u32_le(f.len().to_u32())
+        o.push_bytes(f)
+    }
+    o.view_of().to_vec()
+}
+
+/// Builds a little-endian PCAPNG buffer (SHB + IDB + EPBs, optionally appending a DSB).
+priv fn build_pcapng_le(frames: Vec<Vec<u8>>, include_dsb: bool) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(1024u64)
+    // Section Header Block (type 0x0a0d0d0a, len 28)
+    o.push_u32_le(0x0a0d0d0au32)
+    o.push_u32_le(28u32)
+    o.push_u32_le(0x1a2b3c4du32) // byte order magic
+    o.push_u16_le(1u16); o.push_u16_le(0u16)
+    o.push_u32_le(0xffffffffu32); o.push_u32_le(0xffffffffu32)
+    o.push_u32_le(28u32)
+    // Interface Description Block (type 1, len 20, linktype = 1)
+    o.push_u32_le(1u32)
+    o.push_u32_le(20u32)
+    o.push_u16_le(1u16); o.push_u16_le(0u16)
+    o.push_u32_le(65535u32)
+    o.push_u32_le(20u32)
+    for i in 0u64..frames.len() {
+        let f = frames[i].view_of()
+        let pad = (4u64 - (f.len() & 3u64)) & 3u64
+        let blen = (32u64 + f.len() + pad).to_u32()
+        o.push_u32_le(6u32) // EPB
+        o.push_u32_le(blen)
+        o.push_u32_le(0u32) // iface 0
+        o.push_u32_le(0u32); o.push_u32_le((i * 1000u64).to_u32())
+        o.push_u32_le(f.len().to_u32())
+        o.push_u32_le(f.len().to_u32())
+        o.push_bytes(f)
+        for _ in 0u64..pad { o.push_byte(0u8) }
+        o.push_u32_le(blen)
+    }
+    if include_dsb {
+        // Decryption Secrets Block (type 10, len 20)
+        o.push_u32_le(10u32)
+        o.push_u32_le(20u32)
+        o.push_u32_le(0x544c534bu32) // TLS keylog
+        o.push_u32_le(0u32)
+        o.push_u32_le(20u32)
+    }
+    o.view_of().to_vec()
+}
+
+// ============================================================================
+// 1. Guard Compiler Unit Tests
+// ============================================================================
+
+test "guard compiler: positive whitelisted filters simplify cleanly" {
+    let g1 = vamptap.over.compile_guard("tcp.port == 80 && http")
+    assert !g1.is_always_true()
+    assert !g1.needs_dns
+    assert g1.nodes[g1.root] is .TcpPort { dir: 0u8, .. }
+
+    let g2 = vamptap.over.compile_guard("dns")
+    assert !g2.is_always_true()
+    assert g2.needs_dns
+    assert g2.nodes[g2.root] is .ProtoDns
+
+    let g3 = vamptap.over.compile_guard("tcp.port == 443")
+    assert !g3.is_always_true()
+    assert g3.nodes[g3.root] is .TcpPort { dir: 0u8, .. }
+
+    let g4 = vamptap.over.compile_guard("udp.port == 53 || tcp.port == 53")
+    assert !g4.is_always_true()
+    assert g4.nodes[g4.root] is .Or { .. }
+
+    let g5 = vamptap.over.compile_guard("ip.src == 10.0.0.1")
+    assert !g5.is_always_true()
+    assert g5.nodes[g5.root] is .Ip4Addr { dir: 1u8, .. }
+
+    let g6 = vamptap.over.compile_guard("frame contains \"GET\"")
+    assert !g6.is_always_true()
+    assert g6.nodes[g6.root] is .FrameContains { .. }
+
+    let g7 = vamptap.over.compile_guard("frame contains 47:45:54")
+    assert !g7.is_always_true()
+    assert g7.nodes[g7.root] is .FrameContains { .. }
+
+    let g8 = vamptap.over.compile_guard("tcp.port in {80, 443, 8080..8082}")
+    assert !g8.is_always_true()
+    assert g8.nodes[g8.root] is .TcpPort { .. }
+
+    let g9 = vamptap.over.compile_guard("ipv6.addr == 2001:db8::/32 && tcp.dstport == 8443")
+    assert !g9.is_always_true()
+    assert g9.nodes[g9.root] is .And { .. }
+
+    let g10 = vamptap.over.compile_guard("frame.number >= 5 && frame.len < 1500")
+    assert !g10.is_always_true()
+    assert g10.nodes[g10.root] is .And { .. }
+
+    let g11 = vamptap.over.compile_guard("dns && dns.qry.name == \"example.com\"")
+    assert !g11.is_always_true()
+    assert g11.needs_dns
+}
+
+test "guard compiler: negations, XOR, !=, standalone http, unknown, and unsafe stream fields degrade to True" {
+    for expr in [
+        "",
+        "   ",
+        "!(tcp.port == 80)",
+        "not dns",
+        "tcp.port != 80",
+        "tcp.port !== 80",
+        "tcp.port not in {80 443}",
+        "tcp.port == 80 ^^ udp.port == 53",
+        "tcp.port == 80 || http",
+        "http",
+        "tls",
+        "unknown_protocol_xyz",
+        "tls.handshake.type == 1",
+        "count(tcp.port) == 0",
+        "tcp.port[0:1] == 00",
+        "tcp.port == 80 && tcp.stream == 0",
+        "dns && frame.time_delta_displayed > 0.1",
+        "tcp && _ws.col.info contains \"GET\"",
+        "tcp.port == 80 && frame.color_rule == \"HTTP\"",
+        "tcp.port == $${tcp.port}",
+        "frame contains \"\""
+    ] {
+        let g = vamptap.over.compile_guard(expr)
+        assert g.is_always_true()
+    }
+}
+
+// ============================================================================
+// 2. Synthetic PCAP & PCAPNG Soundness + Conversation Closure Tests
+// ============================================================================
+
+test "synthetic pcap & pcapng: conversation closure + all unsettled frames kept + unrelated frames pruned" {
+    let c1 = ip4_u32(10u8, 0u8, 0u8, 1u8)
+    let s1 = ip4_u32(10u8, 0u8, 0u8, 2u8)
+    let c2 = ip4_u32(192u8, 168u8, 1u8, 10u8)
+    let s2 = ip4_u32(192u8, 168u8, 1u8, 20u8)
+    let c3 = ip4_u32(172u8, 16u8, 0u8, 5u8)
+    let s3 = ip4_u32(172u8, 16u8, 0u8, 6u8)
+
+    let frames: Vec<Vec<u8>> = []
+    // Index 0..9 (frames 1..10): 10-packet TCP/80 conversation where ONLY frame #5 (idx 4) has "GET /index.html"
+    for k in 0u64..10u64 {
+        let pay: [u8] = if k == 4u64 { b"GET /index.html HTTP/1.1\r\n" } else { b"hello" }
+        if (k & 1u64) == 0u64 {
+            frames.push(make_tcp_pkt(c1, s1, 50000u16, 80u16, pay, 0u64))
+        } else {
+            frames.push(make_tcp_pkt(s1, c1, 80u16, 50000u16, pay, 0u64))
+        }
+    }
+    // idx 10..12: unrelated TCP/443 conversation (3 packets)
+    frames.push(make_tcp_pkt(c2, s2, 51000u16, 443u16, b"tls-client-hello", 0u64))
+    frames.push(make_tcp_pkt(s2, c2, 443u16, 51000u16, b"tls-server-hello", 0u64))
+    frames.push(make_tcp_pkt(c2, s2, 51000u16, 443u16, b"tls-app-data", 0u64))
+    // idx 13: DNS over UDP/53
+    frames.push(make_udp_pkt(c2, s2, 52000u16, 53u16, make_dns_query_payload().view_of()))
+    // idx 14: DNS over TCP/53
+    frames.push(make_tcp_pkt(c2, s2, 52001u16, 53u16, make_dns_query_payload().view_of(), 0u64))
+    // idx 15: DNS heuristic over non-standard UDP/1053 (must be kept for `dns`!)
+    frames.push(make_udp_pkt(c2, s2, 52002u16, 1053u16, make_dns_query_payload().view_of()))
+    // idx 16: NTP over UDP/123 (non-DNS payload: opcode bits != 0, short)
+    frames.push(make_udp_pkt(c2, s2, 123u16, 123u16, [0x1bu8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]))
+    // idx 17: ARP
+    frames.push(make_arp_pkt())
+    // idx 18: ICMP Echo Request (settled ICMP)
+    frames.push(make_icmp_echo(c2, s2))
+    // idx 19: 1-VLAN HTTP TCP/80 (settled!)
+    frames.push(make_tcp_pkt(c3, s3, 53000u16, 80u16, b"POST /api", 1u64))
+    // idx 20: 3-VLAN packet (>2 VLAN tags -> UNSETTLED!)
+    frames.push(make_tcp_pkt(c2, s2, 54000u16, 443u16, b"qinq3", 3u64))
+    // idx 21: IPv4 fragment 1 (MF=1 -> UNSETTLED!)
+    frames.push(make_ipv4_frag(c2, s2, true, 0u16, b"fragment-one-bytes"))
+    // idx 22: IPv4 fragment 2 (frag_off=2 -> UNSETTLED!)
+    frames.push(make_ipv4_frag(c2, s2, false, 2u16, b"fragment-two-bytes"))
+    // idx 23: ICMP Destination Unreachable quoting TCP/80 (UNSETTLED!)
+    frames.push(make_icmp_unreach_quoting_tcp(s2, c2, c1, s1, 50000u16, 80u16))
+    // idx 24: GRE tunnel (UNSETTLED!)
+    frames.push(make_gre_pkt(c2, s2))
+    // idx 25: VXLAN UDP/4789 tunnel (UNSETTLED!)
+    frames.push(make_udp_pkt(c2, s2, 55000u16, 4789u16, b"vxlan-inner"))
+    // idx 26: MPLS EtherType 0x8847 (UNSETTLED!)
+    frames.push(make_ethertype_pkt(0x8847u16, 20u64))
+    // idx 27: PPPoE EtherType 0x8864 (UNSETTLED!)
+    frames.push(make_ethertype_pkt(0x8864u16, 20u64))
+    // idx 28: Truncated TCP frame (UNSETTLED!)
+    frames.push(make_truncated_tcp(c2, s2))
+    // idx 29: Settled IPv6 TCP/443
+    frames.push(make_ipv6_tcp_pkt(0x20010db800000000u64, 1u64, 0x20010db800000000u64, 2u64, 60000u16, 443u16, 6u8))
+    // idx 30: IPv6 with Routing Extension Header next_hdr=43 (UNSETTLED!)
+    frames.push(make_ipv6_tcp_pkt(0x20010db800000000u64, 1u64, 0x20010db800000000u64, 2u64, 60000u16, 443u16, 43u8))
+
+    let pcap_buf = build_pcap_le(frames.clone())
+    let pcapng_buf = build_pcapng_le(frames.clone(), false)
+    let dns_cfg = vamptap.over.DnsConfig.defaults()
+
+    // Test identically across BOTH PCAP and PCAPNG!
+    for cap_buf in [pcap_buf.view_of(), pcapng_buf.view_of()] {
+        // (A) `frame contains "GET"`: conversation closure keeps ALL packets #1..#10 (idx 0..9)!
+        let g_get = vamptap.over.compile_guard("frame contains \"GET\"")
+        let r_get = match vamptap.over.scan_capture_guard(cap_buf, g_get, dns_cfg.clone()) {
+            .Some(r) => move r
+            .None => { std.test.fail_msg("expected Some for frame contains GET"); return }
+        }
+        assert r_get.count == 31u32
+        for idx in 0u64..10u64 { assert r_get.may_match[idx] == 1u8 } // full conversation closure!
+        // Unrelated settled frames pruned:
+        for idx in [10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64, 29u64] {
+            assert r_get.may_match[idx] == 0u8
+        }
+        // Every unsettled frame MUST be kept (may_match == 1):
+        for idx in [20u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 30u64] {
+            assert r_get.may_match[idx] == 1u8
+        }
+
+        // (B) `tcp.port == 80 && http`: keeps HTTP conv (0..9), 1-VLAN HTTP (19), and all unsettled (20..28, 30); prunes 443/DNS/NTP/ARP/ICMP/IPv6-443
+        let g_http = vamptap.over.compile_guard("tcp.port == 80 && http")
+        let r_http = match vamptap.over.scan_capture_guard(cap_buf, g_http, dns_cfg.clone()) {
+            .Some(r) => move r
+            .None => { std.test.fail_msg("expected Some for tcp.port == 80 && http"); return }
+        }
+        for idx in 0u64..10u64 { assert r_http.may_match[idx] == 1u8 }
+        assert r_http.may_match[19u64] == 1u8
+        for idx in [10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 29u64] {
+            assert r_http.may_match[idx] == 0u8
+        }
+        for idx in [20u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 30u64] {
+            assert r_http.may_match[idx] == 1u8
+        }
+
+        // (C) `dns`: keeps frame 1 (idx 0 -> conversation closure pulls 0..9 because frame 1 is part of conv 0!),
+        // plus DNS-UDP/53 (13), DNS-TCP/53 (14), DNS-heur-UDP/1053 (15), and all unsettled (20..28, 30);
+        // prunes TCP/443 (10..12), NTP/123 (16), ARP (17), ICMP-echo (18), 1-VLAN TCP/80 (19), IPv6-443 (29)!
+        let g_dns = vamptap.over.compile_guard("dns")
+        let r_dns = match vamptap.over.scan_capture_guard(cap_buf, g_dns, dns_cfg.clone()) {
+            .Some(r) => move r
+            .None => { std.test.fail_msg("expected Some for dns"); return }
+        }
+        assert r_dns.may_match[0u64] == 1u8 // frame 1 always kept!
+        assert r_dns.may_match[13u64] == 1u8 // UDP/53
+        assert r_dns.may_match[14u64] == 1u8 // TCP/53
+        assert r_dns.may_match[15u64] == 1u8 // heuristic DNS on UDP/1053
+        for idx in [10u64, 11u64, 12u64, 16u64, 17u64, 18u64, 19u64, 29u64] {
+            assert r_dns.may_match[idx] == 0u8
+        }
+        for idx in [20u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 30u64] {
+            assert r_dns.may_match[idx] == 1u8
+        }
+
+        // (D) `ip.src == 172.16.0.5`: keeps frame 1 + 1-VLAN HTTP (19) + unsettled, prunes 192.168.1.* and IPv6
+        let g_ip = vamptap.over.compile_guard("ip.src == 172.16.0.5")
+        let r_ip = match vamptap.over.scan_capture_guard(cap_buf, g_ip, dns_cfg.clone()) {
+            .Some(r) => move r
+            .None => { std.test.fail_msg("expected Some for ip.src"); return }
+        }
+        assert r_ip.may_match[0u64] == 1u8
+        assert r_ip.may_match[19u64] == 1u8
+        for idx in [10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 29u64] {
+            assert r_ip.may_match[idx] == 0u8
+        }
+        for idx in [20u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 30u64] {
+            assert r_ip.may_match[idx] == 1u8
+        }
+
+        // (E) `ipv6.addr == 2001:db8::/32`: keeps frame 1 + settled IPv6 (29) + unsettled (30, etc.); prunes unrelated IPv4
+        let g_v6 = vamptap.over.compile_guard("ipv6.addr == 2001:db8::/32")
+        let r_v6 = match vamptap.over.scan_capture_guard(cap_buf, g_v6, dns_cfg.clone()) {
+            .Some(r) => move r
+            .None => { std.test.fail_msg("expected Some for ipv6.addr"); return }
+        }
+        assert r_v6.may_match[29u64] == 1u8
+        assert r_v6.may_match[30u64] == 1u8
+        for idx in [10u64, 11u64, 12u64, 16u64, 17u64, 18u64, 19u64] {
+            assert r_v6.may_match[idx] == 0u8
+        }
+    }
+
+    // PCAPNG containing a Decryption Secrets Block (DSB) MUST fail open (return None)!
+    let pcapng_dsb = build_pcapng_le(frames.clone(), true)
+    assert vamptap.over.scan_capture_guard(pcapng_dsb.view_of(), vamptap.over.compile_guard("tcp.port == 80"), dns_cfg.clone()) is .None
+
+    // Truncated/cut-short PCAP MUST fail open (return None)!
+    let cut_pcap = pcap_buf[0u64..(pcap_buf.len() - 5u64)].to_vec()
+    assert vamptap.over.scan_capture_guard(cut_pcap.view_of(), vamptap.over.compile_guard("tcp.port == 80"), dns_cfg.clone()) is .None
+}
+
+// ============================================================================
+// 3. Runtime rt.Cx Tests: VAMPTAP_NO_GUARD, output_fields gate, bitset, RowCache
+// ============================================================================
+
+test "VAMPTAP_NO_GUARD=1 disables guard preparation cleanly" {
+    provide { rt.NoOs, ws.call.All } {
+        let c = rt.Cx.new_machine([])
+        c.load_environ(std.bytes.of_str("VAMPTAP_NO_GUARD=1\0"))
+        let cf = c.malloc(600u32)
+        c.zero(cf, 600u32)
+        let df_txt = put(mut c, "tcp.port == 80")
+        let h = try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 99u32 }
+        assert h == 0u32
+
+        let known = c.malloc(32u32)
+        c.zero(known, 32u32)
+        let ok = try { c.vt_guard_rescan_prepare(cf, 10u32, known)? } catch { rt.Thrown { .. } => true }
+        assert !ok
+    }
+}
+
+test "vt_guard_output_fields_safe rejects stream-index and order-dependent fields" {
+    provide { rt.NoOs, ws.call.All } {
+        let c = new_machine()
+        // Build mock output_fields_t (+8 = GPtrArray*, +31 = includes_col_fields)
+        let of = c.malloc(40u32)
+        c.zero(of, 40u32)
+        let arr = c.malloc(16u32)
+        let pdata = c.malloc(16u32)
+        c.set_u32(of + 8u32, arr)
+        c.set_u32(arr, pdata)
+        c.set_u32(arr + 4u32, 2u32)
+
+        // Safe fields: frame.number, dns.qry.name
+        c.set_u32(pdata, put(mut c, "frame.number"))
+        c.set_u32(pdata + 4u32, put(mut c, "dns.qry.name"))
+        assert c.vt_guard_output_fields_safe(of)
+
+        // Unsafe: tcp.stream
+        c.set_u32(pdata + 4u32, put(mut c, "tcp.stream"))
+        assert !c.vt_guard_output_fields_safe(of)
+
+        // Unsafe: udp.stream
+        c.set_u32(pdata + 4u32, put(mut c, "udp.stream"))
+        assert !c.vt_guard_output_fields_safe(of)
+
+        // Unsafe: frame.time_delta_displayed
+        c.set_u32(pdata + 4u32, put(mut c, "frame.time_delta_displayed"))
+        assert !c.vt_guard_output_fields_safe(of)
+
+        // Unsafe: includes_col_fields == true
+        c.set_u32(pdata + 4u32, put(mut c, "ip.src"))
+        c.set_bool(of + 31u32, true)
+        assert !c.vt_guard_output_fields_safe(of)
+    }
+}
+
+test "vt_guard_may_match fails open on invalid handles and obeys bitset" {
+    provide { rt.NoOs, ws.call.All } {
+        let c = new_machine()
+        assert c.vt_guard_may_match(0u32, 5u32)
+        // Manually populate a bitset handle for 10 frames: keep frames 1, 3, 10; skip 2, 4..9
+        let h = c.malloc(12u32)
+        c.zero(h, 12u32)
+        c.set_u32(h, 0x56544744u32) // GUARD_MAGIC
+        c.set_u32(h + 4u32, 10u32)
+        // Bits (0-indexed): 0 (frame 1), 2 (frame 3), 9 (frame 10)
+        c.set_u8(h + 8u32, 0x05u8) // bits 0, 2
+        c.set_u8(h + 9u32, 0x02u8) // bit 1 of byte 1 = idx 9 (frame 10)
+
+        assert c.vt_guard_may_match(h, 1u32)
+        assert !c.vt_guard_may_match(h, 2u32)
+        assert c.vt_guard_may_match(h, 3u32)
+        assert !c.vt_guard_may_match(h, 4u32)
+        assert !c.vt_guard_may_match(h, 9u32)
+        assert c.vt_guard_may_match(h, 10u32)
+        // Out-of-range frame fails open:
+        assert c.vt_guard_may_match(h, 11u32)
+
+        c.vt_guard_finish(h)
+        // After finish, stale pointer fails open (magic cleared)
+        assert c.vt_guard_may_match(0u32, 2u32)
+    }
+}
+
+test "GUI row cache stores, retrieves, grows, removes, and clears cleanly inside rt.Cx" {
+    provide { rt.NoOs, ws.call.All } {
+        let c = new_machine()
+        assert vamptap.over.row_cache_len(c) == 0u32
+        assert vamptap.over.row_cache_cell(c, 1u32, 0u64) is .None
+
+        // Insert 700 rows (forces both entry-table growth and hash-bucket rehash > 1024)
+        for f in 1u32..701u32 {
+            vamptap.over.row_cache_store_cells(mut c, f, ["$f", "10.0.0.1", "HTTP", "GET /p$f"], 1000u64)
+        }
+        assert vamptap.over.row_cache_len(c) == 700u32
+        assert vamptap.over.row_cache_cell(c, 1u32, 0u64) == .Some("1")
+        assert vamptap.over.row_cache_cell(c, 1u32, 3u64) == .Some("GET /p1")
+        assert vamptap.over.row_cache_cell(c, 700u32, 2u64) == .Some("HTTP")
+        assert vamptap.over.row_cache_cell(c, 700u32, 3u64) == .Some("GET /p700")
+        assert vamptap.over.row_cache_cell(c, 701u32, 0u64) is .None
+
+        // Single-frame remove (e.g. mark/unmark frame)
+        vamptap.over.row_cache_remove(mut c, 42u32)
+        assert vamptap.over.row_cache_cell(c, 42u32, 0u64) is .None
+        assert vamptap.over.row_cache_cell(c, 43u32, 0u64) == .Some("43")
+
+        // Fresh adoption toggle
+        assert !vamptap.over.row_cache_take_fresh(mut c)
+        vamptap.over.row_cache_set_fresh(mut c, true)
+        assert vamptap.over.row_cache_take_fresh(mut c)
+        assert !vamptap.over.row_cache_take_fresh(mut c)
+
+        // Budget enforcement
+        vamptap.over.row_cache_store_cells(mut c, 999u32, ["999"], 700u64)
+        assert vamptap.over.row_cache_cell(c, 999u32, 0u64) is .None
+
+        // Clear frees all memory and bumps generation
+        let g0 = vamptap.over.row_cache_gen(c)
+        vamptap.over.row_cache_clear(mut c)
+        assert vamptap.over.row_cache_len(c) == 0u32
+        assert vamptap.over.row_cache_gen(c) == g0 + 1u32
+        assert vamptap.over.row_cache_cell(c, 1u32, 0u64) is .None
+    }
+}
+
+test "big-endian pcap, nano pcap, and fragment/ICMP-quote conversation closure" {
+    let c1 = ip4_u32(10u8, 1u8, 2u8, 3u8)
+    let s1 = ip4_u32(10u8, 1u8, 2u8, 4u8)
+    let c2 = ip4_u32(192u8, 0u8, 2u8, 1u8)
+    let s2 = ip4_u32(192u8, 0u8, 2u8, 2u8)
+
+    let frames: Vec<Vec<u8>> = []
+    // idx 0: ARP (frame 1 always kept)
+    frames.push(make_arp_pkt())
+    // idx 1: unfragmented TCP/443 SYN (belongs to conv A)
+    frames.push(make_tcp_pkt(c1, s1, 40000u16, 443u16, b"syn", 0u64))
+    // idx 2: IPv4 first fragment of conv A (MF=1, off=0, TCP header 40000->443) -> UNSETTLED + pulls idx 1!
+    let frag_tcp = std.bytes.Bytes.with_capacity(20u64)
+    push_be16(mut frag_tcp, 40000u16); push_be16(mut frag_tcp, 443u16)
+    for _ in 0u64..16u64 { frag_tcp.push_byte(0u8) }
+    frames.push(make_ipv4_frag(c1, s1, true, 0u16, frag_tcp.view_of()))
+    // idx 3: unfragmented TCP/8443 packet (belongs to conv B)
+    frames.push(make_tcp_pkt(c2, s2, 41000u16, 8443u16, b"data", 0u64))
+    // idx 4: ICMP Destination Unreachable quoting conv B (41000->8443) -> UNSETTLED + pulls idx 3!
+    frames.push(make_icmp_unreach_quoting_tcp(s2, c2, c2, s2, 41000u16, 8443u16))
+    // idx 5: completely unrelated TCP/22 packet -> MUST be pruned!
+    frames.push(make_tcp_pkt(c2, s2, 42000u16, 22u16, b"ssh", 0u64))
+
+    // Build big-endian nanosecond PCAP (magic 0xa1b23c4d)
+    let o = std.bytes.Bytes.with_capacity(512u64)
+    push_be32(mut o, 0xa1b23c4du32)
+    push_be16(mut o, 2u16); push_be16(mut o, 4u16)
+    push_be32(mut o, 0u32); push_be32(mut o, 0u32)
+    push_be32(mut o, 65535u32)
+    push_be32(mut o, 1u32)
+    for i in 0u64..frames.len() {
+        let f = frames[i].view_of()
+        push_be32(mut o, (1700000000u64 + i).to_u32())
+        push_be32(mut o, 0u32)
+        push_be32(mut o, f.len().to_u32())
+        push_be32(mut o, f.len().to_u32())
+        o.push_bytes(f)
+    }
+
+    let g = vamptap.over.compile_guard("tcp.port == 80")
+    let res = match vamptap.over.scan_capture_guard(o.view_of(), g, vamptap.over.DnsConfig.defaults()) {
+        .Some(r) => move r
+        .None => { std.test.fail_msg("expected Some for BE nano pcap"); return }
+    }
+    assert res.count == 6u32
+    assert res.may_match[0u64] == 1u8 // frame 1
+    assert res.may_match[1u64] == 1u8 // pulled in by first-fragment conv A!
+    assert res.may_match[2u64] == 1u8 // IPv4 first fragment (unsettled)
+    assert res.may_match[3u64] == 1u8 // pulled in by ICMP-quoted conv B!
+    assert res.may_match[4u64] == 1u8 // ICMP Destination Unreachable (unsettled)
+    assert res.may_match[5u64] == 0u8 // unrelated TCP/22 pruned!
+}
+
+test "vt_guard_tshark_prepare and vt_guard_rescan_prepare enforce all live safety gates" {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let c1 = ip4_u32(10u8, 0u8, 0u8, 1u8)
+        let s1 = ip4_u32(10u8, 0u8, 0u8, 2u8)
+        let frames: Vec<Vec<u8>> = [
+            make_tcp_pkt(c1, s1, 50000u16, 80u16, b"GET / HTTP/1.1", 0u64),
+            make_tcp_pkt(c1, s1, 50001u16, 443u16, b"tls", 0u64),
+            make_arp_pkt(),
+            make_tcp_pkt(s1, c1, 80u16, 50000u16, b"HTTP/1.1 200 OK", 0u64)
+        ]
+        let pcap = build_pcap_le(frames)
+        let path = "/tmp/vt_guard_test_${rt.Os.pid()}.pcap"
+        let fd = rt.Os.open(std.bytes.of_str(path), 0x200i32 | 0x400i32 | 1i32, 0o600u32)
+        assert fd >= 0i32
+        let w = rt.Os.write(fd, pcap.view_of())
+        let _ = rt.Os.close(fd)
+        assert w == pcap.len().to_i64()
+
+        let c = new_machine()
+        let cf = c.malloc(600u32)
+        c.zero(cf, 600u32)
+        c.set_u32(cf + ws.at_of.capture_file_filename, put(mut c, path))
+        c.set_u32(cf + ws.at_of.capture_file_dfcode, 0x1234u32) // non-zero dummy dfcode (stubs return safe defaults)
+        let df_txt = put(mut c, "tcp.port == 80 && http")
+
+        // (1) Valid summary call: guard activates, keeps frames 1 & 4, prunes frames 2 & 3!
+        let h = try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 0u32 }
+        assert h != 0u32
+        assert c.vt_guard_may_match(h, 1u32)
+        assert !c.vt_guard_may_match(h, 2u32)
+        assert !c.vt_guard_may_match(h, 3u32)
+        assert c.vt_guard_may_match(h, 4u32)
+        c.vt_guard_finish(h)
+
+        // (2) print_details == true (-V) -> disabled (0)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, true, 1i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        // (3) output_action == 4 (JSON) or 2 (XML) -> disabled (0)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 4i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 2i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        // (4) resolv_flags != 0 -> disabled (0)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 2u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        // (5) compression_type != 0 -> disabled (0)
+        c.set_u32(cf + ws.at_of.capture_file_compression_type, 1u32)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        c.set_u32(cf + ws.at_of.capture_file_compression_type, 0u32)
+        // (6) rfcode != 0 -> disabled (0)
+        c.set_u32(cf + ws.at_of.capture_file_rfcode, 0x5678u32)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        c.set_u32(cf + ws.at_of.capture_file_rfcode, 0u32)
+        // (7a) Wireshark 5.0.1 default COL_DELTA_TIME_DIS (%Gt) is exact under sequential guard -> allowed
+        let cols = c.malloc(ws.at_of.size_col_item_t)
+        c.zero(cols, ws.at_of.size_col_item_t)
+        c.set_u32(cols + ws.at_of.col_item_t_col_fmt, ws.at_of.COL_DELTA_TIME_DIS)
+        c.set_i32(cf + ws.at_of.capture_file_cinfo + ws.at_of.epan_column_info_num_cols, 1i32)
+        c.set_u32(cf + ws.at_of.capture_file_cinfo + ws.at_of.epan_column_info_columns, cols)
+        let h_dt = try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 0u32 }
+        assert h_dt != 0u32
+        c.vt_guard_finish(h_dt)
+        // (7b) Stream-index custom column (`tcp.stream`) -> disabled (0)
+        let cf_name = c.malloc(16u32)
+        c.m.copy_from_slice(cf_name.to_u64(), b"tcp.stream\0", 0u64, 11u64)
+        c.set_u32(cols + ws.at_of.col_item_t_col_fmt, ws.at_of.COL_CUSTOM)
+        c.set_u32(cols + ws.at_of.col_item_t_col_custom_fields, cf_name)
+        assert (try { c.vt_guard_tshark_prepare(cf, df_txt, false, 1i32, 0u32)? } catch { rt.Thrown { .. } => 1u32 }) == 0u32
+        c.set_i32(cf + ws.at_of.capture_file_cinfo + ws.at_of.epan_column_info_num_cols, 0i32)
+
+        // (8) vt_guard_rescan_prepare populates known[i]=1 ONLY for pruned frames (2, 3), leaving candidates (1, 4) at 0!
+        c.set_u32(cf + ws.at_of.capture_file_dfilter, df_txt)
+        let known = c.malloc(16u32)
+        c.zero(known, 16u32)
+        // Passive GUI wlan_radio_timeline tap (when wlan_radio.timeline pref is false) does not block guard;
+        // enabling wlan_radio.timeline or adding any other tap listener DOES block guard!
+        let tl_radio = c.malloc(44u32)
+        c.zero(tl_radio, 44u32)
+        c.set_u32(tl_radio + 32u32, ws.f.cb_radio_packet)
+        c.set_u32(ws.at.epan_tap_rw + 80016u32, tl_radio)
+        c.set_bool(ws.at.packet_ieee80211_radio_rw + 4670u32, false)
+        assert !vamptap.over.has_blocking_gui_tap_listener(c)
+        let ok = try { c.vt_guard_rescan_prepare(cf, 4u32, known)? } catch { rt.Thrown { .. } => false }
+        assert ok
+        assert c.u8(known + 1u32) == 0u8 // frame 1 candidate
+        assert c.u8(known + 2u32) == 1u8 // frame 2 pruned
+        assert c.u8(known + 3u32) == 1u8 // frame 3 pruned
+        assert c.u8(known + 4u32) == 0u8 // frame 4 candidate
+        // Enabling wlan_radio.timeline -> blocks guard!
+        c.set_bool(ws.at.packet_ieee80211_radio_rw + 4670u32, true)
+        assert vamptap.over.has_blocking_gui_tap_listener(c)
+        c.zero(known, 16u32)
+        assert !(try { c.vt_guard_rescan_prepare(cf, 4u32, known)? } catch { rt.Thrown { .. } => true })
+        c.set_bool(ws.at.packet_ieee80211_radio_rw + 4670u32, false)
+        // Adding any other tap listener -> blocks guard!
+        let tl_other = c.malloc(44u32)
+        c.zero(tl_other, 44u32)
+        c.set_u32(tl_other + 32u32, 0x123456u32)
+        c.set_u32(tl_other, tl_radio)
+        c.set_u32(ws.at.epan_tap_rw + 80016u32, tl_other)
+        assert vamptap.over.has_blocking_gui_tap_listener(c)
+        c.set_u32(ws.at.epan_tap_rw + 80016u32, 0u32)
+        // Mismatched frames_count MUST fail open!
+        c.zero(known, 16u32)
+        assert !(try { c.vt_guard_rescan_prepare(cf, 5u32, known)? } catch { rt.Thrown { .. } => true })
+
+        let _ = rt.Os.unlink(std.bytes.of_str(path))
+    }
+}

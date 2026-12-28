@@ -1,0 +1,473 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A table as text, CSV, YAML, JSON, XML and HTML, as Wireshark's different windows write it: ui/qt/widgets/traffic_tree.cpp,
+// ui/qt/utils/stat_table_exporter.cpp, epan/stats_tree.c, ui/qt/protocol_hierarchy_dialog.cpp and ui/qt/packet_list.cpp,
+// Copyright 1998 Gerald Combs and others.
+//
+// Two things are better than there: a quote in a CSV text is doubled, and the columns of a report in plain text stand under
+// each other.
+
+namespace vamptap.table
+
+/// `rows` and `columns` are places in the sheet, in the order they shall have. `raw`: numbers in full.
+pub fn write_table(s: vamptap.data.Sheet, columns: [u32], rows: [u32], how: Copies, form: Form, raw: bool, title: str, file: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(rows.len() * columns.len() * 12u64 + 256u64)
+    match form {
+        .Json => put_json(mut o, s, columns, rows, raw)
+        .Html => put_html(mut o, s, columns, rows)
+        .Text => match how {
+            .Stats => stats_text(mut o, s, columns, rows, title)
+            .Report | .Hierarchy => report_text(mut o, s, columns, rows, title, file)
+            .Padded { widths } => { pad_line(mut o, s, columns, .None, widths); for r in rows { pad_line(mut o, s, columns, .Some(r), widths) } }
+            _ => put_tabs(mut o, s, columns, rows)
+        }
+        .Xml => match how { .Stats => stats_xml(mut o, s, columns, rows), _ => report_xml(mut o, s, columns, rows, title) }
+        .Csv => match how {
+            .Stats => stats_csv(mut o, s, columns, rows)
+            .Traffic => { put_heads(mut o, s, columns, false); put_csv(mut o, s, columns, rows, raw, false) }
+            .Packets => put_csv(mut o, s, columns, rows, false, true)
+            _ => { put_heads(mut o, s, columns, true); put_csv(mut o, s, columns, rows, true, false) }
+        }
+        .Yaml => match how {
+            .Stats => stats_yaml(mut o, s, columns, rows)
+            .Traffic => traffic_yaml(mut o, s, columns, rows, raw)
+            .Hierarchy | .Values => values_yaml(mut o, s, columns, rows)
+            .Packets => packets_yaml(mut o, s, columns, rows, file)
+            .Report | .Padded { .. } => report_yaml(mut o, s, columns, rows, title, file)
+        }
+    }
+    o.into_str_lossy()
+}
+
+// ----------------------------------------------------------------------------
+// Cells
+// ----------------------------------------------------------------------------
+
+/// Whether a cell is written as a number, without quotes.
+priv fn is_plain(s: vamptap.data.Sheet, row: u64, c: u64) -> bool { s.columns[c].unit.is_number() && !std.f64.is_nan(s.num(row, c)) }
+
+/// The bytes of a text in quotes, with quotes in it written twice.
+priv fn put_quoted(mut o: std.bytes.Bytes, text: [u8]) {
+    o.push_byte(34u8)
+    for b in text { if b == 34u8 { o.push_byte(34u8) }; o.push_byte(b) }
+    o.push_byte(34u8)
+}
+
+/// For XML and HTML.
+priv fn put_safe(mut o: std.bytes.Bytes, text: [u8], ticks: bool) {
+    for b in text {
+        match b {
+            60u8 => o.push_str("&lt;")
+            62u8 => o.push_str("&gt;")
+            38u8 => o.push_str("&amp;")
+            34u8 => o.push_str("&quot;")
+            39u8 => if ticks { o.push_str("&#x27;") } else { o.push_byte(b) }
+            _ => o.push_byte(b)
+        }
+    }
+}
+
+priv fn owned(text: str) -> Vec<u8> { let v: Vec<u8> = []; v.push_str(text); v }
+
+priv fn cell(s: vamptap.data.Sheet, row: u64, c: u64, raw: bool) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(24u64)
+    s.put_words(mut o, row, c, raw)
+    std.bytes.Bytes.into_vec(move o)
+}
+
+// ----------------------------------------------------------------------------
+// CSV, and text with tabs
+// ----------------------------------------------------------------------------
+
+priv fn put_heads(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], quoted: bool) {
+    for k in 0u64..columns.len() {
+        if k > 0u64 { o.push_byte(44u8) }
+        let t = s.columns[columns[k].to_u64()].title
+        if quoted { put_quoted(mut o, std.bytes.of_str(t)) } else { o.push_str(t) }
+    }
+    o.push_byte(10u8)
+}
+
+/// Texts in quotes, numbers without. `all`: everything in quotes, as the packet list does.
+priv fn put_csv(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], raw: bool, all: bool) {
+    for r in rows {
+        let row = r.to_u64()
+        for k in 0u64..columns.len() {
+            if k > 0u64 { o.push_byte(44u8) }
+            let c = columns[k].to_u64()
+            if raw && !all && is_plain(s, row, c) { s.put_words(mut o, row, c, true) } else { put_quoted(mut o, cell(s, row, c, raw)) }
+        }
+        o.push_byte(10u8)
+    }
+}
+
+priv fn put_tabs(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    for r in rows {
+        for k in 0u64..columns.len() {
+            if k > 0u64 { o.push_byte(9u8) }
+            s.put_words(mut o, r.to_u64(), columns[k].to_u64(), false)
+        }
+        o.push_byte(10u8)
+    }
+}
+
+/// Rows with each column as wide as it is said to be, two spaces between them.
+fn padded_text(s: vamptap.data.Sheet, columns: [u32], rows: [u32], widths: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(rows.len() * columns.len() * 20u64 + 16u64)
+    for r in rows { pad_line(mut o, s, columns, .Some(r), widths) }
+    o.into_str_lossy()
+}
+/// One line: a row, or the titles.
+priv fn pad_line(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], row: Option<u32>, widths: [u8]) {
+    for k in 0u64..columns.len() {
+        if k > 0u64 { o.push_str("  ") }
+        let c = columns[k].to_u64()
+        let text: str = if row is .Some(r) { s.words(r.to_u64(), c) } else { s.columns[c].title.clone() }
+        o.push_str(text)
+        let room = if c < widths.len() { widths[c].to_u64() } else { 0u64 }
+        let long: u64 = 0u64
+        for _ in text.chars() { long += 1u64 }
+        for _ in long..room { o.push_byte(32u8) }
+    }
+    o.push_byte(10u8)
+}
+
+// ----------------------------------------------------------------------------
+// YAML
+// ----------------------------------------------------------------------------
+
+priv fn traffic_yaml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], raw: bool) {
+    o.push_str("---\n")
+    for r in rows {
+        o.push_str("-\n")
+        for c in columns {
+            o.push_str(" - ")
+            o.push_str(s.columns[c.to_u64()].title)
+            o.push_str(": ")
+            s.put_words(mut o, r.to_u64(), c.to_u64(), raw)
+            o.push_byte(10u8)
+        }
+    }
+}
+
+/// Values only; the first item has the names of the columns.
+priv fn values_yaml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    o.push_str("---\n-\n")
+    for c in columns { o.push_str(" - "); o.push_str(s.columns[c.to_u64()].title); o.push_byte(10u8) }
+    for r in rows {
+        o.push_str("-\n")
+        for c in columns { o.push_str(" - "); s.put_words(mut o, r.to_u64(), c.to_u64(), true); o.push_byte(10u8) }
+    }
+}
+
+priv fn packets_yaml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], file: str) {
+    for k in 0u64..rows.len() {
+        if k > 0u64 { o.push_byte(10u8) }
+        let row = rows[k].to_u64()
+        o.push_str("----\n# Packet ")
+        o.push_u64(if row < s.frame.len() { s.frame[row].to_u64() } else { row + 1u64 })
+        o.push_str(" from ")
+        o.push_str(file)
+        o.push_byte(10u8)
+        for c in columns { o.push_str("- "); s.put_words(mut o, row, c.to_u64(), false); o.push_byte(10u8) }
+    }
+}
+
+priv fn report_yaml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], title: str, file: str) {
+    o.push_str("---\nDescription: \"")
+    o.push_str(title)
+    o.push_str("\"\nFile: \"")
+    o.push_str(file)
+    o.push_str("\"\nItems:\n")
+    for r in rows {
+        for k in 0u64..columns.len() {
+            let c = columns[k].to_u64()
+            o.push_str(if k == 0u64 { "  - " } else { "    " })
+            o.push_str(s.columns[c].title)
+            o.push_str(": ")
+            if is_plain(s, r.to_u64(), c) { s.put_words(mut o, r.to_u64(), c, true) } else { o.push_byte(34u8); s.put_words(mut o, r.to_u64(), c, true); o.push_byte(34u8) }
+            o.push_byte(10u8)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// JSON and HTML
+// ----------------------------------------------------------------------------
+
+/// A list of objects. All values are texts and the names are in alphabetical order, as Qt writes them.
+priv fn put_json(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], raw: bool) {
+    let by_name: Vec<u32> = columns.to_vec()
+    by_name.sort_by(|a, b| std.bytes.of_str(s.columns[a.to_u64()].title).cmp(std.bytes.of_str(s.columns[b.to_u64()].title)))
+    o.push_str("[\n")
+    for k in 0u64..rows.len() {
+        o.push_str("    {\n")
+        for j in 0u64..by_name.len() {
+            let c = by_name[j].to_u64()
+            o.push_str("        ")
+            put_json_text(mut o, std.bytes.of_str(s.columns[c].title))
+            o.push_str(": ")
+            put_json_text(mut o, cell(s, rows[k].to_u64(), c, raw))
+            o.push_str(if j + 1u64 < by_name.len() { ",\n" } else { "\n" })
+        }
+        o.push_str(if k + 1u64 < rows.len() { "    },\n" } else { "    }\n" })
+    }
+    o.push_str("]\n")
+}
+
+priv fn put_json_text(mut o: std.bytes.Bytes, text: [u8]) {
+    o.push_byte(34u8)
+    for b in text {
+        match b {
+            34u8 => o.push_str("\\\"")
+            92u8 => o.push_str("\\\\")
+            10u8 => o.push_str("\\n")
+            13u8 => o.push_str("\\r")
+            9u8 => o.push_str("\\t")
+            _ => if b < 32u8 { o.push_str("\\u00"); o.push_byte(b"0123456789abcdef"[(b >> 4u8).to_u64()]); o.push_byte(b"0123456789abcdef"[(b & 15u8).to_u64()]) } else { o.push_byte(b) }
+        }
+    }
+    o.push_byte(34u8)
+}
+
+/// A page with a table in the rows' own colours.
+priv fn put_html(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    o.push_str("<style>table{font-family:monospace;font-size:10pt;}th{background-color:#000000;color:#ffffff;text-align:left;}th,td{padding:5pt}</style>\n<table>\n<tr>")
+    for c in columns { o.push_str("<th>"); put_safe(mut o, std.bytes.of_str(s.columns[c.to_u64()].title), false); o.push_str("</th>") }
+    o.push_str("</tr>\n")
+    for r in rows {
+        let row = r.to_u64()
+        o.push_str("<tr")
+        if row < s.ink.len() && s.ink[row] is .Exact { fg, bg } {
+            o.push_str(" style=\"background-color:#")
+            put_hex(mut o, bg)
+            o.push_str(";color:#")
+            put_hex(mut o, fg)
+            o.push_str(";\"")
+        }
+        o.push_byte(62u8)
+        for c in columns {
+            o.push_str(if s.columns[c.to_u64()].unit.is_number() { "<td style=\"text-align:right;\">" } else { "<td style=\"text-align:left;\">" })
+            put_safe(mut o, cell(s, row, c.to_u64(), false), false)
+            o.push_str("</td>")
+        }
+        o.push_str("</tr>\n")
+    }
+    o.push_str("</table>\n")
+}
+
+priv fn put_hex(mut o: std.bytes.Bytes, v: u32) { for k in 0u32..6u32 { o.push_byte(b"0123456789abcdef"[((v >> (20u32 - k * 4u32)) & 15u32).to_u64()]) } }
+
+// ----------------------------------------------------------------------------
+// Reports of counters
+// ----------------------------------------------------------------------------
+
+/// How many letters a text has: what stands under what is counted in letters, not in bytes.
+priv fn letters_in(text: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for b in text { if b & 0xC0u8 != 0x80u8 { n += 1u64 } }
+    n
+}
+
+priv fn put_many(mut o: std.bytes.Bytes, b: u8, n: u64) { for _ in 0u64..n { o.push_byte(b) } }
+
+/// A cell of a plain report: fractions have six places.
+priv fn report_cell(s: vamptap.data.Sheet, row: u64, c: u64) -> Vec<u8> {
+    if is_plain(s, row, c) {
+        let n = s.num(row, c)
+        if !(s.columns[c].unit is .Count) && !(s.columns[c].unit is .Bytes) && n != n.round() { return owned(std.text.fmt_f64_fixed_ties_even(n, 6u64)) }
+    }
+    cell(s, row, c, true)
+}
+
+priv fn report_text(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], title: str, file: str) {
+    let wide: Vec<u64> = []
+    let all: u64 = 0u64
+    for c in columns {
+        let w = letters_in(std.bytes.of_str(s.columns[c.to_u64()].title))
+        for r in rows { w = vamptap.max64(w, letters_in(report_cell(s, r.to_u64(), c.to_u64()))) }
+        wide.push(w)
+        all += w + 2u64
+    }
+    all = vamptap.sat_sub(all, 2u64)
+    put_many(mut o, 61u8, all)
+    o.push_byte(10u8)
+    o.push_str(title)
+    o.push_str(" - ")
+    o.push_str(file)
+    o.push_str(":\n")
+    for k in 0u64..columns.len() {
+        let c = columns[k].to_u64()
+        put_padded(mut o, std.bytes.of_str(s.columns[c].title), wide[k], s.columns[c].unit.is_number(), k, columns.len())
+    }
+    put_many(mut o, 45u8, all)
+    o.push_byte(10u8)
+    for r in rows {
+        for k in 0u64..columns.len() {
+            let c = columns[k].to_u64()
+            put_padded(mut o, report_cell(s, r.to_u64(), c), wide[k], is_plain(s, r.to_u64(), c), k, columns.len())
+        }
+    }
+    put_many(mut o, 45u8, all)
+    o.push_byte(10u8)
+}
+
+/// A cell of a line in columns: numbers at the right, texts at the left, nothing behind the last text.
+priv fn put_padded(mut o: std.bytes.Bytes, text: [u8], wide: u64, right: bool, k: u64, n: u64) {
+    let room = vamptap.sat_sub(wide, letters_in(text))
+    if right { put_many(mut o, 32u8, room) }
+    o.push_bytes(text)
+    if k + 1u64 == n { o.push_byte(10u8); return }
+    if !right { put_many(mut o, 32u8, room) }
+    o.push_str("  ")
+}
+
+priv fn report_xml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], title: str) {
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<table>\n<title>")
+    put_safe(mut o, std.bytes.of_str(title), false)
+    o.push_str("</title>\n<thead>\n<row>\n")
+    for c in columns { put_entry(mut o, std.bytes.of_str(s.columns[c.to_u64()].title)) }
+    o.push_str("</row>\n</thead>\n<tbody>\n")
+    for r in rows {
+        o.push_str("<row>\n")
+        for c in columns { put_entry(mut o, cell(s, r.to_u64(), c.to_u64(), true)) }
+        o.push_str("</row>\n")
+    }
+    o.push_str("</tbody>\n</table>\n")
+}
+
+priv fn put_entry(mut o: std.bytes.Bytes, text: [u8]) { o.push_str("  <entry>"); put_safe(mut o, text, false); o.push_str("</entry>\n") }
+
+// ----------------------------------------------------------------------------
+// Statistics trees
+// ----------------------------------------------------------------------------
+
+/// What stats_tree.c prints: the text of the library if there is one, or else the number without commas.
+priv fn stats_cell(s: vamptap.data.Sheet, row: u64, c: u64) -> Vec<u8> {
+    let b = s.bytes(row, c)
+    if b.len() > 0u64 || std.f64.is_nan(s.num(row, c)) { return b.to_vec() }
+    cell(s, row, c, s.columns[c].unit is .Count)
+}
+
+priv fn stats_text(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32], title: str) {
+    if columns.len() == 0u64 { return }
+    let first = columns[0u64].to_u64()
+    let wide: u64 = 0u64
+    for r in 0u64..s.len() { wide = vamptap.max64(wide, s.bytes(r, first).len() + s.deep(r) + 1u64) }
+    let all = wide + 14u64 * (columns.len() - 1u64)
+    o.push_byte(10u8)
+    put_many(mut o, 61u8, all)
+    o.push_byte(10u8)
+    o.push_str(title)
+    o.push_str(":\n")
+    for k in 0u64..columns.len() { put_wide(mut o, std.bytes.of_str(s.columns[columns[k].to_u64()].title), if k == 0u64 { wide } else { 13u64 }, k) }
+    o.push_byte(10u8)
+    put_many(mut o, 45u8, all)
+    o.push_byte(10u8)
+    for r in rows {
+        let d = s.deep(r.to_u64())
+        put_many(mut o, 32u8, d)
+        for k in 0u64..columns.len() { put_wide(mut o, stats_cell(s, r.to_u64(), columns[k].to_u64()), if k == 0u64 { vamptap.sat_sub(wide, d) } else { 13u64 }, k) }
+        o.push_byte(10u8)
+    }
+    o.push_byte(10u8)
+    put_many(mut o, 45u8, all)
+    o.push_byte(10u8)
+}
+
+priv fn put_wide(mut o: std.bytes.Bytes, text: [u8], wide: u64, k: u64) {
+    if k > 0u64 { o.push_byte(32u8) }
+    o.push_bytes(text)
+    put_many(mut o, 32u8, vamptap.sat_sub(wide, text.len()))
+}
+
+priv fn stats_csv(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    if columns.len() == 0u64 { return }
+    let first = columns[0u64].to_u64()
+    o.push_str("\"level\",\"parent\",")
+    for c in columns { put_quoted(mut o, std.bytes.of_str(s.columns[c.to_u64()].title)); o.push_byte(44u8) }
+    o.push_byte(10u8)
+    // The names of the rows above, one after the other.
+    let path: Vec<Vec<u8>> = []
+    for r in rows {
+        let row = r.to_u64()
+        let d = s.deep(row)
+        path.truncate(d)
+        o.push_u64(d)
+        o.push_str(",")
+        let above: Vec<u8> = []
+        for p in path { above.push(47u8); above.push_bytes(p) }
+        put_quoted(mut o, above)
+        o.push_byte(44u8)
+        put_quoted(mut o, s.bytes(row, first))
+        for k in 1u64..columns.len() { o.push_byte(44u8); o.push_bytes(stats_cell(s, row, columns[k].to_u64())) }
+        o.push_byte(10u8)
+        path.push(s.bytes(row, first).to_vec())
+    }
+}
+
+priv fn stats_yaml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    if columns.len() == 0u64 { return }
+    o.push_str("---\n")
+    for k in 0u64..rows.len() {
+        let row = rows[k].to_u64()
+        let d = s.deep(row)
+        put_many(mut o, 32u8, d * 4u64 - (if d > 0u64 { 2u64 } else { 0u64 }))
+        o.push_str(if d > 0u64 { "- Description: \"" } else { "Description: \"" })
+        o.push_bytes(s.bytes(row, columns[0u64].to_u64()))
+        o.push_str("\"\n")
+        for j in 1u64..columns.len() {
+            let text = stats_cell(s, row, columns[j].to_u64())
+            if text.len() == 0u64 { continue }
+            put_many(mut o, 32u8, d * 4u64)
+            o.push_str(s.columns[columns[j].to_u64()].title)
+            o.push_str(": ")
+            o.push_bytes(text)
+            o.push_byte(10u8)
+        }
+        if k + 1u64 < rows.len() && s.deep(rows[k + 1u64].to_u64()) > d { put_many(mut o, 32u8, d * 4u64); o.push_str("Items:\n") }
+    }
+}
+
+priv fn stats_xml(mut o: std.bytes.Bytes, s: vamptap.data.Sheet, columns: [u32], rows: [u32]) {
+    if columns.len() == 0u64 { return }
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    let open: u64 = 0u64
+    for r in rows {
+        let row = r.to_u64()
+        let d = s.deep(row)
+        while open > d { o.push_str("</stat-node>\n"); open -= 1u64 }
+        let name = s.bytes(row, columns[0u64].to_u64())
+        o.push_str("<stat-node name=\"")
+        put_safe(mut o, name, true)
+        o.push_str(if is_range(name) { "\" isrange=\"true\">\n" } else { "\">\n" })
+        for k in 1u64..columns.len() {
+            let c = columns[k].to_u64()
+            let tag: Vec<u8> = owned(s.columns[c].title)
+            for j in 0u64..tag.len() { if !in_tag(tag[j]) { tag[j] = 45u8 } }
+            o.push_byte(60u8)
+            o.push_bytes(tag)
+            o.push_byte(62u8)
+            o.push_bytes(stats_cell(s, row, c))
+            o.push_str("</")
+            o.push_bytes(tag)
+            o.push_str(">\n")
+        }
+        open = d + 1u64
+    }
+    while open > 0u64 { o.push_str("</stat-node>\n"); open -= 1u64 }
+}
+
+/// What clean_for_xml_tag() leaves alone.
+priv fn in_tag(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 58u8 || b == 95u8 || b >= 128u8 }
+
+/// `40-79`, `5120 and greater`: a row that counts a range of numbers.
+priv fn is_range(name: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < name.len() && name[i] >= 48u8 && name[i] <= 57u8 { i += 1u64 }
+    if i == 0u64 || i == name.len() { return false }
+    if name[i] != 45u8 { return name[i..name.len()] == b" and greater" }
+    for b in name[(i + 1u64)..name.len()] { if b < 48u8 || b > 57u8 { return false } }
+    true
+}

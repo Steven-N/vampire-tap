@@ -1,0 +1,280 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// UDP multicast streams, and TCP segments captured more than once
+// ============================================================================
+//
+//     multicast                     the streams; its second part is one row for all of them together, its third the levels
+//     tcp,dedup,STREAM              segments of a TCP stream that were seen more than once; `frame:N` for the stream of packet N.
+//                                   Its second part is one row with the number of the stream.
+//
+//     levels, `value` A B C D E     the burst interval, the burst and buffer alarms, the speeds one and all streams are emptied with
+//     stream, `value` N             another TCP stream
+//     filter                        the filter of the first key
+//
+// The counting is in multicast_count.blood. Rows and columns are from ui/qt/multicast_statistics_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// and tcp_dedup_dialog.cpp, Copyright 2026, Mark Stout <mark.stout@markstout.com>.
+// Screen: src/gui/screen/multicast.blood. Ledger: D-STAT-190 to 193.
+
+/// A multicast packet: seconds, nanoseconds, bytes, texts of the two addresses, ports, whether they are of IP version 6.
+priv const MC_SIZE: u32 = 40
+/// A packet of the TCP stream: seconds, nanoseconds, its number, which copy it is and of which packet, the words of its line.
+priv const DEDUP_SIZE: u32 = 32
+
+priv fn is_dedup(r: Report) -> bool { r.name.starts_with("tcp,") }
+
+fn multicast_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if is_dedup(r) {
+        if !dedup_wanted(mut c)? { return DEDUP_OFF }
+        let (_, which) = cut_at_comma(args)
+        let stream = if which.starts_with("frame:") { dedup_stream_of(mut c, which[6..which.len()])? } else { std.num.parse_u32(which) ?? 0u32 }
+        r.data = tape_new(mut c, DEDUP_SIZE)?
+        c.set_u32(r.data + TAPE_OWN, stream)
+        let tap = give_text(mut c, "tcp")
+        // The words of the line are only there when somebody asks for the columns.
+        let e = listen(mut c, mut r, tap, 2, ws.f.cb_tape_reset, ws.f.cb_dedup_packet)?
+        c.free(tap)
+        return e
+    }
+    r.data = tape_new(mut c, MC_SIZE)?
+    // `multicast,stat,FILTER` is how Wireshark's command line has it.
+    let (first, rest) = cut_at_comma(args)
+    if r.filter.is_empty() && first == "stat" { r.filter = rest }
+    let tap = give_text(mut c, "udp")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, ws.f.cb_multicast_packet)?
+    c.free(tap)
+    e
+}
+
+fn multicast_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if !is_dedup(r) { c.g_free(c.u32(r.data + TAPE_OWN))? }
+    tape_free(mut c, r.data)?
+}
+
+// ----------------------------------------------------------------------------
+// Multicast
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rt.Cx.cb_multicast_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, udp: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let to = pinfo + ws.at_of.packet_info_net_dst
+    let kind = c.u32(to + ws.at_of._address_type)
+    if (kind != ws.at_of.AT_IPv4 && kind != ws.at_of.AT_IPv6) || c.u32(to + ws.at_of._address_len) == 0 { return 0 }
+    // 224.0.0.0/4 and ff00::/8.
+    let begins = c.u8(c.u32(to + ws.at_of._address_data))
+    if if kind == ws.at_of.AT_IPv4 { begins & 0xF0 != 0xE0 } else { begins != 0xFF } { return 0 }
+    let pool = c.u32(pinfo + ws.at_of.packet_info_pool)
+    let a = c.address_to_str(pool, pinfo + ws.at_of.packet_info_net_src)?
+    let from = tape_keep(mut c, tape, a)?
+    let b = c.address_to_str(pool, to)?
+    let dest = tape_keep(mut c, tape, b)?
+    let p = tape_add(mut c, tape)?
+    let time = pinfo + ws.at_of.packet_info_rel_ts
+    c.set_u64(p, c.u64(time))
+    c.set_u32(p + 8, c.u32(time + 8))
+    // `uh_ulen`: with the header of UDP.
+    c.set_u32(p + 12, c.u32(udp + 4))
+    c.set_u32(p + 16, from)
+    c.set_u32(p + 20, dest)
+    c.set_u16(p + 24, c.u32(pinfo + ws.at_of.packet_info_srcport).to_u16())
+    c.set_u16(p + 26, c.u32(pinfo + ws.at_of.packet_info_destport).to_u16())
+    c.set_u32(p + 28, if kind == ws.at_of.AT_IPv6 { 1 } else { 0 })
+    1
+}
+
+/// A stream and what it is called.
+priv struct McRow { from: str, to: str, sport: u32, dport: u32, six: bool, of: McStream }
+
+@overflow(wrap)
+priv fn mc_levels(c: rt.Cx, tape: u32) -> McLevels {
+    let p = c.u32(tape + TAPE_OWN)
+    if p == 0 { return McLevels {} }
+    McLevels { interval: c.u32(p), burst: c.u32(p + 4), buffer: c.u32(p + 8), speed: c.u32(p + 12), all_speed: c.u32(p + 16) }
+}
+
+@overflow(wrap)
+priv fn mc_counted(c: rt.Cx, tape: u32) -> (Vec<McRow>, Option<McStream>) {
+    let l = mc_levels(c, tape)
+    let list: Vec<McRow> = []
+    let all = mc_new(McPacket { secs: 0, nsecs: 0, bytes: 0 })
+    let places: std.Map<(u32, u32, u32), u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * MC_SIZE
+        let packet = McPacket { secs: c.i64(p), nsecs: c.i32(p + 8), bytes: c.u32(p + 12) }
+        // The same text is kept once, so its place tells the address.
+        let name = (c.u32(p + 16), c.u32(p + 20), c.u32(p + 24))
+        let k = places.lookup(name) ?? list.len()
+        if k == list.len() {
+            let _ = places.insert(name, k)
+            list.push(McRow { from: text_at(c, c.u32(p + 16)), to: text_at(c, c.u32(p + 20)), sport: c.u16(p + 24).to_u32(), dport: c.u16(p + 26).to_u32(), six: c.u32(p + 28) != 0, of: mc_new(packet) })
+        }
+        list[k].of.add(packet, l, false)
+        if i == 0 { all = mc_new(packet) }
+        all.add(packet, l, true)
+    }
+    (move list, if n > 0 { .Some(move all) } else { .None })
+}
+
+fn multicast_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if is_dedup(r) { return dedup_body(mut c, r)? }
+    let l = mc_levels(c, r.data)
+    let (list, all) = mc_counted(c, r.data)
+    let f = Filler.new(mc_columns())
+    for k in 0..list.len() {
+        let x = list[k]
+        f.row(k + 1, 0)
+        f.text(x.from)
+        f.num(x.sport.to_f64())
+        f.text(x.to)
+        f.num(x.dport.to_f64())
+        mc_cells(mut f, x.of, l)
+    }
+    let whole = Filler.new(mc_columns())
+    if all is .Some(a) {
+        whole.row(1, 0)
+        whole.text("")
+        whole.none()
+        whole.text("")
+        whole.none()
+        mc_cells(mut whole, a, l)
+    }
+    let levels = Filler.new([col("level", "", .Count)])
+    for (k, n) in [(1u64, l.interval), (2u64, l.burst), (3u64, l.buffer), (4u64, l.speed), (5u64, l.all_speed)] { levels.row(k, 0); levels.num(n.to_f64()) }
+    [.Sheet { of: f.sheet }, .Sheet { of: whole.sheet }, .Sheet { of: levels.sheet }]
+}
+priv fn mc_columns() -> Vec<vamptap.data.Column> {
+    [
+        col("source", "Source Address", .Text), col("sport", "Source Port", .Real { digits: 0 }), col("target", "Destination Address", .Text), col("dport", "Destination Port", .Real { digits: 0 })
+        col("packets", "Packets", .Count), col("rate", "Packets/s", .Real { digits: 2 }), col("average", "Avg BW (bps)", .BitsPerSecond), col("most", "Max BW (bps)", .BitsPerSecond)
+        col("burst", "Max Burst", .Text), col("bursts", "Burst Alarms", .Count), col("used", "Max Buffers (B)", .Bytes), col("alarms", "Buffer Alarms", .Count)
+    ]
+}
+priv fn mc_cells(mut f: Filler, s: McStream, l: McLevels) {
+    f.num(s.packets.to_f64())
+    f.num(s.per_second)
+    f.num(s.average)
+    f.num(s.most)
+    f.both("${s.top_burst} / ${l.interval}ms", s.top_burst.to_f64())
+    f.num(s.bursts.to_f64())
+    f.num(s.top_used.to_f64())
+    f.num(s.alarms.to_f64())
+}
+
+fn multicast_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "levels" => {
+            let n: Vec<u32> = []
+            for w in value.split(" ") { n.push(std.num.parse_u32(w) ?? 0u32) }
+            if n.len() != 5 || n[0] == 0 || n[0] > 1000 || n[1] == 0 || n[2] == 0 || n[3] == 0 || n[4] == 0 { return .Wrong { text: "A level is missing or too low." } }
+            let p = c.u32(r.data + TAPE_OWN)
+            if p == 0 { p = c.g_malloc0(20)?; c.set_u32(r.data + TAPE_OWN, p) }
+            for k in 0u32..5 { c.set_u32(p + k * 4, n[k.to_u64()]) }
+            .Draw
+        }
+        "stream" => {
+            let was = c.u32(r.data + TAPE_OWN)
+            let n = std.num.parse_u32(value) ?? was
+            if n == was { return .Nothing }
+            c.set_u32(r.data + TAPE_OWN, n)
+            .Again
+        }
+        "filter" => {
+            if is_dedup(r) || keys.is_empty() { return .Nothing }
+            let (list, _) = mc_counted(c, r.data)
+            if keys[0] == 0 || keys[0] > list.len() { return .Nothing }
+            let x = list[keys[0] - 1]
+            let v: str = if x.six { "v6" } else { "" }
+            .Text { text: "(ip$v.src==${x.from} && udp.srcport==${x.sport} && ip$v.dst==${x.to} && udp.dstport==${x.dport})" }
+        }
+        _ => .Nothing
+    }
+}
+
+// ----------------------------------------------------------------------------
+// TCP duplication
+// ----------------------------------------------------------------------------
+
+/// What Wireshark says instead of the table.
+priv const DEDUP_OFF: str = "The “Detect duplication (capture-level) packets” preference must be enabled in Preferences → Protocols → TCP to use this table."
+
+priv fn dedup_wanted(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let module = give_text(mut c, "tcp")
+    let name = give_text(mut c, "detect_duplicate_packets")
+    let pref = c.prefs_find_preference(c.prefs_find_module(module)?, name)?
+    let on = pref != 0 && c.prefs_get_bool_value(pref, ws.at_of.pref_current)?
+    c.free(module)
+    c.free(name)
+    on
+}
+
+/// `select_tcpip_session` for a packet that is not the current one.
+@overflow(wrap)
+priv fn dedup_stream_of(mut c: rt.Cx, number: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let at = CF + ws.at_of.capture_file_current_frame
+    let had = c.u32(at)
+    let frame = c.frame_data_sequence_find(c.u32(frames_of_file()), std.num.parse_u32(number) ?? 0u32)?
+    if frame == 0 { return 0xFFFFFFFF }
+    c.set_u32(at, frame)
+    let stream = c.select_tcpip_session(CF)?
+    c.set_u32(at, had)
+    stream
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_dedup_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, tcp: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if c.u32(tcp + ws.at_of.tcp_info_t_th_stream) != c.u32(tape + TAPE_OWN) { return 0 }
+    let words = c.col_get_text(c.u32(pinfo + ws.at_of.packet_info_cinfo), ws.at_of.COL_INFO.to_i32())?
+    let info = tape_keep(mut c, tape, words)?
+    let p = tape_add(mut c, tape)?
+    let time = pinfo + ws.at_of.packet_info_abs_ts
+    c.set_u64(p, c.u64(time))
+    c.set_u32(p + 8, c.u32(time + 8))
+    c.set_u32(p + 12, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u32(p + 16, c.u32(tcp + ws.at_of.tcp_info_t_th_dup_count))
+    c.set_u32(p + 20, c.u32(tcp + ws.at_of.tcp_info_t_th_dup_orig_frame))
+    c.set_u32(p + 24, info)
+    1
+}
+
+@overflow(wrap)
+priv fn dedup_body(mut c: rt.Cx, r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let packets: Vec<DedupPacket> = []
+    let (rows, n) = tape_rows(c, r.data)
+    let zone = if n > 0 { zone_at(mut c, c.i64(rows))? } else { 0i32 }
+    for i in 0..n {
+        let p = rows + i * DEDUP_SIZE
+        packets.push(DedupPacket { frame: c.u32(p + 12), count: c.u32(p + 16), first: c.u32(p + 20), time: c.i64(p) * 1000000000 + c.i32(p + 8).to_i64(), info: text_at(c, c.u32(p + 24)) })
+    }
+    let f = Filler.new([
+        col("time", "Time", .Text), col("delta", "Delta", .Real { digits: 6 }), col("frame", "Frame Number", .Real { digits: 0 }), col("count", "Duplication Total", .Count), col("frames", "Frame List", .Text), col("info", "Info", .Text)
+    ])
+    for x in dedup_rows(packets) {
+        f.row(x.frame.to_u64(), x.frame)
+        f.both(dedup_clock(x.time + zone.to_i64() * 1000000000), x.time.to_f64())
+        if x.delta is .Some(d) { f.num(d) } else { f.none() }
+        f.num(x.frame.to_f64())
+        f.num(x.count.to_f64())
+        let list = std.bytes.Bytes.with_capacity(x.frames.len() * 8)
+        for k in 0..x.frames.len() { if k > 0 { list.push_str(", ") }; list.push_str("#${x.frames[k]}") }
+        f.text(list.into_str_lossy())
+        f.text(x.info)
+    }
+    let stream = Filler.new([col("stream", "", .Real { digits: 0 })])
+    stream.row(1, 0)
+    let number = c.u32(r.data + TAPE_OWN)
+    if number == 0xFFFFFFFF { stream.none() } else { stream.num(number.to_f64()) }
+    [.Sheet { of: f.sheet }, .Sheet { of: stream.sheet }]
+}
+
+/// The time of day with milliseconds, for nanoseconds of the reader's clock.
+priv fn dedup_clock(t: i64) -> str {
+    let ms = ((t / 1000000) % 86400000 + 86400000) % 86400000
+    let rest = ms % 1000
+    "${dedup_two(ms / 3600000)}:${dedup_two(ms / 60000 % 60)}:${dedup_two(ms / 1000 % 60)}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}
+priv fn dedup_two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

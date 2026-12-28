@@ -1,0 +1,198 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's sharkd_daemon.c:
+//
+//   Copyright (C) 2016 Jakub Zawadzki
+
+namespace rt
+
+// ============================================================================
+// sharkd as a daemon
+// ============================================================================
+//
+// C goes to the background with `fork`, and makes a copy of itself with everything set up for each
+// guest. Here sharkd is started again for both. A variable of the environment tells it what it is:
+//
+//   VAMPTAP_SHARKD=daemon    file 3 is the socket where guests come
+//   VAMPTAP_SHARKD=session   files 0 and 1 are the guest's socket
+//
+// What it says while it sets everything up has been said before. So it starts with nowhere to say
+// it, and gets our standard error, file 4, back when it is ready.
+
+/// What sharkd was started for: 1 one session as of old, 2 a daemon as of old, 3 one session, 4 a daemon.
+priv const SHARKD_MODE: u32 = 0x5ea4
+/// The socket where guests come.
+priv const SHARKD_SOCKET: u32 = 0x5ea8
+/// Whether the socket has a name of Linux's own kind, which anybody may use.
+priv const SHARKD_ABSTRACT: u32 = 0x5eac
+/// Whether standard error is still file 4.
+priv const SHARKD_QUIET: u32 = 0x5eb0
+
+priv const ROLE: str = "VAMPTAP_SHARKD"
+
+priv fn tell(mut c: Cx, to: u32, s: str) needs { Os } {
+    let t = new_text(mut c, std.bytes.of_str(s))
+    let _ = c.fputs(t, c.u32(to))
+    c.free(t)
+}
+
+/// Starts this program again. `files` are its standard input and output, or -1 for the socket as file 3.
+@overflow(wrap) priv fn sharkd_again(mut c: Cx, role: str, move files: Vec<(i32, i32)>) -> i32 needs { World } fails { Thrown } {
+    let name = new_text(mut c, b"sharkd")
+    let path = c.get_executable_path(name)?
+    let variable = new_text(mut c, std.bytes.of_str(ROLE))
+    let value = new_text(mut c, std.bytes.of_str(role))
+    let _ = c.setenv(variable, value, 1)
+    files.push((-1, 2))
+    files.push((2, 4))
+    let pid = c.spawn_program(path, false, c.u32(FIRST_ARGS), 0, 0, files)
+    let e = c.errno()
+    let _ = c.unsetenv(variable)
+    c.g_free(path)?
+    for p in [name, variable, value] { c.free(p) }
+    c.set_errno(e)
+    pid
+}
+
+/// A socket at `path`, where guests can come. -1 if that cannot be, which it has said then.
+@overflow(wrap) priv fn sharkd_socket(mut c: Cx, path: u32) -> i32 needs { World } fails { Thrown } {
+    let s = str_at(c, path)
+    if s.starts_with("tcp:") { tell(mut c, var_stderr, "TCP sockets are not available for security reasons, use Unix sockets instead.\n"); return -1 }
+    if !s.starts_with("unix:") { tell(mut c, var_stderr, "Unsupported socket path '$s', try unix:... for Unix sockets\n"); return -1 }
+    let name = path + 5
+    let n = c.strlen(name)
+    if n + 1 > 104 { tell(mut c, var_stderr, "Socket path too long.\n"); return -1 }
+    let fd = c.socket(1, 1, 0)
+    if fd < 0 { let e = say_error(mut c, c.errno())?; tell(mut c, var_stderr, "Failed to create socket: $e\n"); return -1 }
+    let at = c.calloc(1, 106)
+    c.set_u8(at + 1, 1)
+    c.copy_to(at + 2, name, n)
+    // Only Linux knows such names. Others will not take it.
+    if c.u8(name) == '@' { c.set_u8(at + 2, 0); c.set_u32(SHARKD_ABSTRACT, 1) }
+    let what = "bind"
+    let r = c.bind(fd, at, 2 + n)
+    if r == 0 { what = "listen on"; r = c.listen(fd, 128) }
+    c.free(at)
+    if r != 0 {
+        let e = say_error(mut c, c.errno())?
+        tell(mut c, var_stderr, "Failed to $what socket: $e\n")
+        let _ = c.close(fd)
+        return -1
+    }
+    fd
+}
+
+/// Reads the command line. In a daemon, only the program in the background comes back from here.
+@overflow(wrap)
+pub fn Cx.sharkd_init(mut c: Cx, argc: i32, argv: u32) -> i32 needs { World } fails { Thrown } {
+    if argc < 2 { tell(mut c, var_stderr, SHARKD_USAGE); return -1 }
+    let name = new_text(mut c, std.bytes.of_str(ROLE))
+    let p = c.getenv(name)
+    let role = if p == 0 { "" } else { str_at(c, p) }
+    let _ = c.unsetenv(name)
+    c.free(name)
+    c.set_u32(SHARKD_QUIET, if role == "" { 0 } else { 1 })
+    c.set_i32(SHARKD_SOCKET, if role == "daemon" { 3 } else { -1 })
+
+    let first = str_at(c, c.u32(argv + 4))
+    let stay = false
+    if first == "-" || first.starts_with("t") || first.starts_with("u") {
+        c.set_i32(SHARKD_MODE, 1)
+        let _ = c.signal(20, 1)
+        if first != "-" && role != "session" {
+            if role == "" { let fd = sharkd_socket(mut c, c.u32(argv + 4))?; if fd < 0 { return -1 }; c.set_i32(SHARKD_SOCKET, fd) }
+            c.set_i32(SHARKD_MODE, 2)
+        }
+    } else {
+        c.set_i32(SHARKD_MODE, 3)
+        c.set_i32(ws.g.ws_optreset, 1)
+        c.set_i32(ws.g.ws_optind, 1)
+        c.set_i32(ws.g.ws_opterr, 1)
+        while c.i32(ws.g.ws_optind) <= argc - 1 {
+            let opt = c.ws_getopt_long(argc, argv, c.sharkd_optstring()?, c.sharkd_long_options()?, 0)?
+            let value = c.u32(ws.g.ws_optarg)
+            match opt {
+                67 => {
+                    if !c.profile_exists(c.application_configuration_environment_prefix()?, value, false)? {
+                        tell(mut c, var_stderr, "Configuration Profile \"${str_at(c, value)}\" does not exist\n")
+                        return -1
+                    }
+                    c.set_profile_name(value)?
+                }
+                97 => {
+                    if role == "session" { continue }
+                    if role == "" {
+                        let fd = sharkd_socket(mut c, value)?
+                        if fd < 0 { return -1 }
+                        c.set_i32(SHARKD_SOCKET, fd)
+                        tell(mut c, var_stderr, "Sharkd listening on: ${str_at(c, value)}\n")
+                    }
+                    c.set_i32(SHARKD_MODE, 4)
+                }
+                104 => {
+                    let t = new_text(mut c, b"Daemon variant of Wireshark")
+                    c.show_help_header(t)?
+                    c.free(t)
+                    tell(mut c, var_stdout, SHARKD_USAGE)
+                    c.exit(0)?
+                }
+                109 => c.set_i32(SHARKD_MODE, 3)
+                118 => { c.show_version()?; c.exit(0)? }
+                // --foreground
+                4000 => { stay = true }
+                _ => {
+                    // The options of the log have been read already.
+                    if c.ws_log_is_wslog_arg(opt)? { continue }
+                    if c.i32(ws.g.ws_optopt) == 0 {
+                        // Also what is no option at all.
+                        let word = c.u32(argv + c.u32(ws.g.ws_optind) * 4)
+                        tell(mut c, var_stderr, "This option isn't supported: ${if word == 0 { "(null)" } else { str_at(c, word) }}\n")
+                    }
+                    tell(mut c, var_stderr, "Use sharkd -h for details of supported options\n")
+                    c.exit(0)?
+                }
+            }
+        }
+    }
+    let mode = c.i32(SHARKD_MODE)
+    if stay || role != "" || (mode != 2 && mode != 4) { return 0 }
+    if sharkd_again(mut c, "daemon", [(c.i32(SHARKD_SOCKET), 3)])? < 0 {
+        let e = say_error(mut c, c.errno())?
+        tell(mut c, var_stderr, "cannot go to background fork() failed: $e\n")
+    }
+    c.exit(0)?
+    0
+}
+
+/// Serves the one guest that we have, or starts a program for each that comes.
+@overflow(wrap)
+pub fn Cx.sharkd_loop(mut c: Cx, argc: i32, argv: u32) -> i32 needs { World } fails { Thrown } {
+    if c.u32(SHARKD_QUIET) != 0 {
+        let _ = c.dup2(4, 2)
+        let _ = c.close(4)
+        c.set_u32(SHARKD_QUIET, 0)
+    }
+    let mode = c.i32(SHARKD_MODE)
+    if mode == 1 || mode == 3 { return c.sharkd_session_main(mode)? }
+    while true {
+        let fd = c.accept(c.i32(SHARKD_SOCKET), 0, 0)?
+        if fd < 0 { let e = say_error(mut c, c.errno())?; tell(mut c, var_stderr, "cannot accept(): $e\n"); continue }
+        if c.u32(SHARKD_ABSTRACT) != 0 && !c.ws_verify_peercred(fd)? {
+            tell(mut c, var_stderr, "Unauthorized access. Terminating connection.\n")
+            let _ = c.close(fd)
+            continue
+        }
+        // Those that are done must not stay in the system's list of programs.
+        while c.waitpid(-1, 0, 1)? > 0 {}
+        if sharkd_again(mut c, "session", [(fd, 0), (fd, 1)])? < 0 {
+            let e = say_error(mut c, c.errno())?
+            tell(mut c, var_stderr, "cannot fork(): $e\n")
+        }
+        let _ = c.close(fd)
+    }
+    0
+}
+
+/// What `sharkd -h` prints after the first lines.
+priv const SHARKD_USAGE: str = "\nUsage: sharkd [options]\n  or   sharkd -\n\nOptions:\n  -a <socket>, --api <socket>\n                           listen on this socket instead of the console\n  --foreground             do not detach from console\n  -h, --help               show this help information\n  -v, --version            show version information\n  -C <config profile>, --config-profile <config profile>\n                           start with specified configuration profile\n\nSupported socket types:\n    unix:/tmp/sharkd.sock - listen on Unix domain socket file /tmp/sharkd.sock\n    unix:@sharkd          - listen on abstract Unix socket 'sharkd' (Linux-only)\n    (TCP sockets are disabled in this build)\n\nIf no socket option is provided, or if 'sharkd -' is used,\nsharkd will accept commands via console (standard input).\n\nExamples:\n    sharkd -\n    sharkd -C myprofile\n    sharkd -a unix:/tmp/sharkd.sock -C myprofile\n\nFor security reasons, do not directly expose sharkd to the public Internet.\nInstead, have a separate backend service to interact with sharkd.\n\nFor full details, see https://wiki.wireshark.org/Development/sharkd\n\n"

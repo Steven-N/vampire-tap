@@ -1,0 +1,408 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Bluetooth: attributes, devices, one device, HCI summary. Ledger: D-WLAN-01 to 41. Made of: Table.
+// The desk's side is src/gui/desk/bluetooth.blood. What can be done is from Wireshark's
+//     ui/qt/bluetooth_att_server_attributes_dialog.cpp, bluetooth_devices_dialog.cpp, bluetooth_device_dialog.cpp and
+//     bluetooth_hci_summary_dialog.cpp, Copyright 2015 Michal Labedzki for Tieto Corporation
+
+namespace vamptap.screen.bluetooth
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "BluetoothDevicesDialog"
+
+pub enum What { Attributes, Devices, Device, Hci }
+
+pub struct State {
+    what: What
+    report: str
+    pane: vamptap.pane.Pane
+    /// The filter of the HCI summary: the others have none in Wireshark, as nothing but this protocol gets there.
+    sieve: vamptap.pane.Sieve
+    menu: vamptap.menu.State
+    /// The menu of a choice is open: 1 interfaces, 2 devices.
+    pick: vamptap.menu.State
+    picking: u8
+    faces: Vec<str>
+    devices: Vec<str>
+    /// What was chosen, counted from 1. 0: all.
+    face: u32
+    device: u32
+    /// Attributes only once; or each step in which a device got known.
+    switch: bool
+    /// Only results with this in their name.
+    word: ui.TextField
+    /// The device: its address and its name, as far as they are known.
+    address: str
+    name: str
+    trouble: str
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Pick { act: vamptap.menu.Act }
+    Word { change: ui.FieldChange }
+}
+
+/// `about`: `attributes`, `devices`, `hci`, or `device,ADDRESS,INTERFACE,ADAPTER,OWN,NAME`, which only a row of the devices opens.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let what: What = if about.starts_with("device,") { .Device } else { match about { "attributes" => .Attributes, "hci" => .Hci, _ => .Devices } }
+    let p = vamptap.pane.Pane.new("rows", vamptap.window.inside())
+    p.table.many = true
+    let (address, name, report): (str, str, str) = if what is .Device {
+        let parts: Vec<str> = about.split(",")
+        let known = parts.len() >= 5u64
+        // A name may have commas in it.
+        let from: u64 = 0u64
+        for k in 0u64..vamptap.min64(parts.len(), 5u64) { from += parts[k].len() + 1u64 }
+        (if known { parts[1u64].clone() } else { "" }, if known && from < about.len() { about[from..about.len()].clone() } else { "" }, "bluetooth,${about[0u64..vamptap.min64(from - 1u64, about.len())]}")
+    } else { ("", "", "bluetooth,${match what { .Attributes => "attributes", .Hci => "hci", _ => "devices" }}") }
+    let (title, w, h): (str, f32, f32) = match what {
+        .Attributes => {
+            p.table.copies = .Padded { widths: [6u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+            p.table.wide = "name"
+            p.table.open_to = .Some(255u8)
+            ("Bluetooth ATT Server Attributes", 760.0, 560.0)
+        }
+        .Devices => {
+            p.table.copies = .Padded { widths: [20u8, 20u8, 30u8, 20u8, 20u8, 30u8, 20u8, 20u8, 20u8, 0u8] }
+            p.table.sort = [vamptap.table.Sort { column: "address", down: false }]
+            ("Bluetooth Devices", 1120.0, 460.0)
+        }
+        .Device => {
+            p.table.copies = .Padded { widths: [40u8, 50u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+            p.table.wide = "value"
+            ("Bluetooth Device", 560.0, 660.0)
+        }
+        .Hci => {
+            p.table.copies = .Padded { widths: [60u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 15u8, 10u8] }
+            p.table.wide = "name"
+            p.table.find_in = ["name"]
+            p.table.shows_word = false
+            // The branches are open, the packets of each command and event are not.
+            p.table.open_to = .Some(1u8)
+            ("Bluetooth HCI Summary", 1040.0, 620.0)
+        }
+    }
+    p.table.title = title.clone()
+    let about_words = if what is .Device { who(address, name) } else { here.file.clone() }
+    vamptap.windows.Opened {
+        state: State {
+            what, report: report.clone(), pane: move p, sieve: vamptap.pane.Sieve.new(""), menu: vamptap.menu.State.new(), pick: vamptap.menu.State.new(), picking: 0u8
+            faces: [], devices: [], face: 0u32, device: 0u32, switch: false, word: ui.TextField {}, address, name, trouble: ""
+        }
+        title, about: about_words, w, h, report
+    }
+}
+
+/// `00:1b:dc:0f:9b:4c (kitchen)`, as Wireshark has it in the title.
+priv fn who(address: str, name: str) -> str { if name.is_empty() { if address.is_empty() { "Unknown" } else { address.clone() } } else { "${if address.is_empty() { "Unknown" } else { address.clone() }} ($name)" } }
+
+priv fn lines(s: State) -> u32 { match s.what { .Device => 0u32, .Hci => 2u32, _ => 1u32 } }
+
+priv fn facts(s: State) -> Vec<str> {
+    let n = s.pane.sheet.len()
+    if n == 0u64 { return [] }
+    match s.what {
+        .Attributes => [vamptap.pane.counted(n, "attribute", "attributes")]
+        .Devices => [if s.switch { vamptap.pane.counted(n, "step", "steps") } else { vamptap.pane.counted(n, "device", "devices") }]
+        .Device => [if s.pane.sheet.note == "1" { "1 change" } else { "${s.pane.sheet.note} changes" }]
+        .Hci => []
+    }
+}
+
+/// Whether there is anything but the empty branches.
+priv fn any(s: State) -> bool {
+    match s.what {
+        .Hci => s.pane.sheet.len() > 14u64
+        .Device => { for f in s.pane.sheet.frame { if f != 0u32 { return true } }; false }
+        _ => s.pane.sheet.len() > 0u64
+    }
+}
+
+priv fn chosen(list: Vec<str>, at: u32, all: str) -> str { if at == 0u32 || at.to_u64() > list.len() { all.clone() } else { list[at.to_u64() - 1u64].clone() } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = any(s)
+    let tree = s.what is .Attributes || s.what is .Hci
+    let actions: Vec<vamptap.window.Action> = []
+    if tree { actions.push(vamptap.window.press("expand", "Expand All", any)); actions.push(vamptap.window.press("collapse", "Collapse All", any)) }
+    if s.what is .Devices { actions.push(vamptap.window.press("device", "Show Device", any && s.pane.table.current is .Some(_))) }
+    actions.push(vamptap.window.menu("copy", "Copy", any))
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts: facts(s), trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if s.what is .Hci { s.sieve.draw(mut v, here, |move act| -> Act { .Filter { act } }) }
+        if !(s.what is .Device) { draw_choices(mut v, s, here) }
+        if !any {
+            let what: str = match s.what { .Attributes => "Bluetooth attributes", .Hci => "Bluetooth commands or events", _ => "Bluetooth devices" }
+            vamptap.window.empty(mut v, "none", l, if s.pane.filled || here.file.is_empty() { vamptap.pane.none(here, what, s.sieve.used) } else { "Counting …" })
+            return
+        }
+        let box = vamptap.window.room(here, lines(s))
+        s.pane.draw(mut v, l, box.w, box.h, |move act| -> Act { .Table { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.pane.draw_menu(mut v, l, |move act| -> Act { .Table { act } })
+        v.scope("copy-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", copy_menu(s), s.menu, l) })
+        v.scope("pick-menu", |move act: vamptap.menu.Act| -> Act { .Pick { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", pick_menu(s), s.pick, l) })
+    })
+}
+
+priv fn draw_choices(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    let font = vamptap.face(12.5, ui.FACE_MEDIUM)
+    vamptap.window.filter_line(mut v, "choices", l, here.w, "", |mut v: ui.View<Act>, w: f32| -> () {
+        vamptap.window.action(mut v, vamptap.window.menu("face", vamptap.menu.fit(mut v, chosen(s.faces, s.face, "All Interfaces"), font, w * 0.35), s.faces.len() > 0u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        if !(s.what is .Devices) {
+            vamptap.window.action(mut v, vamptap.window.menu("who", vamptap.menu.fit(mut v, chosen(s.devices, s.device, if s.what is .Hci { "All Adapters" } else { "All Devices" }), font, w * 0.3), s.devices.len() > 0u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        }
+        match s.what {
+            .Attributes => vamptap.window.action(mut v, vamptap.window.switch("switch", "Remove duplicates", s.switch, !here.file.is_empty()), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            .Devices => vamptap.window.action(mut v, vamptap.window.switch("switch", "Show information steps", s.switch, !here.file.is_empty()), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            .Hci => vamptap.window.field(mut v, "word", "Only results with this in their name", s.word, 0.0, l, |move change| -> Act { .Word { change } })
+            _ => {}
+        }
+    })
+}
+
+priv fn pick_menu(s: State) -> Vec<vamptap.menu.Entry> {
+    let first = s.picking == 1u8
+    let list = if first { s.faces.clone() } else { s.devices.clone() }
+    let at = if first { s.face } else { s.device }
+    let out: Vec<vamptap.menu.Entry> = [vamptap.menu.Entry { words: if first { "All Interfaces" } else if s.what is .Hci { "All Adapters" } else { "All Devices" }, what: 0u32, mark: .Dot, on: at == 0u32 }]
+    for k in 0u64..list.len() { out.push(vamptap.menu.Entry { words: list[k].clone(), what: k.to_u32() + 1u32, mark: .Dot, on: at == k.to_u32() + 1u32 }) }
+    out
+}
+
+/// The picture of the table is an entry of its own, behind the others.
+priv const PICTURE: u32 = 100u32
+
+priv fn copy_menu(s: State) -> Vec<vamptap.menu.Entry> {
+    let out = s.pane.copy_menu()
+    out.push(vamptap.menu.entry("Save as Image …", PICTURE))
+    out
+}
+
+/// The choices are told to the desk, which counts what it has again. After another filter the desk has forgotten them.
+priv fn choices(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    if s.face != 0u32 { out.push(tell(here, "set.face", s.face)) }
+    if s.device != 0u32 { out.push(tell(here, "set.device", s.device)) }
+    out
+}
+priv fn tell(here: vamptap.windows.Here, verb: str, n: u32) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: "$n" } } }
+
+/// The window of the device of a row.
+priv fn device_of(s: State, key: u64) -> Vec<vamptap.windows.Effect> {
+    let t = s.pane.sheet
+    for r in 0u64..t.len() {
+        if t.keys[r] == key { return [.Open { kind: .Bluetooth, about: "device,${t.words(r, 0u64)},${t.num(r, 9u64).to_u32()},${t.num(r, 10u64).to_u32()},${if t.words(r, 8u64).is_empty() { "0" } else { "1" }},${t.words(r, 2u64)}" }] }
+    }
+    []
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here, lines(s))
+    match move act {
+        .Table { act } => {
+            // A double click on a device opens its window; Return and the menu go to the packet, as in Wireshark.
+            let twice = s.what is .Devices && act is .Down { clicks, right, .. } && clicks == 2u32 && !right
+            let out = s.pane.hear(here, box, move act)
+            if twice && s.pane.table.current is .Some(key) && s.pane.table.over is .Some(.Row { .. }) { return device_of(s, key) }
+            out
+        }
+        .Filter { act } => {
+            s.trouble = ""
+            let out = s.sieve.hear(here, s.report, move act)
+            with_choices(s, here, move out)
+        }
+        .Word { change } => {
+            s.word.apply_change(change)
+            s.pane.hear(here, box, .Find { text: s.word.value.clone() })
+        }
+        .Foot { id, at } => {
+            match id {
+                "copy" => { s.menu.open_under(at); [] }
+                "face" => { s.picking = 1u8; s.pick.open_under(at); [] }
+                "who" => { s.picking = 2u8; s.pick.open_under(at); [] }
+                "switch" => { s.switch = !s.switch; [tell(here, "set.switch", if s.switch { 1u32 } else { 0u32 })] }
+                "device" => if s.pane.table.current is .Some(key) { device_of(s, key) } else { [] }
+                _ => s.pane.hear(here, box, .Do { verb: id })
+            }
+        }
+        .Pick { act } => {
+            let .Some(n) = s.pick.hear(pick_menu(s), act) else { return [] }
+            if s.picking == 1u8 { s.face = n; [tell(here, "set.face", n)] } else { s.device = n; [tell(here, "set.device", n)] }
+        }
+        .Menu { act } => {
+            let was = s.menu.clone()
+            if was.hear(copy_menu(s), act) is .Some(n) && n == PICTURE {
+                s.menu = move was
+                return [.Picture { verb: "saved", name: "${file_name(s)}.png", of: .Table { t: s.pane.table.clone(), s: s.pane.sheet.clone() }, w: box.w, h: box.h }]
+            }
+            s.pane.copied(here, box, mut s.menu, act, file_name(s))
+        }
+    }
+}
+
+priv fn file_name(s: State) -> str { match s.what { .Attributes => "bluetooth_att_server_attributes", .Devices => "bluetooth_devices", .Device => "bluetooth_device", .Hci => "bluetooth_hci_summary" } }
+
+/// A new count begins without the choices: they are said again behind it.
+priv fn with_choices(s: State, here: vamptap.windows.Here, move out: Vec<vamptap.windows.Effect>) -> Vec<vamptap.windows.Effect> {
+    let again = false
+    for e in out { if e is .Ask { ask } && ask is .Watch { .. } { again = true } }
+    if again { for e in choices(s, here) { out.push(e.clone()) } }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    if s.sieve.told(here, s.report, t) is .Some(out) { return with_choices(s, here, move out) }
+    match move t {
+        .Body { part, body, .. } => {
+            if move body is .Sheet { of } {
+                if part == 1u16 {
+                    s.faces = []
+                    s.devices = []
+                    for r in 0u64..of.len() { if of.num(r, 0u64) == 0.0 { s.faces.push(of.words(r, 1u64)) } else { s.devices.push(of.words(r, 1u64)) } }
+                    return []
+                }
+                let first = !s.pane.filled
+                s.trouble = ""
+                s.pane.take(here, vamptap.window.room(here, lines(s)), move of)
+                let out: Vec<vamptap.windows.Effect> = []
+                if s.what is .Device {
+                    let (address, name) = (s.pane.sheet.words(0u64, 1u64), s.pane.sheet.words(2u64, 1u64))
+                    if !address.is_empty() { s.address = address }
+                    if !name.is_empty() { s.name = name }
+                    out.push(.Title { title: "Bluetooth Device", about: who(s.address, s.name) })
+                }
+                if first { out.push(s.pane.wants_focus()) }
+                return out
+            }
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+/// Two devices: the adapter of this computer and a telephone.
+fn made_up_devices() -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for (id, title) in [("address", "BD_ADDR"), ("oui", "OUI"), ("name", "Name"), ("lmp", "LMP Version"), ("lmp_sub", "LMP Subversion"), ("maker", "Manufacturer"), ("hci", "HCI Version"), ("hci_rev", "HCI Revision"), ("own", "Is Local Adapter")] { columns.push(vamptap.data.Column { id: id.clone(), title: title.clone() }) }
+    for (id, title) in [("face", "Interface"), ("adapter", "Adapter")] { columns.push(vamptap.data.Column { id: id.clone(), title: title.clone(), unit: .Real { digits: 0u8 }, shown: false }) }
+    let s = vamptap.data.Sheet.new(move columns)
+    let rows: [([str; 9], u32); 2] = [
+        (["00:1b:dc:0f:9b:4c", "Vencer", "bench", "4.0", "8891", "Cambridge Silicon Radio", "4.0", "8891", "true"], 12u32)
+        (["a8:26:d9:4b:10:7e", "HTC", "Desire, the old one", "2.1 + EDR", "16902", "Broadcom Corporation", "", "", ""], 241u32)
+    ]
+    for k in 0u64..2u64 {
+        s.add(k + 1u64)
+        s.frame.push(rows[k].1)
+        for c in 0u64..9u64 { s.push_text(c, rows[k].0[c]) }
+        s.push_num(9u64, 0.0)
+        s.push_num(10u64, 258.0)
+    }
+    s
+}
+
+/// The tree of commands and events: `packets` below each of its commands.
+fn made_up_summary(packets: u32) -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for (id, title) in [("name", "Name"), ("ogf", "OGF"), ("ocf", "OCF"), ("opcode", "Opcode"), ("event", "Event"), ("subevent", "Subevent"), ("status", "Status"), ("reason", "Reason"), ("hardware", "Hardware Error")] { columns.push(vamptap.data.Column { id: id.clone(), title: title.clone() }) }
+    columns.push(vamptap.data.Column { id: "count", title: "Occurrence", unit: .Count })
+    let s = vamptap.data.Sheet.new(move columns)
+    let key: u64 = 0u64
+    let x = std.f64.from_bits(0x7ff8000000000000u64)
+    let row = 0u32
+    let rows: [(u8, str, str, str, str, str, f64); 18] = [
+        (0u8, "Link Control Commands", "0x01", "", "", "", 2.0), (1u8, "Inquiry", "0x01", "0x0001", "0x0401", "", 1.0), (1u8, "Remote Name Request", "0x01", "0x0019", "0x0419", "", 2.0), (0u8, "Link Policy Commands", "0x02", "", "", "", 0.0)
+        (0u8, "Controller & Baseband Commands", "0x03", "", "", "", 1.0), (1u8, "Reset", "0x03", "0x0003", "0x0c03", "", 1.0), (0u8, "Informational Parameters", "0x04", "", "", "", 0.0), (0u8, "Status Parameters", "0x05", "", "", "", 0.0)
+        (0u8, "Testing Commands", "0x06", "", "", "", 0.0), (0u8, "LE Controller Commands", "0x08", "", "", "", 0.0), (0u8, "Bluetooth Logo Testing Commands", "0x3e", "", "", "", 0.0), (0u8, "Vendor-Specific Commands", "0x3f", "", "", "", 0.0)
+        (0u8, "Unknown OGF", "", "", "", "", 0.0), (0u8, "Events", "", "", "", "", 1.0), (1u8, "Command Complete", "", "", "", "0x0e", 4.0), (0u8, "Status", "", "", "", "", 0.0), (0u8, "Reason", "", "", "", "", 0.0), (0u8, "Hardware Errors", "", "", "", "", 0.0)
+    ]
+    for (depth, words, ogf, ocf, opcode, event, n) in rows {
+        key += 1u64
+        put_line(mut s, key, depth, 0u32, words, [ogf.clone(), ocf.clone(), opcode.clone(), event.clone()], n)
+        if depth == 0u8 { continue }
+        for _ in 0u32..packets {
+            row += 1u32
+            key += 1u64
+            put_line(mut s, key, 2u8, row, "Frame $row", [ogf.clone(), ocf.clone(), opcode.clone(), event.clone()], x)
+        }
+    }
+    s
+}
+priv fn put_line(mut s: vamptap.data.Sheet, key: u64, depth: u8, frame: u32, words: str, codes: Vec<str>, n: f64) {
+    s.add_at(key, depth)
+    s.frame.push(frame)
+    s.push_text(0u64, words)
+    for c in 0u64..4u64 { s.push_text(c + 1u64, codes[c]) }
+    for c in 5u64..9u64 { s.push_text(c, "") }
+    s.push_num(9u64, n)
+}
+
+priv fn line(name: str) -> ui.Id { vamptap.window.inside().child("choices").child("act-$name") }
+priv fn asked_do(b: vamptap.windows.Bench, verb: str) -> str {
+    let got: str = "nothing"
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb: v, value, .. } && v == verb { got = value.clone() } }
+    got
+}
+
+test "a device opens its own window, and its row is marked and copied" {
+    let b = vamptap.windows.Bench.open(.Bluetooth, "devices")
+    assert b.asked("bluetooth,devices")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up_devices() } })
+    assert b.shows("2 devices") && b.shows("Cambridge Silicon Radio")
+    // The second row, below the title, the line of choices and the titles of the columns.
+    b.click(200.0, vamptap.window.TITLE_H + vamptap.window.LINE_H + 25.0 + 33.0)
+    b.press(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert b.copied() is .Some(text) && text.starts_with("a8:26:d9:4b:10:7e     HTC    ") && text.ends_with("\n")
+    assert b.act("device")
+    let last = b.did[b.did.len() - 1u64]
+    assert last is .Open { kind, about } && kind is .Bluetooth && about == "device,a8:26:d9:4b:10:7e,0,258,0,Desire, the old one"
+    assert b.hit(line("switch"))
+    assert asked_do(b, "set.switch") == "1"
+}
+
+test "one device has its lines, and the title its name" {
+    let b = vamptap.windows.Bench.open(.Bluetooth, "device,a8:26:d9:4b:10:7e,0,258,0,Desire, the old one")
+    assert b.asked("bluetooth,device,a8:26:d9:4b:10:7e,0,258,0")
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "what", title: "" }, vamptap.data.Column { id: "value", title: "Value" }, vamptap.data.Column { id: "changes", title: "Changes", unit: .Count }])
+    let rows: [(u64, str, str, f64); 3] = [(1u64, "BD_ADDR", "a8:26:d9:4b:10:7e", 0.0), (2u64, "OUI", "HTC", 0.0), (3u64, "Name", "Desire", 1.0)]
+    for (k, what, value, n) in rows { s.add(k); s.frame.push(4u32); s.push_text(0u64, what); s.push_text(1u64, value); s.push_num(2u64, n) }
+    s.note = "1"
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: s } })
+    assert b.shows("1 change") && b.shows("a8:26:d9:4b:10:7e (Desire)")
+}
+
+test "the summary is limited to an interface, and again after a filter" {
+    let b = vamptap.windows.Bench.open(.Bluetooth, "hci")
+    assert b.asked("bluetooth,hci")
+    let c = vamptap.data.Sheet.new([vamptap.data.Column { id: "kind", title: "", unit: .Count }, vamptap.data.Column { id: "words", title: "" }])
+    let rows: [(u64, f64, str); 3] = [(1u64, 0.0, "0: bluetooth0"), (2u64, 0.0, "1: bluetooth1"), (3u64, 1.0, "Adapter 0")]
+    for (k, kind, words) in rows { c.add(k); c.push_num(0u64, kind); c.push_text(1u64, words) }
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up_summary(2u32) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: c } })
+    assert b.shows("Remote Name Request") && !b.shows("Frame 1")
+    assert b.hit(line("face")) && b.shows("1: bluetooth1")
+    for _ in 0u64..3u64 { b.press(.Down) }
+    b.press(.Enter)
+    assert asked_do(b, "set.face") == "2"
+    b.did = []
+    b.click(400.0, vamptap.window.TITLE_H + 22.0)
+    b.type("bthci_cmd")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "bthci_cmd", is: .Good } })
+    b.press(.Enter)
+    assert asked_do(b, "set.face") == "2"
+    // The word hides what has it not in its name.
+    assert b.hit(vamptap.window.inside().child("choices").child("word"))
+    b.type("reset")
+    assert b.shows("Reset") && !b.shows("Remote Name Request")
+}

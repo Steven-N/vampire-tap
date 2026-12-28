@@ -1,0 +1,114 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Plays the sound of one stream, for both windows that can. What it can do is from Wireshark's ui/qt/dis_audio_stream.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+//     voice.wants(here, KEY, seconds)      asks the desk for the sound; `came` begins to play when it is there
+//     voice.told, voice.tick               hand the output the next half second
+
+namespace vamptap.screen.imsi_dis
+
+@derive(Copy, Eq) pub enum Phase { Idle, Asked, Opening, Playing, Paused }
+
+pub struct Voice {
+    phase: Phase = .Idle
+    /// The stream, and how many seconds after its beginning playing starts.
+    key: u64 = 0u64
+    from: f64 = 0.0
+    sound: Vec<i16> = []
+    rate: u32 = 0u32
+    /// The first sample that is played, and the one the output gets next.
+    first: u64 = 0u64
+    next: u64 = 0u64
+    giving: bool = false
+    /// Samples that were heard, what the output said last, and when.
+    heard: u64 = 0u64
+    raw: u64 = 0u64
+    since: u64 = 0u64
+    trouble: str = ""
+}
+
+priv const NS: f64 = 1000000000.0
+
+pub fn Voice.wants(mut s: Voice, here: vamptap.windows.Here, key: u64, from: f64) -> Vec<vamptap.windows.Effect> {
+    let out = s.stop()
+    s.phase = .Asked
+    s.key = key
+    s.from = from
+    s.trouble = ""
+    out.push(.Ask { ask: .Do { win: here.win, verb: "sound", keys: [], value: "$key" } })
+    out
+}
+/// The desk has the sound: 16 bits a sample, the low byte first, and the rate in the note.
+pub fn Voice.came(mut s: Voice, t: vamptap.data.Talk) -> Vec<vamptap.windows.Effect> {
+    if s.phase != .Asked { return [] }
+    s.rate = std.num.parse_u32(t.note) ?? 0u32
+    s.sound = []
+    for k in 0u64..t.bytes.len() / 2u64 { let n = t.bytes[2u64 * k].to_i32() + 256i32 * t.bytes[2u64 * k + 1u64].to_i32(); s.sound.push((if n > 32767i32 { n - 65536i32 } else { n }).to_i16()) }
+    if s.rate == 0u32 || s.sound.is_empty() { s.phase = .Idle; s.trouble = "The sound of this stream cannot be decoded."; return [] }
+    s.first = (std.num.max(s.from, 0.0) * s.rate.to_f64()).to_u64()
+    if s.first >= s.sound.len() { s.phase = .Idle; s.trouble = "There is no sound after the start."; return [] }
+    s.next = s.first
+    s.heard = 0u64
+    s.phase = .Opening
+    [.Sound { play: .Open { name: "", rate: s.rate, channels: 1u32 } }]
+}
+priv fn Voice.give(mut s: Voice) -> Vec<vamptap.windows.Effect> {
+    if s.giving || s.next >= s.sound.len() { return [] }
+    s.giving = true
+    [.Sound { play: .Put { samples: s.sound[s.next..vamptap.min64(s.next + (s.rate / 2u32).to_u64(), s.sound.len())].to_vec() } }]
+}
+/// Whether the answer was for the sound; and what follows.
+pub fn Voice.told(mut s: Voice, here: vamptap.windows.Here, verb: str, text: str) -> Option<Vec<vamptap.windows.Effect>> {
+    match verb {
+        "sound.open" => {
+            if s.phase != .Opening { return .Some([]) }
+            if text.is_empty() { s.phase = .Idle; s.trouble = "The sound output cannot be opened."; return .Some([]) }
+            .Some(s.give())
+        }
+        "sound.put" => {
+            s.giving = false
+            if s.phase == .Idle || s.phase == .Asked { return .Some([]) }
+            s.next += std.num.parse_u64(text) ?? 0u64
+            s.raw = here.heard
+            s.heard = here.heard
+            s.since = here.now_ns
+            if s.phase != .Opening { return .Some([]) }
+            s.phase = .Playing
+            .Some([.Sound { play: .Run { on: true } }, .Tick { on: true }])
+        }
+        _ => .None
+    }
+}
+pub fn Voice.tick(mut s: Voice, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if s.phase != .Playing { return [] }
+    // The output says only now and then how far it is; between, the clock goes on.
+    if here.heard != s.raw || s.since == 0u64 { s.raw = here.heard; s.heard = here.heard } else if here.now_ns > s.since { s.heard += ((here.now_ns - s.since).to_f64() * s.rate.to_f64() / NS).to_u64() }
+    s.since = here.now_ns
+    let given = s.next - s.first
+    if s.next >= s.sound.len() { return if s.heard >= given + (s.rate / 8u32).to_u64() { s.stop() } else { [] } }
+    if given < s.heard + (s.rate / 2u32).to_u64() { s.give() } else { [] }
+}
+/// Pauses, or goes on.
+pub fn Voice.turn(mut s: Voice) -> Vec<vamptap.windows.Effect> {
+    if s.phase == .Playing { s.phase = .Paused; return [.Sound { play: .Run { on: false } }, .Tick { on: false }] }
+    if s.phase != .Paused { return [] }
+    s.phase = .Playing
+    s.since = 0u64
+    [.Sound { play: .Run { on: true } }, .Tick { on: true }]
+}
+pub fn Voice.stop(mut s: Voice) -> Vec<vamptap.windows.Effect> {
+    let on = s.phase == .Opening || s.phase == .Playing || s.phase == .Paused
+    s.phase = .Idle
+    s.giving = false
+    s.sound = []
+    if on { [.Sound { play: .Close }, .Tick { on: false }] } else { [] }
+}
+pub fn Voice.plays(s: Voice) -> bool { s.phase == .Playing || s.phase == .Paused }
+/// Seconds that were heard, and that there are to hear.
+pub fn Voice.at(s: Voice) -> (f64, f64) {
+    if !s.plays() || s.rate == 0u32 { return (0.0, 0.0) }
+    let all = s.sound.len() - s.first
+    (vamptap.min64(s.heard, all).to_f64() / s.rate.to_f64(), all.to_f64() / s.rate.to_f64())
+}

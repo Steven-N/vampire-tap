@@ -1,0 +1,214 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Fields of the details and cells of the list that are dragged: onto the filter they filter, onto the headings they become a column.
+
+namespace vamptap
+
+/// The fields behind the Time column, in the order of TIME_FORMATS.
+priv const TIME_FIELDS: [str; 11] = ["frame.time", "frame.time", "frame.time", "frame.time_epoch", "frame.time_relative_capture_start", "frame.time_relative", "frame.time_delta", "frame.time_delta_displayed", "frame.time_utc", "frame.time_utc", "frame.time_utc"]
+
+/// The filter that finds the packets with the same text in this cell, or nothing if there is none.
+pub fn App.cell_filter(s: App, d: [u8], i: u64, k: u64) -> Option<str> {
+    if k >= s.cols.len() { return .None }
+    let c = s.cols[k]
+    let text = s.cell(d, i, c)
+    match c.own {
+        OWN_NUMBER => .Some("frame.number == ${i + 1u64}")
+        OWN_LENGTH => .Some("frame.len == $text")
+        OWN_TIME => {
+            if text == "*REF*" || text.len() == 0u64 { return .None }
+            let f = s.view.time_format.to_u64()
+            let lasts = f >= 3u64 && f <= 7u64
+            if f >= TIME_FIELDS.len() || (lasts && text.contains(":")) { return .Some("_ws.col.def_time == \"${escaped(text)}\"") }
+            .Some(if lasts { "${TIME_FIELDS[f]} == $text" } else { "${TIME_FIELDS[f]} == \"$text\"" })
+        }
+        OWN_SOURCE | OWN_TARGET => {
+            let end = if c.own == OWN_SOURCE { "src" } else { "dst" }
+            // As Wireshark: by the kind of the address, whatever name stands in the cell.
+            if is_ipv4(text) { return .Some("ip.$end == $text") }
+            if is_ipv6(text) { return .Some("ipv6.$end == $text") }
+            if s.pick_at(s.row) == .Some(i) { for name in ["ip.$end", "ipv6.$end", "eth.$end"] { for n in 0u64..s.facts.len() { let k = s.facts.len() - 1u64 - n; if s.tree.field(k) == name && s.facts[k].filter.len() > 0u64 { return .Some(s.facts[k].filter.clone()) } } } }
+            .Some("_ws.col.def_$end == \"${escaped(text)}\"")
+        }
+        OWN_PROTO => .Some("_ws.col.protocol == \"${escaped(text)}\"")
+        OWN_INFO => .Some("_ws.col.info == \"${escaped(text)}\"")
+        _ => {
+            // A column made from a field: its value stands in quotes unless it is a plain number or an address.
+            if !c.custom || text.len() == 0u64 { return .None }
+            let bare = true
+            for x in std.bytes.of_str(text) { if !((x >= 48u8 && x <= 57u8) || (x >= 97u8 && x <= 102u8) || x == 46u8 || x == 58u8 || x == 120u8) { bare = false } }
+            .Some(if bare { "${field_of(c.id)} == $text" } else { "${field_of(c.id)} == \"${escaped(text)}\"" })
+        }
+    }
+}
+
+/// Four numbers with points between them.
+priv fn is_ipv4(t: str) -> bool {
+    let parts = [number(x) ?? 999u64 for x in t.split(".")]
+    if parts.len() != 4u64 { return false }
+    for n in parts { if n > 255u64 { return false } }
+    true
+}
+
+/// Groups of up to four digits, with colons. The address of a card has six groups of two and no empty one.
+priv fn is_ipv6(t: str) -> bool {
+    let groups: u64 = 0u64
+    for g in t.split(":") {
+        groups += 1u64
+        if g.len() > 4u64 { return false }
+        for x in std.bytes.of_str(g) { if !((x >= 48u8 && x <= 57u8) || (x >= 97u8 && x <= 102u8)) { return false } }
+    }
+    groups == 8u64 || (groups > 2u64 && groups < 8u64 && t.contains("::"))
+}
+
+/// The library's name for a column of a field may end with a number, as `ip.ttl#2`.
+priv fn field_of(id: str) -> str {
+    let n: u64 = 0u64
+    while n < id.len() && id.byte(n) != 35u8 { n += 1u64 }
+    id[0u64..n].clone()
+}
+
+/// The column under a place of the list.
+pub fn App.column_at(s: App, x: f32) -> Option<u64> {
+    for still in [true, false] { for c in s.spots(s.panes().list_w) { if c.still == still && x >= c.x && x < c.x + c.w { return .Some(c.k) } } }
+    .None
+}
+
+pub fn App.take_field(mut s: App, d: [u8]) {
+    if s.hand.down { return }
+    let .Some(k) = s.line else { return }
+    let name = s.tree.field(k.to_u64())
+    if name.len() == 0u64 { s.grab = GRAB_NONE; return }
+    let filter = s.line_filter(d) ?? name
+    s.hand = vamptap.drag.Hand { thing: .Field { name, filter: filter.clone() }, words: filter, down: true, far: true }
+    s.grab = GRAB_HAND
+}
+
+pub fn App.take_cell(mut s: App, d: [u8], col: u64) {
+    if s.hand.down { return }
+    let .Some(i) = s.pick_at(s.row) else { return }
+    if col >= s.cols.len() { return }
+    let text = s.cell(d, i, s.cols[col])
+    let filter = s.cell_filter(d, i, col) ?? ""
+    s.hand = vamptap.drag.Hand { thing: .Cell { text: text.clone(), filter: filter.clone() }, words: if filter.len() > 0u64 { filter } else { text }, down: true, far: true }
+    s.grab = GRAB_HAND
+}
+
+/// Where a thing can be let go.
+priv const OVER_NOTHING: u8 = 0u8
+priv const OVER_FILTER: u8 = 1u8
+priv const OVER_HEADS: u8 = 2u8
+priv const OVER_BUTTONS: u8 = 3u8
+
+priv fn App.place_under(s: App, x: f32, y: f32) -> u8 {
+    if s.from_top is .None && y >= 0.0 && y < BAR_H { return if s.buttons_at(x) { OVER_BUTTONS } else { OVER_FILTER } }
+    let p = s.panes()
+    if p.list_w > 0.0 && y >= p.list_y - HEAD_H - 4.0 && y < p.list_y && x >= p.list_x && x < p.list_x + p.list_w && s.hand.thing is .Field { .. } { OVER_HEADS } else { OVER_NOTHING }
+}
+
+pub fn App.carry(mut s: App, x: f32, y: f32) {
+    s.hand.x = x
+    s.hand.y = y
+    let says = match s.place_under(x, y) {
+        OVER_FILTER => if s.hand_filter() is .None { "" } else if s.typed().trim().len() == 0u64 { "Apply as filter" } else { "Add to the filter…" }
+        OVER_BUTTONS => if s.hand.thing is .Button { k } { if s.pill_at(x) is .Some(to) && to != k.to_u64() { "Move here" } else { "" } } else if s.hand_filter() is .None { "" } else { "New filter button" }
+        OVER_HEADS => "New column"
+        _ => ""
+    }
+    s.hand.can(says)
+}
+
+/// The filter of what is in the hand.
+priv fn App.hand_filter(s: App) -> Option<str> {
+    let text = match s.hand.thing { .Field { filter, .. } => filter.clone(), .Cell { filter, .. } => filter.clone(), .Filter { text } => text.clone(), .Button { k } => if k.to_u64() < s.buttons.len() { s.buttons[k.to_u64()].filter.clone() } else { "" }, _ => "" }
+    if text.len() > 0u64 { .Some(text) } else { .None }
+}
+
+/// As in Wireshark (display_filter_edit.cpp): with Shift the filter is only written, with Alt it is the name of the field alone, and with
+/// text in the field already, or with Control, a menu asks how to join the two.
+pub fn App.let_go(mut s: App, d: [u8], x: f32, y: f32, mods: ui.Mods) needs { std.tasks.Tasks } {
+    s.grab = GRAB_NONE
+    s.cursor = .Default
+    if !s.hand.held() { s.hand.give_up(); return }
+    let where = s.place_under(x, y)
+    let filter = s.hand_filter()
+    let name: str = match s.hand.thing { .Field { name, .. } => name.clone(), _ => "" }
+    let taken: Option<u64> = if s.hand.thing is .Button { k } { .Some(k.to_u64()) } else { .None }
+    let of_cell = s.hand.thing is .Cell { .. }
+    s.hand.give_up()
+    match where {
+        OVER_FILTER => {
+            let .Some(text) = filter else { return }
+            if mods.opt && name.len() > 0u64 { text = name.clone() }
+            if s.typed().trim().len() > 0u64 || mods.ctrl { s.want_menu = .Some((.Join { filter: text, apply: !mods.shift }, x, y)) }
+            else if mods.shift { s.write_filter(d, text) } else { s.hear(d, .FilterOn { text }) }
+        }
+        OVER_BUTTONS => {
+            if taken is .Some(k) { if s.pill_at(x) is .Some(to) { s.move_button(k, to) }; return }
+            if filter is .Some(text) {
+                let label = if name.len() > 0u64 { s.field_title(name) } else if of_cell && s.cell_col is .Some(c) && c < s.cols.len() { s.cols[c].title.clone() } else { text.clone() }
+                s.buttons.push(vamptap.desk.Saved { name: label.clone(), filter: text, comment: label })
+                s.buttons_changed = true
+            }
+        }
+        OVER_HEADS => { if name.len() > 0u64 { s.add_column(name, [s.heading_at(x - s.panes().list_x) ?? 0u64, 1u64]) } }
+        _ => {}
+    }
+}
+
+pub const TUG_DOWN: u8 = 0u8
+pub const TUG_MOVE: u8 = 1u8
+pub const TUG_UP: u8 = 2u8
+
+/// A filter button is pressed, pulled or let go.
+pub fn App.tug(mut s: App, d: [u8], k: u64, what: u8, x: f32, y: f32, mods: ui.Mods) needs { std.tasks.Tasks } {
+    if k >= s.buttons.len() { return }
+    let name = s.buttons[k].name.clone()
+    let group = name.contains("//")
+    if what == TUG_DOWN {
+        s.hand = vamptap.drag.Hand { thing: .Button { k: k.to_u32() }, words: if group { name[0u64..(name.find("//") ?? 0u64)].clone() } else { name }, x, y, down: true }
+        s.pressed = .Some((x, y))
+        return
+    }
+    if !(s.hand.down && s.hand.thing is .Button { .. }) { return }
+    if what == TUG_MOVE {
+        // A menu of several buttons stays where it is.
+        if !group && s.pressed is .Some((x0, y0)) && (x - x0).abs() + (y - y0).abs() > 6.0 { s.hand.far = true }
+        if s.hand.held() { s.carry(x, y) }
+        return
+    }
+    s.pressed = .None
+    if s.hand.held() { s.let_go(d, x, y, mods); return }
+    s.hand.give_up()
+    if group { s.want_menu = .Some((.Group { name: name[0u64..(name.find("//") ?? 0u64)].clone() }, x, BAR_H - 6.0)) } else { let text = s.buttons[k].filter.clone(); s.hear(d, .FilterOn { text }) }
+}
+
+/// The filter button under a place of the bar.
+priv fn App.pill_at(s: App, x: f32) -> Option<u64> { for p in s.bar_places().pills { if x >= p.x && x < p.x + p.w { return .Some(p.of[0u64]) } }; .None }
+
+/// Puts a button in the place of another. Those of a parent profile stay where they are, after our own.
+pub fn App.move_button(mut s: App, from: u64, to: u64) {
+    if from == to || from >= s.buttons.len() || to >= s.buttons.len() || s.buttons[from].from.len() > 0u64 || s.buttons[to].from.len() > 0u64 { return }
+    let b = s.buttons[from].clone()
+    let _ = try std.Vec.remove(mut s.buttons, from)
+    let _ = try s.buttons.insert(to, move b)
+    s.buttons_changed = true
+}
+
+/// Makes a column of a field: at its usual place, or before the heading it was dropped on. See desk/column_edit.blood.
+pub fn App.add_column(mut s: App, name: str, move at: Vec<u64>) { s.asks.push(.Do { win: 0u32, verb: "column.add", keys: move at, value: "${s.field_title(name)}\n$name" }) }
+
+priv fn App.heading_at(s: App, x: f32) -> Option<u64> { for still in [true, false] { for p in s.spots(s.panes().list_w) { if p.still == still && x >= p.x && x < p.x + p.w { return .Some(p.k) } } }; .None }
+
+/// What a field is called in words, if the packet on the screen has it.
+priv fn App.field_title(s: App, name: str) -> str {
+    for k in 0u64..s.facts.len() { if s.tree.field(k) == name && s.facts[k].name.len() > 0u64 { return s.facts[k].name.clone() } }
+    if field_named(name) is .Some(x) { FIELDS[x].label.clone() } else { name.clone() }
+}
+
+test "addresses are told apart by how they are written" {
+    assert is_ipv4("192.168.3.131") && !is_ipv4("192.168.3") && !is_ipv4("a.b.c.d") && !is_ipv4("1.2.3.256")
+    assert is_ipv6("fe80::1") && is_ipv6("::") && is_ipv6("2001:db8:0:0:0:0:0:1")
+    assert !is_ipv6("00:1a:8c:15:f9:80") && !is_ipv6("Sophos_15:f9:80") && !is_ipv6("Broadcast")
+}

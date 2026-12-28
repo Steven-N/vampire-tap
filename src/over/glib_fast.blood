@@ -1,0 +1,209 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 1B (E1.4 + Scouts 11 & 17): Native GLib ASCII case/compare/strdown,
+// direct atomic refcounts, direct monotonic clock, and C-locale-bypass strtoull/strtoll.
+
+namespace vamptap.over.glib_fast
+
+priv const GSF_S: u32 = ws.at.glib_2_88_3_glib_gstrfuncs_ro
+priv const GRC_S: u32 = ws.at.glib_2_88_3_glib_grefcount_ro
+priv const INT_MAX_I32: i32 = 2147483647i32
+
+// ---------------------------------------------------------------------------
+// ASCII Case Helpers & SIMD Case-Insensitive Compare
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn gf_ascii_lower(ch: u8) -> u8 {
+    if ch.wrapping_sub(65u8) < 26u8 { ch + 32u8 } else { ch }
+}
+
+/// 16-byte NEON ASCII case-insensitive comparison over `m = c.all()`.
+/// Uses u8x16 (never u8x32): u32::MAX + 16 = 0x10000000F <= MEMORY (0x100000010).
+/// On NUL stop, returns raw unsigned `xb - yb` (never lowercased) matching GLib exactly.
+@overflow(wrap)
+priv fn gf_cmp_ascii_nocase(m: [u8], a0: u32, b0: u32, n: u32) -> i32 {
+    let lim = n.to_u64()
+    let i: u64 = 0u64
+    while i < lim {
+        let at = (a0 + i.to_u32()).to_u64()
+        let bt = (b0 + i.to_u32()).to_u64()
+        let x = std.simd.u8x16.load(m, at)
+        let y = std.simd.u8x16.load(m, bt)
+        let lx = std.simd.u8x16.to_ascii_lower(x)
+        let ly = std.simd.u8x16.to_ascii_lower(y)
+        let stop = (lx != ly) | x.in_range(0u8, 0u8)
+        if stop.any() {
+            let k = stop.bitmask().trailing_zeros().to_u64()
+            if i + k >= lim { return 0i32 }
+            let pos = i + k
+            let xb = m[(a0 + pos.to_u32()).to_u64()]
+            let yb = m[(b0 + pos.to_u32()).to_u64()]
+            if xb == 0u8 || yb == 0u8 { return xb.to_i32() - yb.to_i32() }
+            return gf_ascii_lower(xb).to_i32() - gf_ascii_lower(yb).to_i32()
+        }
+        i += 16u64
+    }
+    0i32
+}
+
+@cold
+priv fn gf_warn_null(mut c: rt.Cx, domain: u32, func: u32, expr: u32) needs { rt.World } fails { rt.Thrown } {
+    c.g_return_if_fail_warning(domain, func, expr)?
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_strcasecmp(mut c: rt.Cx, s1: u32, s2: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    if s1 == 0u32 { gf_warn_null(mut c, GSF_S + 516u32, GSF_S + 967u32, GSF_S + 986u32)?; return 0i32 }
+    if s2 == 0u32 { gf_warn_null(mut c, GSF_S + 516u32, GSF_S + 967u32, GSF_S + 997u32)?; return 0i32 }
+    let m = c.all()
+    let x = m[s1.to_u64()]
+    let y = m[s2.to_u64()]
+    if x == 0u8 || y == 0u8 { return x.to_i32() - y.to_i32() }
+    let lx = gf_ascii_lower(x).to_i32()
+    let ly = gf_ascii_lower(y).to_i32()
+    if lx != ly { return lx - ly }
+    if s1 == s2 { return 0i32 }
+    gf_cmp_ascii_nocase(m, s1 + 1u32, s2 + 1u32, 0xFFFFFFFFu32)
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_strncasecmp(mut c: rt.Cx, s1: u32, s2: u32, n: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    if s1 == 0u32 { gf_warn_null(mut c, GSF_S + 516u32, GSF_S + 1008u32, GSF_S + 986u32)?; return 0i32 }
+    if s2 == 0u32 { gf_warn_null(mut c, GSF_S + 516u32, GSF_S + 1008u32, GSF_S + 997u32)?; return 0i32 }
+    if n == 0u32 { return 0i32 }
+    let m = c.all()
+    let x = m[s1.to_u64()]
+    let y = m[s2.to_u64()]
+    if x == 0u8 || y == 0u8 { return x.to_i32() - y.to_i32() }
+    let lx = gf_ascii_lower(x).to_i32()
+    let ly = gf_ascii_lower(y).to_i32()
+    if lx != ly { return lx - ly }
+    if n == 1u32 || s1 == s2 { return 0i32 }
+    gf_cmp_ascii_nocase(m, s1 + 1u32, s2 + 1u32, n - 1u32)
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_tolower(mut c: rt.Cx, c_: i8) -> i8 needs { rt.World } fails { rt.Thrown } {
+    let u = c_.to_u8()
+    if u.wrapping_sub(65u8) < 26u8 { (u + 32u8).to_i8() } else { c_ }
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_toupper(mut c: rt.Cx, c_: i8) -> i8 needs { rt.World } fails { rt.Thrown } {
+    let u = c_.to_u8()
+    if u.wrapping_sub(97u8) < 26u8 { (u - 32u8).to_i8() } else { c_ }
+}
+
+@overflow(wrap)
+priv fn gf_malloc_nonnull(mut c: rt.Cx, n: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = c.malloc(n)
+    if p != 0u32 { return p }
+    c.g_malloc(n)?
+}
+
+/// Single-pass allocation + copy + ASCII lowercase matching GLib `g_ascii_strdown`
+/// (including `len < 0` NUL-terminated and `len >= 0` `g_strndup` zero-padding semantics).
+@overflow(wrap)
+pub fn rt.Cx.g_ascii_strdown(mut c: rt.Cx, str_: u32, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if str_ == 0u32 { gf_warn_null(mut c, GSF_S + 516u32, GSF_S + 1028u32, GSF_S + 756u32)?; return 0u32 }
+    let copy_len: u32 = 0u32
+    let alloc_len: u32 = 0u32
+    if len < 0i32 {
+        copy_len = c.strlen(str_)
+        alloc_len = copy_len + 1u32
+    } else {
+        let want = len.to_u32()
+        copy_len = c.strnlen(str_, want)
+        alloc_len = want + 1u32
+    }
+    let result = gf_malloc_nonnull(mut c, alloc_len)?
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let i: u32 = 0u32
+    while i + 16u32 <= copy_len {
+        let v = std.simd.u8x16.load(m, (str_ + i).to_u64())
+        std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v), mut m, (result + i).to_u64())
+        i += 16u32
+    }
+    while i < copy_len {
+        m[(result + i).to_u64()] = gf_ascii_lower(m[(str_ + i).to_u64()])
+        i += 1u32
+    }
+    // NUL-terminate and match g_strndup zero-padding when len >= 0 and copy_len < want.
+    if alloc_len - copy_len <= 16u32 {
+        while i < alloc_len {
+            m[(result + i).to_u64()] = 0u8
+            i += 1u32
+        }
+    } else {
+        let _ = c.memset(result + copy_len, 0i32, alloc_len - copy_len)
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Direct Atomic Reference Counting (single-threaded flat machine)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_atomic_ref_count_init(mut c: rt.Cx, arc: u32) needs { rt.World } fails { rt.Thrown } {
+    if arc == 0u32 { gf_warn_null(mut c, GRC_S, GRC_S + 144u32, GRC_S + 168u32)?; return }
+    c.set_i32(arc, 1i32)
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_atomic_ref_count_inc(mut c: rt.Cx, arc: u32) needs { rt.World } fails { rt.Thrown } {
+    if arc == 0u32 { gf_warn_null(mut c, GRC_S, GRC_S + 180u32, GRC_S + 168u32)?; return }
+    let old_value: i32 = 0i32
+    {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        old_value = std.bytes.load_u32_le(m, arc.to_u64()).to_i32()
+        std.bytes.store_u32_le_slice(mut m, arc.to_u64(), (old_value + 1i32).to_u32())
+    }
+    if old_value <= 0i32 { gf_warn_null(mut c, GRC_S, GRC_S + 180u32, GRC_S + 203u32)?; return }
+    if old_value == INT_MAX_I32 { c.g_log(GRC_S, 8i32, GRC_S + 217u32, c.va(rt.NO_ARGS))? }
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_atomic_ref_count_dec(mut c: rt.Cx, arc: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    if arc == 0u32 { gf_warn_null(mut c, GRC_S, GRC_S + 256u32, GRC_S + 168u32)?; return 0i32 }
+    let old_value: i32 = 0i32
+    {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        old_value = std.bytes.load_u32_le(m, arc.to_u64()).to_i32()
+        std.bytes.store_u32_le_slice(mut m, arc.to_u64(), (old_value - 1i32).to_u32())
+    }
+    if old_value <= 0i32 { gf_warn_null(mut c, GRC_S, GRC_S + 256u32, GRC_S + 203u32)?; return 0i32 }
+    rt.int(old_value == 1i32)
+}
+
+// ---------------------------------------------------------------------------
+// Direct Monotonic Clock
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_get_monotonic_time(mut c: rt.Cx) -> i64 needs { rt.World } fails { rt.Thrown } {
+    rt.Os.ticks() / 1000i64
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_get_monotonic_time_ns(mut c: rt.Cx) -> u64 needs { rt.World } fails { rt.Thrown } {
+    rt.Os.ticks().to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Direct ASCII Integer Parsing (bypasses get_C_locale / g_once_init_enter)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_strtoull(mut c: rt.Cx, nptr: u32, endptr: u32, base: u32) -> u64 needs { rt.World } fails { rt.Thrown } {
+    c.set_errno(0i32)
+    c.strtoull(nptr, endptr, base.to_i32())
+}
+
+@inline @overflow(wrap)
+pub fn rt.Cx.g_ascii_strtoll(mut c: rt.Cx, nptr: u32, endptr: u32, base: u32) -> i64 needs { rt.World } fails { rt.Thrown } {
+    c.set_errno(0i32)
+    c.strtoll(nptr, endptr, base.to_i32())
+}

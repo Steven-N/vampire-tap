@@ -1,0 +1,331 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows FreeBSD's and Apple's strptime.c: Copyright (c) 2014 Gary Mills, Copyright 2011 Nexenta
+// Systems, Inc., Copyright (c) 1994 Powerdog Industries. All rights reserved. The BSD licence's
+// conditions and its disclaimer of any warranty hold for these parts.
+
+namespace rt
+
+/// What has been read so far. `p` 0 is a text that does not match.
+priv struct TimeText { p: u32, seen: u32, utc: bool, zone: bool, week: i32, week_kind: u8 }
+
+priv const HAS_YEAR: u32 = 2
+priv const HAS_MONTH: u32 = 4
+priv const HAS_YDAY: u32 = 8
+priv const HAS_MDAY: u32 = 16
+priv const HAS_WDAY: u32 = 32
+priv const HAS_WEEK: u32 = 64
+priv const HAS_CENTURY: u32 = 256
+priv const HAS_SHORT_YEAR: u32 = 512
+
+@inline priv fn blank(c: Cx, p: u32) -> bool { is(c, c.u8(p).to_i32(), SPACE) != 0 }
+
+/// Reads up to `most` digits. -1: there is none.
+@overflow(wrap) priv fn digits(c: Cx, mut s: TimeText, most: i32) -> i32 {
+    if !is_digit(c.u8(s.p)) { return -1 }
+    let v: i32 = 0
+    let left = most
+    while left != 0 && is_digit(c.u8(s.p)) { v = v * 10 + (c.u8(s.p) - '0').to_i32(); s.p = s.p + 1; left = left - 1 }
+    v
+}
+
+/// True if the text goes on with `name`, in any case.
+@overflow(wrap) priv fn goes_on(c: Cx, mut s: TimeText, name: str, most: u64) -> bool {
+    let n = std.num.min(name.len(), most)
+    for i in 0u64..n { if small(c.u8(s.p + i.to_u32())) != small(name.byte(i)) { return false } }
+    s.p = s.p + n.to_u32()
+    true
+}
+/// The same for a word of the locale; `plain` is C's.
+@overflow(wrap) priv fn word_goes_on(c: Cx, mut s: TimeText, i: u32, plain: str, most: u64) -> bool {
+    let p = time_word(c, i)
+    if p == 0 { return goes_on(c, mut s, plain, most) }
+    let n = text_len(c, p)
+    for k in 0u32..n { if small(c.u8(s.p + k)) != small(c.u8(p + k)) { return false } }
+    s.p = s.p + n
+    true
+}
+priv fn local_part(mut c: Cx, mut s: TimeText, i: u32, plain: str, tm: u32) -> bool needs { Os } {
+    let f = std.text.from_utf8_lossy(time_format(c, i, plain))
+    part(mut c, mut s, f, tm)
+}
+@inline priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@overflow(wrap) priv fn first_day(year: i32) -> i32 {
+    let leap = is_leap(year.to_i64())
+    (2 * (3 - (year / 100) % 4) + year % 100 + (year % 100) / 4 + (if leap { 6 } else { 0 }) + 1) % 7
+}
+@inline @overflow(wrap) priv fn month_start(year: i32, m: i32) -> i32 { before_month(is_leap(year.to_i64()), m.to_i64()).to_i32() }
+
+/// A part of the format that stands for a longer one.
+priv fn part(mut c: Cx, mut s: TimeText, f: str, tm: u32) -> bool needs { Os } {
+    let inner = TimeText { p: s.p, seen: 1, utc: s.utc, zone: s.zone, week: 0, week_kind: 'U' }
+    let ok = read_time(mut c, mut inner, std.bytes.of_str(f), tm)
+    s.p = inner.p
+    s.utc = inner.utc
+    s.zone = inner.zone
+    ok
+}
+
+@overflow(wrap) priv fn read_time(mut c: Cx, mut s: TimeText, f: [u8], tm: u32) -> bool needs { Os } {
+    let i: u64 = 0
+    while i < f.len() {
+        let ch = f[i]
+        i = i + 1
+        if ch != '%' {
+            if is(c, ch.to_i32(), SPACE) != 0 { while blank(c, s.p) { s.p = s.p + 1 } }
+            else if c.u8(s.p) != ch { return false }
+            else { s.p = s.p + 1 }
+            continue
+        }
+        let other: u8 = 0
+        let width: i32 = 0
+        let done = false
+        while true {
+            ch = at_or_0(f, i)
+            i = i + 1
+            if ch == '0' { ch = at_or_0(f, i); i = i + 1 }
+            else if ch == '+' {
+                let next = at_or_0(f, i)
+                if next != 0 && next != '%' && is(c, next.to_i32(), SPACE) == 0 { ch = next; i = i + 1 }
+            }
+            if is_digit(ch) {
+                width = (ch - '0').to_i32()
+                while is_digit(at_or_0(f, i)) { width = width * 10 + (f[i] - '0').to_i32(); i = i + 1 }
+                ch = at_or_0(f, i)
+                i = i + 1
+            }
+            if ch != 'E' && ch != 'O' { break }
+            if other != 0 { done = true; break }
+            other = ch
+            if at_or_0(f, i) == '%' { return false }
+        }
+        if done { continue }
+        let two = if width != 0 { width } else { 2 }
+        match ch {
+            '%' => { if c.u8(s.p) != '%' { return false }; s.p = s.p + 1 }
+            '+' => {
+                if !local_part(mut c, mut s, LONG_FORMAT, "%a %b %e %H:%M:%S %Z %Y", tm) { return false }
+                s.seen = s.seen | HAS_WDAY | HAS_MONTH | HAS_MDAY | HAS_YEAR
+            }
+            'C' => {
+                let sign = c.u8(s.p)
+                if !is_digit(sign) && sign != '+' && sign != '-' { return false }
+                if !is_digit(sign) { two = two - 1; s.p = s.p + 1 }
+                let v = if two == 0 { 0 } else { std.num.max(digits(c, mut s, two), 0) }
+                if sign == '-' { v = 0i32 - v }
+                if s.seen & HAS_SHORT_YEAR != 0 {
+                    c.set_i32(tm + 20, v * 100 + c.i32(tm + 20) % 100 - 1900)
+                    s.seen = s.seen & ~HAS_SHORT_YEAR
+                } else { c.set_i32(tm + 20, v * 100 - 1900); s.seen = s.seen | HAS_YEAR | HAS_CENTURY }
+            }
+            'c' => {
+                if !local_part(mut c, mut s, BOTH_FORMAT, "%a %b %e %H:%M:%S %Y", tm) { return false }
+                s.seen = (s.seen | HAS_WDAY | HAS_MONTH | HAS_MDAY | HAS_YEAR) & ~(HAS_CENTURY | HAS_SHORT_YEAR)
+            }
+            'D' | 'F' | 'x' => {
+                if ch == 'x' { if !local_part(mut c, mut s, DATE_FORMAT, "%m/%d/%y", tm) { return false } }
+                else if !part(mut c, mut s, if ch == 'F' { "%Y-%m-%d" } else { "%m/%d/%y" }, tm) { return false }
+                s.seen = (s.seen | HAS_MONTH | HAS_MDAY | HAS_YEAR) & ~(HAS_CENTURY | HAS_SHORT_YEAR)
+            }
+            'R' => if !part(mut c, mut s, "%H:%M", tm) { return false }
+            'r' => if !local_part(mut c, mut s, AMPM_FORMAT, "%I:%M:%S %p", tm) { return false }
+            'T' => if !part(mut c, mut s, "%H:%M:%S", tm) { return false }
+            'X' => if !local_part(mut c, mut s, TIME_FORMAT, "%H:%M:%S", tm) { return false }
+            'j' => {
+                let v = digits(c, mut s, if width != 0 { width } else { 3 })
+                if v < 1 || v > 366 { return false }
+                c.set_i32(tm + 28, v - 1)
+                s.seen = s.seen | HAS_YDAY
+            }
+            'M' | 'S' => {
+                if c.u8(s.p) == 0 || blank(c, s.p) { continue }
+                if !is_digit(c.u8(s.p)) { return false }
+                let v = digits(c, mut s, two)
+                if v > (if ch == 'M' { 59 } else { 60 }) { return false }
+                c.set_i32(tm + (if ch == 'M' { 4 } else { 0 }), v)
+            }
+            'H' | 'I' | 'k' | 'l' => {
+                if !is_digit(c.u8(s.p)) { return false }
+                let v = digits(c, mut s, two)
+                if v > (if ch == 'H' || ch == 'k' { 23 } else { 12 }) { return false }
+                c.set_i32(tm + 8, v)
+            }
+            'p' => {
+                let h = c.i32(tm + 8)
+                if h > 12 { return false }
+                if word_goes_on(c, mut s, AM_WORD, "AM", 9) { if h == 12 { c.set_i32(tm + 8, 0) } }
+                else if word_goes_on(c, mut s, PM_WORD, "PM", 9) { if h != 12 { c.set_i32(tm + 8, h + 12) } }
+                else { return false }
+            }
+            'A' | 'a' => {
+                let d: i32 = 0
+                while d < 7 && !word_goes_on(c, mut s, LONG_DAYS + d.to_u32(), DAYS[d.to_u64()], 99) && !word_goes_on(c, mut s, SHORT_DAYS + d.to_u32(), DAYS[d.to_u64()], 3) { d = d + 1 }
+                if d == 7 { return false }
+                c.set_i32(tm + 24, d)
+                s.seen = s.seen | HAS_WDAY
+            }
+            'U' | 'V' | 'W' => {
+                if !is_digit(c.u8(s.p)) { return false }
+                let v = digits(c, mut s, two)
+                if v > 53 || (ch == 'V' && v < 1) { return false }
+                s.week = v
+                s.week_kind = ch
+                s.seen = s.seen | HAS_WEEK
+            }
+            'u' | 'w' => {
+                let v = digits(c, mut s, 1)
+                if v < 0 || v > 7 || (ch == 'u' && v < 1) || (ch == 'w' && v > 6) { return false }
+                c.set_i32(tm + 24, v % 7)
+                s.seen = s.seen | HAS_WDAY
+            }
+            'd' | 'e' => {
+                if ch == 'e' && blank(c, s.p) { s.p = s.p + 1 }
+                if blank(c, s.p) && is_digit(c.u8(s.p + 1)) && !is_digit(c.u8(s.p + 2)) { two = 1; s.p = s.p + 1 }
+                if !is_digit(c.u8(s.p)) { return false }
+                let v = digits(c, mut s, two)
+                if v > 31 { return false }
+                c.set_i32(tm + 12, v)
+                s.seen = s.seen | HAS_MDAY
+            }
+            'B' | 'b' | 'h' => {
+                if other == 'O' && ch != 'B' { return false }
+                let m: i32 = 0
+                while m < 12 && !word_goes_on(c, mut s, LONG_MONTHS + m.to_u32(), MONTHS[m.to_u64()], 99) { m = m + 1 }
+                if m == 12 && other != 'O' { m = 0; while m < 12 && !word_goes_on(c, mut s, SHORT_MONTHS + m.to_u32(), MONTHS[m.to_u64()], 3) { m = m + 1 } }
+                if m == 12 { return false }
+                c.set_i32(tm + 16, m)
+                s.seen = s.seen | HAS_MONTH
+            }
+            'm' => {
+                let v = digits(c, mut s, two)
+                if v < 1 || v > 12 { return false }
+                c.set_i32(tm + 16, v - 1)
+                s.seen = s.seen | HAS_MONTH
+            }
+            's' => {
+                let old = c.errno()
+                c.set_errno(0)
+                let v = c.strtoll(s.p, DIGITS, 10)
+                let bad = c.errno() == ERANGE
+                c.set_errno(old)
+                if bad || !put_tm(mut c, tm, v, 0, false, UTC_NAME) { return false }
+                s.p = c.u32(DIGITS)
+                s.utc = true
+                s.zone = false
+                s.seen = (s.seen | HAS_YDAY | HAS_WDAY | HAS_MONTH | HAS_MDAY | HAS_YEAR) & ~(HAS_CENTURY | HAS_SHORT_YEAR)
+            }
+            'Y' | 'y' => {
+                let sign = c.u8(s.p)
+                if sign == 0 || blank(c, s.p) { continue }
+                if !is_digit(sign) && sign != '+' && sign != '-' { return false }
+                let most = if width != 0 { width } else if ch == 'Y' { 4 } else { 2 }
+                if !is_digit(sign) { most = most - 1; s.p = s.p + 1 }
+                let v: i32 = 0
+                while most != 0 && is_digit(c.u8(s.p)) { v = v * 10 + (c.u8(s.p) - '0').to_i32(); s.p = s.p + 1; most = most - 1 }
+                if v < 0 { return false }
+                if sign == '-' { v = 0i32 - v }
+                if ch == 'Y' { v = v - 1900; s.seen = s.seen & ~(HAS_CENTURY | HAS_SHORT_YEAR) }
+                else if s.seen & HAS_CENTURY != 0 { v = c.i32(tm + 20) + v % 100; s.seen = s.seen & ~HAS_CENTURY }
+                else { if v < 69 { v = v + 100 }; s.seen = s.seen | HAS_SHORT_YEAR }
+                c.set_i32(tm + 20, v)
+                s.seen = s.seen | HAS_YEAR
+            }
+            'Z' => {
+                let n: u32 = 0
+                while c.u8(s.p + n) >= 'A' && c.u8(s.p + n) <= 'Z' { n = n + 1 }
+                if width != 0 { n = width.to_u32() }
+                if n == 3 && goes_on_exactly(c, s.p, "GMT") { s.utc = true; s.zone = false }
+                else {
+                    let _ = zone(mut c)
+                    let std_name = c.u32(var_tzname)
+                    let dst_name = c.u32(var_tzname + 4)
+                    if n == c.strlen(std_name) && c.strncmp(s.p, std_name, n) == 0 { c.set_i32(tm + 32, 0) }
+                    else if n == c.strlen(dst_name) && c.strncmp(s.p, dst_name, n) == 0 { c.set_i32(tm + 32, 1) }
+                    else { return false }
+                }
+                s.p = s.p + n
+            }
+            'z' => {
+                let sign = c.u8(s.p)
+                if sign != '+' && sign != '-' { return false }
+                s.p = s.p + 1
+                for k in 0u32..4 { if !is_digit(c.u8(s.p + k)) { return false } }
+                let h = digits(c, mut s, 2)
+                let off = 60 * (60 * h + digits(c, mut s, 2))
+                c.set_i32(tm + 36, if sign == '-' { 0i32 - off } else { off })
+                s.zone = true
+                s.utc = false
+            }
+            'n' | 't' => {
+                if !blank(c, s.p) { return false }
+                while blank(c, s.p) { s.p = s.p + 1 }
+            }
+            _ => return false
+        }
+    }
+    fill_days(mut c, mut s, tm)
+}
+@inline priv fn at_or_0(f: [u8], i: u64) -> u8 { if i < f.len() { f[i] } else { 0 } }
+@overflow(wrap) priv fn goes_on_exactly(c: Cx, p: u32, want: str) -> bool {
+    for i in 0u64..want.len() { if c.u8(p + i.to_u32()) != want.byte(i) { return false } }
+    true
+}
+
+/// Works out the day of the year, the month and the day of the week from what was read.
+@overflow(wrap) priv fn fill_days(mut c: Cx, mut s: TimeText, tm: u32) -> bool {
+    let year = c.i32(tm + 20) + 1900
+    if s.seen & HAS_YDAY == 0 && s.seen & HAS_YEAR != 0 {
+        if s.seen & (HAS_MONTH | HAS_MDAY) == HAS_MONTH | HAS_MDAY {
+            c.set_i32(tm + 28, month_start(year, c.i32(tm + 16)) + c.i32(tm + 12) - 1)
+            s.seen = s.seen | HAS_YDAY
+        } else if s.seen & HAS_WEEK != 0 {
+            let first: i32 = if s.week_kind == 'U' { 0 } else { 1 }
+            let start = first_day(year)
+            if s.week == 0 && start == first { return false }
+            if s.seen & HAS_WDAY == 0 { c.set_i32(tm + 24, first); s.seen = s.seen | HAS_WDAY }
+            let day = (7 - start + first) % 7
+            if s.week_kind == 'V' && start > 1 && start <= 4 { day = day - 7 }
+            day = day + (s.week - 1) * 7 + (c.i32(tm + 24) - first + 7) % 7
+            if day < 0 { return false }
+            c.set_i32(tm + 28, day)
+            s.seen = s.seen | HAS_YDAY
+        }
+    }
+    if s.seen & (HAS_YEAR | HAS_YDAY) == HAS_YEAR | HAS_YDAY {
+        let yday = c.i32(tm + 28)
+        if s.seen & HAS_MONTH == 0 {
+            let m: i32 = 0
+            while m <= 12 && yday >= month_start(year, m) { m = m + 1 }
+            if m > 12 {
+                m = 1
+                yday = yday - month_start(year, 12)
+                year = year + 1
+                c.set_i32(tm + 28, yday)
+                c.set_i32(tm + 20, year - 1900)
+            }
+            c.set_i32(tm + 16, m - 1)
+        }
+        if s.seen & HAS_MDAY == 0 { c.set_i32(tm + 12, yday - month_start(year, c.i32(tm + 16)) + 1) }
+        if s.seen & HAS_WDAY == 0 { c.set_i32(tm + 24, (first_day(year) + yday) % 7) }
+    }
+    true
+}
+
+@overflow(wrap) pub fn Cx.strptime(mut c: Cx, from: u32, fmt: u32, tm: u32) -> u32 needs { Os } {
+    let f: Vec<u8> = []
+    f.push_bytes(text(c, fmt))
+    c.set_u32(tm + 40, 0)
+    let s = TimeText { p: from, seen: 1, utc: false, zone: false, week: 0, week_kind: 'U' }
+    if !read_time(mut c, mut s, f, tm) { return 0 }
+    if s.utc || s.zone {
+        let off = if s.zone { c.i32(tm + 36).to_i64() } else { 0i64 }
+        if s.zone { c.set_i32(tm + 36, 0) }
+        c.set_i32(tm + 32, 0)
+        let (t, ok) = find_time_either(c, 0, get_tm(c, tm))
+        let z = zone(mut c)
+        let _ = local_tm(mut c, z, if ok { t - off } else { -1 }, tm)
+    }
+    s.p
+}

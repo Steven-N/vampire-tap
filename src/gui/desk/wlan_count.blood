@@ -1,0 +1,227 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported from Wireshark: ui/qt/wlan_statistics_dialog.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Which network a packet of a wireless LAN belongs to, and what is counted there
+// ============================================================================
+//
+// One thing is not as there. Wireshark keeps only a pointer to the name of a network, into memory that the next packet
+// overwrites, so that two names of the same length count as equal and a filter made from a row has the name of the last
+// packet in it. Here the name is copied.
+
+/// Addresses are 0 for none; otherwise the type plus one is above the 48 bits.
+@derive(Copy)
+pub struct WlanHeader { bssid: u64, src: u64, dst: u64, type_: u16, channel: u8, retry: bool }
+
+@derive(Copy)
+pub struct WlanTally { packets: u64 = 0, data: u64 = 0, retry: u64 = 0, probe_reqs: u64 = 0, probe_resps: u64 = 0, auths: u64 = 0, deauths: u64 = 0, others: u64 = 0, beacons: u64 = 0 }
+
+@derive(Copy)
+pub struct WlanStation { address: u64, all: WlanTally = WlanTally {}, sent: u64 = 0, received: u64 = 0 }
+
+pub struct WlanNet {
+    bssid: u64
+    channel: u8
+    name: Vec<u8>
+    protection: str = ""
+    all: WlanTally = WlanTally {}
+    stations: Vec<WlanStation> = []
+    /// Where an address is in `stations`: mostly once. A packet from a station to itself makes two.
+    places: WlanPlaces<u64>
+}
+
+/// Several numbers for each key, in order.
+pub struct WlanPlaces<K> { at: Map<K, u64>, lists: Vec<Vec<u32>> }
+fn wlan_places<K>() -> WlanPlaces<K> { WlanPlaces { at: Map.new<K, u64>(), lists: [[]] } }
+/// The list of a key; the first list is that of all keys that have none.
+priv fn WlanPlaces.of<K: std.Eq + std.Hash>(p: WlanPlaces<K>, key: K) -> u64 { p.at.lookup(key) ?? 0 }
+priv fn WlanPlaces.note<K: std.Eq + std.Hash>(mut p: WlanPlaces<K>, move key: K, n: u32) {
+    let k = p.of(key)
+    if k == 0 { p.at.insert(move key, p.lists.len()); p.lists.push([n]); return }
+    let i = p.lists[k].len()
+    p.lists[k].push(n)
+    while i > 0 && p.lists[k][i - 1] > n { p.lists[k][i] = p.lists[k][i - 1]; p.lists[k][i - 1] = n; i = i - 1 }
+}
+
+pub struct WlanNets {
+    list: Vec<WlanNet>
+    packets: u64
+    /// The networks that have, or had, this address or name, in the order they were found.
+    by_bssid: WlanPlaces<u64>
+    by_name: WlanPlaces<Vec<u8>>
+}
+
+priv const WLAN_ALL_ONES: u64 = 0xFFFFFFFFFFFF
+priv const WLAN_PROBE_REQ: u16 = 4
+priv const WLAN_BEACON: u16 = 8
+
+pub fn WlanNets.new() -> WlanNets { WlanNets { list: [], packets: 0, by_bssid: wlan_places<u64>(), by_name: wlan_places<Vec<u8>>() } }
+
+priv fn wlan_all_ones(a: u64) -> bool { (a & WLAN_ALL_ONES) == WLAN_ALL_ONES && a != 0 }
+pub fn WlanNet.broadcast(w: WlanNet) -> bool { wlan_all_ones(w.bssid) }
+
+/// Counts a packet; false for a beacon that does not count.
+fn WlanTally.add(mut n: WlanTally, type_: u16, retry: bool, beacons: bool) {
+    if retry { n.retry = n.retry + 1 }
+    match type_ {
+        4 => { n.probe_reqs = n.probe_reqs + 1 }
+        5 => { n.probe_resps = n.probe_resps + 1 }
+        8 => { if beacons { n.beacons = n.beacons + 1 } }
+        11 => { n.auths = n.auths + 1 }
+        12 => { n.deauths = n.deauths + 1 }
+        _ => { if wlan_is_data(type_) { n.data = n.data + 1 } else { n.others = n.others + 1 } }
+    }
+    if beacons || type_ != WLAN_BEACON { n.packets = n.packets + 1 }
+}
+priv fn wlan_is_data(type_: u16) -> bool { (type_ >= 0x20 && type_ <= 0x23) || (type_ >= 0x28 && type_ <= 0x2B) }
+
+fn WlanStation.add(mut s: WlanStation, h: WlanHeader) {
+    s.all.add(h.type_, h.retry, false)
+    if wlan_is_data(h.type_) { if s.address == h.src { s.sent = s.sent + 1 } else { s.received = s.received + 1 } }
+}
+
+/// Whether a packet belongs to this network. If so, the network may learn its address or its name from it.
+/// Gives back 0 no, 1 yes, 2 with a new address, 3 with a new name.
+priv fn WlanNet.takes(w: WlanNet, h: WlanHeader, name: [u8]) -> u8 {
+    let same_bssid = w.bssid == h.bssid
+    let named = name.len() > 0 && name[0] != 0
+    let same_name = named && w.name.view_of() == name
+    if same_bssid && same_name { return 1 }
+    let may_move = same_name && w.broadcast() && !wlan_all_ones(h.bssid)
+    if h.type_ == WLAN_PROBE_REQ {
+        if same_name { return if may_move { 2u8 } else { 0u8 } }
+        // A hidden name, sent to one station.
+        if name.len() == 1 && name[0] == 0 { return if !w.broadcast() && same_bssid { 3u8 } else { 0u8 } }
+        // No name, sent to all.
+        return if w.name.is_empty() && name.is_empty() && w.broadcast() && wlan_all_ones(h.bssid) { 1u8 } else { 0u8 }
+    }
+    if same_name { return if may_move { 2u8 } else { 0u8 } }
+    if same_bssid && named && (w.name.is_empty() || w.name[0] == 0) { return 3 }
+    if name.is_empty() && same_bssid { 1u8 } else { 0u8 }
+}
+
+
+
+pub fn WlanNets.add(mut s: WlanNets, h: WlanHeader, name: [u8], protection: [u8]) {
+    s.packets = s.packets + 1
+    let own = name.to_vec()
+    // Only a network with this address or this name can be the one: no other has to be asked.
+    let a = s.by_bssid.of(h.bssid)
+    let b = if name.is_empty() { 0u64 } else { s.by_name.of(own) }
+    let an = s.by_bssid.lists[a].len()
+    let bn = s.by_name.lists[b].len()
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < an || k < bn {
+        let x = if i < an { s.by_bssid.lists[a][i] } else { 0xFFFFFFFFu32 }
+        let y = if k < bn { s.by_name.lists[b][k] } else { 0xFFFFFFFFu32 }
+        let n = std.num.min(x, y)
+        if x == n { i = i + 1 }
+        if y == n { k = k + 1 }
+        let how = s.list[n.to_u64()].takes(h, name)
+        if how == 0 { continue }
+        if how == 2 { s.list[n.to_u64()].bssid = h.bssid; s.by_bssid.note(h.bssid, n) }
+        if how == 3 { s.list[n.to_u64()].name = own.clone(); s.by_name.note(own.clone(), n) }
+        at = .Some(n.to_u64())
+        break
+    }
+    let n = at ?? s.list.len()
+    if n == s.list.len() {
+        s.list.push(WlanNet { bssid: h.bssid, channel: h.channel, name: own.clone(), places: wlan_places<u64>() })
+        s.by_bssid.note(h.bssid, n.to_u32())
+        s.by_name.note(own.clone(), n.to_u32())
+    }
+    s.list[n].count(h, protection)
+}
+
+fn WlanNet.count(mut w: WlanNet, h: WlanHeader, protection: [u8]) {
+    if w.channel == 0 { w.channel = h.channel }
+    if w.protection.is_empty() && !protection.is_empty() { w.protection = std.text.from_utf8_lossy(protection) }
+    w.all.add(h.type_, h.retry, true)
+    // C walks through the stations until it has seen both, and takes the last of each on the way.
+    let from = w.places.of(h.src)
+    let to = w.places.of(h.dst)
+    let end = if from == 0 || to == 0 { 0xFFFFFFFFu32 } else { std.num.max(w.places.lists[from][0], w.places.lists[to][0]) }
+    let sender = w.place(from, end, h.src)
+    let receiver = w.place(to, end, h.dst)
+    w.stations[sender].add(h)
+    w.stations[receiver].add(h)
+}
+priv fn WlanNet.place(mut w: WlanNet, list: u64, end: u32, address: u64) -> u64 {
+    let best: Option<u64> = .None
+    // The list as it was before this packet: a new one is looked for in the empty first list.
+    for k in w.places.lists[list] { if k <= end { best = .Some(k.to_u64()) } }
+    if best is .Some(k) { return k }
+    let k = w.stations.len()
+    w.stations.push(WlanStation { address })
+    w.places.note(address, k.to_u32())
+    k
+}
+
+/// What finds the packets of a network.
+pub fn WlanNet.filter(w: WlanNet) -> str {
+    let o = std.bytes.Bytes.with_capacity(64)
+    o.push_str("(wlan.bssid==${wlan_text(w.bssid)}")
+    if !w.name.is_empty() && w.name[0] != 0 {
+        o.push_str(" || wlan.ssid==\"")
+        for b in w.name {
+            if b == '"' || b == 92 { o.push_byte(92); o.push_byte(b) }
+            else if b < 32 || b == 127 { o.push_byte(92); o.push_byte('x'); o.push_byte(b"0123456789abcdef"[(b >> 4).to_u64()]); o.push_byte(b"0123456789abcdef"[(b & 15).to_u64()]) }
+            else { o.push_byte(b) }
+        }
+        o.push_str("\"")
+    }
+    o.push_str(")")
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+priv fn wlan_said(type_: u16, bssid: u64, src: u64, dst: u64) -> WlanHeader {
+    let one: u64 = 1u64 << 48
+    WlanHeader { bssid: (2u64 << 48) | bssid, src: one | src, dst: one | dst, type_, channel: 0, retry: false }
+}
+
+test "a network learns its address and its name" {
+    let s = WlanNets.new()
+    // A station asks all for "home"; the answer brings the address.
+    s.add(wlan_said(4, WLAN_ALL_ONES, 7, WLAN_ALL_ONES), b"home", b"")
+    s.add(wlan_said(5, 0xA1, 0xA1, 7), b"home", b"WPA")
+    assert s.list.len() == 1 && (s.list[0].bssid & WLAN_ALL_ONES) == 0xA1 && s.list[0].protection == "WPA"
+    // Data has no name and goes by the address.
+    s.add(wlan_said(0x28, 0xA1, 7, 0xA1), b"", b"")
+    assert s.list.len() == 1 && s.list[0].all.data == 1 && s.list[0].all.packets == 3
+    // A network that was seen without its name gets it from its beacon.
+    s.add(wlan_said(0x20, 0xB2, 8, 0xB2), b"", b"")
+    s.add(wlan_said(8, 0xB2, 0xB2, WLAN_ALL_ONES), b"cafe", b"")
+    assert s.list.len() == 2 && s.list[1].name.view_of() == b"cafe" && s.list[1].all.beacons == 1
+    // Another name with the same address is another network.
+    s.add(wlan_said(8, 0xB2, 0xB2, WLAN_ALL_ONES), b"cafg", b"")
+    assert s.list.len() == 3 && s.packets == 6
+}
+
+test "stations: beacons do not count, and the sender is told from the receiver" {
+    let s = WlanNets.new()
+    s.add(wlan_said(8, 0xA1, 0xA1, WLAN_ALL_ONES), b"home", b"")
+    s.add(wlan_said(0x20, 0xA1, 7, 0xA1), b"", b"")
+    s.add(wlan_said(0x20, 0xA1, 0xA1, 7), b"", b"")
+    let w = s.list[0]
+    assert w.stations.len() == 3
+    assert w.stations[0].all.packets == 2 && w.stations[0].sent == 1 && w.stations[0].received == 1
+    assert w.stations[1].all.packets == 0
+    assert w.stations[2].sent == 1 && w.stations[2].received == 1
+    // A packet from a station to itself, as C has it: two rows for one address, and from then on the first of them is found.
+    s.add(wlan_said(0x20, 0xA1, 9, 9), b"", b"")
+    s.add(wlan_said(0x20, 0xA1, 9, 9), b"", b"")
+    assert s.list[0].stations.len() == 5 && s.list[0].stations[3].sent == 3 && s.list[0].stations[4].sent == 1
+}
+
+test "the filter of a network" {
+    let s = WlanNets.new()
+    s.add(wlan_said(8, 0xA1, 0xA1, WLAN_ALL_ONES), b"a \"b\"", b"")
+    assert s.list[0].filter() == "(wlan.bssid==00:00:00:00:00:a1 || wlan.ssid==\"a \\\"b\\\"\")"
+}

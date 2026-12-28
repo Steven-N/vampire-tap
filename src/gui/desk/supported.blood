@@ -1,0 +1,224 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What the library knows.
+//
+//     supported                     all protocols by name, and below each its fields: `name`, `filter`, `type`, `about`. There are
+//                                   270,000 of them, so they come in pieces, each a `Sheet` (part 0) that goes on where the last one
+//                                   ended. `Sheet.note` is how many protocols came before it, how many it has, and how many there
+//                                   are. `Ask.Do "more"` asks for the next one
+//     dissector-tables              which value of which field calls which dissector: `name`, `about`. The four kinds of tables,
+//                                   the tables below them, and their entries. In one piece
+//
+// The key of a row is the number the library has for the field; of a dissector table it is its place.
+//
+// From tshark -G protocols, fields, decodes; epan/proto.c, epan/packet.c; ui/qt/models/supported_protocols_model.cpp,
+//     dissector_tables_model.cpp, Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Screen: src/gui/screen/supported.blood. Ledger: D-VIEW-20 to 26.
+
+namespace vamptap.desk
+
+/// So many rows make a piece, or a few more: a piece ends with a protocol.
+priv const FIELDS_AT_ONCE: u64 = 20000
+
+fn supported_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.name.starts_with("supported") { note_protocols(mut c, mut r)? }
+    ""
+}
+
+fn supported_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name.starts_with("supported") { [.Sheet { of: fields_piece(mut c, mut r)? }] } else { [.Sheet { of: dissector_tables(mut c)? }] }
+}
+
+fn supported_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { next_piece(mut r, verb) }
+
+fn supported_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+// ---------------------------------------------------------------------------
+// Protocols and fields
+// ---------------------------------------------------------------------------
+
+/// The protocols by name. `r.more` is the first one of the piece, `r.next_key` the one after it.
+fn note_protocols(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    c.proto_initialize_all_prefixes()?
+    let cookie = c.enter(16)?
+    let id = c.proto_get_first_protocol(cookie)?
+    while id != -1 {
+        let name = text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(id)?)?)
+        r.rows.push(Row { key: id.to_u32().to_u64(), cells: ["${name.lower()}\u{1}$name"] })
+        id = c.proto_get_next_protocol(cookie)?
+    }
+    c.leave(cookie)
+    r.rows.sort_by({ a, b => a.cells[0].cmp(b.cells[0]) })
+}
+
+fn next_piece(mut r: Report, verb: str) -> Done {
+    if verb != "more" || r.next_key >= r.rows.len() { return .Nothing }
+    r.more = r.next_key.to_u32()
+    .Draw
+}
+
+@overflow(wrap)
+fn fields_piece(mut c: rt.Cx, mut r: Report) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "name", title: "Name", width: 230.0 }, vamptap.data.Column { id: "filter", title: "Filter", width: 190.0 }
+        vamptap.data.Column { id: "type", title: "Type", width: 170.0 }, vamptap.data.Column { id: "about", title: "Description", width: 260.0 }
+    ])
+    let first = r.more.to_u64()
+    let at = first
+    let cookie = c.enter(16)?
+    // The names of the types are few, and each is asked for once.
+    let types: Vec<str> = []
+    while at < r.rows.len() && s.len() < FIELDS_AT_ONCE {
+        let id = r.rows[at].key.to_i32()
+        let p = c.find_protocol_by_id(id)?
+        s.add_at(r.rows[at].key, 0u8)
+        s.push_text(0, text_at(c, c.proto_get_protocol_short_name(p)?))
+        s.push_text(1, text_at(c, c.proto_get_protocol_filter_name(id)?))
+        s.push_text(2, type_name(mut c, mut types, ws.at_of.FT_PROTOCOL)?)
+        s.push_text(3, text_at(c, c.proto_get_protocol_long_name(p)?))
+        let fields: Vec<(str, u32)> = []
+        let f = c.proto_get_first_protocol_field(id, cookie)?
+        while f != 0 {
+            // Of fields that share a name the first one stands for all.
+            if c.i32(f + ws.at_of.header_field_info_same_name_prev_id) == -1 { fields.push((text_at(c, c.u32(f + ws.at_of.header_field_info_name)).lower(), f)) }
+            f = c.proto_get_next_protocol_field(id, cookie)?
+        }
+        // Those with the same name in the order they were registered.
+        fields.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+        for (_, hf) in fields {
+            s.add_at(c.u32(hf + ws.at_of.header_field_info_id).to_u64(), 1u8)
+            s.push_text(0, text_at(c, c.u32(hf + ws.at_of.header_field_info_name)))
+            s.push_text(1, text_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev)))
+            s.push_text(2, type_name(mut c, mut types, c.u32(hf + ws.at_of.header_field_info_type))?)
+            s.push_text(3, text_at(c, c.u32(hf + ws.at_of.header_field_info_blurb)))
+        }
+        at = at + 1
+    }
+    c.leave(cookie)
+    r.next_key = at
+    s.note = "$first ${at - first} ${r.rows.len()}"
+    s
+}
+fn type_name(mut c: rt.Cx, mut known: Vec<str>, kind: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let k = kind.to_u64()
+    while known.len() <= k { known.push("") }
+    if known[k].is_empty() { known[k] = text_at(c, c.ftype_pretty_name(kind)?) }
+    known[k].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Dissector tables
+// ---------------------------------------------------------------------------
+
+/// Notes two words: a table's name in filters and its long name, or a value and the dissector it calls, or the name of a heuristic
+/// table and the table. The list has the last one first.
+pub fn rt.Cx.cb_note_two(mut c: rt.Cx, a: u32, b: u32, list: u32) needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(list, c.g_slist_prepend(c.g_slist_prepend(c.u32(list), a)?, b)?)
+}
+pub fn rt.Cx.cb_note_entry(mut c: rt.Cx, _table: u32, _kind: u32, key: u32, value: u32, list: u32) needs { rt.World } fails { rt.Thrown } { c.cb_note_two(key, value, list)? }
+/// The pairs of such a list.
+priv fn pairs_at(mut c: rt.Cx, list: u32) -> Vec<(u32, u32)> needs { rt.World } fails { rt.Thrown } {
+    let l = list_at(c, c.u32(list))
+    c.g_slist_free(c.u32(list))?
+    c.set_u32(list, 0)
+    let v: Vec<(u32, u32)> = []
+    let i = 0u64
+    while i + 1 < l.len() { v.push((l[i + 1], l[i])); i = i + 2 }
+    v
+}
+
+@overflow(wrap)
+fn dissector_tables(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Table Type", width: 380.0 }, vamptap.data.Column { id: "about", title: "Dissector Description", width: 320.0 }])
+    let room = c.enter(16)?
+    c.set_u32(room, 0)
+    c.dissector_all_tables_foreach_table(ws.f.cb_note_two, room, 0)?
+    let tables = pairs_at(mut c, room)?
+    // Numbers, words, and all others: for each table its long name in small letters, that name, the short one and its number.
+    let kinds: Vec<Vec<(str, str, u32)>> = [[], [], []]
+    for (short, long) in tables {
+        let kind = c.get_dissector_table_selector_type(short)?
+        let name = text_at(c, long)
+        kinds[if is_uint(kind) { 1u64 } else if is_string(kind) { 2u64 } else { 0u64 }].push((name.lower(), name, short))
+    }
+    for (k, title) in [(0u64, "Custom Tables"), (1u64, "Integer Tables"), (2u64, "String Tables")] {
+        s.add_at(s.len(), 0u8)
+        s.push_text(0, title)
+        s.push_text(1, "")
+        kinds[k].sort_by({ a, b => a.0.cmp(b.0) })
+        for (_, name, short) in kinds[k] {
+            s.add_at(s.len(), 1u8)
+            s.push_text(0, name)
+            s.push_text(1, text_at(c, short))
+            let kind = c.get_dissector_table_selector_type(short)?
+            let base = c.get_dissector_table_param(short)?.to_u32()
+            c.dissector_table_foreach(short, ws.f.cb_note_entry, room)?
+            let rows: Vec<(u32, str, str)> = []
+            for (key, value) in pairs_at(mut c, room)? {
+                let about = text_at(c, c.dissector_handle_get_description(c.dtbl_entry_get_handle(value)?)?)
+                match k {
+                    1 => { rows.push((key, number_as(key, kind, base), about)) }
+                    2 => { rows.push((0, text_at(c, key), about)) }
+                    _ => { rows.push((0, about.clone(), about)) }
+                }
+            }
+            rows.sort_by({ a, b => if a.0 == b.0 { a.1.lower().cmp(b.1.lower()) } else { a.0.cmp(b.0) } })
+            for (_, value, about) in rows { s.add_at(s.len(), 2u8); s.push_text(0, value); s.push_text(1, about) }
+        }
+    }
+    s.add_at(s.len(), 0u8)
+    s.push_text(0, "Heuristic Tables")
+    s.push_text(1, "")
+    c.dissector_all_heur_tables_foreach_table(ws.f.cb_note_two, room, 0)?
+    let heur: Vec<(str, str, u32)> = []
+    for (short, list) in pairs_at(mut c, room)? {
+        let about = if list != 0 { c.heur_dissector_list_get_description(list)? } else { 0u32 }
+        let name = text_at(c, if about != 0 { about } else { short })
+        heur.push((name.lower(), name, short))
+    }
+    heur.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, name, short) in heur {
+        s.add_at(s.len(), 1u8)
+        s.push_text(0, name)
+        s.push_text(1, text_at(c, short))
+        c.heur_dissector_table_foreach(short, ws.f.cb_note_two, room)?
+        let rows: Vec<(str, str)> = []
+        for (_, e) in pairs_at(mut c, room)? {
+            let p = c.u32(e + ws.at_of.heur_dtbl_entry_t_protocol)
+            if p == 0 { continue }
+            let long = text_at(c, c.proto_get_protocol_long_name(p)?)
+            let shown = text_at(c, c.u32(e + ws.at_of.heur_dtbl_entry_t_display_name))
+            rows.push((if shown.is_empty() { long } else { "$long ($shown)" }, text_at(c, c.proto_get_protocol_short_name(p)?)))
+        }
+        rows.sort_by({ a, b => a.0.lower().cmp(b.0.lower()) })
+        for (value, about) in rows { s.add_at(s.len(), 2u8); s.push_text(0, value); s.push_text(1, about) }
+    }
+    c.leave(room)
+    s
+}
+
+/// A value in the base of its table: `IntegerTablesItem`.
+@overflow(wrap)
+fn number_as(v: u32, kind: u32, base: u32) -> str {
+    if base == ws.at_of.BASE_OCT {
+        let out = ""
+        let left = v
+        while left > 0 || out.is_empty() { out = "${left & 7}$out"; left = left >> 3 }
+        return "0$out"
+    }
+    if base != ws.at_of.BASE_HEX { return "$v" }
+    let wide: u32 = if kind == ws.at_of.FT_UINT8 { 2 } else if kind == ws.at_of.FT_UINT16 { 4 } else if kind == ws.at_of.FT_UINT24 { 6 } else { 8 }
+    let out = "0x"
+    for k in 0..wide {
+        let d = v >> ((wide - 1 - k) * 4) & 15
+        out.push(std.text.from_utf8_lossy([if d < 10 { 48u8 + d.to_u8() } else { 87u8 + d.to_u8() }]))
+    }
+    out
+}
+
+test "a number of a dissector table is written in the base of the table" {
+    assert number_as(0x800u32, ws.at_of.FT_UINT16, ws.at_of.BASE_HEX) == "0x0800"
+    assert number_as(8u32, ws.at_of.FT_UINT8, ws.at_of.BASE_OCT) == "010"
+    assert number_as(443u32, ws.at_of.FT_UINT16, ws.at_of.BASE_DEC) == "443"
+}

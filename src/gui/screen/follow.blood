@@ -1,0 +1,610 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Everything said in one stream, for 15 protocols. Ledger: D-ANA-30 to 42. Made of: Talk.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about`: a protocol and a packet, `tcp,1234`: the stream that packet is in. Or the report of a stream: `follow,tcp,ascii,5`,
+// with a smaller stream behind it for HTTP/2, HTTP3 and QUIC.
+//
+// Follows Wireshark's ui/qt/follow_stream_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.follow
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "FollowStreamDialog"
+
+pub struct State {
+    /// The protocol's name in filters, and as the title has it.
+    proto: str
+    name: str
+    /// The packet it was opened with, until it is known which stream that is in.
+    frame: u32 = 0u32
+    stream: u64 = 0u64
+    /// The filter for the stream the packet is in. SIP has only this: its streams have no numbers.
+    filter: str = ""
+    /// The stream inside, for protocols that have them.
+    sub: Option<u64> = .None
+    data: vamptap.data.Talk
+    talk: vamptap.talk.State
+    came: bool = false
+    /// The display filter from before, for Back.
+    before: str
+    /// The numbers as they are being typed.
+    number: ui.TextField = ui.TextField {}
+    inner: ui.TextField = ui.TextField {}
+    find: ui.TextField = ui.TextField {}
+    exact: bool = false
+    pattern: bool = false
+    /// What takes the whole text for Save as… or Print…, beside the one on show.
+    taker: Option<vamptap.talk.State> = .None
+    print: bool = false
+    /// The text that goes on paper, and how far it is written.
+    sheet: Option<vamptap.paper.Paper> = .None
+    text: str = ""
+    at: u64 = 0u64
+    ticking: bool = false
+    settled: bool = false
+    menu: vamptap.menu.State
+    which: Which = .Side
+    said: str = ""
+    trouble: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Which { Side, Show, Times, Apply, Prepare, Text }
+
+pub enum Act {
+    Talk { act: vamptap.talk.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Number { change: ui.FieldChange }
+    Inner { change: ui.FieldChange }
+    Find { change: ui.FieldChange }
+    /// Goes to the stream whose number was typed.
+    TakeNumber
+    TakeInner
+    Step { by: i32 }
+    StepInner { by: i32 }
+    Next
+    Previous
+    Exact
+    Pattern
+    GoFind
+}
+
+/// Every protocol whose streams can be followed, with the words of Wireshark's menu.
+priv const NAMES: [(str, str); 15] = [
+    ("tcp", "TCP"), ("udp", "UDP"), ("dccp", "DCCP"), ("tls", "TLS"), ("http", "HTTP"), ("http2", "HTTP/2"), ("quic", "QUIC"), ("http3", "HTTP3"), ("websocket", "WebSocket")
+    ("sip", "SIP"), ("dtls", "DTLS"), ("usbcom", "USB CDC"), ("udx", "UDX"), ("mp2t", "MP2T"), ("mpeg-pes", "MPEG-PES")
+]
+priv fn name_of(proto: str) -> str { for k in 0u64..NAMES.len() { if NAMES[k].0 == proto { return NAMES[k].1.clone() } }; proto.clone() }
+
+priv const FIND_W: f32 = 220.0
+
+priv fn nothing() -> vamptap.data.Talk { vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "" } }
+
+/// The parts of `about`.
+priv fn parts_of(s: str) -> Vec<str> { [x.clone() for x in s.split(",")] }
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let p = parts_of(about)
+    let whole = p.len() > 3u64 && p[0u64] == "follow"
+    let proto = if whole { p[1u64].clone() } else if p.len() > 0u64 && p[0u64].len() > 0u64 { p[0u64].clone() } else { "tcp" }
+    let s = State { proto: proto.clone(), name: name_of(proto), data: nothing(), talk: vamptap.talk.State.new(.Follow), before: here.filter.clone(), menu: vamptap.menu.State.new() }
+    if whole { s.put(p[3u64..p.len()]) } else { s.frame = if p.len() > 1u64 { (std.num.parse_u64(p[1u64]) ?? 0u64).to_u32() } else { here.frame } }
+    s.talk.load(s.data)
+    s.fit(here.w, here.h)
+    let title = "Follow ${s.name} Stream"
+    let o = vamptap.windows.Opened { state: move s, title, w: 980.0, h: 640.0 }
+    if whole { o.report = o.state.report() } else if o.state.frame != 0u32 { o.first = [.Ask { ask: .Packet { win: here.win, frame: o.state.frame } }] }
+    o
+}
+
+/// Takes the numbers from the end of a report's name.
+priv fn State.put(mut s: State, p: [str]) {
+    s.stream = std.num.parse_u64(p[0u64]) ?? 0u64
+    s.sub = if p.len() > 1u64 { .Some(std.num.parse_u64(p[1u64]) ?? 0u64) } else { .None }
+    s.show_numbers()
+}
+priv fn filled(text: str) -> ui.TextField { let f = ui.TextField {}; f.set(text); f }
+priv fn owned(text: str) -> Vec<u8> { let v: Vec<u8> = []; v.push_str(text); v }
+priv fn State.show_numbers(mut s: State) {
+    s.number = filled("${s.stream}")
+    s.inner = filled(if s.sub is .Some(n) { "$n" } else { "" })
+}
+
+priv fn State.report(s: State) -> str { "follow,${s.proto},ascii,${s.stream}${if s.sub is .Some(n) { ",$n" } else { "" }}" }
+
+/// What is above and below the text.
+priv const ABOVE: f32 = 132.0
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.talk.sized(s.data, w, vamptap.fmax(h - ABOVE - vamptap.window.FOOT_H, 60.0)) }
+
+/// Asks for the stream whose number is set.
+priv fn State.watch(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.came = false
+    s.said = ""
+    s.trouble = ""
+    s.show_numbers()
+    [.Ask { ask: .Watch { win: here.win, report: s.report(), filter: std.mem.replace(mut s.filter, "") } }]
+}
+
+/// Goes to stream N, if there is one.
+priv fn State.go_to(mut s: State, here: vamptap.windows.Here, n: u64) -> Vec<vamptap.windows.Effect> {
+    let most = s.data.streams.to_u64()
+    let to = if most > 0u64 && n >= most { most - 1u64 } else { n }
+    if to == s.stream || most == 0u64 { s.show_numbers(); return [] }
+    s.stream = to
+    s.watch(here)
+}
+
+/// The inner stream with this number, or the next one there is upwards, or down if there is none.
+priv fn near(subs: Vec<u32>, n: u64, down: bool) -> Option<u64> {
+    let below: Option<u64> = .None
+    let above: Option<u64> = .None
+    for x in subs { let k = x.to_u64(); if k == n { return .Some(k) }; if k < n { below = .Some(k) } else if above is .None { above = .Some(k) } }
+    let (a, b) = if down { (below, above) } else { (above, below) }
+    if a is .Some(_) { a } else { b }
+}
+priv fn State.go_inside(mut s: State, here: vamptap.windows.Here, n: u64, down: bool) -> Vec<vamptap.windows.Effect> {
+    if near(s.data.subs, n, down) is .Some(to) && !(s.sub is .Some(now) && now == to) { s.sub = .Some(to); return s.watch(here) }
+    s.show_numbers()
+    []
+}
+
+priv fn size(n: u64) -> str { vamptap.data.Unit.Bytes.words(n.to_f64()) }
+
+/// The bytes of one side, whatever is shown.
+priv fn State.sent(s: State, side: u8) -> u64 { let n = 0u64; for t in s.data.turns { if t.side == side { n += t.len } }; n }
+priv fn State.side(s: State, k: u64) -> str { if k < s.data.sides.len() { s.data.sides[k].clone() } else { "" } }
+
+/// Wireshark's three directions.
+priv fn State.ways(s: State) -> Vec<str> {
+    let (a, b) = (s.sent(0u8), s.sent(1u8))
+    ["Entire conversation (${size(a + b)})", "${s.side(0u64)} → ${s.side(1u64)} (${size(a)})", "${s.side(1u64)} → ${s.side(0u64)} (${size(b)})"]
+}
+priv const WHO: [vamptap.talk.Who; 3] = [.Both, .Client, .Server]
+priv const TIMES: [(vamptap.talk.Delta, str, str); 3] = [(.None, "No delta times", "NONE"), (.Turns, "Turn delta times", "TURN"), (.All, "All delta times", "ALL")]
+priv const KINDS: [(str, str); 6] = [("is", "Selected"), ("not", "Not Selected"), ("and", "…and Selected"), ("or", "…or Selected"), ("andnot", "…and not Selected"), ("ornot", "…or not Selected")]
+
+/// The names Wireshark's file of recent settings has for the forms. A code page has its own name.
+priv fn kept_name(f: vamptap.talk.Form) -> str { match f { .Ascii => "ASCII", .CArray => "C_ARRAYS", .Ebcdic => "EBCDIC", .Hex => "HEX_DUMP", .Raw => "RAW", .Utf8 => "UTF-8", .Yaml => "YAML", _ => form_name(f) } }
+priv fn all_forms() -> Vec<(vamptap.talk.Form, str)> { let v = vamptap.talk.forms(.Follow); for x in vamptap.talk.pages() { v.push(x.clone()) }; v }
+priv fn form_name(f: vamptap.talk.Form) -> str { for x in all_forms() { if x.0 == f { return x.1.clone() } }; "" }
+
+/// Times stand between the lines of a text, and nowhere else.
+priv fn State.has_times(s: State) -> bool { match s.talk.form() { .Ascii | .Ebcdic | .Utf8 | .Page { .. } => true, _ => false } }
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    match s.which {
+        .Side => { let ways = s.ways(); for k in 0u64..3u64 { out.push(vamptap.menu.Entry { words: ways[k].clone(), what: k.to_u32(), mark: .Dot, on: s.talk.who() == WHO[k] }) } }
+        .Show => {
+            let first = vamptap.talk.forms(.Follow).len()
+            let k = 0u64
+            for x in all_forms() {
+                if k == first { out.push(vamptap.menu.line()); out.push(vamptap.menu.heading("Text encodings")) }
+                out.push(vamptap.menu.Entry { words: x.1.clone(), what: k.to_u32(), mark: .Dot, on: x.0 == s.talk.form() })
+                k += 1u64
+            }
+        }
+        .Times => { for k in 0u64..3u64 { out.push(vamptap.menu.Entry { words: TIMES[k].1.clone(), what: k.to_u32(), mark: .Dot, on: s.talk.times() == TIMES[k].0 }) } }
+        .Apply | .Prepare => { for k in 0u64..6u64 { out.push(vamptap.menu.entry(KINDS[k].1, k.to_u32())) } }
+        .Text => {
+            out.push(vamptap.menu.Entry { words: "Copy", what: 0u32, key: "⌘C" })
+            out.push(vamptap.menu.Entry { words: "Select All", what: 1u32, key: "⌘A" })
+            out.push(vamptap.menu.line())
+            out.push(vamptap.menu.Entry { words: "Wrap long lines", what: 2u32, mark: .Tick, on: s.talk.wrapped() })
+            out.push(vamptap.menu.Entry { words: "Line numbers", what: 3u32, mark: .Tick, on: s.talk.numbered() })
+        }
+    }
+    out
+}
+
+priv fn many(n: u64, one: str) -> str { if n == 1u64 { "1 $one" } else { "${vamptap.commas(n)} ${one}s" } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let full = s.data.turns.len() > 0u64
+    let f = s.talk.facts()
+    let facts: Vec<str> = []
+    if s.said.len() > 0u64 { facts.push(s.said.clone()) } else if s.came {
+        if f.over != 0u32 { facts.push("Packet ${vamptap.commas(f.over.to_u64())}") }
+        facts.push(many(f.packets[0u64].to_u64(), "client packet"))
+        facts.push(many(f.packets[1u64].to_u64(), "server packet"))
+        facts.push(many(f.turns.to_u64(), "turn"))
+    }
+    let known = s.data.note.len() > 0u64
+    let actions: Vec<vamptap.window.Action> = [
+        vamptap.window.menu("prepare", "Prepare as Filter", known), vamptap.window.menu("apply", "Apply as Filter", known), vamptap.window.press("print", "Print…", full)
+        vamptap.window.press("save", "Save as…", full), vamptap.window.press("back", "Back")
+    ]
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .GoFind)
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Next)
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .Previous)
+        s.draw_choices(mut v, here.w, l)
+        s.draw_find(mut v, here.w, l, f)
+        if full {
+            v.scope("talk", |move act: vamptap.talk.Act| -> Act { .Talk { act } }, |mut v: ui.View<vamptap.talk.Act>| -> () { vamptap.talk.draw(mut v, "text", s.data, s.talk, l) })
+        } else {
+            vamptap.window.empty(mut v, "none", l, if here.file.len() == 0u64 { "No capture is open." } else if s.came { "Stream ${s.stream} has no ${s.name} data." } else if s.trouble.len() > 0u64 || (s.frame == 0u32 && s.number.value.len() == 0u64) { "Select a packet of a ${s.name} stream first." } else { "Reading the stream…" })
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// Direction, form, times, and the number of the stream.
+priv fn State.draw_choices(s: State, mut v: ui.View<Act>, w: f32, l: vamptap.Look) {
+    let soft = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })
+    let full = s.data.turns.len() > 0u64
+    let k = 0u64
+    for j in 0u64..3u64 { if WHO[j] == s.talk.who() { k = j } }
+    let t = 0u64
+    for j in 0u64..3u64 { if TIMES[j].0 == s.talk.times() { t = j } }
+    let ways = s.ways()
+    v.row("choices", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE - 8.0, right: vamptap.window.SIDE } }) }) { mut v =>
+        vamptap.window.action(mut v, vamptap.window.menu("side", vamptap.menu.fit(mut v, ways[k], vamptap.face(12.5, ui.FACE_MEDIUM), vamptap.fmax(w - 560.0, 180.0)), full), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.menu("show", form_name(s.talk.form())), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.menu("times", TIMES[t].1, s.has_times()), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if s.data.streams > 0u32 {
+            v.text("stream", "Stream", soft)
+            stepper(mut v, "number", s.number, s.stream > 0u64, s.stream + 1u64 < s.data.streams.to_u64(), l, |move change| -> Act { .Number { change } }, .TakeNumber, Act.Step { by: -1 }, Act.Step { by: 1 })
+            v.text("of", "of ${vamptap.commas(s.data.streams.to_u64())}", soft)
+        }
+        if s.sub is .Some(n) {
+            let last = if s.data.subs.len() > 0u64 { s.data.subs[s.data.subs.len() - 1u64].to_u64() } else { 0u64 }
+            let first = if s.data.subs.len() > 0u64 { s.data.subs[0u64].to_u64() } else { 0u64 }
+            v.text("substream", "Substream", soft)
+            stepper(mut v, "inner", s.inner, n > first, n < last, l, |move change| -> Act { .Inner { change } }, .TakeInner, Act.StepInner { by: -1 }, Act.StepInner { by: 1 })
+        }
+    }
+}
+
+/// A number with a button for the one before and the one behind.
+priv fn stepper(mut v: ui.View<Act>, key: str, f: ui.TextField, less: bool, more: bool, l: vamptap.Look, send: |move ui.FieldChange| -> Act, move take: Act, move down: Act, move up: Act) {
+    v.row("$key-row", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 2.0 }) { mut v =>
+        vamptap.parts.sign_button(mut v, "less", "The one before", .Minus, less, l, move down, 24.0)
+        vamptap.window.field(mut v, key, "0", f, 62.0, l, send)
+        v.on_key(.Enter, ui.Mods {}, move take)
+        vamptap.parts.sign_button(mut v, "more", "The next one", .Plus, more, l, move up, 24.0)
+    }
+}
+
+priv fn State.draw_find(s: State, mut v: ui.View<Act>, w: f32, l: vamptap.Look, f: vamptap.talk.Facts) {
+    let (text, fault) = s.talk.sought()
+    v.row("search", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        vamptap.window.field(mut v, "find", if s.pattern { "Find a regular expression" } else { "Find" }, s.find, FIND_W, l, |move change| -> Act { .Find { change } }, fault.len() > 0u64)
+        v.on_key(.Enter, ui.Mods {}, .Next)
+        v.on_key(.Enter, ui.Mods { shift: true }, .Previous)
+        vamptap.window.tick(mut v, "exact", "Case sensitive", s.exact, l, Act.Exact)
+        vamptap.window.tick(mut v, "pattern", "Regular expression", s.pattern, l, Act.Pattern)
+        vamptap.parts.sign_button(mut v, "previous", "Find Previous", .Up, f.hits > 0u64, l, Act.Previous, 24.0)
+        vamptap.parts.sign_button(mut v, "next", "Find Next", .Down, f.hits > 0u64, l, Act.Next, 24.0)
+        let says = if fault.len() > 0u64 { fault.clone() } else if text.len() == 0u64 { "" } else if f.finding && f.hits == 0u64 { "Looking…" } else if f.hits == 0u64 { "Not found" } else if f.hit > 0u64 { "${vamptap.commas(f.hit)} of ${vamptap.commas(f.hits)}" } else { vamptap.commas(f.hits) }
+        v.text("hits", vamptap.menu.fit(mut v, says, vamptap.face(12.0, ui.FACE_REGULAR), vamptap.fmax(w - 700.0, 40.0)), v.style(ui.Style { color: .Some(if fault.len() > 0u64 { l.bad } else { l.soft }), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+    }
+}
+
+/// Sends the block a message, and does what it cannot do itself.
+priv fn State.say(mut s: State, move act: vamptap.talk.Act) -> Vec<vamptap.windows.Effect> {
+    s.talk.hear(s.data, move act)
+    let w = s.talk.take_wants()
+    let out: Vec<vamptap.windows.Effect> = []
+    if w.copy is .Some(text) { out.push(.Copy { text: text.clone() }) }
+    if w.go is .Some(frame) { out.push(.Go { frame, field: "" }) }
+    if w.menu is .Some(at) { s.which = .Text; s.menu.open_at(at.0, at.1 + ABOVE) }
+    if w.find { out.push(.Focus { id: vamptap.window.inside().child("search").child("find") }) }
+    s.rouse(w.tick, mut out)
+    out
+}
+
+/// Ticks go on for as long as there is work.
+priv fn State.rouse(mut s: State, more: bool, mut out: Vec<vamptap.windows.Effect>) {
+    let on = more || s.talk.busy() || s.taker is .Some(_) || s.sheet is .Some(_)
+    if on != s.ticking { s.ticking = on; out.push(.Tick { on }) }
+}
+
+/// Everything on show as text, for a file or the printer.
+priv fn State.take_all(mut s: State, print: bool) -> Vec<vamptap.windows.Effect> {
+    let t = s.talk.clone()
+    t.hear(s.data, .All)
+    t.hear(s.data, .Copy)
+    s.taker = .Some(move t)
+    s.print = print
+    s.trouble = ""
+    let out: Vec<vamptap.windows.Effect> = []
+    s.rouse(true, mut out)
+    out
+}
+
+/// The bytes of the sides on show.
+priv fn State.bytes(s: State) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let who = s.talk.who()
+    for t in s.data.turns { if who == .Both || (who == .Client) == (t.side == 0u8) { out.push_bytes(s.data.bytes.view_of()[t.at..(t.at + t.len)]) } }
+    out
+}
+
+priv fn State.seek(mut s: State) -> Vec<vamptap.windows.Effect> { let text = s.find.value.clone(); let (exact, pattern) = (s.exact, s.pattern); s.say(.Find { text, exact, pattern }) }
+
+priv fn set(name: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Set { name: name.clone(), value: value.clone() } } }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Talk { act } => s.say(move act)
+        .Foot { id, at } => match id {
+            "side" => { s.which = .Side; s.menu.open_under(at); [] }
+            "show" => { s.which = .Show; s.menu.open_under(at); [] }
+            "times" => { s.which = .Times; s.menu.open_under(at); [] }
+            "apply" => { s.which = .Apply; s.menu.open_under(at); [] }
+            "prepare" => { s.which = .Prepare; s.menu.open_under(at); [] }
+            // Raw is shown as digits, and saved as what they stand for.
+            "save" => if s.talk.form() == .Raw { let bytes = s.bytes(); [.Save { verb: "save", name: "stream.bin", bytes }] } else { s.take_all(false) }
+            "print" => s.take_all(true)
+            "back" => [.Filter { text: s.before.clone(), apply: true }, .Close]
+            _ => []
+        }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            let k = what.to_u64()
+            match s.which {
+                .Side => s.say(.Side { who: WHO[k] })
+                .Show => { let (form, _) = all_forms()[k].clone(); let out = s.say(.Show { form }); out.push(set("gui.follow_show", kept_name(form))); out }
+                .Times => { let out = s.say(.Times { delta: TIMES[k].0 }); out.push(set("gui.follow_delta", TIMES[k].2)); out }
+                .Apply => vamptap.screen.traffic.use_filter(here, "apply.${KINDS[k].0}", s.data.note)
+                .Prepare => vamptap.screen.traffic.use_filter(here, "prepare.${KINDS[k].0}", s.data.note)
+                .Text => match what { 0u32 => s.say(.Copy), 1u32 => s.say(.All), 2u32 => { let on = !s.talk.wrapped(); s.say(.Wrap { on }) }, _ => { let on = !s.talk.numbered(); s.say(.Numbers { on }) } }
+            }
+        }
+        .Number { change } => { s.number.apply_change(change); [] }
+        .Inner { change } => { s.inner.apply_change(change); [] }
+        .TakeNumber => { let n = std.num.parse_u64(s.number.value.trim()) ?? s.stream; s.go_to(here, n) }
+        .TakeInner => { let n = std.num.parse_u64(s.inner.value.trim()) ?? 0u64; s.go_inside(here, n, false) }
+        .Step { by } => if by < 0 { if s.stream == 0u64 { [] } else { let n = s.stream - 1u64; s.go_to(here, n) } } else { let n = s.stream + 1u64; s.go_to(here, n) }
+        .StepInner { by } => { let n = s.sub ?? 0u64; if by < 0 { if n == 0u64 { [] } else { s.go_inside(here, n - 1u64, true) } } else { s.go_inside(here, n + 1u64, false) } }
+        .Find { change } => { s.find.apply_change(change); s.seek() }
+        .Exact => { s.exact = !s.exact; s.seek() }
+        .Pattern => { s.pattern = !s.pattern; s.seek() }
+        .Next => s.say(.Next)
+        .Previous => s.say(.Previous)
+        .GoFind => [.Focus { id: vamptap.window.inside().child("search").child("find") }]
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Packet { parts, .. } => {
+            // Which stream the packet is in: its report ends with the numbers.
+            for x in parts.streams {
+                let p = parts_of(x.report)
+                if p.len() < 4u64 || p[1u64] != s.proto { continue }
+                s.name = x.name.clone()
+                s.put(p[3u64..p.len()])
+                s.filter = x.filter.clone()
+                let out = s.watch(here)
+                out.push(.Title { title: "Follow ${s.name} Stream", about: x.filter.clone() })
+                return out
+            }
+            s.trouble = "Packet ${vamptap.commas(s.frame.to_u64())} is in no ${s.name} stream."
+            []
+        }
+        .Body { body, .. } => {
+            if move body is .Talk { of } {
+                // A new stream may not have the inner one that was looked at.
+                if s.sub is .Some(n) && of.subs.len() > 0u64 && !of.subs.contains(n.to_u32()) && near(of.subs, n, false) is .Some(to) { s.sub = .Some(to); return s.watch(here) }
+                let first = !s.came
+                s.came = true
+                s.trouble = ""
+                let title = vamptap.windows.Effect.Title { title: "Follow ${s.name} Stream", about: of.note.clone() }
+                s.data = move of
+                s.talk.load(s.data)
+                s.fit(here.w, here.h)
+                let out: Vec<vamptap.windows.Effect> = if s.find.value.len() > 0u64 { s.seek() } else { [] }
+                s.rouse(false, mut out)
+                out.push(move title)
+                if first && s.data.turns.len() > 0u64 { out.push(.Focus { id: vamptap.window.inside().child("text") }) }
+                return out
+            }
+            []
+        }
+        .Text { verb, text, .. } => match verb {
+            "sized" => { s.fit(here.w, here.h); let out: Vec<vamptap.windows.Effect> = []; s.rouse(false, mut out); out }
+            "print" => { s.said = "Printed to ${vamptap.files.leaf(text)}"; [.Page { url: "file://$text" }] }
+            "save" => { s.said = "Saved as ${vamptap.files.leaf(text)}"; [] }
+            _ => []
+        }
+        .Settings { of } => {
+            if s.settled { return [] }
+            let out: Vec<vamptap.windows.Effect> = []
+            for x in of {
+                if x.name == "gui.follow_show" { s.settled = true; for f in all_forms() { if kept_name(f.0) == x.value.trim() { out.append_move(s.say(.Show { form: f.0 })) } } }
+                if x.name == "gui.follow_delta" { for k in 0u64..3u64 { if TIMES[k].2 == x.value.trim() { out.append_move(s.say(.Times { delta: TIMES[k].0 })) } } }
+            }
+            out
+        }
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => { if name.len() == 0u64 { s.data = nothing(); s.talk.load(s.data); s.came = false }; [] }
+        _ => []
+    }
+}
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out = s.say(.Tick)
+    let done: Option<str> = .None
+    if s.taker is .Some(_) {
+        let taker = std.mem.replace(mut s.taker, Option<vamptap.talk.State>.None)
+        if move taker is .Some(t) {
+            t.hear(s.data, .Tick)
+            let w = t.take_wants()
+            if w.copy is .Some(text) { done = .Some(text.clone()) } else { s.taker = .Some(move t) }
+        }
+    }
+    if move done is .Some(text) { if s.print { s.start_paper(move text) } else { out.push(.Save { verb: "save", name: "stream.txt", bytes: owned(text) }) } }
+    if s.write_paper() is .Some(bytes) { out.push(.Save { verb: "print", name: "stream.pdf", bytes }) }
+    s.rouse(false, mut out)
+    out
+}
+
+/// Print… writes a PDF and opens it: the system prints from there. In pieces, since a stream may be long.
+priv fn State.start_paper(mut s: State, move text: str) {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "${s.name} stream ${s.stream}")
+    p.say("Follow ${s.name} Stream, ${s.data.note}", 0.0, vamptap.paper.Pen { size: 11.0, face: .Bold })
+    p.gap(8.0)
+    s.sheet = .Some(move p)
+    s.text = move text
+    s.at = 0u64
+}
+/// Some more lines on the paper. The file, once it is whole.
+priv fn State.write_paper(mut s: State) -> Option<Vec<u8>> {
+    let .Some(p) = std.mem.replace(mut s.sheet, Option<vamptap.paper.Paper>.None) else { return .None }
+    let text = std.mem.replace(mut s.text, "")
+    let end = text.len()
+    for _ in 0u64..300u64 {
+        if s.at >= end { break }
+        let to = s.at
+        while to < end && text.byte(to) != '\n' { to += 1u64 }
+        let line = text[s.at..to].trim_end()
+        if line.len() == 0u64 { p.gap(5.0) } else { p.say(line, 0.0, vamptap.paper.Pen { size: 8.0, face: .Mono }) }
+        s.at = to + 1u64
+    }
+    if s.at < end { s.sheet = .Some(move p); s.text = move text; return .None }
+    .Some(p.done())
+}
+
+// ---- tests ----
+
+priv fn page_of(streams: u32, move subs: Vec<u32>) -> vamptap.data.Talk {
+    let d = vamptap.data.Talk { bytes: [], turns: [], sides: ["10.0.0.7:51324", "93.184.216.34:80"], note: "tcp.stream eq 5", streams, subs }
+    let said = [("GET /office/coffee?milk=no HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (Macintosh)\r\nAccept: text/html\r\n\r\n", 0u8), ("HTTP/1.1 418 I'm a teapot\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 63\r\n\r\n<html><body><h1>The kettle is <b>not</b> coffee</h1></body></html>", 1u8)
+        ("GET /office/tea HTTP/1.1\r\nHost: www.example.com\r\n\r\n", 0u8), ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntea\n", 1u8)]
+    for k in 0u64..said.len() {
+        let at = d.bytes.len()
+        d.bytes.push_str(said[k].0)
+        d.turns.push(vamptap.data.Turn { at, len: d.bytes.len() - at, side: said[k].1, frame: (10u64 + k * 3u64).to_u32(), time: 0.25 * k.to_f64() })
+    }
+    d
+}
+priv fn answer(mut b: vamptap.windows.Bench, move d: vamptap.data.Talk) { let win = b.id; b.told(.Body { win, rev: 1u64, part: 0u16, body: .Talk { of: d } }) }
+priv fn settle(mut b: vamptap.windows.Bench) { for k in 0u64..40u64 { b.tick((k + 1u64) * 16000000u64) } }
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Follow { act }) { b.did.push(move e) }; b.frame() }
+priv fn foot(id: str) -> Act { .Foot { id: id.clone(), at: ui.Rect { x: 10.0, y: 10.0, w: 40.0, h: 20.0 } } }
+priv fn picks(mut b: vamptap.windows.Bench, menu: str, what: u32) { does(mut b, foot(menu)); does(mut b, .Menu { act: .Take { level: 0u32, row: what } }) }
+priv fn seeks(mut b: vamptap.windows.Bench, text: str) { b.press(.Char { ch: 'f' }, ui.Mods { cmd: true }); b.press(.Char { ch: 'a' }, ui.Mods { cmd: true }); b.type(text); settle(mut b) }
+priv fn web() -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Follow, "follow,tcp,ascii,5")
+    answer(mut b, page_of(9u32, []))
+    settle(mut b)
+    b
+}
+
+test "a packet leads to its stream" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, frame: 12u32 }
+    let b = vamptap.windows.Bench.open_in(here, .Follow, "http2,12")
+    let win = b.id
+    assert b.did[0u64] is .Ask { ask } && ask is .Packet { frame, .. } && frame == 12u32
+    let parts = vamptap.desk.Parts { tree: vamptap.Tree.new(), sources: [], source_of: [], links: [] }
+    parts.streams.push(vamptap.desk.Stream { name: "TCP", report: "follow,tcp,ascii,3", filter: "tcp.stream eq 3" })
+    parts.streams.push(vamptap.desk.Stream { name: "HTTP/2", report: "follow,http2,ascii,3,1", filter: "tcp.stream eq 3 and http2.streamid eq 1" })
+    b.told(.Packet { win, frame: 12u32, parts })
+    assert b.asked("follow,http2,ascii,3,1")
+    // Stream 4 has other streams inside.
+    answer(mut b, page_of(9u32, [1u32, 3u32, 7u32]))
+    does(mut b, .StepInner { by: 1 })
+    assert b.asked("follow,http2,ascii,3,3")
+    does(mut b, .Step { by: 1 })
+    assert b.asked("follow,http2,ascii,4,3")
+    answer(mut b, page_of(9u32, [5u32, 9u32]))
+    assert b.asked("follow,http2,ascii,4,5")
+}
+
+test "a packet of no stream" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, frame: 12u32 }
+    let b = vamptap.windows.Bench.open_in(here, .Follow, "udp,12")
+    let win = b.id
+    b.told(.Packet { win, frame: 12u32, parts: vamptap.desk.Parts { tree: vamptap.Tree.new(), sources: [], source_of: [], links: [] } })
+    assert b.shows("Packet 12 is in no UDP stream.")
+}
+
+priv const NUMBER_X: f32 = 880.0
+test "the number of the stream" {
+    let b = web()
+    assert b.shows("of 9")
+    does(mut b, .Step { by: 1 })
+    assert b.asked("follow,tcp,ascii,6")
+    answer(mut b, page_of(9u32, []))
+    b.click(NUMBER_X, 66.0)
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    b.type("400")
+    b.press(.Enter)
+    assert b.asked("follow,tcp,ascii,8")
+}
+
+test "direction, form and times" {
+    let b = web()
+    assert b.shows("418 I'm a teapot")
+    assert b.shows("2 client packets") && b.shows("2 server packets") && b.shows("3 turns")
+    picks(mut b, "side", 1u32)
+    settle(mut b)
+    assert !b.shows("418 I'm a teapot") && b.shows("GET /office/tea")
+    picks(mut b, "side", 0u32)
+    picks(mut b, "show", 3u32)
+    settle(mut b)
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Set { name, value } && name == "gui.follow_show" && value == "HEX_DUMP"
+    assert b.shows("00000000")
+}
+
+test "find counts, and goes round" {
+    let b = web()
+    seeks(mut b, "office")
+    assert b.shows("1 of 2")
+    does(mut b, .Next)
+    settle(mut b)
+    assert b.shows("2 of 2")
+    does(mut b, .Exact)
+    seeks(mut b, "OFFICE")
+    assert b.shows("Not found")
+}
+
+test "filters, saving and back" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, filter: "http" }
+    let b = vamptap.windows.Bench.open_in(here, .Follow, "follow,tcp,ascii,5")
+    answer(mut b, page_of(9u32, []))
+    settle(mut b)
+    picks(mut b, "apply", 2u32)
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "(http) && (tcp.stream eq 5)"
+    does(mut b, foot("save"))
+    settle(mut b)
+    let kept = false
+    for e in b.did { if e is .Save { bytes, name, .. } { kept = true; assert name == "stream.txt" && bytes.len() > 300u64 } }
+    assert kept
+    does(mut b, foot("print"))
+    settle(mut b)
+    let sheet = false
+    for e in b.did { if e is .Save { bytes, name, .. } { if name == "stream.pdf" { sheet = bytes.len() > 500u64 && bytes[0u64] == '%' } } }
+    assert sheet
+    picks(mut b, "show", 4u32)
+    does(mut b, foot("save"))
+    assert b.did[b.did.len() - 1u64] is .Save { bytes, name, .. } && name == "stream.bin" && bytes.len() == b_len()
+    does(mut b, foot("back"))
+    assert b.did[b.did.len() - 2u64] is .Filter { text, apply } && apply && text == "http"
+}
+priv fn b_len() -> u64 { page_of(0u32, []).bytes.len() }
+
+test "nothing there" {
+    let b = vamptap.windows.Bench.open(.Follow, "follow,tcp,ascii,0")
+    answer(mut b, vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "tcp.stream eq 0" })
+    assert b.shows("Stream 0 has no TCP data.")
+    let e = vamptap.windows.Bench.open(.Follow, "")
+    assert e.shows("Select a packet of a TCP stream first.")
+}
+

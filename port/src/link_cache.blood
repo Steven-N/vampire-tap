@@ -1,0 +1,680 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// Incremental link cache: deterministic SHA-256 input fingerprinting and diffing
+// ============================================================================
+
+pub const LINK_CACHE_VERSION: str = "port-link-cache-v3"
+pub const LINK_LAYOUT_VERSION: str = "data=0x810000:fn=0xf0000000:slot=16384"
+pub const DELIVER_CACHE_VERSION: str = "port-deliver-cache-v2"
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+]
+
+pub struct Sha256 {
+    h: Vec<u32>
+    buf: Vec<u8>
+    buf_len: u64
+    total_len: u64
+}
+
+@overflow(wrap) priv fn rotr32(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
+
+pub fn Sha256.new() -> Sha256 {
+    let h: Vec<u32> = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+    ]
+    Sha256 { h, buf: Vec.filled<u8>(64u64, 0u8), buf_len: 0u64, total_len: 0u64 }
+}
+
+@overflow(wrap) priv fn Sha256.compress(mut s: Sha256, block: [u8], off: u64) {
+    let w = Vec.filled<u32>(64u64, 0u32)
+    for i in 0u64..16u64 {
+        w[i] = std.bytes.load_u32_be(block, off + i * 4u64)
+    }
+    for i in 16u64..64u64 {
+        let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+    let a = s.h[0]
+    let b = s.h[1]
+    let c = s.h[2]
+    let d = s.h[3]
+    let e = s.h[4]
+    let f = s.h[5]
+    let g = s.h[6]
+    let hh = s.h[7]
+    for i in 0u64..64u64 {
+        let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let t1 = hh + s1 + ch + SHA256_K[i] + w[i]
+        let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    s.h[0] = s.h[0] + a
+    s.h[1] = s.h[1] + b
+    s.h[2] = s.h[2] + c
+    s.h[3] = s.h[3] + d
+    s.h[4] = s.h[4] + e
+    s.h[5] = s.h[5] + f
+    s.h[6] = s.h[6] + g
+    s.h[7] = s.h[7] + hh
+}
+
+pub fn Sha256.update(mut s: Sha256, data: [u8]) {
+    s.total_len += data.len()
+    let i: u64 = 0u64
+    if s.buf_len > 0u64 {
+        let need = 64u64 - s.buf_len
+        let take = std.num.min(need, data.len())
+        for j in 0u64..take { s.buf[s.buf_len + j] = data[j] }
+        s.buf_len += take
+        i = take
+        if s.buf_len == 64u64 {
+            let blk = s.buf.clone()
+            s.compress(blk.view_of(), 0u64)
+            s.buf_len = 0u64
+        }
+    }
+    while i + 64u64 <= data.len() {
+        s.compress(data, i)
+        i += 64u64
+    }
+    while i < data.len() {
+        s.buf[s.buf_len] = data[i]
+        s.buf_len += 1u64
+        i += 1u64
+    }
+}
+
+pub fn Sha256.update_str(mut s: Sha256, text: str) { s.update(std.bytes.of_str(text)) }
+
+/// Feeds a length-delimited field so adjacent values can never collide.
+pub fn Sha256.update_field(mut s: Sha256, tag: str, val: str) {
+    s.update_str("$tag:${val.len()}:$val\n")
+}
+
+@overflow(wrap) pub fn Sha256.finish(mut s: Sha256) -> str {
+    let bits = s.total_len * 8u64
+    let pad = Vec.with_capacity<u8>(128u64)
+    pad.push(0x80u8)
+    let rem = (s.buf_len + 1u64) % 64u64
+    let zeros = if rem <= 56u64 { 56u64 - rem } else { 120u64 - rem }
+    for z in 0u64..zeros { let _ = z; pad.push(0u8) }
+    for shift in 0u64..8u64 {
+        let sh = (7u64 - shift) * 8u64
+        pad.push(((bits >> sh) & 255u64).to_u8())
+    }
+    s.update(pad.view_of())
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..8u64 {
+        let v = s.h[i]
+        for n in 0u64..8u64 {
+            let sh = ((7u64 - n) * 4u64).to_u32()
+            out.push_byte(std.enc.hex_digit_lower(((v >> sh) & 15u32).to_u64()))
+        }
+    }
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn sha256_bytes(data: [u8]) -> str {
+    let h = Sha256.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn sha256_str(text: str) -> str { sha256_bytes(std.bytes.of_str(text)) }
+
+pub fn short_hash(hex: str) -> str {
+    if hex.len() > 12u64 { hex[0u64..12u64].clone() } else { hex.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Link input fingerprint
+// ---------------------------------------------------------------------------
+
+pub struct UnitDigest {
+    name: str
+    link_hash: str
+    ro_hash: str
+    rw_hash: str
+    often_blood_hash: str
+}
+
+pub struct LinkInputs {
+    format_version: str
+    layout_version: str
+    small_mode: bool
+    units: Vec<UnitDigest>
+    natives: Vec<(str, bool)>
+    native_vars: Vec<(str, u32)>
+    own_refs: Vec<str>
+}
+
+pub fn is_often_unit(unit: str) -> bool {
+    for s in OFTEN {
+        let w = s.split(" ")
+        if w.len() > 1u64 && w[0] == unit { return true }
+    }
+    false
+}
+
+/// Deterministic SHA-256 fingerprint of every input that determines linked outputs.
+/// Sensitive to format/layout version, OFTEN table, VT_SMALL, exact unit list & order,
+/// every unit's .link/.ro/.rw (and .blood for OFTEN units), and native overrides/vars/refs.
+pub fn link_fingerprint(inputs: LinkInputs) -> str {
+    let h = Sha256.new()
+    h.update_field("fmt", inputs.format_version)
+    h.update_field("lay", inputs.layout_version)
+    h.update_field("small", if inputs.small_mode { "1" } else { "0" })
+    for s in OFTEN { h.update_field("often", s) }
+    h.update_field("nunits", "${inputs.units.len()}")
+    for i in 0u64..inputs.units.len() {
+        let u = inputs.units[i]
+        h.update_field("u", "$i:${u.name}:${u.link_hash}:${u.ro_hash}:${u.rw_hash}:${u.often_blood_hash}")
+    }
+    let nat_lines: Vec<str> = []
+    for pair in inputs.natives {
+        let (name, fails) = pair
+        nat_lines.push("$name:${if fails { "1" } else { "0" }}")
+    }
+    nat_lines.sort()
+    h.update_field("nnat", "${nat_lines.len()}")
+    for l in nat_lines { h.update_field("nat", l) }
+
+    let nvar_lines: Vec<str> = []
+    for pair in inputs.native_vars {
+        let (name, addr) = pair
+        nvar_lines.push("$name=$addr")
+    }
+    nvar_lines.sort()
+    h.update_field("nnvar", "${nvar_lines.len()}")
+    for l in nvar_lines { h.update_field("nvar", l) }
+
+    let own_sorted = inputs.own_refs.clone()
+    own_sorted.sort()
+    let prev = ""
+    let own_dedup: Vec<str> = []
+    for r in own_sorted {
+        if r != prev { own_dedup.push(r.clone()); prev = r.clone() }
+    }
+    h.update_field("nown", "${own_dedup.len()}")
+    for r in own_dedup { h.update_field("own", r) }
+    h.finish()
+}
+
+/// Extracts sorted, deduplicated callback signatures and ws.f/ws.g references from hand-written Blood files.
+pub fn collect_own_refs(rt_texts: Vec<str>) -> Vec<str> {
+    let refs = Set.new<str>()
+    for text in rt_texts {
+        for l in text.lines() {
+            if l.starts_with("pub fn rt.Cx.cb_") {
+                let open = l.find("(") catch { NotFound => { continue } }
+                let name = l[13u64..open].clone()
+                let sig = signature_in(l)
+                refs.insert("cb:$name:$sig")
+            }
+            if l.trim().starts_with("//") { continue }
+            for w in words_after(l, "ws.f.") { refs.insert("f:$w") }
+            for w in words_after(l, "ws.g.") { refs.insert("g:$w") }
+            for w in method_calls_in(l) { refs.insert("pin:$w") }
+        }
+    }
+    let out: Vec<str> = []
+    for r in refs.items_view() { out.push(r.clone()) }
+    out.sort()
+    out
+}
+
+pub fn collect_link_inputs(
+    dir: str,
+    unit_names: Vec<str>,
+    natives: Map<str, Native>,
+    native_vars: Map<str, u32>,
+    rt_texts: Vec<str>,
+    small_mode: bool
+) -> LinkInputs needs { std.sys.Fs } {
+    let units: Vec<UnitDigest> = []
+    for name in unit_names {
+        let link_raw = read_or_nothing("$dir/$name.link")
+        if link_raw.is_empty() { continue }
+        let ro_raw = read_or_nothing("$dir/$name.ro")
+        let rw_raw = read_or_nothing("$dir/$name.rw")
+        let often_hash = if is_often_unit(name) { sha256_bytes(read_or_nothing("$dir/$name.blood").view_of()) } else { "-" }
+        units.push(UnitDigest {
+            name: name.clone(),
+            link_hash: sha256_bytes(link_raw.view_of()),
+            ro_hash: sha256_bytes(ro_raw.view_of()),
+            rw_hash: sha256_bytes(rw_raw.view_of()),
+            often_blood_hash: often_hash
+        })
+    }
+    let nat_keys = natives.keys()
+    nat_keys.sort()
+    let nat_vec: Vec<(str, bool)> = []
+    for k in nat_keys {
+        let fails = natives.lookup(k) is .Some(Native { fails: true })
+        nat_vec.push((k.clone(), fails))
+    }
+    let nvar_keys = native_vars.keys()
+    nvar_keys.sort()
+    let nvar_vec: Vec<(str, u32)> = []
+    for k in nvar_keys {
+        nvar_vec.push((k.clone(), native_vars.lookup(k) ?? 0u32))
+    }
+    LinkInputs {
+        format_version: LINK_CACHE_VERSION,
+        layout_version: LINK_LAYOUT_VERSION,
+        small_mode,
+        units,
+        natives: nat_vec,
+        native_vars: nvar_vec,
+        own_refs: collect_own_refs(rt_texts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache serialization, fast cache-hit header check, and diffing
+// ---------------------------------------------------------------------------
+
+pub struct CacheHeader {
+    version: str
+    fingerprint: str
+    outputs: Vec<str>
+}
+
+pub fn parse_cache_header(text: str) -> Option<CacheHeader> {
+    let version = ""
+    let fingerprint = ""
+    let outputs: Vec<str> = []
+    for l in text.lines() {
+        if l.starts_with("version ") { version = l[8u64..l.len()].clone(); continue }
+        if l.starts_with("fingerprint ") { fingerprint = l[12u64..l.len()].clone(); continue }
+        if l.starts_with("output ") { outputs.push(l[7u64..l.len()].clone()); continue }
+        if l.starts_with("layout ") || l.starts_with("small ") || l.starts_with("stats ") { continue }
+        if !l.is_empty() { break }
+    }
+    if version.is_empty() || fingerprint.is_empty() || outputs.is_empty() { return .None }
+    .Some(CacheHeader { version, fingerprint, outputs })
+}
+
+pub fn all_outputs_exist(linked_dir: str, outputs: Vec<str>) -> bool needs { std.sys.Fs } {
+    if outputs.is_empty() { return false }
+    for o in outputs {
+        let ok = std.sys.Fs.exists("$linked_dir/$o") catch { _ => false }
+        if !ok { return false }
+    }
+    true
+}
+
+pub struct CacheSnapshot {
+    version: str
+    fingerprint: str
+    small_mode: bool
+    unit_order: Vec<str>
+    units: Map<str, UnitDigest>
+    natives: Map<str, bool>
+    native_vars: Map<str, u32>
+    own_refs: Set<str>
+    fns: Map<str, str>
+    vars: Map<str, str>
+    missing_fn: Set<str>
+    missing_var: Set<str>
+    double_count: u64
+    image_bytes: u64
+    take_count: u64
+}
+
+pub fn parse_cache_snapshot(text: str) -> Option<CacheSnapshot> {
+    let snap = CacheSnapshot {
+        version: "",
+        fingerprint: "",
+        small_mode: false,
+        unit_order: [],
+        units: Map.new<str, UnitDigest>(),
+        natives: Map.new<str, bool>(),
+        native_vars: Map.new<str, u32>(),
+        own_refs: Set.new<str>(),
+        fns: Map.new<str, str>(),
+        vars: Map.new<str, str>(),
+        missing_fn: Set.new<str>(),
+        missing_var: Set.new<str>(),
+        double_count: 0u64,
+        image_bytes: 0u64,
+        take_count: 0u64
+    }
+    for l in text.lines() {
+        if l.is_empty() { continue }
+        let w = l.split(" ")
+        match w[0] {
+            "version" => { if w.len() >= 2u64 { snap.version = w[1].clone() } }
+            "fingerprint" => { if w.len() >= 2u64 { snap.fingerprint = w[1].clone() } }
+            "small" => { if w.len() >= 2u64 { snap.small_mode = w[1] == "1" } }
+            "stats" => {
+                if w.len() >= 4u64 {
+                    snap.take_count = number_in(std.bytes.of_str(w[1])).to_u64()
+                    snap.image_bytes = number_in(std.bytes.of_str(w[2])).to_u64()
+                    snap.double_count = number_in(std.bytes.of_str(w[3])).to_u64()
+                }
+            }
+            "unit" => {
+                if w.len() >= 6u64 {
+                    snap.unit_order.push(w[1].clone())
+                    snap.units.insert(w[1].clone(), UnitDigest {
+                        name: w[1].clone(),
+                        link_hash: w[2].clone(),
+                        ro_hash: w[3].clone(),
+                        rw_hash: w[4].clone(),
+                        often_blood_hash: w[5].clone()
+                    })
+                }
+            }
+            "native" => { if w.len() >= 3u64 { snap.natives.insert(w[1].clone(), w[2] == "1") } }
+            "nvar" => { if w.len() >= 3u64 { snap.native_vars.insert(w[1].clone(), num(w[2])) } }
+            "own" => { if w.len() >= 2u64 { snap.own_refs.insert(l[4u64..l.len()].clone()) } }
+            "symfn" => { if w.len() >= 3u64 { snap.fns.insert(w[1].clone(), w[2].clone()) } }
+            "symvar" => { if w.len() >= 3u64 { snap.vars.insert(w[1].clone(), w[2].clone()) } }
+            "missfn" => { if w.len() >= 2u64 { snap.missing_fn.insert(w[1].clone()) } }
+            "missvar" => { if w.len() >= 2u64 { snap.missing_var.insert(w[1].clone()) } }
+            _ => {}
+        }
+    }
+    if snap.version.is_empty() || snap.fingerprint.is_empty() { return .None }
+    .Some(snap)
+}
+
+pub fn format_cache_file(
+    fingerprint: str,
+    outputs: Vec<str>,
+    inputs: LinkInputs,
+    k: Linker,
+    missing_fn: Vec<str>,
+    missing_var: Vec<str>
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("version ${inputs.format_version}\n")
+    b.push_str("fingerprint $fingerprint\n")
+    b.push_str("layout ${inputs.layout_version}\n")
+    b.push_str("small ${if inputs.small_mode { "1" } else { "0" }}\n")
+    b.push_str("stats ${k.take_fn.len()} ${k.image.len()} ${k.double.len()}\n")
+    for o in outputs { b.push_str("output $o\n") }
+    for u in inputs.units {
+        b.push_str("unit ${u.name} ${u.link_hash} ${u.ro_hash} ${u.rw_hash} ${u.often_blood_hash}\n")
+    }
+    for pair in inputs.natives {
+        let (name, fails) = pair
+        b.push_str("native $name ${if fails { "1" } else { "0" }}\n")
+    }
+    for pair in inputs.native_vars {
+        let (name, addr) = pair
+        b.push_str("nvar $name $addr\n")
+    }
+    for r in inputs.own_refs { b.push_str("own $r\n") }
+    let mf = missing_fn.clone()
+    mf.sort()
+    for w in mf { b.push_str("missfn $w\n") }
+    let mv = missing_var.clone()
+    mv.sort()
+    for w in mv { b.push_str("missvar $w\n") }
+    let fn_names = k.owner.keys()
+    fn_names.sort()
+    for name in fn_names {
+        let u = k.owner.lookup(name) ?? ""
+        b.push_str("symfn $name $u\n")
+    }
+    let var_names = k.vars.keys()
+    var_names.sort()
+    for name in var_names {
+        if k.vars.get_view(name) is .Some(v) {
+            b.push_str("symvar $name ${k.units[v.unit].name}\n")
+        }
+    }
+    b.into_vec()
+}
+
+priv fn push_capped_list(mut out: std.bytes.Bytes, title: str, items: Vec<str>, limit: u64) {
+    if items.is_empty() { return }
+    out.push_str("$title (${items.len()}):\n")
+    let n = std.num.min(items.len(), limit)
+    for i in 0u64..n { out.push_str("  ${items[i]}\n") }
+    if items.len() > limit { out.push_str("  ... and ${items.len() - limit} more\n") }
+}
+
+/// Builds both `link-summary.txt` contents and a concise stderr summary line.
+pub fn build_link_summary(
+    reason: str,
+    fingerprint: str,
+    prev: Option<CacheSnapshot>,
+    inputs: LinkInputs,
+    k: Linker,
+    missing_fn: Vec<str>,
+    missing_var: Vec<str>
+) -> (Vec<u8>, str) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("link-summary\n")
+    out.push_str("reason: $reason\n")
+    out.push_str("fingerprint: $fingerprint\n")
+    out.push_str("units: ${k.units.len()}\n")
+    out.push_str("shared_fns: ${k.fns.len()}\n")
+    out.push_str("shared_vars: ${k.vars.len()}\n")
+    out.push_str("pointed_fns: ${k.take_fn.len()}\n")
+    out.push_str("image_bytes: ${k.image.len()}\n")
+    out.push_str("missing_fns: ${missing_fn.len()}\n")
+    out.push_str("missing_vars: ${missing_var.len()}\n")
+    out.push_str("doubles: ${k.double.len()}\n")
+
+    if prev is .Some(p) {
+        let added_units: Vec<str> = []
+        let removed_units: Vec<str> = []
+        let changed_units: Vec<str> = []
+        let curr_unit_names = Set.new<str>()
+        for u in inputs.units {
+            curr_unit_names.insert(u.name.clone())
+            if p.units.get_view(u.name) is .Some(old) {
+                let parts: Vec<str> = []
+                if old.link_hash != u.link_hash { parts.push(".link") }
+                if old.ro_hash != u.ro_hash { parts.push(".ro") }
+                if old.rw_hash != u.rw_hash { parts.push(".rw") }
+                if old.often_blood_hash != u.often_blood_hash { parts.push(".blood") }
+                if !parts.is_empty() { changed_units.push("${u.name} (${std.text.join(parts, ",")})") }
+            } else {
+                added_units.push(u.name.clone())
+            }
+        }
+        for name in p.unit_order {
+            if !curr_unit_names.contains(name) { removed_units.push(name.clone()) }
+        }
+        let order_changed = false
+        if added_units.is_empty() && removed_units.is_empty() && p.unit_order.len() == inputs.units.len() {
+            for i in 0u64..inputs.units.len() {
+                if p.unit_order[i] != inputs.units[i].name { order_changed = true; break }
+            }
+        }
+
+        let nat_changes: Vec<str> = []
+        let curr_nats = Map.new<str, bool>()
+        for pair in inputs.natives {
+            let (name, fails) = pair
+            curr_nats.insert(name.clone(), fails)
+            if p.natives.lookup(name) is .Some(old_fails) {
+                if old_fails != fails { nat_changes.push("~$name(fails:$old_fails->$fails)") }
+            } else {
+                nat_changes.push("+$name")
+            }
+        }
+        let old_nat_keys = p.natives.keys()
+        old_nat_keys.sort()
+        for name in old_nat_keys {
+            if !curr_nats.contains(name) { nat_changes.push("-$name") }
+        }
+
+        let nvar_changes: Vec<str> = []
+        let curr_nvars = Map.new<str, u32>()
+        for pair in inputs.native_vars {
+            let (name, addr) = pair
+            curr_nvars.insert(name.clone(), addr)
+            if p.native_vars.lookup(name) is .Some(old_addr) {
+                if old_addr != addr { nvar_changes.push("~$name($old_addr->$addr)") }
+            } else {
+                nvar_changes.push("+$name=$addr")
+            }
+        }
+        let old_nvar_keys = p.native_vars.keys()
+        old_nvar_keys.sort()
+        for name in old_nvar_keys {
+            if !curr_nvars.contains(name) { nvar_changes.push("-$name") }
+        }
+
+        let fns_added: Vec<str> = []
+        let fns_removed: Vec<str> = []
+        let fns_moved: Vec<str> = []
+        let curr_fn_keys = k.owner.keys()
+        curr_fn_keys.sort()
+        for name in curr_fn_keys {
+            let u = k.owner.lookup(name) ?? ""
+            if p.fns.lookup(name) is .Some(old_u) {
+                if old_u != u { fns_moved.push("$name ($old_u -> $u)") }
+            } else {
+                fns_added.push("$name ($u)")
+            }
+        }
+        let old_fn_keys = p.fns.keys()
+        old_fn_keys.sort()
+        for name in old_fn_keys {
+            if !k.owner.contains(name) { fns_removed.push("$name (${p.fns.lookup(name) ?? ""})") }
+        }
+
+        let vars_added: Vec<str> = []
+        let vars_removed: Vec<str> = []
+        let curr_var_keys = k.vars.keys()
+        curr_var_keys.sort()
+        for name in curr_var_keys {
+            if !p.vars.contains(name) { vars_added.push(name.clone()) }
+        }
+        let old_var_keys = p.vars.keys()
+        old_var_keys.sort()
+        for name in old_var_keys {
+            if !k.vars.contains(name) { vars_removed.push(name.clone()) }
+        }
+
+        let mfn_added: Vec<str> = []
+        let mfn_removed: Vec<str> = []
+        let curr_mfn = Set.new<str>()
+        for w in missing_fn {
+            curr_mfn.insert(w.clone())
+            if !p.missing_fn.contains(w) { mfn_added.push(w.clone()) }
+        }
+        for w in p.missing_fn.items_view() {
+            if !curr_mfn.contains(w) { mfn_removed.push(w.clone()) }
+        }
+        mfn_added.sort()
+        mfn_removed.sort()
+
+        let mvar_added: Vec<str> = []
+        let mvar_removed: Vec<str> = []
+        let curr_mvar = Set.new<str>()
+        for w in missing_var {
+            curr_mvar.insert(w.clone())
+            if !p.missing_var.contains(w) { mvar_added.push(w.clone()) }
+        }
+        for w in p.missing_var.items_view() {
+            if !curr_mvar.contains(w) { mvar_removed.push(w.clone()) }
+        }
+        mvar_added.sort()
+        mvar_removed.sort()
+
+        out.push_str("\nprevious_fingerprint: ${p.fingerprint}\n")
+        out.push_str("unit_order_changed: $order_changed\n")
+        out.push_str("small_mode_changed: ${p.small_mode != inputs.small_mode}\n")
+        out.push_str("image_bytes_delta: ${p.image_bytes} -> ${k.image.len()}\n")
+        out.push_str("doubles_delta: ${p.double_count} -> ${k.double.len()}\n")
+        push_capped_list(mut out, "added_units", added_units, 50u64)
+        push_capped_list(mut out, "removed_units", removed_units, 50u64)
+        push_capped_list(mut out, "changed_units", changed_units, 50u64)
+        push_capped_list(mut out, "native_override_changes", nat_changes, 50u64)
+        push_capped_list(mut out, "native_var_changes", nvar_changes, 50u64)
+        push_capped_list(mut out, "shared_fns_added", fns_added, 50u64)
+        push_capped_list(mut out, "shared_fns_removed", fns_removed, 50u64)
+        push_capped_list(mut out, "shared_fns_moved", fns_moved, 50u64)
+        push_capped_list(mut out, "shared_vars_added", vars_added, 50u64)
+        push_capped_list(mut out, "shared_vars_removed", vars_removed, 50u64)
+        push_capped_list(mut out, "missing_fns_added", mfn_added, 50u64)
+        push_capped_list(mut out, "missing_fns_removed", mfn_removed, 50u64)
+        push_capped_list(mut out, "missing_vars_added", mvar_added, 50u64)
+        push_capped_list(mut out, "missing_vars_removed", mvar_removed, 50u64)
+
+        let msg = "relink (${short_hash(fingerprint)}): +${added_units.len()}/-${removed_units.len()}/~${changed_units.len()} units"
+        if order_changed { msg.push(" [reordered]") }
+        if !nat_changes.is_empty() { msg.push(", ${nat_changes.len()} native overrides changed") }
+        msg.push(", +${fns_added.len()}/-${fns_removed.len()} fns, +${mfn_added.len()}/-${mfn_removed.len()} missing (see link-summary.txt)")
+        return (out.into_vec(), msg)
+    }
+
+    let msg = "relink (${short_hash(fingerprint)}, $reason): ${k.units.len()} units, ${k.fns.len()} fns, ${missing_fn.len()} missing (see link-summary.txt)"
+    (out.into_vec(), msg)
+}
+
+// ---------------------------------------------------------------------------
+// Delivery cache fingerprint
+// ---------------------------------------------------------------------------
+
+pub fn deliver_fingerprint(
+    pkg: str,
+    link_fp: str,
+    units: Vec<str>,
+    blood_hashes: Vec<str>,
+    natives: Map<str, Native>,
+    non_throwing: Set<str>
+) -> str {
+    let h = Sha256.new()
+    h.update_field("fmt", DELIVER_CACHE_VERSION)
+    h.update_field("pkg", pkg)
+    h.update_field("link", link_fp)
+    h.update_field("nunits", "${units.len()}")
+    for i in 0u64..units.len() {
+        let bh = if i < blood_hashes.len() { blood_hashes[i].clone() } else { "" }
+        h.update_field("u", "${units[i]}:$bh")
+    }
+    let nat_keys = natives.keys()
+    nat_keys.sort()
+    for k in nat_keys {
+        let fails = natives.lookup(k) is .Some(Native { fails: true })
+        h.update_field("nat", "$k:${if fails { "1" } else { "0" }}")
+    }
+    let nt_keys: Vec<str> = []
+    for k in non_throwing.items_view() { nt_keys.push(k.clone()) }
+    nt_keys.sort()
+    h.update_field("nnt", "${nt_keys.len()}")
+    for k in nt_keys { h.update_field("nt", k) }
+    h.finish()
+}

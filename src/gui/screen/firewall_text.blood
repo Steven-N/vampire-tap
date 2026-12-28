@@ -1,0 +1,135 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The rules of eight firewalls. From Wireshark's ui/firewall_rules.c, and their order from ui/qt/firewall_rules_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.firewall
+
+@derive(Copy, Eq) pub enum Product { IosStandard, IosExtended, IpFilter, IpFirewall, Netfilter, PacketFilter, NetshOld, NetshNew }
+
+/// In the order of Wireshark's list: name, what the reader has to put in, what a comment begins with, and whether it can tell in from out.
+const PRODUCTS: [(Product, str, str, str, bool); 8] = [
+    (.IosStandard, "Cisco IOS (standard)", "Change NUMBER to a valid ACL number.", "!", false)
+    (.IosExtended, "Cisco IOS (extended)", "Change NUMBER to a valid ACL number.", "!", true)
+    (.IpFilter, "IP Filter (ipfilter)", "Change le0 to a valid interface if needed.", "#", true)
+    (.IpFirewall, "IPFirewall (ipfw)", "", "#", true)
+    (.Netfilter, "Netfilter (iptables)", "Change eth0 to a valid interface if needed.", "#", true)
+    (.PacketFilter, "Packet Filter (pf)", "$$ext_if should be set to a valid interface.", "#", true)
+    (.NetshOld, "Windows Firewall (netsh old syntax)", "", "#", false)
+    (.NetshNew, "Windows Firewall (netsh new syntax)", "", "#", false)
+]
+/// Wireshark begins with Netfilter, as most people use that.
+const FIRST: u64 = 4u64
+
+/// What the packet has: 0 is where it comes from. Empty for what it has not.
+pub struct Ends { ether: [str; 2], ip: [str; 2], port: [str; 2], kind: str }
+
+/// One rule and what it is about.
+pub struct Rule { about: str, text: str }
+
+/// `inbound`: packets that come in; `deny`: they are refused.
+pub fn rules_of(which: u64, e: Ends, inbound: bool, deny: bool) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let p = PRODUCTS[which].0
+    let ports = !e.kind.is_empty()
+    let ip = !e.ip[0].is_empty()
+    let ends: [str; 2] = ["source", "destination"]
+    let windows = p == .NetshOld || p == .NetshNew
+    if ip && !windows { for k in 0u64..2u64 { out.push(Rule { about: "IPv4 ${ends[k]} address", text: address_rule(p, e.ip[k], inbound, deny) }) } }
+    if ports && p != .IosStandard {
+        out.push(Rule { about: "Source port", text: port_rule(p, e.kind, e.port[0], inbound, deny) })
+        out.push(Rule { about: "Destination port", text: port_rule(p, e.kind, e.port[1], inbound, deny) })
+        if ip { for k in 0u64..2u64 { out.push(Rule { about: "IPv4 ${ends[k]} address and port", text: both_rule(p, e.kind, e.ip[k], e.port[k], inbound, deny) }) } }
+    }
+    if !e.ether[0].is_empty() && (p == .IpFirewall || p == .Netfilter) { for k in 0u64..2u64 { out.push(Rule { about: "MAC ${ends[k]} address", text: ether_rule(p, e.ether[k], inbound, deny) }) } }
+    out
+}
+
+/// The whole text, as Wireshark copies and saves it.
+pub fn text_of(which: u64, file: str, frame: u32, rules: [Rule]) -> str {
+    let (_, name, hint, mark, _) = PRODUCTS[which]
+    // A name with a line break in it would make a line that is no comment.
+    let clean = file.replace("\n", " ").replace("\r", " ")
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("$mark $name rules for $clean, packet $frame.${if hint.is_empty() { "" } else { " $hint" }}")
+    for r in rules { out.push_str("\n\n$mark ${r.about}.\n${r.text}") }
+    out.into_str_lossy()
+}
+
+priv fn way(inbound: bool) -> str { if inbound { "in" } else { "out" } }
+priv fn chain(inbound: bool) -> str { if inbound { "INPUT" } else { "OUTPUT" } }
+priv fn pass(deny: bool) -> str { if deny { "block" } else { "pass" } }
+priv fn permit(deny: bool) -> str { if deny { "deny" } else { "permit" } }
+priv fn allow(deny: bool) -> str { if deny { "deny" } else { "allow" } }
+priv fn jump(deny: bool) -> str { if deny { "DROP" } else { "ACCEPT" } }
+
+priv fn ether_rule(p: Product, a: str, inbound: bool, deny: bool) -> str {
+    if p == .IpFirewall { "add ${allow(deny)} MAC $a any ${way(inbound)}" } else { "iptables --append ${chain(inbound)} --in-interface eth0 --mac-source $a --jump ${jump(deny)}" }
+}
+
+priv fn address_rule(p: Product, a: str, inbound: bool, deny: bool) -> str {
+    match p {
+        .IosStandard => "access-list NUMBER ${permit(deny)} host $a"
+        .IosExtended => if inbound { "access-list NUMBER ${permit(deny)} ip host $a any" } else { "access-list NUMBER ${permit(deny)} ip any host $a" }
+        .IpFilter => "${pass(deny)} ${way(inbound)} on le0 from $a to any"
+        .IpFirewall => "add ${allow(deny)} ip from $a to any ${way(inbound)}"
+        .Netfilter => "iptables --append ${chain(inbound)} --in-interface eth0 ${if inbound { "--source" } else { "--destination" }} $a/32 --jump ${jump(deny)}"
+        .PacketFilter => "${pass(deny)} ${way(inbound)} quick on $$ext_if from $a to any"
+        _ => ""
+    }
+}
+
+priv fn port_rule(p: Product, kind: str, port: str, inbound: bool, deny: bool) -> str {
+    match p {
+        .IosStandard => ""
+        .IosExtended => "access-list NUMBER ${permit(deny)} $kind any any eq $port"
+        .IpFilter => "${pass(deny)} ${way(inbound)} on le0 proto $kind from any to any port = $port"
+        .IpFirewall => "add ${allow(deny)} $kind from any to any $port ${way(inbound)}"
+        .Netfilter => "iptables --append ${chain(inbound)} --in-interface eth0 --protocol $kind ${if inbound { "--source-port" } else { "--destination-port" }} $port --jump ${jump(deny)}"
+        .PacketFilter => "${pass(deny)} ${way(inbound)} quick on $$ext_if proto $kind from any to any port $port"
+        .NetshOld => "add portopening $kind $port Wireshark ${if deny { "DISABLE" } else { "ENABLE" }}"
+        .NetshNew => "add rule name=\"Wireshark\" dir=in action=${if deny { "block" } else { "allow" }} protocol=$kind localport=$port"
+    }
+}
+
+priv fn both_rule(p: Product, kind: str, a: str, port: str, inbound: bool, deny: bool) -> str {
+    match p {
+        .IosStandard => ""
+        .IosExtended => if inbound { "access-list NUMBER ${permit(deny)} $kind host $a eq $port any" } else { "access-list NUMBER ${permit(deny)} $kind any host $a eq $port" }
+        .IpFilter => if inbound { "${pass(deny)} in on le0 proto $kind from $a port = $port to any" } else { "${pass(deny)} out on le0 proto $kind from any to $a port = $port" }
+        .IpFirewall => "add ${allow(deny)} $kind from $a $port to any ${way(inbound)}"
+        .Netfilter => "iptables --append ${chain(inbound)} --in-interface eth0 --protocol $kind ${if inbound { "--source" } else { "--destination" }} $a/32 ${if inbound { "--source-port" } else { "--destination-port" }} $port --jump ${jump(deny)}"
+        .PacketFilter => "${pass(deny)} ${way(inbound)} quick on $$ext_if proto $kind from $a to any port $port"
+        .NetshOld => "add portopening $kind $port Wireshark ${if deny { "DISABLE" } else { "ENABLE" }} $a"
+        .NetshNew => "add rule name=\"Wireshark\" dir=in action=${if deny { "block" } else { "allow" }} protocol=$kind localport=$port remoteip=$a"
+    }
+}
+
+/// A packet from a client on the local network to a web server.
+fn made_up() -> Ends { Ends { ether: ["02:00:00:00:00:01", "02:00:00:00:00:02"], ip: ["192.168.1.20", "203.0.113.80"], port: ["49152", "443"], kind: "tcp" } }
+
+/// All rules for one packet, one after another: `out/fw_all.c` prints the same with Wireshark's own functions.
+fn everything(e: Ends) -> str {
+    let out = std.bytes.Bytes.with_capacity(20000u64)
+    for p in 0u64..PRODUCTS.len() { for k in 0u32..4u32 { out.push_str(text_of(p, "a.pcap", 7u32, rules_of(p, e, k & 1u32 != 0u32, k & 2u32 != 0u32))); out.push_str("\n==\n") } }
+    out.into_str_lossy()
+}
+
+test "each product has its own rules" {
+    let e = made_up()
+    let count: [u64; 8] = [2u64, 6u64, 6u64, 8u64, 8u64, 6u64, 4u64, 4u64]
+    for p in 0u64..8u64 { assert rules_of(p, e, true, true).len() == count[p] }
+    let r = rules_of(FIRST, e, true, true)
+    assert r[0].about == "IPv4 source address" && r[0].text == "iptables --append INPUT --in-interface eth0 --source 192.168.1.20/32 --jump DROP"
+    assert rules_of(FIRST, e, false, false)[5].text == "iptables --append OUTPUT --in-interface eth0 --protocol tcp --destination 203.0.113.80/32 --destination-port 443 --jump ACCEPT"
+    assert rules_of(5u64, e, true, true)[0].text == "block in quick on $$ext_if from 192.168.1.20 to any"
+    // Without ports, and without IPv4.
+    assert rules_of(3u64, Ends { kind: "", ..e.clone() }, true, true).len() == 4 && rules_of(6u64, Ends { kind: "", ..e.clone() }, true, true).is_empty()
+    assert rules_of(2u64, Ends { ip: ["", ""], ..e }, true, true).len() == 2
+}
+
+test "a file name stays in its comment" {
+    let t = text_of(0u64, "a\nb.pcap", 7u32, [])
+    assert t == "! Cisco IOS (standard) rules for a b.pcap, packet 7. Change NUMBER to a valid ACL number."
+}

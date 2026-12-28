@@ -1,0 +1,605 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 1C (E1.5) hot-path overrides for proto_tree, fvalue, value_string_ext, and module_check_valid_name.
+// All override signatures stay on one line with `fails { rt.Thrown }` for port/src/main.blood:read_natives.
+
+namespace vamptap.over
+
+// ---------------------------------------------------------------------------
+// Constants matching src/ws/epan_proto.blood, epan_ftypes_*.blood, wsutil_value_string.blood
+// ---------------------------------------------------------------------------
+
+priv const PROTO_S: u32 = ws.at.epan_proto_ro
+priv const PROTO_GPA_HFINFO: u32 = ws.at.epan_proto_rw + 32u32
+priv const PROTO_FN_FREE_GPTRARRAY: u32 = ws.at.epan_proto_fn + 5u32
+
+priv const FTYPE_S: u32 = ws.at.epan_ftypes_ftypes_ro
+priv const FTYPE_TYPE_LIST: u32 = ws.at.epan_ftypes_ftypes_rw
+
+priv const FTYPE_INT_FN: u32 = ws.at.epan_ftypes_ftype_integer_fn
+priv const FN_INT_FVALUE_NEW: u32 = FTYPE_INT_FN + 0u32
+priv const FN_UINT64_VAL_TO_U64: u32 = FTYPE_INT_FN + 5u32
+priv const FN_UINT64_VAL_TO_S64: u32 = FTYPE_INT_FN + 6u32
+priv const FN_SET_UINTEGER: u32 = FTYPE_INT_FN + 8u32
+priv const FN_GET_UINTEGER: u32 = FTYPE_INT_FN + 9u32
+priv const FN_UINT64_CMP_ORDER: u32 = FTYPE_INT_FN + 10u32
+priv const FN_INT64_FVALUE_NEW: u32 = FTYPE_INT_FN + 28u32
+priv const FN_SET_UINTEGER64: u32 = FTYPE_INT_FN + 31u32
+priv const FN_GET_UINTEGER64: u32 = FTYPE_INT_FN + 32u32
+priv const FN_SINT64_VAL_TO_U64: u32 = FTYPE_INT_FN + 43u32
+priv const FN_SINT64_VAL_TO_S64: u32 = FTYPE_INT_FN + 44u32
+priv const FN_SET_SINTEGER: u32 = FTYPE_INT_FN + 46u32
+priv const FN_GET_SINTEGER: u32 = FTYPE_INT_FN + 47u32
+priv const FN_SINT64_CMP_ORDER: u32 = FTYPE_INT_FN + 48u32
+priv const FN_SET_SINTEGER64: u32 = FTYPE_INT_FN + 67u32
+priv const FN_GET_SINTEGER64: u32 = FTYPE_INT_FN + 68u32
+priv const FN_BOOL_CMP_ORDER: u32 = FTYPE_INT_FN + 79u32
+
+priv const FN_STRING_FVALUE_NEW: u32 = ws.at.epan_ftypes_ftype_string_fn + 0u32
+priv const FN_BYTES_FVALUE_NEW: u32 = ws.at.epan_ftypes_ftype_bytes_fn + 0u32
+priv const FN_DOUBLE_FVALUE_NEW: u32 = ws.at.epan_ftypes_ftype_double_fn + 0u32
+priv const FN_TIME_FVALUE_NEW: u32 = ws.at.epan_ftypes_ftype_time_fn + 0u32
+priv const FN_PROTOCOL_VALUE_NEW: u32 = ws.at.epan_ftypes_ftype_protocol_fn + 0u32
+
+priv const VSE_FN: u32 = ws.at.wsutil_value_string_fn
+priv const FN_VAL_LINEAR: u32 = VSE_FN + 0u32
+priv const FN_VAL_BSEARCH: u32 = VSE_FN + 1u32
+priv const FN_VAL_INDEX: u32 = VSE_FN + 2u32
+priv const FN_VAL64_LINEAR: u32 = VSE_FN + 3u32
+priv const FN_VAL64_BSEARCH: u32 = VSE_FN + 4u32
+priv const FN_VAL64_INDEX: u32 = VSE_FN + 5u32
+
+// ---------------------------------------------------------------------------
+// 1. Callback-free post-order proto_tree_reset / proto_tree_free
+// ---------------------------------------------------------------------------
+
+/// Walks all descendants of `tree` in exact post-order without `c.call` per node.
+/// Leaf fake nodes (first_child == 0 && finfo == 0) execute in a tight single-slice loop.
+@overflow(wrap)
+priv fn free_tree_children(mut c: rt.Cx, tree: u32) needs { rt.World } fails { rt.Thrown } {
+    let node = std.bytes.load_u32_le(c.all(), tree.to_u64())
+    while node != 0u32 {
+        let m = c.all()
+        let first_child = std.bytes.load_u32_le(m, node.to_u64())
+        let next = std.bytes.load_u32_le(m, (node + 8u32).to_u64())
+        let finfo = std.bytes.load_u32_le(m, (node + 20u32).to_u64())
+        if first_child != 0u32 {
+            free_tree_children(mut c, node)?
+        }
+        if finfo != 0u32 {
+            let mf = c.all()
+            let fv = std.bytes.load_u32_le(mf, (finfo + 36u32).to_u64())
+            if fv != 0u32 {
+                let ft = std.bytes.load_u32_le(mf, fv.to_u64())
+                let cleanup = std.bytes.load_u32_le(mf, (ft + 16u32).to_u64())
+                if cleanup != 0u32 {
+                    let _ = c.call(cleanup, [fv.to_u64()])?
+                }
+            }
+            c.set_u32(finfo + 36u32, 0u32)
+        }
+        node = next
+    }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.proto_tree_reset(mut c: rt.Cx, tree: u32) needs { rt.World } fails { rt.Thrown } {
+    let tree_data = c.u32(tree + 24u32)
+    if tree != 0u32 { free_tree_children(mut c, tree)? }
+    let interesting = c.u32(tree_data)
+    if interesting != 0u32 {
+        c.g_hash_table_foreach(interesting, PROTO_FN_FREE_GPTRARRAY, 0u32)?
+        c.g_hash_table_remove_all(interesting)?
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (tree_data + 8u32).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (tree_data + 16u32).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (tree_data + 20u32).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (tree_data + 24u32).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, tree.to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (tree + 4u32).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (tree + 8u32).to_u64(), 0u32)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.proto_tree_free(mut c: rt.Cx, tree: u32) needs { rt.World } fails { rt.Thrown } {
+    let tree_data = c.u32(tree + 24u32)
+    if tree != 0u32 { free_tree_children(mut c, tree)? }
+    let interesting = c.u32(tree_data)
+    if interesting != 0u32 {
+        c.g_hash_table_foreach(interesting, PROTO_FN_FREE_GPTRARRAY, 0u32)?
+        c.g_hash_table_destroy(interesting)?
+    }
+    c.g_slice_free1(28u32, tree_data)?
+    c.g_slice_free1(28u32, tree)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. proto_tree_add_item NULL-tree fast path
+// ---------------------------------------------------------------------------
+
+@cold @overflow(wrap)
+priv fn proto_add_item_bad_hf(mut c: rt.Cx, hfindex: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let gpa_len = c.u32(PROTO_GPA_HFINFO)
+    if (hfindex == 0i32 || hfindex.to_u32() > gpa_len) && c.bool(ws.g.wireshark_abort_on_dissector_bug) {
+        c.ws_log_fatal_full(PROTO_S + 347u32, 7u32, PROTO_S + 352u32, 4589i64, PROTO_S + 1378u32, PROTO_S + 391u32, c.va([hfindex.to_u64()]))?
+    }
+    if !(hfindex > 0i32 && hfindex.to_u32() < gpa_len) {
+        c.proto_report_dissector_bug(PROTO_S + 417u32, c.va([(PROTO_S + 352u32).to_u64(), 4589u64, (PROTO_S + 1398u32).to_u64(), (PROTO_S + 503u32).to_u64()]))?
+    }
+    let hfi_arr = c.u32(PROTO_GPA_HFINFO + 8u32)
+    let hfinfo = c.u32(hfi_arr + hfindex.to_u32() * 4u32)
+    if hfinfo == 0u32 {
+        c.proto_report_dissector_bug(PROTO_S + 417u32, c.va([(PROTO_S + 352u32).to_u64(), 4589u64, (PROTO_S + 1448u32).to_u64(), (PROTO_S + 503u32).to_u64()]))?
+    }
+    hfinfo
+}
+
+@overflow(wrap)
+pub fn rt.Cx.proto_tree_add_item(mut c: rt.Cx, tree: u32, hfindex: i32, tvb: u32, start: u32, length: i32, encoding: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let gpa_len = std.bytes.load_u32_le(m, PROTO_GPA_HFINFO.to_u64())
+    let hfinfo = 0u32
+    if hfindex > 0i32 && hfindex.to_u32() < gpa_len {
+        let hfi_arr = std.bytes.load_u32_le(m, (PROTO_GPA_HFINFO + 8u32).to_u64())
+        hfinfo = std.bytes.load_u32_le(m, (hfi_arr + hfindex.to_u32() * 4u32).to_u64())
+    }
+    if hfinfo == 0u32 {
+        hfinfo = proto_add_item_bad_hf(mut c, hfindex)?
+    }
+    if tree == 0u32 && length >= 0i32 {
+        if tvb != 0u32 {
+            let m2 = c.all()
+            let ftype = std.bytes.load_u32_le(m2, (hfinfo + 8u32).to_u64())
+            if ftype > 1u32 {
+                if m2[(tvb + 8u32).to_u64()] != 0u8 && start.to_u64() + length.to_u64() <= std.bytes.load_u32_le(m2, (tvb + 24u32).to_u64()).to_u64() {
+                    return 0u32
+                }
+                c.tvb_ensure_bytes_exist(tvb, start, length)?
+                return 0u32
+            }
+        } else if length == 0i32 {
+            return 0u32
+        }
+    }
+    c.proto_tree_add_item_new(tree, hfinfo, tvb, start, length, encoding)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. fvalue_init + scalar integer setters/getters + integer comparisons
+// ---------------------------------------------------------------------------
+
+@cold @overflow(wrap)
+priv fn fvalue_init_bad_ftype(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.ws_log_fatal_full(FTYPE_S + 1501u32, 7u32, FTYPE_S + 1502u32, 537i64, FTYPE_S + 1997u32, FTYPE_S + 1539u32, c.va([(FTYPE_S + 1560u32).to_u64()]))?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_init(mut c: rt.Cx, fv: u32, ftype: u32) needs { rt.World } fails { rt.Thrown } {
+    if ftype >= 46u32 { fvalue_init_bad_ftype(mut c)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let ft = std.bytes.load_u32_le(m, (FTYPE_TYPE_LIST + ftype * 4u32).to_u64())
+    std.bytes.store_u32_le_slice(mut m, fv.to_u64(), ft)
+    let new_value = std.bytes.load_u32_le(m, (ft + 8u32).to_u64())
+    if new_value == 0u32 { return }
+    if new_value == FN_INT_FVALUE_NEW {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), 0u64)
+        std.bytes.store_u64_le_slice(mut m, (fv + 16u32).to_u64(), 0u64)
+        std.bytes.store_u64_le_slice(mut m, (fv + 24u32).to_u64(), 0u64)
+        return
+    }
+    if new_value == FN_INT64_FVALUE_NEW || new_value == FN_DOUBLE_FVALUE_NEW {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), 0u64)
+        return
+    }
+    if new_value == FN_STRING_FVALUE_NEW || new_value == FN_BYTES_FVALUE_NEW {
+        std.bytes.store_u32_le_slice(mut m, (fv + 8u32).to_u64(), 0u32)
+        return
+    }
+    if new_value == FN_TIME_FVALUE_NEW {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), 0u64)
+        std.bytes.store_u32_le_slice(mut m, (fv + 16u32).to_u64(), 0u32)
+        return
+    }
+    if new_value == FN_PROTOCOL_VALUE_NEW {
+        std.bytes.store_u32_le_slice(mut m, (fv + 8u32).to_u64(), 0u32)
+        std.bytes.store_u32_le_slice(mut m, (fv + 12u32).to_u64(), 0u32)
+        std.bytes.store_u32_le_slice(mut m, (fv + 16u32).to_u64(), 0u32)
+        m[(fv + 20u32).to_u64()] = 0u8
+        return
+    }
+    let _ = c.call(new_value, [fv.to_u64()])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_set_uinteger(mut c: rt.Cx, fv: u32, value: u32) needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 60u32).to_u64())
+    if fnp == FN_SET_UINTEGER {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), value.to_u64())
+        return
+    }
+    let _ = c.call(fnp, [fv.to_u64(), value.to_u64()])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_set_sinteger(mut c: rt.Cx, fv: u32, value: i32) needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 60u32).to_u64())
+    if fnp == FN_SET_SINTEGER {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), value.to_i64().to_u64())
+        return
+    }
+    let _ = c.call(fnp, [fv.to_u64(), value.to_u64()])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_set_uinteger64(mut c: rt.Cx, fv: u32, value: u64) needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 60u32).to_u64())
+    if fnp == FN_SET_UINTEGER64 {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), value)
+        return
+    }
+    let _ = c.call(fnp, [fv.to_u64(), value])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_set_sinteger64(mut c: rt.Cx, fv: u32, value: i64) needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 60u32).to_u64())
+    if fnp == FN_SET_SINTEGER64 {
+        std.bytes.store_u64_le_slice(mut m, (fv + 8u32).to_u64(), value.to_u64())
+        return
+    }
+    let _ = c.call(fnp, [fv.to_u64(), value.to_u64()])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_get_uinteger(mut c: rt.Cx, fv: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 64u32).to_u64())
+    if fnp == FN_GET_UINTEGER {
+        return std.bytes.load_u64_le(m, (fv + 8u32).to_u64()).to_u32()
+    }
+    c.call(fnp, [fv.to_u64()])?.to_u32()
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_get_sinteger(mut c: rt.Cx, fv: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 64u32).to_u64())
+    if fnp == FN_GET_SINTEGER {
+        return std.bytes.load_u64_le(m, (fv + 8u32).to_u64()).to_i64().to_i32()
+    }
+    c.call(fnp, [fv.to_u64()])?.to_i32()
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_get_uinteger64(mut c: rt.Cx, fv: u32) -> u64 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 64u32).to_u64())
+    if fnp == FN_GET_UINTEGER64 {
+        return std.bytes.load_u64_le(m, (fv + 8u32).to_u64())
+    }
+    c.call(fnp, [fv.to_u64()])?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_get_sinteger64(mut c: rt.Cx, fv: u32) -> i64 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let fnp = std.bytes.load_u32_le(m, (std.bytes.load_u32_le(m, fv.to_u64()) + 64u32).to_u64())
+    if fnp == FN_GET_SINTEGER64 {
+        return std.bytes.load_u64_le(m, (fv + 8u32).to_u64()).to_i64()
+    }
+    c.call(fnp, [fv.to_u64()])?.to_i64()
+}
+
+/// Evaluates `cmp_order(a, b)` directly for integer & boolean ftypes (zero `c.call` and zero shadow stack),
+/// returning `(status, ord)` where `status == 0` (`FT_OK`) means `ord` is valid (`<0`, `0`, `>0`).
+@inline @overflow(wrap)
+priv fn fvalue_cmp_order_fast(mut c: rt.Cx, a: u32, b: u32) -> (u32, i32) needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let ft_a = std.bytes.load_u32_le(m, a.to_u64())
+    let cmp_fn = std.bytes.load_u32_le(m, (ft_a + 68u32).to_u64())
+    if cmp_fn == FN_UINT64_CMP_ORDER {
+        if std.bytes.load_u32_le(m, (ft_a + 48u32).to_u64()) == FN_UINT64_VAL_TO_U64 {
+            let ft_b = std.bytes.load_u32_le(m, b.to_u64())
+            let to_u64_b = std.bytes.load_u32_le(m, (ft_b + 48u32).to_u64())
+            let va = std.bytes.load_u64_le(m, (a + 8u32).to_u64())
+            if to_u64_b == FN_UINT64_VAL_TO_U64 {
+                let vb = std.bytes.load_u64_le(m, (b + 8u32).to_u64())
+                return (0u32, if va == vb { 0i32 } else if va < vb { -1i32 } else { 1i32 })
+            }
+            if to_u64_b == FN_SINT64_VAL_TO_U64 {
+                let sb = std.bytes.load_u64_le(m, (b + 8u32).to_u64()).to_i64()
+                if sb < 0i64 { return (0u32, 1i32) }
+                let vb = sb.to_u64()
+                return (0u32, if va == vb { 0i32 } else if va < vb { -1i32 } else { 1i32 })
+            }
+        }
+    } else if cmp_fn == FN_SINT64_CMP_ORDER {
+        if std.bytes.load_u32_le(m, (ft_a + 52u32).to_u64()) == FN_SINT64_VAL_TO_S64 {
+            let ft_b = std.bytes.load_u32_le(m, b.to_u64())
+            let to_s64_b = std.bytes.load_u32_le(m, (ft_b + 52u32).to_u64())
+            let sa = std.bytes.load_u64_le(m, (a + 8u32).to_u64()).to_i64()
+            if to_s64_b == FN_SINT64_VAL_TO_S64 {
+                let sb = std.bytes.load_u64_le(m, (b + 8u32).to_u64()).to_i64()
+                return (0u32, if sa == sb { 0i32 } else if sa < sb { -1i32 } else { 1i32 })
+            }
+            if to_s64_b == FN_UINT64_VAL_TO_S64 {
+                let ub = std.bytes.load_u64_le(m, (b + 8u32).to_u64())
+                if ub > 9223372036854775807u64 { return (0u32, -1i32) }
+                let sb = ub.to_i64()
+                return (0u32, if sa == sb { 0i32 } else if sa < sb { -1i32 } else { 1i32 })
+            }
+        }
+    } else if cmp_fn == FN_BOOL_CMP_ORDER {
+        let ft_b = std.bytes.load_u32_le(m, b.to_u64())
+        if std.bytes.load_u32_le(m, (ft_b + 48u32).to_u64()) == FN_UINT64_VAL_TO_U64 {
+            let ba = std.bytes.load_u64_le(m, (a + 8u32).to_u64()) != 0u64
+            let bb = std.bytes.load_u64_le(m, (b + 8u32).to_u64()) != 0u64
+            return (0u32, if ba == bb { 0i32 } else if ba { 1i32 } else { -1i32 })
+        }
+    }
+    fvalue_cmp_order_slow(mut c, cmp_fn, a, b)?
+}
+
+@overflow(wrap)
+priv fn fvalue_cmp_order_slow(mut c: rt.Cx, cmp_fn: u32, a: u32, b: u32) -> (u32, i32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4u32)?
+    let res = c.call(cmp_fn, [a.to_u64(), b.to_u64(), fp.to_u64()])?.to_u32()
+    let ord = c.i32(fp)
+    c.leave(fp)
+    (res, ord)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_eq(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord == 0i32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_ne(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord != 0i32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_gt(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord > 0i32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_ge(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord >= 0i32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_lt(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord < 0i32 { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.fvalue_le(mut c: rt.Cx, a: u32, b: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let (res, ord) = fvalue_cmp_order_fast(mut c, a, b)?
+    if res != 0u32 { return (0u32 - res).to_i32() }
+    if ord <= 0i32 { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Inline try_val_to_str_ext / try_val_to_str_idx_ext (+ val64 variants)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn vse_lookup_32(mut c: rt.Cx, val: u32, vse: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let f = std.bytes.load_u32_le(m, vse.to_u64())
+    if f == FN_VAL_BSEARCH {
+        let p = std.bytes.load_u32_le(m, (vse + 12u32).to_u64())
+        let n = std.bytes.load_u32_le(m, (vse + 8u32).to_u64())
+        while n != 0u32 {
+            let mid = p + (n >> 1u32) * 8u32
+            let item = std.bytes.load_u32_le(m, mid.to_u64())
+            if val == item { return mid }
+            if val > item { p = mid + 8u32; n = n - 1u32 }
+            n = n >> 1u32
+        }
+        return 0u32
+    }
+    if f == FN_VAL_INDEX {
+        let i = val - std.bytes.load_u32_le(m, (vse + 4u32).to_u64())
+        if i < std.bytes.load_u32_le(m, (vse + 8u32).to_u64()) {
+            return std.bytes.load_u32_le(m, (vse + 12u32).to_u64()) + i * 8u32
+        }
+        return 0u32
+    }
+    if f == FN_VAL_LINEAR {
+        let p = std.bytes.load_u32_le(m, (vse + 12u32).to_u64())
+        let n = std.bytes.load_u32_le(m, (vse + 8u32).to_u64())
+        let i = 0u32
+        while i < n {
+            let q = p + i * 8u32
+            if std.bytes.load_u32_le(m, q.to_u64()) == val { return q }
+            i += 1u32
+        }
+        return 0u32
+    }
+    if f == ws.f._try_val_to_str_ext_init {
+        return c._try_val_to_str_ext_init(val, vse)?
+    }
+    c.call(f, [val.to_u64(), vse.to_u64()])?.to_u32()
+}
+
+@inline @overflow(wrap)
+priv fn vse_lookup_64(mut c: rt.Cx, val: u64, vse: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    let f = std.bytes.load_u32_le(m, vse.to_u64())
+    if f == FN_VAL64_BSEARCH {
+        let p = std.bytes.load_u32_le(m, (vse + 20u32).to_u64())
+        let n = std.bytes.load_u32_le(m, (vse + 16u32).to_u64())
+        while n != 0u32 {
+            let mid = p + (n >> 1u32) * 16u32
+            let item = std.bytes.load_u64_le(m, mid.to_u64())
+            if val == item { return mid }
+            if val > item { p = mid + 16u32; n = n - 1u32 }
+            n = n >> 1u32
+        }
+        return 0u32
+    }
+    if f == FN_VAL64_INDEX {
+        let i = val - std.bytes.load_u64_le(m, (vse + 8u32).to_u64())
+        if i < std.bytes.load_u32_le(m, (vse + 16u32).to_u64()).to_u64() {
+            return std.bytes.load_u32_le(m, (vse + 20u32).to_u64()) + i.to_u32() * 16u32
+        }
+        return 0u32
+    }
+    if f == FN_VAL64_LINEAR {
+        let p = std.bytes.load_u32_le(m, (vse + 20u32).to_u64())
+        let n = std.bytes.load_u32_le(m, (vse + 16u32).to_u64())
+        let i = 0u32
+        while i < n {
+            let q = p + i * 16u32
+            if std.bytes.load_u64_le(m, q.to_u64()) == val { return q }
+            i += 1u32
+        }
+        return 0u32
+    }
+    if f == ws.f._try_val64_to_str_ext_init {
+        return c._try_val64_to_str_ext_init(val, vse)?
+    }
+    c.call(f, [val, vse.to_u64()])?.to_u32()
+}
+
+@overflow(wrap)
+pub fn rt.Cx.try_val_to_str_ext(mut c: rt.Cx, val: u32, vse: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if vse == 0u32 { return 0u32 }
+    let vs = vse_lookup_32(mut c, val, vse)?
+    if vs != 0u32 { return c.u32(vs + 4u32) }
+    0u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.try_val_to_str_idx_ext(mut c: rt.Cx, val: u32, vse: u32, idx: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if vse != 0u32 {
+        let vs = vse_lookup_32(mut c, val, vse)?
+        if vs != 0u32 {
+            c.set_i32(idx, (vs - c.u32(vse + 12u32)).to_i32() / 8i32)
+            return c.u32(vs + 4u32)
+        }
+    }
+    c.set_i32(idx, -1i32)
+    0u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.try_val64_to_str_ext(mut c: rt.Cx, val: u64, vse: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if vse == 0u32 { return 0u32 }
+    let vs = vse_lookup_64(mut c, val, vse)?
+    if vs != 0u32 { return c.u32(vs + 8u32) }
+    0u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.try_val64_to_str_idx_ext(mut c: rt.Cx, val: u64, vse: u32, idx: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if vse != 0u32 {
+        let vs = vse_lookup_64(mut c, val, vse)?
+        if vs != 0u32 {
+            c.set_i32(idx, (vs - c.u32(vse + 20u32)).to_i32() / 16i32)
+            return c.u32(vs + 8u32)
+        }
+    }
+    c.set_i32(idx, -1i32)
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. Fast LUT + 8-byte SWAR module_check_valid_name
+// ---------------------------------------------------------------------------
+// Exact copy of epan/strutil.c:756-780 (`module_valid_chars_lower_case` and `module_valid_chars`).
+
+priv const MOD_VALID_LOWER: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00-0x0F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10-0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, // 0x20-0x2F '-', '.'
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // 0x30-0x3F '0'-'9'
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x40-0x4F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, // 0x50-0x5F '_'
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x60-0x6F 'a'-'o'
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, // 0x70-0x7F 'p'-'z'
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+priv const MOD_VALID_ANY: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x00-0x0F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10-0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, // 0x20-0x2F '-', '.'
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, // 0x30-0x3F '0'-'9'
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x40-0x4F 'A'-'O'
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, // 0x50-0x5F 'P'-'Z', '_'
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0x60-0x6F 'a'-'o'
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, // 0x70-0x7F 'p'-'z'
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+@inline @overflow(wrap)
+priv fn mod_word_all_lower(w: u64) -> bool {
+    ((w | (w - 0x6161616161616161u64) | (w + 0x0505050505050505u64)) & 0x8080808080808080u64) == 0u64
+}
+
+@inline @overflow(wrap)
+priv fn check_mod_name(m: [u8], name: u32, lut: [u8; 256]) -> u8 {
+    let first = m[name.to_u64()]
+    if first == 45u8 { return 45u8 }
+    // C starts with `c = '.'`; if name[0] is '.' or invalid (including NUL), `lastc == '.'` -> returns '.'.
+    if first == 46u8 || lut[first.to_u64()] == 0u8 { return 46u8 }
+    let p = name + 1u32
+    let last = first
+    while true {
+        // Fast 8-byte SWAR skip over runs of lowercase letters 'a'..'z' (valid in both tables, never '.').
+        let w = std.bytes.load_u64_le(m, p.to_u64())
+        if mod_word_all_lower(w) {
+            last = 97u8
+            p += 8u32
+            continue
+        }
+        let cur = m[p.to_u64()]
+        p += 1u32
+        if cur == 46u8 && last == 46u8 { return 46u8 }
+        if lut[cur.to_u64()] == 0u8 {
+            return if last == 46u8 { 46u8 } else { cur }
+        }
+        last = cur
+    }
+    0u8
+}
+
+@overflow(wrap)
+pub fn rt.Cx.module_check_valid_name(mut c: rt.Cx, name: u32, lower_only: bool) -> u8 needs { rt.World } fails { rt.Thrown } {
+    let m = c.all()
+    if lower_only { check_mod_name(m, name, MOD_VALID_LOWER) } else { check_mod_name(m, name, MOD_VALID_ANY) }
+}

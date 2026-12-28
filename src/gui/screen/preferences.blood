@@ -1,0 +1,926 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Preferences: 15 pages, and one for each protocol. Ledger: D-EDIT-22 to 28, P-PAGE, P-KEY. Made of: Form, Rules, Table.
+//
+// `about` is a page as Wireshark names it ("Columns", "Filter Buttons"), a module ("tcp") or a setting ("tcp.check_checksum").
+//
+// The window asks for all settings once (report `settings`) and keeps them; a page is a choice of them. A page with a table watches the
+// table as long as it is shown. OK and Apply send everything that was changed on any page in one go: src/gui/desk/forms.blood, "all".
+//
+//   preferences_pages.blood     which pages there are and what is on them
+//   preferences_columns.blood   the columns as a table and back
+//   preferences_draw.blood      what is drawn
+//
+// What the pages do is from Wireshark's ui/qt/preferences_dialog.cpp, models/pref_models.cpp and the *_preferences_frame.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.preferences
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "PreferencesDialog"
+
+pub struct State {
+    // ---- The settings ----
+    /// All of them as they are now in this window; those of the library first, then the ones that are kept elsewhere.
+    all: vamptap.data.Form
+    /// Each as it is in the program, and how many are from the library.
+    was: Vec<str>
+    known: u64
+    index: std.Map<str, u64>
+    filled: bool
+    /// What the program told of all its settings, with those that are kept in the file `recent`.
+    recent: std.Map<str, str>
+    devices: Vec<str>
+    /// Personal themes from `~/.local/lib/wireshark/themes/*.jsonc` (`themes.list`, P-PAGE-24).
+    own_themes: Vec<(str, vamptap.theme.Theme)>
+    own_coming: Vec<(str, vamptap.theme.Theme)>
+    themes_loaded: bool
+
+    // ---- RSA keyfile verification & password prompt (P-PAGE-64) ----
+    rsa_ask: Option<vamptap.window.Question>
+    rsa_uri: str
+    rsa_verifying: bool
+    rsa_tried_password: bool
+
+    // ---- The list of pages ----
+    pages: Vec<Page>
+    /// Those that are shown, by their place.
+    list: Vec<u32>
+    open: Vec<str>
+    top: f32
+    find: ui.TextField
+    drawer: bool
+    page: str
+    /// The room of the list.
+    side_h: f32
+    /// Pages with changes.
+    touched: Vec<str>
+
+    // ---- A page with settings ----
+    form: vamptap.data.Form
+    face: vamptap.form.State
+    sized: (f32, f32)
+
+    // ---- Pages with a table ----
+    names: Vec<str>
+    tables: Vec<vamptap.rules.State>
+    /// The table that is watched, and the one that came last.
+    asked: str
+    live: str
+    keys: u64
+    /// `%m` and what it is.
+    formats: Vec<(str, str)>
+    cols: vamptap.rules.State
+    cols_was: Vec<(str, str)>
+    only_shown: bool
+
+    // ---- All settings in one table ----
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    word: ui.TextField
+    only_changed: bool
+    one_form: vamptap.data.Form
+    one_face: vamptap.form.State
+
+    // ---- OK ----
+    sent: bool
+    closes: bool
+    trouble: str
+    said: str
+    knows_profile: bool
+}
+
+pub enum Act {
+    Form { act: vamptap.form.Act }
+    One { act: vamptap.form.Act }
+    Rules { act: vamptap.rules.Act }
+    Columns { act: vamptap.rules.Act }
+    Table { act: vamptap.table.Act }
+    // The list of pages.
+    Find { change: ui.FieldChange }
+    ClearFind
+    GoFind
+    Press { row: u64, fold: bool }
+    Scroll { by: f32 }
+    Move { by: i64 }
+    Fold { open: bool }
+    Letters { text: str }
+    Drawer { on: bool }
+    // All settings.
+    Word { change: ui.FieldChange }
+    OnlyChanged
+    /// One of the six layouts.
+    Tile { k: u64 }
+    Keys { k: u64 }
+    RsaAsk { act: vamptap.window.Asked }
+    Foot { id: str }
+    Escape
+    Return
+}
+
+const NOWHERE: u64 = 0xFFFFFFFFu64
+
+fn nothing() -> vamptap.data.Form { vamptap.data.Form { title: "", items: [], ok: "" } }
+
+fn State.empty(about: str) -> State {
+    let t = vamptap.table.Table.new()
+    t.copies = .Report
+    t.title = "Preferences"
+    t.wide = "value"
+    t.many = true
+    t.shows_word = false
+    t.open_to = .Some(255u8)
+    t.empty = "No setting matches."
+    t.find_in = ["name", "status", "type", "value", "about"]
+    let c = vamptap.rules.State.new("column", "columns", page_id().child("columns"))
+    c.local = true
+    c.table.title = "Columns"
+    c.table.wide = "fields"
+    c.table.new_column = "title"
+    c.tools = [vamptap.window.switch("shown", "Show displayed columns only", false)]
+    c.table.more = [vamptap.table.Entry { verb: "reset", label: "Reset All Changes" }]
+    State {
+        all: nothing(), was: [], known: 0u64, index: std.Map.new(), filled: false, recent: std.Map.new(), devices: []
+        own_themes: [], own_coming: [], themes_loaded: false
+        rsa_ask: .None, rsa_uri: "", rsa_verifying: false, rsa_tried_password: false
+        pages: [], list: [], open: ["Appearance"], top: 0.0, find: ui.TextField {}, drawer: false, page: about.clone(), side_h: 560.0, touched: []
+        form: nothing(), face: vamptap.form.State.new(), sized: (0.0, 0.0)
+        names: [], tables: [], asked: "", live: "", keys: 0u64, formats: [], cols: move c, cols_was: [], only_shown: false
+        sheet: vamptap.data.Sheet.new([]), table: move t, word: ui.TextField {}, only_changed: false, one_form: nothing(), one_face: vamptap.form.State.new()
+        sent: false, closes: false, trouble: "", said: "", knows_profile: false
+    }
+}
+
+pub fn open(about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    vamptap.windows.Opened { state: State.empty(about), title: "Preferences", w: 1080.0, h: 720.0, report: "settings" }
+}
+
+// ============================================================================
+// Pages
+// ============================================================================
+
+/// Where a setting is among all of them.
+fn State.at(s: State, id: str) -> Option<u64> { let k = s.index.get(id) ?? NOWHERE; if k == NOWHERE { .None } else { .Some(k) } }
+fn State.place(s: State, id: str) -> Option<u64> { for k in 0u64..s.pages.len() { if s.pages[k].id == id { return .Some(k) } }; .None }
+fn State.make(s: State) -> Make { if s.place(s.page) is .Some(k) { s.pages[k].make.clone() } else { .Form } }
+fn State.is_group(s: State, k: u64) -> bool { k + 1u64 < s.pages.len() && s.pages[k + 1u64].deep > s.pages[k].deep }
+fn State.is_open(s: State, id: str) -> bool { s.open.contains(id) }
+/// The page above this one, or itself.
+fn State.above(s: State, k: u64) -> u64 { let j = k; while j > 0u64 && s.pages[j].deep >= s.pages[k].deep && s.pages[k].deep > 0u8 { j -= 1u64 }; j }
+
+/// “Protocols ▸ TCP”.
+fn State.path(s: State) -> str {
+    let .Some(k) = s.place(s.page) else { return "" }
+    let up = s.above(k)
+    if up == k { s.pages[k].title.clone() } else { "${s.pages[up].title} ▸ ${s.pages[k].title}" }
+}
+
+/// Which pages the list shows.
+fn State.sift(mut s: State) {
+    let words = [w.clone() for w in s.find.value.lower().split(" ") if !w.is_empty()]
+    let out: Vec<u32> = []
+    let hidden = false
+    for k in 0u64..s.pages.len() {
+        let p = s.pages[k]
+        if words.is_empty() {
+            if p.deep == 0u8 { hidden = !s.is_open(p.id) } else if hidden { continue }
+            out.push(k.to_u32())
+            continue
+        }
+        let all = true
+        for w in words { if !p.words.contains(w) { all = false } }
+        // The table of all settings has every word in it.
+        if all || p.make is .Advanced { out.push(k.to_u32()) }
+    }
+    s.list = move out
+    s.scroll(0.0)
+}
+
+fn State.scroll(mut s: State, by: f32) {
+    let all = s.list.len().to_f64().to_f32() * PAGE_H + 8.0
+    s.top = vamptap.fclamp(s.top + by, 0.0, vamptap.fmax(all - s.side_h, 0.0))
+}
+
+/// Where the page is in the list, and that place in sight.
+fn State.show_row(mut s: State) {
+    for k in 0u64..s.list.len() {
+        if s.pages[s.list[k].to_u64()].id != s.page { continue }
+        let y = k.to_f64().to_f32() * PAGE_H
+        if y < s.top { s.scroll(y - s.top) } else if y + PAGE_H + 6.0 > s.top + s.side_h { s.scroll(y + PAGE_H + 6.0 - s.top - s.side_h) }
+        return
+    }
+}
+
+/// Opens a page. `item`: a setting on it that is to be shown.
+fn State.go(mut s: State, here: vamptap.windows.Here, id: str, item: str, mut out: Vec<vamptap.windows.Effect>) {
+    let .Some(k) = s.place(id) else { return }
+    s.page = id.clone()
+    s.trouble = ""
+    let up = s.pages[s.above(k)].id.clone()
+    if up != id && !s.is_open(up) { s.open.push(up); if s.find.value.trim().is_empty() { s.sift() } }
+    s.show_row()
+    out.push(.Title { title: "Preferences", about: s.path() })
+    match s.pages[k].make.clone() {
+        .Form => {
+            s.face = vamptap.form.State.new()
+            s.renew(here)
+            if id == "Theme" { out.push(.Ask { ask: .Do { win: here.win, verb: "themes.list", keys: [], value: "" } }) }
+            if item.len() > 0u64 { s.face.go(s.form, item) }
+        }
+        .Table { name } => s.watch(here, name, mut out)
+        .Keys => s.watch(here, if s.keys == 0u64 { KEYS } else { PROVIDERS }, mut out)
+        .Columns => { if s.formats.is_empty() { out.push(.Ask { ask: .Do { win: here.win, verb: "column types", keys: [], value: "" } }) } }
+        .Advanced => { s.fill_table(here); if item.len() > 0u64 { s.pick(here, item) } }
+    }
+    let box = s.table_room(here)
+    match s.make() { .Columns => s.cols.sized(box.w, box.h), .Table { .. } | .Keys => { if s.rules_here() is .Some(k) { s.tables[k].sized(box.w, box.h) } }, _ => {} }
+}
+
+/// Makes the form of this page anew from the settings.
+fn State.renew(mut s: State, here: vamptap.windows.Here) {
+    s.form = vamptap.data.Form { title: s.page.clone(), items: s.items_of(s.page), ok: "OK" }
+    let box = s.table_room(here)
+    s.sized = (box.w, box.h)
+    s.face.sized(s.form, box.w, box.h)
+    s.face.show(s.form)
+}
+
+/// A page with a table: the desk is asked for it, also when it was shown before, because it answers for one table at a time.
+fn State.watch(mut s: State, here: vamptap.windows.Here, name: str, mut out: Vec<vamptap.windows.Effect>) {
+    if !s.names.contains(name) {
+        let (one, more) = if name == KEYS { ("key", "keys") } else if name == PROVIDERS { ("provider", "providers") } else if name == BUTTONS { ("button", "buttons") } else if name == AGGREGATION { ("field", "fields") } else { ("entry", "entries") }
+        let r = vamptap.rules.State.new(one, more, page_id().child("rules"))
+        r.table.title = name.clone()
+        r.strict = true
+        if name == KEYS { r.tools = [vamptap.window.press("keyfile", "Add new keyfile…"), vamptap.window.press("token", "Add new token…")] }
+        if name == PROVIDERS { r.tools = [vamptap.window.press("provider", "Add new provider…")] }
+        s.names.push(name.clone())
+        s.tables.push(move r)
+    }
+    if s.asked == name { return }
+    s.asked = name.clone()
+    out.push(.Ask { ask: .Watch { win: here.win, report: "uat,$name", filter: "" } })
+}
+
+/// The table of this page.
+fn State.rules_here(s: State) -> Option<u64> {
+    let name = match s.make() { .Table { name } => name, .Keys => if s.keys == 0u64 { KEYS } else { PROVIDERS }, _ => "" }
+    for k in 0u64..s.names.len() { if s.names[k] == name { return .Some(k) } }
+    .None
+}
+
+/// Which pages have changes, for the marks in the list.
+fn State.mark(mut s: State) {
+    let out: Vec<str> = []
+    let ids: std.Set<str> = std.Set.new()
+    for k in s.changed() { ids.insert(s.all.items[k].id.clone()) }
+    if ids.len() > 0u64 {
+        for p in s.pages {
+            if !(p.make is .Form) { continue }
+            if p.id == "Layout" && ids.contains("gui.layout_type") { out.push(p.id.clone()); continue }
+            for i in s.items_of(p.id) { if ids.contains(i.id) || (i.id == GEOMETRY && (ids.contains(PLACES[0u64]) || ids.contains(PLACES[1u64]) || ids.contains(PLACES[2u64]))) { out.push(p.id.clone()); break } }
+        }
+    }
+    if s.changed_columns().len() > 0u64 { out.push("Columns") }
+    for k in 0u64..s.names.len() { if s.tables[k].is_changed() { for p in s.pages { if (p.make is .Table { name } && name == s.names[k]) || (p.make is .Keys && (s.names[k] == KEYS || s.names[k] == PROVIDERS)) { if !out.contains(p.id) { out.push(p.id.clone()) } } } } }
+    s.touched = move out
+}
+
+// ============================================================================
+// All settings in one table
+// ============================================================================
+
+const A_NAME: u64 = 0u64
+const A_STATUS: u64 = 1u64
+const A_TYPE: u64 = 2u64
+const A_VALUE: u64 = 3u64
+const A_ABOUT: u64 = 4u64
+
+/// Tables and lists have no value of one line: Wireshark does not say whether they were changed.
+fn has_status(i: vamptap.data.Item) -> bool { !(i.control is .Rows { .. }) && i.kind != "Custom" && !(i.control is .Note) }
+fn State.is_first(s: State, k: u64) -> bool { let i = s.all.items[k]; i.value == i.first }
+
+fn State.status(s: State, k: u64) -> str { if !has_status(s.all.items[k]) { "Unknown" } else if s.is_first(k) { "Default" } else { "Changed" } }
+fn State.shown_value(s: State, k: u64) -> str {
+    let i = s.all.items[k]
+    match i.control { .Rows { .. } => "…", .Secret => if i.value.is_empty() { "" } else { "••••••" }, _ => i.value.trim().replace("\n\t", " ") }
+}
+
+fn State.fill_table(mut s: State, here: vamptap.windows.Here) {
+    let out = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "name", title: "Name", width: 320.0 }, vamptap.data.Column { id: "status", title: "Status", width: 78.0 }, vamptap.data.Column { id: "type", title: "Type", width: 120.0 }
+        vamptap.data.Column { id: "value", title: "Value", width: 160.0 }, vamptap.data.Column { id: "about", title: "Description", width: 240.0, shown: false }
+    ])
+    s.table.strong.clear()
+    // Headings wait until something below them shows.
+    let heads: Vec<u64> = []
+    for k in 0u64..s.known {
+        let i = s.all.items[k]
+        if i.control is .Heading {
+            while heads.len() > 0u64 && s.all.items[heads[heads.len() - 1u64]].depth >= i.depth { heads.truncate(heads.len() - 1u64) }
+            heads.push(k)
+            continue
+        }
+        if s.only_changed && s.status(k) != "Changed" { continue }
+        let deep = heads.len().to_u8()
+        for h in heads {
+            if out.keys.contains(h) { continue }
+            let m = s.all.items[h]
+            out.add_at(h, m.depth)
+            out.push_text(A_NAME, m.label)
+            for c in [A_STATUS, A_TYPE, A_VALUE] { out.push_text(c, "") }
+            out.push_text(A_ABOUT, m.help)
+        }
+        out.add_at(k, deep)
+        out.push_text(A_NAME, i.id)
+        out.push_text(A_STATUS, s.status(k))
+        out.push_text(A_TYPE, i.kind)
+        out.push_text(A_VALUE, s.shown_value(k))
+        out.push_text(A_ABOUT, "${i.label} ${i.help}")
+        if s.status(k) == "Changed" { s.table.strong.insert(k) }
+    }
+    s.sheet = move out
+    s.table.fill(s.sheet)
+    let box = s.table_room(here)
+    s.table.sized(box.w, box.h)
+    s.show_one(here)
+}
+
+/// The current row of that table: its setting stands below, to be changed.
+fn State.show_one(mut s: State, here: vamptap.windows.Here) {
+    let items: Vec<vamptap.data.Item> = []
+    if s.table.current is .Some(k) && k < s.known {
+        let i = s.all.items[k].clone()
+        i.depth = 0u8
+        // Wireshark has no editor for these: the page of the columns does it.
+        if i.kind == "Custom" { i.on = false }
+        items.push(heading(i.id, i.help))
+        if !(i.control is .Heading) { items.push(move i) }
+    }
+    if items.len() == 1u64 && s.one_form.items.is_empty() { items = [] }
+    let same = items.len() == 2u64 && s.one_form.items.len() == 2u64 && items[1u64].id == s.one_form.items[1u64].id
+    s.one_form = vamptap.data.Form { title: "", items: move items, ok: "" }
+    if !same { s.one_face = vamptap.form.State.new() }
+    s.one_face.sized(s.one_form, page_room(here).w, ONE_H - 1.0)
+    s.one_face.show(s.one_form)
+}
+
+fn State.pick(mut s: State, here: vamptap.windows.Here, id: str) {
+    if s.at(id) is .Some(k) { s.table.select(s.sheet, k); s.show_one(here) }
+}
+
+/// A row after its setting was changed.
+fn State.write_row(mut s: State, k: u64) {
+    for r in 0u64..s.sheet.len() {
+        if s.sheet.keys[r] != k { continue }
+        s.sheet.set(r, A_STATUS, s.status(k))
+        s.sheet.set(r, A_VALUE, s.shown_value(k))
+        if s.status(k) == "Changed" { s.table.strong.insert(k) } else { let _ = s.table.strong.remove(k) }
+        return
+    }
+}
+
+// ============================================================================
+// What was done
+// ============================================================================
+
+/// The foot: what the setting under the pointer is for, or how much was changed.
+fn State.foot(s: State) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let actions: Vec<vamptap.window.Action> = []
+    let trouble = s.trouble.clone()
+    match s.make() {
+        .Form => {
+            let help = s.face.help(s.form)
+            if help.len() > 0u64 { facts.push(help) }
+            actions.push(vamptap.window.press("defaults", "Restore Defaults", s.filled))
+        }
+        .Columns => { facts = s.cols.words(); actions.push(vamptap.window.press("defaults", "Restore Defaults", s.cols.filled)) }
+        .Table { .. } | .Keys => { if s.rules_here() is .Some(k) { facts = s.tables[k].words(); if trouble.is_empty() { trouble = s.tables[k].wrong() } } }
+        .Advanced => {
+            let help = s.one_face.help(s.one_form)
+            facts.push(if help.len() > 0u64 { help } else if s.word.value.is_empty() && !s.only_changed { "${vamptap.commas(s.settings())} settings" } else { "${vamptap.commas(s.table.found)} found" })
+        }
+    }
+    if s.said.len() > 0u64 { facts = [s.said.clone()] }
+    if facts.is_empty() {
+        let n = s.touched.len()
+        facts.push(if n == 0u64 { "Nothing changed" } else if n == 1u64 { "Changes on one page" } else { "Changes on $n pages" })
+    }
+    let can = s.filled && !s.sent
+    actions.push(vamptap.window.press("cancel", "Cancel"))
+    actions.push(vamptap.window.press("apply", "Apply", can && s.touched.len() + s.changed().len() > 0u64))
+    actions.push(vamptap.window.main("ok", "OK", can))
+    vamptap.window.Foot { facts, trouble, actions }
+}
+
+fn State.settings(s: State) -> u64 { let n: u64 = 0; for k in 0u64..s.known { if !(s.all.items[k].control is .Heading) { n += 1u64 } }; n }
+
+/// Sends everything that was changed, or shows what is wrong. True if there was nothing to send.
+fn State.agree(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) -> bool {
+    if s.sent || !s.filled { return false }
+    s.trouble = ""
+    let changed = s.changed()
+    for k in changed {
+        let why = vamptap.form.fault_of(s.all.items[k])
+        if why.is_empty() { continue }
+        let id = s.all.items[k].id.clone()
+        s.go_to(here, id, mut out)
+        s.trouble = "${s.all.items[k].label}: $why"
+        return false
+    }
+    for k in 0u64..s.names.len() {
+        if !s.tables[k].is_changed() || s.tables[k].can_agree() { continue }
+        let name = s.names[k].clone()
+        for p in s.pages.clone() { if (p.make is .Table { name: n } && n == name) || (p.make is .Keys && (name == KEYS || name == PROVIDERS)) { if p.make is .Keys { s.keys = if name == KEYS { 0u64 } else { 1u64 } }; s.go(here, p.id, "", mut out) } }
+        s.trouble = s.tables[k].wrong()
+        return false
+    }
+    let text = ""
+    for k in changed { text = "$text${s.all.items[k].id}: ${s.all.items[k].value}\n" }
+    for (id, value) in s.changed_columns() { text = "$text$id: $value\n" }
+    let parts = text.clone()
+    let any = text.len() > 0u64
+    for k in 0u64..s.names.len() { if s.tables[k].is_changed() { parts = "$parts\u{1c}${s.names[k]}\n${s.tables[k].parcel()}"; any = true } }
+    if !any { return true }
+    s.sent = true
+    out.push(.Ask { ask: .Do { win: here.win, verb: "all", keys: [], value: move parts } })
+    false
+}
+
+/// The page a setting is on, and the setting in sight; the table of all if no page has it.
+fn State.go_to(mut s: State, here: vamptap.windows.Here, id: str, mut out: Vec<vamptap.windows.Effect>) {
+    let to = "Advanced"
+    for p in s.pages { if p.make is .Form { for i in s.items_of(p.id) { if i.id == id { to = p.id.clone() } } }; if to != "Advanced" { break } }
+    let _ = s.go(here, to, id, mut out)
+    s.give_focus(mut out)
+}
+
+fn State.give_focus(mut s: State, mut out: Vec<vamptap.windows.Effect>) {
+    match s.make() {
+        .Form => { if s.face.focus(form_id()) is .Some(id) { out.push(.Focus { id }) } }
+        .Advanced => {
+            if s.one_face.focus(one_id()) is .Some(id) { out.push(.Focus { id }) }
+            else if s.table.focus(page_id(), "rows") is .Some(id) { out.push(.Focus { id }) }
+        }
+        _ => {}
+    }
+}
+
+/// What a form asked for: a file, a table that belongs to a setting, the theme designer.
+fn State.wants(mut s: State, here: vamptap.windows.Here, wants: Vec<vamptap.form.Want>, mut out: Vec<vamptap.windows.Effect>) {
+    for w in wants {
+        match w {
+            .Choose { id, save, folder, name } => out.push(.Choose { verb: "file:$id", save, name: name.clone(), folder })
+            .Rows { id, .. } => { if s.at(id) is .Some(k) && s.all.items[k].control is .Rows { table } && table.starts_with("uat,") { out.push(.Open { kind: .UserTables, about: table[4u64..table.len()].clone() }) } }
+            .Press { id } => { if id == "x.designer" { out.push(.Open { kind: .ThemeDesigner, about: s.value("gui.theme_name") }) } }
+            .Copy { text } => out.push(.Copy { text: text.clone() })
+            .Paste { id } => out.push(.Paste { verb: "paste:$id" })
+            _ => {}
+        }
+    }
+}
+
+/// The values of the page go to the settings, and what depends on them is made anew.
+fn State.keep(mut s: State, here: vamptap.windows.Here) {
+    let any = false
+    for i in s.form.items.clone() {
+        if i.control is .Heading || i.control is .Note || i.control is .Button || i.control is .Rows { .. } { continue }
+        let before = if i.id == GEOMETRY { let all = true; for id in PLACES { if !s.is(id) { all = false } }; if all { "TRUE" } else { "FALSE" } } else { s.value(i.id) }
+        if before != i.value { s.put(i.id, i.value); any = true }
+    }
+    if !any { return }
+    s.said = ""
+    s.trouble = ""
+    // The order and the number of the items stay, so the form keeps its place; what is dimmed or shows other words does not.
+    let items = s.items_of(s.page)
+    let differs = items.len() != s.form.items.len()
+    if !differs { for k in 0u64..items.len() { let a = items[k]; let b = s.form.items[k]; if a.on != b.on || a.value != b.value || a.label != b.label || a.id != b.id { differs = true } } }
+    if differs { s.form.items = move items; s.face.show(s.form) }
+    s.mark()
+}
+
+fn State.keep_one(mut s: State, here: vamptap.windows.Here) {
+    if s.one_form.items.len() < 2u64 { return }
+    let i = s.one_form.items[1u64].clone()
+    let .Some(k) = s.at(i.id) else { return }
+    if s.all.items[k].value == i.value { return }
+    s.put(i.id, i.value)
+    s.said = ""
+    s.trouble = ""
+    s.write_row(k)
+    s.mark()
+}
+
+fn State.restore(mut s: State, here: vamptap.windows.Here) {
+    if s.make() is .Columns { s.fill_columns(here, true); s.mark(); return }
+    for i in s.items_of(s.page) {
+        if i.control is .Heading || i.control is .Note || i.control is .Button || i.control is .Rows { .. } { continue }
+        if i.id == GEOMETRY { s.put(GEOMETRY, "TRUE") } else if s.at(i.id) is .Some(k) { let first = s.all.items[k].first.clone(); s.put(i.id, first) }
+    }
+    if s.page == "Layout" && s.at("gui.layout_type") is .Some(k) { let first = s.all.items[k].first.clone(); s.put("gui.layout_type", first) }
+    s.renew(here)
+    s.mark()
+}
+
+/// Rules asked for something the window has buttons for.
+fn State.pressed(mut s: State, ids: Vec<str>, mut out: Vec<vamptap.windows.Effect>, here: vamptap.windows.Here) {
+    for id in ids {
+        match id {
+            "keyfile" | "provider" => out.push(.Choose { verb: "row:$id", save: false, name: "" })
+            "token" => { if s.rules_here() is .Some(k) { for e in move s.tables[k].add_open(here, [], s.first_column(k), "pkcs11:") { out.push(move e) } } }
+            "shown" => {
+                s.only_shown = !s.only_shown
+                s.cols.tools = [vamptap.window.switch("shown", "Show displayed columns only", s.only_shown)]
+                s.cols.table.limit = if s.only_shown { .Some(vamptap.table.Limit { column: "on", op: .Equal, text: "TRUE" }) } else { .None }
+                s.cols.table.fill(s.cols.sheet)
+            }
+            "reset" => { s.fill_columns(here, false); s.mark() }
+            _ => {}
+        }
+    }
+}
+fn State.first_column(s: State, k: u64) -> str { if s.tables[k].sheet.columns.is_empty() { "" } else { s.tables[k].sheet.columns[0u64].id.clone() } }
+fn State.second_column(s: State, k: u64) -> str { if s.tables[k].sheet.columns.len() < 2u64 { "" } else { s.tables[k].sheet.columns[1u64].id.clone() } }
+
+/// Starts verifying an RSA key file via `secrets.verify-key` (P-PAGE-64).
+fn State.verify_rsa_key(mut s: State, here: vamptap.windows.Here, uri: str, pwd: str, tried: bool, mut out: Vec<vamptap.windows.Effect>) {
+    s.rsa_uri = uri.clone()
+    s.rsa_verifying = true
+    s.rsa_tried_password = tried
+    s.trouble = ""
+    out.push(.Ask { ask: .Do { win: here.win, verb: "secrets.verify-key", keys: [], value: "$uri\u{1f}$pwd" } })
+}
+
+/// Opens or updates the modal password prompt for an encrypted RSA keyfile (P-PAGE-64).
+fn State.prompt_rsa_password(mut s: State, uri: str, fault: str, mut out: Vec<vamptap.windows.Effect>) {
+    let base = vamptap.base_name(uri)
+    let shown = if base.is_empty() { uri.clone() } else { base }
+    s.rsa_ask = .Some(vamptap.window.Question {
+        title: "Enter password for keyfile"
+        text: "Enter the password for “$shown”."
+        label: "Password"
+        hint: "Password"
+        secret: true
+        needs: true
+        fault: fault.clone()
+        answers: [vamptap.window.cancel(), vamptap.window.agree("ok", "OK")]
+    })
+    out.push(.Focus { id: vamptap.window.ask_field(vamptap.window.above().child("rsa-ask"), "ask") })
+}
+
+/// Handles the desk reply for `secrets.verify-key`: `ok|need|err\u{1f}uri\u{1f}password_or_error`.
+fn State.rsa_verified(mut s: State, here: vamptap.windows.Here, text: str, mut out: Vec<vamptap.windows.Effect>) {
+    let first = std.bytes.find_byte(std.bytes.of_str(text), 0u64, text.len(), 0x1fu8)
+    let status = text[0u64..first].clone()
+    let rest = if first < text.len() { text[first + 1u64..text.len()].clone() } else { "" }
+    let second = std.bytes.find_byte(std.bytes.of_str(rest), 0u64, rest.len(), 0x1fu8)
+    let uri = rest[0u64..second].clone()
+    let tail = if second < rest.len() { rest[second + 1u64..rest.len()].clone() } else { "" }
+    if s.rsa_uri.is_empty() || s.rsa_uri != uri { return }
+    s.rsa_verifying = false
+    match status {
+        "ok" => {
+            s.rsa_ask = .None
+            s.rsa_uri = ""
+            s.rsa_tried_password = false
+            s.trouble = ""
+            if s.rules_here() is .Some(k) {
+                let cells: Vec<(str, str)> = [(s.first_column(k), uri.clone())]
+                let c2 = s.second_column(k)
+                if !c2.is_empty() { cells.push((c2, tail.clone())) }
+                for e in move s.tables[k].add_with(here, cells) { out.push(move e) }
+                s.mark()
+            }
+        }
+        "need" => {
+            s.rsa_uri = uri.clone()
+            let fault = if s.rsa_tried_password {
+                if tail.is_empty() { "Incorrect password or invalid keyfile." } else { tail.clone() }
+            } else { "" }
+            s.prompt_rsa_password(uri, fault, mut out)
+        }
+        _ => {
+            s.rsa_ask = .None
+            s.rsa_uri = ""
+            s.rsa_tried_password = false
+            s.trouble = if tail.is_empty() { "Invalid RSA keyfile." } else { tail.clone() }
+        }
+    }
+}
+
+/// Another page of the list, `by` rows further.
+fn State.step(mut s: State, here: vamptap.windows.Here, by: i64, mut out: Vec<vamptap.windows.Effect>) {
+    let n = s.list.len()
+    if n == 0u64 { return }
+    let at: i64 = if by > 0i64 { -1i64 } else { 0i64 }
+    for k in 0u64..n { if s.pages[s.list[k].to_u64()].id == s.page { at = k.to_i64() } }
+    let to = std.num.max(std.num.min(at + by, n.to_i64() - 1i64), 0i64).to_u64()
+    s.go(here, s.pages[s.list[to].to_u64()].id.clone(), s.first_match(s.list[to].to_u64()), mut out)
+}
+
+/// The first setting of a page that has what is looked for.
+fn State.first_match(s: State, page: u64) -> str {
+    let word = s.find.value.trim().lower()
+    if word.is_empty() || !(s.pages[page].make is .Form) || s.pages[page].title.lower().contains(word) { return "" }
+    for i in s.items_of(s.pages[page].id) { if !(i.control is .Heading) && (i.label.lower().contains(word) || i.id.lower().contains(word)) { return i.id.clone() } }
+    ""
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let box = s.table_room(here)
+    s.side_h = vamptap.fmax(vamptap.window.room(here).h - vamptap.window.LINE_H, 0.0)
+    s.said = ""
+    match move act {
+        .Form { act } => {
+            if s.sized != (box.w, box.h) { s.sized = (box.w, box.h); s.face.sized(s.form, box.w, box.h) }
+            s.face.hear(mut s.form, here.books, move act)
+            let wants = s.face.wanted()
+            s.keep(here)
+            s.wants(here, wants, mut out)
+            s.give_focus(mut out)
+        }
+        .One { act } => {
+            s.one_face.hear(mut s.one_form, here.books, move act)
+            let wants = s.one_face.wanted()
+            s.keep_one(here)
+            s.wants(here, wants, mut out)
+            s.give_focus(mut out)
+        }
+        .Rules { act } => {
+            let .Some(k) = s.rules_here() else { return out }
+            out = s.tables[k].hear(here, box.w, box.h, move act)
+            let ids = s.tables[k].presses()
+            s.pressed(ids, mut out, here)
+            s.mark()
+        }
+        .Columns { act } => {
+            out = s.cols.hear(here, box.w, box.h, move act)
+            let ids = s.cols.presses()
+            s.pressed(ids, mut out, here)
+            s.mark()
+        }
+        .Table { act } => {
+            s.table.sized(box.w, box.h)
+            for w in move s.table.hear(mut s.sheet, move act) {
+                match move w {
+                    .Copy { text } => out.push(.Copy { text })
+                    .Selected => s.show_one(here)
+                    .Open { key } => {
+                        if key < s.known && s.one_form.items.len() == 2u64 {
+                            // A double-click turns a check mark over at once; the others get the keyboard.
+                            let i = s.one_form.items[1u64].clone()
+                            if i.control is .Switch { s.one_form.items[1u64].value = vamptap.form.flipped(i); s.one_face.show(s.one_form); s.keep_one(here) }
+                            else if i.control is .Rows { .. } { s.wants(here, [.Rows { id: i.id, row: .None }], mut out) }
+                            else if i.on { s.one_face.go(s.one_form, i.id) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s.give_focus(mut out)
+        }
+        .Find { change } => { let _ = s.find.apply_change(change); s.top = 0.0; s.sift() }
+        .ClearFind => { s.find.set(""); s.sift(); s.show_row() }
+        .GoFind => out.push(.Focus { id: if s.make() is .Advanced { page_id().child("line").child("find") } else { vamptap.window.inside().child("split").child("side").child("find").child("text") } })
+        .Press { row, fold } => {
+            if row >= s.list.len() { return out }
+            let k = s.list[row].to_u64()
+            let id = s.pages[k].id.clone()
+            if s.is_group(k) && s.find.value.trim().is_empty() && (fold || id == s.page) { s.turn(id) }
+            if !fold { s.drawer = false; s.go(here, id, s.first_match(k), mut out); s.give_focus(mut out) }
+        }
+        .Scroll { by } => s.scroll(by)
+        .Move { by } => s.step(here, by, mut out)
+        .Fold { open } => {
+            let .Some(k) = s.place(s.page) else { return out }
+            let id = s.page.clone()
+            if s.is_group(k) { if s.is_open(id) != open { s.turn(id) } else if open { s.step(here, 1i64, mut out) } }
+            else if !open { let up = s.above(k); if up != k { s.go(here, s.pages[up].id.clone(), "", mut out) } }
+        }
+        .Letters { text } => {
+            // To the next page that begins with the letter.
+            let n = s.list.len()
+            let at: u64 = 0u64
+            for k in 0u64..n { if s.pages[s.list[k].to_u64()].id == s.page { at = k } }
+            for j in 1u64..n + 1u64 { let k = s.list[(at + j) % n].to_u64(); if s.pages[k].title.lower().starts_with(text.lower()) { s.go(here, s.pages[k].id.clone(), "", mut out); break } }
+        }
+        .Drawer { on } => { s.drawer = on }
+        .Word { change } => { let _ = s.word.apply_change(change); let _ = s.table.hear(mut s.sheet, .Find { text: s.word.value.clone() }); s.show_one(here) }
+        .OnlyChanged => { s.only_changed = !s.only_changed; s.fill_table(here); let _ = s.table.hear(mut s.sheet, .Find { text: s.word.value.clone() }) }
+        .Tile { k } => { s.put("gui.layout_type", "${TILES[k]}"); s.mark() }
+        .Keys { k } => { if k != s.keys { s.keys = k; s.watch(here, if k == 0u64 { KEYS } else { PROVIDERS }, mut out) } }
+        .RsaAsk { act } => {
+            if move std.mem.replace(mut s.rsa_ask, .None) is .Some(q) {
+                let given = q.hear(move act)
+                match move given {
+                    .Some(g) => {
+                        if g.id == "cancel" {
+                            s.rsa_uri = ""
+                            s.rsa_verifying = false
+                            s.rsa_tried_password = false
+                        } else if !s.rsa_verifying {
+                            s.rsa_ask = .Some(move q)
+                            let uri = s.rsa_uri.clone()
+                            s.verify_rsa_key(here, uri, g.text, true, mut out)
+                        } else {
+                            s.rsa_ask = .Some(move q)
+                        }
+                    }
+                    .None => { s.rsa_ask = .Some(move q) }
+                }
+            }
+        }
+        .Foot { id } => match id {
+            "cancel" => out.push(.Close)
+            "defaults" => s.restore(here)
+            "apply" => { s.closes = false; let _ = s.agree(here, mut out) }
+            _ => { s.closes = true; if s.agree(here, mut out) { out.push(.Close) } }
+        }
+        .Escape => { if s.drawer { s.drawer = false } else { out.push(.Close) } }
+        .Return => { s.closes = true; if s.agree(here, mut out) { out.push(.Close) } }
+    }
+    out
+}
+
+fn State.turn(mut s: State, id: str) {
+    if s.is_open(id) { s.open = [x.clone() for x in s.open if x != id] } else { s.open.push(id.clone()) }
+    s.sift()
+}
+
+// ============================================================================
+// What was told
+// ============================================================================
+
+/// All settings have come. What was changed here stays changed.
+fn State.take(mut s: State, here: vamptap.windows.Here, move f: vamptap.data.Form, mut out: Vec<vamptap.windows.Effect>) {
+    let mine: Vec<(str, str)> = [(s.all.items[k].id.clone(), s.all.items[k].value.clone()) for k in s.changed()]
+    let first = !s.filled
+    s.all = move f
+    s.known = s.all.items.len()
+    s.was = []
+    s.index = std.Map.new()
+    // The language and what the first screen shows are for a page only.
+    for k in 0u64..s.all.items.len() {
+        let i = s.all.items[k]
+        if !(i.control is .Heading) { s.index.insert(i.id.clone(), k) }
+        s.was.push(i.value.clone())
+    }
+    while s.known > 0u64 && (s.all.items[s.known - 1u64].id.starts_with("ui.") || s.all.items[s.known - 1u64].id.starts_with("gui.welcome_page.side")) { s.known -= 1u64 }
+    s.add_recent()
+    for (id, value) in mine { s.put(id, value) }
+    s.filled = true
+    s.make_pages()
+    s.sift()
+    if first {
+        // To the page that was asked for: by its name, or that of a setting on it.
+        let want = s.page.clone()
+        s.page = "Appearance"
+        s.open_at(here, want, mut out)
+    } else { s.refresh(here) }
+}
+
+fn State.open_at(mut s: State, here: vamptap.windows.Here, want: str, mut out: Vec<vamptap.windows.Effect>) {
+    // A page is known by its name in the list too.
+    for p in s.pages { if p.title == want && p.id != want { let id = p.id.clone(); s.go(here, id, "", mut out); return } }
+    if s.place(want) is .Some(_) { s.go(here, want, "", mut out) } else if s.at(want) is .Some(_) { s.go_to(here, want, mut out) } else { s.go(here, "Appearance", "", mut out) }
+}
+
+fn State.refresh(mut s: State, here: vamptap.windows.Here) {
+    match s.make() { .Form => s.renew(here), .Advanced => s.fill_table(here), _ => {} }
+    s.mark()
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let box = s.table_room(here)
+    s.side_h = vamptap.fmax(vamptap.window.room(here).h - vamptap.window.LINE_H, 0.0)
+    match t {
+        .Settings { of } => {
+            let any = false
+            for x in of {
+                s.recent.insert(x.name.clone(), x.value.clone())
+                if s.at(x.name) is .Some(k) && s.was[k] != x.value && s.is_kept(x.name) {
+                    // It was changed elsewhere; what was changed here as well stays.
+                    if s.all.items[k].value == s.was[k] { s.all.items[k].value = x.value.clone() }
+                    s.was[k] = x.value.clone()
+                    any = true
+                }
+            }
+            if any && s.filled { s.refresh(here) }
+            return out
+        }
+        .Interfaces { of, .. } => {
+            s.devices = [if x.title.contains(x.name) { x.title.clone() } else { "${x.title} (${x.name})" } for x in of if !x.hidden]
+            if s.page == "Capture" && s.filled { s.refresh(here) }
+            return out
+        }
+        .Body { body, .. } => match body {
+            .Form { of } => if of.title == "Preferences" { s.take(here, of.clone(), mut out); return out }
+            .Sheet { of } => { s.live = if of.note.starts_with("uat,") { of.note[4u64..of.note.len()].clone() } else { "" } }
+            _ => {}
+        }
+        .Text { verb, text, .. } => {
+            if verb == "about" { if s.filled { s.open_at(here, text, mut out) } else { s.page = text.clone() }; return out }
+            if verb == "column types" {
+                s.formats = []
+                for row in text.split("\u{1e}") { let at = row.find("\u{1f}") ?? row.len(); if at < row.len() { s.formats.push((row[0u64..at].clone(), row[at + 1u64..row.len()].trim().clone())) } }
+                s.fill_columns(here, false)
+                return out
+            }
+            if s.sent && verb == "applied" { s.settled(here, mut out); return out }
+            if s.sent && verb == "fault" {
+                s.sent = false
+                let at = text.find("\t") ?? text.len()
+                let id = text[0u64..at].clone()
+                let why = if at < text.len() { text[at + 1u64..text.len()].clone() } else { text.clone() }
+                if s.at(id) is .Some(k) { s.go_to(here, id, mut out); s.trouble = "${s.all.items[k].id}: $why" } else { s.trouble = if at < text.len() { "$id: $why" } else { why } }
+                return out
+            }
+            if verb.starts_with("file:") { s.set(here, verb[5u64..verb.len()].clone(), text); return out }
+            if verb.starts_with("paste:") {
+                let id = verb[6u64..verb.len()].clone()
+                if s.make() is .Advanced { s.one_face.pasted(mut s.one_form, here.books, id, text); s.keep_one(here) } else { s.face.pasted(mut s.form, here.books, id, text); s.keep(here) }
+                return out
+            }
+            if verb == "themes.folder" { s.own_coming = []; return out }
+            if verb == "themes.one" {
+                let mid = std.bytes.find_byte(std.bytes.of_str(text), 0u64, text.len(), '\n')
+                let stem = text[0u64..mid].clone()
+                let rest = text[std.num.min(mid + 1u64, text.len())..text.len()].clone()
+                if vamptap.theme.named(stem) is .None && vamptap.theme.read(rest) is .Ok(t) { s.own_coming.push((stem, t)) }
+                return out
+            }
+            if verb == "themes.listed" {
+                let list = std.mem.replace(mut s.own_coming, [])
+                list.sort_by(|a, b| vamptap.lower_case(a.1.name).cmp(vamptap.lower_case(b.1.name)))
+                s.own_themes = move list
+                s.themes_loaded = true
+                if s.page == "Theme" && s.filled { s.refresh(here) }
+                return out
+            }
+            if verb == "secrets.verify-key" {
+                s.rsa_verified(here, text, mut out)
+                return out
+            }
+            if verb == "row:keyfile" {
+                s.verify_rsa_key(here, text, "", false, mut out)
+                return out
+            }
+            if verb.starts_with("row:") {
+                if s.rules_here() is .Some(k) { let c = s.first_column(k); out = s.tables[k].add_with(here, [(c, text.clone())]); s.mark() }
+                return out
+            }
+        }
+        .Trouble { title, text, .. } => { if s.sent { s.sent = false; s.trouble = if title.is_empty() { text.clone() } else { "$title $text" }; return out } }
+        // Another profile: its settings come in place of these, and what was not agreed to is gone.
+        .Profiles { .. } => {
+            // The first time it only says which one is in use.
+            if !s.knows_profile { s.knows_profile = true; return out }
+            if s.filled {
+                for k in 0u64..s.was.len() { s.all.items[k].value = s.was[k].clone() }
+                s.names = []
+                s.tables = []
+                s.cols.filled = false
+                s.cols.edited = false
+                s.asked = ""
+                out.push(.Ask { ask: .Watch { win: here.win, report: "settings", filter: "" } })
+            }
+            return out
+        }
+        _ => {}
+    }
+    // The rest is for a table: for the one that came last.
+    for k in 0u64..s.names.len() {
+        if s.names[k] != s.live { continue }
+        for e in move s.tables[k].told(here, box.w, box.h, t) { out.push(move e) }
+        s.mark()
+    }
+    out
+}
+
+/// Whether the settings that are told by themselves are written like those of the form.
+fn State.is_kept(s: State, name: str) -> bool { let _ = s; name != FORMAT && name != HIDE }
+
+/// A path from the file window, for a setting.
+fn State.set(mut s: State, here: vamptap.windows.Here, id: str, path: str) {
+    if s.make() is .Advanced { s.one_face.set(mut s.one_form, id, path); s.keep_one(here) } else { s.face.set(mut s.form, id, path); s.keep(here) }
+}
+
+/// Everything is written.
+fn State.settled(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    s.sent = false
+    if s.closes { out.push(.Close); return }
+    for k in s.changed() { s.was[k] = s.all.items[k].value.clone() }
+    if s.changed_columns().len() > 0u64 { s.cols_was = s.column_settings(s.cols.own()) }
+    s.cols.edited = false
+    for k in 0u64..s.tables.len() { if s.tables[k].is_changed() { let _ = s.tables[k].told(here, 0.0, 0.0, .Text { win: here.win, verb: "applied", text: "" }) } }
+    s.said = "Applied"
+    s.mark()
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }

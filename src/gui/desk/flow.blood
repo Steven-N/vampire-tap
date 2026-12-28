@@ -1,0 +1,175 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From ui/cli/tap-flow.c, epan/sequence_analysis.c; ui/qt/sequence_dialog.cpp, sequence_diagram.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Some code from GTK and modified by Anders Broman
+
+namespace vamptap.desk
+
+// ============================================================================
+// Who sent what to whom: `flow,NAME[,network]`, `flow,voip,KEY[,KEY…]`, `flow,sip,KEY[,KEY…]`
+// ============================================================================
+//
+// NAME is what C registered: any (all packets), tcp, icmp, icmpv6 or lbm_uim. With `network` the lanes are network addresses, without it
+// any address. For voip and sip the keys are those of the calls in `voip,calls` and `sip,calls`: src/gui/desk/voip.blood.
+// The filter is the report's own; calls can only follow the filter of the main window, so for them any filter means that one.
+// Screen: src/gui/screen/flow.blood. Ledger: D-STAT-127 to 145, D-TEL-14. Parts:
+//
+//     0   the ladder. An arrow whose address did not get one of C's 40 lanes has a lane number that is not there
+//     1   for calls: the RTP streams, a row for each such arrow. Its key is the place of the arrow; column `stream` is the key by which
+//         RTP Streams, the analysis and the player know it
+
+/// `r.flags`: it draws calls, and `r.data` is a `voip_calls_tapinfo_t` instead of a `seq_analysis_info_t`.
+priv const FLOW_CALLS: u32 = 1
+
+/// Which colours the rules give the packets, as Wireshark's list has found them out by the time one asks. The list here only does so for
+/// the packets it has shown, so the report finds the others in its own run. `r.more` is where they are: the table and its room.
+/// An entry is text and ground, with bit 24 of the text when a rule fits.
+priv const FC_TABLE: u32 = 0
+priv const FC_ROOM: u32 = 4
+priv const FC_SIZE: u32 = 8
+
+@overflow(wrap)
+fn flow_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (name, rest) = cut_at_comma(args)
+    if name == "voip" || name == "sip" {
+        let info = voip_new(mut c, if name == "sip" { ws.at_of.FLOW_ALL } else { ws.at_of.FLOW_ONLY_INVITES })?
+        r.data = info
+        r.flags = FLOW_CALLS
+        c.voip_calls_init_all_taps(info)?
+        if !r.filter.trim().is_empty() { c.voip_calls_set_apply_display_filter(info, true)? }
+        r.heed = .Packets
+        flow_colours(mut c, mut r)?
+        return ""
+    }
+    let p = give_text(mut c, name)
+    let analysis = c.sequence_analysis_find_by_name(p)?
+    c.free(p)
+    if analysis == 0 { return "There is no flow graph for “$name”." }
+    let info = c.sequence_analysis_info_new()?
+    r.data = info
+    c.set_bool(info + ws.at_of._seq_analysis_info_any_addr, rest != "network")
+    let flags = c.sequence_analysis_get_tap_flags(analysis)?
+    let packet = c.sequence_analysis_get_packet_func(analysis)?
+    let e = listen(mut c, mut r, c.sequence_analysis_get_tap_listener_name(analysis)?, flags, ws.f.cb_flow_reset, packet)?
+    if e.is_empty() { flow_colours(mut c, mut r)? }
+    e
+}
+
+/// Listens to every packet, to see which rule fits. The filter names all rules, so that the library keeps the fields they look at; `frame`
+/// makes it fit every packet without looking further.
+@overflow(wrap)
+priv fn flow_colours(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if !c.bool(ws.g.recent + ws.at_of.recent_settings_tag_packet_list_colorize) || !c.color_filters_used()? { return }
+    let filter = "frame"
+    let list = c.enter(16)?
+    c.color_filters_clone(list, ws.f.cb_note_rule)?
+    for f in list_at(c, c.u32(list)) {
+        if c.bool(f + ws.at_of.color_filter_t_enabled) { filter.push(" || (${text_at(c, c.u32(f + ws.at_of.color_filter_t_filter_text))})") }
+        c.color_filter_delete(f)?
+    }
+    c.g_slist_free(c.u32(list))?
+    c.leave(list)
+    let p = c.g_malloc0(FC_SIZE)?
+    let tap = give_text(mut c, "frame")
+    let e = listen_too(mut c, mut r, p, tap, filter, 1, ws.f.cb_flow_colours_reset, ws.f.cb_flow_colour)?
+    c.free(tap)
+    // Without colours the graph is still right.
+    if e.is_empty() { r.more = p } else { c.g_free(p)? }
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_flow_colours_reset(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } { c.zero(c.u32(p + FC_TABLE), c.u32(p + FC_ROOM) * 8) }
+@overflow(wrap)
+pub fn rt.Cx.cb_flow_colour(mut c: rt.Cx, p: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if edt == 0 { return 0 }
+    let n = c.u32(pinfo + ws.at_of.packet_info_num)
+    let room = c.u32(p + FC_ROOM)
+    if n >= room {
+        let more = std.num.max(n + 1, std.num.max(room * 2, 4096))
+        let table = c.realloc(c.u32(p + FC_TABLE), more * 8)
+        if table == 0 { return 0 }
+        c.zero(table + room * 8, (more - room) * 8)
+        c.set_u32(p + FC_TABLE, table)
+        c.set_u32(p + FC_ROOM, more)
+    }
+    let f = c.color_filters_colorize_packet_all(edt, 0, 0, false)?
+    if f == 0 { return 0 }
+    let at = c.u32(p + FC_TABLE) + n * 8
+    c.set_u32(at, colour_at(c, f + ws.at_of.color_filter_t_fg_color) | 0x1000000)
+    c.set_u32(at + 4, colour_at(c, f + ws.at_of.color_filter_t_bg_color))
+    0
+}
+@overflow(wrap)
+priv fn flow_ink(c: rt.Cx, r: Report, frame: u32) -> vamptap.data.Ink {
+    let p = r.more
+    if p == 0 || frame >= c.u32(p + FC_ROOM) { return .Plain }
+    let at = c.u32(p + FC_TABLE) + frame * 8
+    if c.u32(at) == 0 { .Plain } else { .Exact { fg: c.u32(at) & 0xFFFFFF, bg: c.u32(at + 4) } }
+}
+
+/// A new run begins.
+pub fn rt.Cx.cb_flow_reset(mut c: rt.Cx, info: u32) needs { rt.World } fails { rt.Thrown } { c.sequence_analysis_list_free(info)? }
+
+fn flow_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if r.more != 0 { let p = r.more; c.free(c.u32(p + FC_TABLE)); c.g_free(p)?; r.more = 0 }
+    if r.data == 0 { return }
+    if (r.flags & FLOW_CALLS) != 0 { voip_end(mut c, r.data)?; return }
+    c.sequence_analysis_list_free(r.data)?
+    c.sequence_analysis_info_free(r.data)?
+}
+
+fn flow_do(mut _c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+/// Shows only the messages of the calls the report names. A call is known by its key; when the filter gave the calls other numbers, by its first packet.
+@overflow(wrap)
+priv fn flow_calls(mut c: rt.Cx, r: Report) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let info = c.u32(r.data + ws.at_of._voip_calls_tapinfo_graph_analysis)
+    let want: std.Set<u32> = std.Set.new()
+    let have: std.Map<u64, u32> = std.Map.new()
+    let first: std.Map<u64, u32> = std.Map.new()
+    for p in voip_list(c, r.data) {
+        let k = call_key(c, p)
+        let n = c.u16(p + ws.at_of._voip_calls_info_call_num).to_u32()
+        let _ = have.insert(k, n)
+        if !first.contains(k / 65536) { let _ = first.insert(k / 65536, n) }
+    }
+    let (_, rest) = cut_at_comma(r.name)
+    let (_, keys) = cut_at_comma(rest)
+    for word in keys.split(",") {
+        let k = std.num.parse_u64(word.trim()) ?? 0u64
+        if k == 0 { continue }
+        let _ = want.insert(have.get(k) ?? first.get(k / 65536) ?? 0x10000u32)
+    }
+    for m in voip_messages(c, r.data) { c.set_bool(m + ws.at_of._seq_analysis_item_display, want.contains(c.u16(m + ws.at_of._seq_analysis_item_conv_num).to_u32())) }
+    c.sequence_analysis_list_sort(info)?
+    info
+}
+
+@overflow(wrap)
+fn flow_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let calls = (r.flags & FLOW_CALLS) != 0
+    let info = if calls { flow_calls(mut c, r)? } else { r.data }
+    c.sequence_analysis_free_nodes(info)?
+    let _ = c.sequence_analysis_get_nodes(info)?
+    let d = vamptap.data.Ladder { lanes: [], arrows: [], note: "" }
+    for i in 0..std.num.min(c.u32(info + ws.at_of._seq_analysis_info_num_nodes), 40) {
+        d.lanes.push(wmem_text(mut c, c.address_to_display(0, info + ws.at_of._seq_analysis_info_nodes + i * ws.at_of.size_address)?)?)
+    }
+    let streams = Filler.new([col("stream", "Stream", .Text)])
+    // The colours of the packet list, when it has any.
+    let paints = c.bool(ws.g.recent + ws.at_of.recent_settings_tag_packet_list_colorize)
+    for m in queue_at(c, c.u32(info + ws.at_of._seq_analysis_info_items)) {
+        if !c.bool(m + ws.at_of._seq_analysis_item_display) { continue }
+        let frame = c.u32(m + ws.at_of._seq_analysis_item_frame_number)
+        let wide = calls && c.u32(m + ws.at_of._seq_analysis_item_info_type) == ws.at_of.GA_INFO_TYPE_RTP
+        let ink = if paints { flow_ink(c, r, frame) } else { vamptap.data.Ink.Plain }
+        if wide { streams.row(d.arrows.len(), frame); streams.text("${stream_key(mut c, c.u32(m + ws.at_of._seq_analysis_item_info_ptr))?}") }
+        d.arrows.push(vamptap.data.Arrow {
+            frame, time: text_at(c, c.u32(m + ws.at_of._seq_analysis_item_time_str)), from: c.u32(m + ws.at_of._seq_analysis_item_src_node).to_u16(), to: c.u32(m + ws.at_of._seq_analysis_item_dst_node).to_u16()
+            from_port: c.u16(m + ws.at_of._seq_analysis_item_port_src).to_u32(), to_port: c.u16(m + ws.at_of._seq_analysis_item_port_dst).to_u32()
+            label: text_at(c, c.u32(m + ws.at_of._seq_analysis_item_frame_label)), comment: text_at(c, c.u32(m + ws.at_of._seq_analysis_item_comment)), ink, wide, conv: c.u16(m + ws.at_of._seq_analysis_item_conv_num)
+        })
+    }
+    if calls { [.Ladder { of: d }, .Sheet { of: streams.sheet }] } else { [.Ladder { of: d }] }
+}

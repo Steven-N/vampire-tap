@@ -1,0 +1,448 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Options of an extcap interface.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     extcap,INTERFACE                          what the program says it needs
+//     extcap,INTERFACE<tab>OPTION<tab>VALUE     the same for one line of a table: its sub-options
+//
+// Part 0 is a table of facts, in the columns what, a, b:
+//     title     name of the interface          bookmark  its name, if it is one
+//     save      1: keep the values at a start  help      where the program explains itself
+//     enough    ID: one of these is needed     sub       these are sub-options
+//     value     ID, VALUE<tab>LABEL: what a table can have in it
+//     config    ID: the lines of this table have options of their own
+// Then a form for each tab, whose title is the name of the group. The items are named as the program is called: `--delay`.
+// A value that is not in the list of an editable list is `…`, and stands in the item `--name/own`; `--port/again` is
+// the button that loads a list again. A Rows item has the prefix of the table as its `table`, and C's words as value.
+//
+// Verbs, each with `ID: value` in lines: `extcap.save` (answer `extcap.saved`), `extcap.start` (`capture.started`),
+// `extcap.reload` with `item: ID` (`extcap.values`: ID, then lines of VALUE<tab>LABEL, the default one with a tab behind),
+// `extcap.words` with `to: WINDOW ROW` (`extcap.words` to that window: ROW and the values as one line; `extcap.saved`),
+// `extcap.path` (`extcap.path`: ID, and what is wrong with the path).
+//
+// Ported from Wireshark: extcap.c, extcap_parser.c; ui/qt/extcap_options_dialog.cpp, extcap_argument.cpp,
+// extcap_argument_file.cpp, extcap_argument_multiselect.cpp
+//   Copyright 2015 Roland Knall <rknall@gmail.com> and others
+//
+// Screen: src/gui/screen/extcap.blood. Ledger: D-CAP-44 to 49.
+
+namespace vamptap.desk
+
+/// One value of a list as the program told it.
+priv struct ExtValue { call: str, label: str, on: bool, first: bool, parent: str }
+
+/// One argument of the program.
+priv struct ExtArg { p: u32, call: str, kind: u32, saves: bool, must: bool, default: str, values: Vec<ExtValue> }
+
+/// Interface, option and value of a report's name.
+priv fn ext_parts(args: str) -> (str, str, str) {
+    let p = args.split("\t")
+    (p[0].clone(), if p.len() > 1 { p[1].clone() } else { "" }, if p.len() > 2 { p[2].clone() } else { "" })
+}
+
+// `r.data` is the list of arguments, `r.others` the interface, option and value as C texts.
+fn extcap_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (name, option, value) = ext_parts(args)
+    let d = device_named(c, name)
+    if d == 0 || c.u32(d.wrapping_add(ws.at_of.interface_t_if_info_type)) != ws.at_of.IF_EXTCAP { return "There is no external capture program for the interface $name." }
+    r.others = [give_text(mut c, name), give_text(mut c, option), give_text(mut c, value)]
+    r.data = if option.is_empty() { c.extcap_get_if_configuration(r.others[0])? } else { c.extcap_get_if_configuration_option(r.others[0], r.others[1], r.others[2])? }
+    ""
+}
+
+fn extcap_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if r.data != 0 { c.extcap_free_if_configuration(r.data, true)?; r.data = 0 }
+    for p in r.others { c.free(p) }
+    r.others = []
+}
+
+fn extcap_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+// ---------------------------------------------------------------------------
+// What the program needs
+// ---------------------------------------------------------------------------
+
+/// The values of a list: each one, and behind it those below it.
+@overflow(wrap)
+priv fn ext_values(c: rt.Cx, list: u32) -> Vec<ExtValue> {
+    let all: Vec<ExtValue> = []
+    for v in list_at(c, list) {
+        if v == 0 || c.u32(v + ws.at_of.extcap_value_display) == 0 || c.u32(v + ws.at_of.extcap_value_call) == 0 { break }
+        all.push(ExtValue {
+            call: text_at(c, c.u32(v + ws.at_of.extcap_value_call)), label: text_at(c, c.u32(v + ws.at_of.extcap_value_display))
+            on: c.bool(v + ws.at_of.extcap_value_enabled), first: c.bool(v + ws.at_of.extcap_value_is_default)
+            parent: if c.u32(v + ws.at_of.extcap_value_parent) == 0 { "" } else { text_at(c, c.u32(v + ws.at_of.extcap_value_parent)) }
+        })
+    }
+    let out: Vec<ExtValue> = []
+    for x in all {
+        if !x.parent.is_empty() { continue }
+        out.push(x.clone())
+        for y in all { if !x.call.is_empty() && y.parent == x.call { out.push(ExtValue { label: "${x.label} › ${y.label}", ..y.clone() }) } }
+    }
+    out
+}
+
+/// All arguments, those that are required first.
+@overflow(wrap)
+priv fn ext_args(mut c: rt.Cx, list: u32) -> Vec<ExtArg> needs { rt.World } fails { rt.Thrown } {
+    let must: Vec<ExtArg> = []
+    let may: Vec<ExtArg> = []
+    for p in list_at(c, list) {
+        if p == 0 || c.u32(p + ws.at_of.extcap_arg_display) == 0 { continue }
+        let a = ExtArg {
+            p, call: text_at(c, c.u32(p + ws.at_of.extcap_arg_call)), kind: c.u32(p + ws.at_of.extcap_arg_arg_type), default: ""
+            saves: c.bool(p + ws.at_of.extcap_arg_save), must: c.bool(p + ws.at_of.extcap_arg_is_required), values: ext_values(c, c.u32(p + ws.at_of.extcap_arg_values))
+        }
+        a.default = ext_default(mut c, a)?
+        if a.must { must.push(move a) } else { may.push(move a) }
+    }
+    for a in move may { must.push(move a) }
+    must
+}
+
+@overflow(wrap)
+priv fn ext_default(mut c: rt.Cx, a: ExtArg) -> str needs { rt.World } fails { rt.Thrown } {
+    let of = c.u32(a.p + ws.at_of.extcap_arg_default_complex)
+    match a.kind {
+        // Without a default a number is 0, as in Wireshark.
+        ws.at_of.EXTCAP_ARG_INTEGER => "${c.extcap_complex_get_int(of)?}"
+        ws.at_of.EXTCAP_ARG_UNSIGNED => "${c.extcap_complex_get_uint(of)?}"
+        ws.at_of.EXTCAP_ARG_LONG => "${c.extcap_complex_get_long(of)?}"
+        ws.at_of.EXTCAP_ARG_DOUBLE => "${c.extcap_complex_get_double(of)?}"
+        ws.at_of.EXTCAP_ARG_BOOLEAN | ws.at_of.EXTCAP_ARG_BOOLFLAG => if of != 0 && c.extcap_complex_get_bool(of)? { "true" } else { "false" }
+        ws.at_of.EXTCAP_ARG_MULTICHECK => { let s = ""; for v in a.values { if v.first { s = if s.is_empty() { v.call.clone() } else { "$s,${v.call}" } } }; s }
+        ws.at_of.EXTCAP_ARG_TABLE => ""
+        ws.at_of.EXTCAP_ARG_TIMESTAMP => "${c.time(0)}"
+        ws.at_of.EXTCAP_ARG_SELECTOR | ws.at_of.EXTCAP_ARG_EDIT_SELECTOR | ws.at_of.EXTCAP_ARG_RADIO => {
+            let s = if a.values.is_empty() { "" } else { a.values[0].call.clone() }
+            for k in 0..a.values.len() { if a.values[k].first { s = a.values[k].call.clone(); break } }
+            s
+        }
+        _ => if of == 0 { "" } else { take_text(mut c, c.extcap_get_complex_as_string(of)?) }
+    }
+}
+
+/// What was stored of it, or its default.
+@overflow(wrap)
+priv fn ext_value(c: rt.Cx, a: ExtArg) -> str {
+    let slot = c.u32(a.p + ws.at_of.extcap_arg_pref_valptr)
+    let kept = if slot == 0 { 0u32 } else { c.u32(slot) }
+    let text = if kept == 0 { "" } else { text_at(c, kept).trim().clone() }
+    match a.kind {
+        ws.at_of.EXTCAP_ARG_BOOLEAN | ws.at_of.EXTCAP_ARG_BOOLFLAG => {
+            let raw = std.bytes.of_str(text)
+            if raw.is_empty() { a.default.clone() } else if raw[0] == 121 || raw[0] == 116 || (raw[0] >= 49 && raw[0] <= 57) { "true" } else { "false" }
+        }
+        // These can be kept empty.
+        ws.at_of.EXTCAP_ARG_STRING | ws.at_of.EXTCAP_ARG_PASSWORD | ws.at_of.EXTCAP_ARG_FILESELECT | ws.at_of.EXTCAP_ARG_FOLDERSELECT
+        | ws.at_of.EXTCAP_ARG_MULTICHECK | ws.at_of.EXTCAP_ARG_TABLE => if kept == 0 { a.default.clone() } else { text }
+        ws.at_of.EXTCAP_ARG_SELECTOR | ws.at_of.EXTCAP_ARG_RADIO => { for v in a.values { if !text.is_empty() && v.call == text { return text } }; a.default.clone() }
+        _ => if text.is_empty() { a.default.clone() } else { text }
+    }
+}
+
+priv fn ext_two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn ext_word(c: rt.Cx, p: u32) -> str { if p == 0 { "" } else { text_at(c, p) } }
+
+/// A time as the form writes it, and back.
+@overflow(wrap)
+priv fn ext_time(mut c: rt.Cx, secs: i64) -> str needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_i64(fp, secs)
+    let tm = c.localtime(fp)
+    let s = if tm == 0 { "" } else { "${c.i32(tm + ws.at_of.tm_tm_year) + 1900}-${ext_two(c.i32(tm + ws.at_of.tm_tm_mon) + 1)}-${ext_two(c.i32(tm + ws.at_of.tm_tm_mday))} ${ext_two(c.i32(tm + ws.at_of.tm_tm_hour))}:${ext_two(c.i32(tm + ws.at_of.tm_tm_min))}:${ext_two(c.i32(tm + ws.at_of.tm_tm_sec))}" }
+    c.leave(fp)
+    s
+}
+@overflow(wrap)
+priv fn ext_secs(mut c: rt.Cx, text: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let n: Vec<i32> = []
+    let whole = text.trim().split(".")
+    for part in whole[0].replace("-", " ").replace(":", " ").split(" ") { if !part.is_empty() { n.push((std.num.parse_u64(part) ?? 0u64).to_i32()) } }
+    if n.len() < 3 { return "" }
+    while n.len() < 6 { n.push(0) }
+    let tm = c.enter(ws.at_of.size_tm)?
+    c.memset(tm, 0, ws.at_of.size_tm)
+    c.set_i32(tm + ws.at_of.tm_tm_year, n[0] - 1900)
+    c.set_i32(tm + ws.at_of.tm_tm_mon, n[1] - 1)
+    c.set_i32(tm + ws.at_of.tm_tm_mday, n[2])
+    c.set_i32(tm + ws.at_of.tm_tm_hour, n[3])
+    c.set_i32(tm + ws.at_of.tm_tm_min, n[4])
+    c.set_i32(tm + ws.at_of.tm_tm_sec, n[5])
+    c.set_i32(tm + ws.at_of.tm_tm_isdst, -1)
+    let t = c.mktime(tm)
+    c.leave(tm)
+    "$t"
+}
+
+// ---------------------------------------------------------------------------
+// The forms
+// ---------------------------------------------------------------------------
+
+fn extcap_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let facts = Filler.new([col("what", "", .Text), col("a", "", .Text), col("b", "", .Text)])
+    let args = ext_args(mut c, r.data)?
+    if r.others.len() < 3 { return [] }
+    let name = text_at(c, r.others[0])
+    let d = device_named(c, name)
+    ext_fact(mut facts, "title", if d == 0 { name } else { text_at(c, c.u32(d.wrapping_add(ws.at_of.interface_t_display_name))) }, "")
+    ext_fact(mut facts, "save", if c.bool(ws.g.prefs + ws.at_of.e_prefs_extcap_save_on_start) { "1" } else { "0" }, "")
+    if !text_at(c, r.others[1]).is_empty() { ext_fact(mut facts, "sub", "1", "") }
+    let mark = c.extcap_get_bookmark_name(r.others[0])?
+    if mark != 0 { ext_fact(mut facts, "bookmark", take_text(mut c, mark), "") }
+    let help = c.extcap_get_help_for_ifname(r.others[0])?
+    if help != 0 { ext_fact(mut facts, "help", text_at(c, help), "") }
+
+    // Tabs in the order of the first argument in each; what is in no group comes first.
+    let tabs: Vec<(i32, str, Vec<vamptap.data.Item>)> = []
+    for a in args {
+        let own = c.u32(a.p.wrapping_add(ws.at_of.extcap_arg_group))
+        let group = if own == 0 { "" } else { text_at(c, own) }
+        let at = tabs.len()
+        for k in 0..tabs.len() { if tabs[k].1 == group { at = k } }
+        if at == tabs.len() { tabs.push((if group.is_empty() { -1 } else { c.i32(a.p.wrapping_add(ws.at_of.extcap_arg_arg_num)) }, group, [])) }
+        ext_items(mut c, a, mut tabs[at].2, mut facts)?
+    }
+    let out: Vec<vamptap.data.Body> = [.Sheet { of: move facts.sheet }]
+    while !tabs.is_empty() {
+        let k: u64 = 0
+        for i in 0..tabs.len() { if tabs[i].0 < tabs[k].0 { k = i } }
+        let (_, title, items) = tabs.remove(k) ?? (0, "", [])
+        out.push(.Form { of: vamptap.data.Form { title: if title.is_empty() { "Default" } else { title }, items: move items, ok: "Start" } })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ext_fact(mut f: Filler, what: str, a: str, b: str) { f.row(f.sheet.len(), 0); f.text(what); f.text(a); f.text(b) }
+
+/// What a number may be: the program's range, and what its kind can hold. Equal ones are no limit.
+@overflow(wrap)
+priv fn ext_range(mut c: rt.Cx, a: ExtArg) -> (f64, f64) needs { rt.World } fails { rt.Thrown } {
+    let from = c.u32(a.p + ws.at_of.extcap_arg_range_start)
+    let to = c.u32(a.p + ws.at_of.extcap_arg_range_end)
+    match a.kind {
+        ws.at_of.EXTCAP_ARG_INTEGER => (if from == 0 { -2147483648.0 } else { c.extcap_complex_get_int(from)?.to_f64() }, if to == 0 { 2147483647.0 } else { c.extcap_complex_get_int(to)?.to_f64() })
+        ws.at_of.EXTCAP_ARG_UNSIGNED => (if from == 0 { 0.0 } else { c.extcap_complex_get_uint(from)?.to_f64() }, if to == 0 { 4294967295.0 } else { c.extcap_complex_get_uint(to)?.to_f64() })
+        ws.at_of.EXTCAP_ARG_LONG => (if from == 0 { -9.0e18 } else { c.extcap_complex_get_long(from)?.to_f64() }, if to == 0 { 9.0e18 } else { c.extcap_complex_get_long(to)?.to_f64() })
+        _ => (if from == 0 { 0.0 } else { c.extcap_complex_get_double(from)? }, if to == 0 { 0.0 } else { c.extcap_complex_get_double(to)? })
+    }
+}
+
+/// What is wrong with a path, "" if nothing is.
+priv fn ext_fault(mut c: rt.Cx, a: ExtArg, path: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if path.is_empty() { return "" }
+    let p = give_text(mut c, path)
+    let why = if a.kind == ws.at_of.EXTCAP_ARG_FILESELECT && c.bool(a.p.wrapping_add(ws.at_of.extcap_arg_fileexists)) && !c.file_exists(p)? { "There is no such file." }
+        else if a.kind == ws.at_of.EXTCAP_ARG_FOLDERSELECT && c.test_for_directory(p)? != rt.EISDIR { "There is no such folder." } else { "" }
+    c.free(p)
+    why
+}
+
+priv fn ext_names(a: ExtArg) -> Vec<str> { let v: Vec<str> = []; for x in a.values { if x.on { v.push("${x.call}\t${x.label}") } }; v }
+
+@overflow(wrap)
+priv fn ext_items(mut c: rt.Cx, a: ExtArg, mut to: Vec<vamptap.data.Item>, mut facts: Filler) needs { rt.World } fails { rt.Thrown } {
+    let value = ext_value(c, a)
+    let first = a.default.clone()
+    let own = ""
+    let names = ext_names(a)
+    let control: vamptap.data.Control = match a.kind {
+        ws.at_of.EXTCAP_ARG_INTEGER | ws.at_of.EXTCAP_ARG_UNSIGNED | ws.at_of.EXTCAP_ARG_LONG | ws.at_of.EXTCAP_ARG_DOUBLE => {
+            let (low, high) = ext_range(mut c, a)?
+            .Number { low, high, digits: if a.kind == ws.at_of.EXTCAP_ARG_DOUBLE { 9u8 } else { 0u8 } }
+        }
+        ws.at_of.EXTCAP_ARG_BOOLEAN | ws.at_of.EXTCAP_ARG_BOOLFLAG => .Switch
+        ws.at_of.EXTCAP_ARG_PASSWORD => .Secret
+        ws.at_of.EXTCAP_ARG_SELECTOR | ws.at_of.EXTCAP_ARG_RADIO => .Choice { names }
+        ws.at_of.EXTCAP_ARG_EDIT_SELECTOR => {
+            let known = value.is_empty()
+            for x in a.values { if x.call == value { known = true } }
+            if !known { own = value; value = OWN }
+            names.push("$OWN\tOther…")
+            .Choice { names }
+        }
+        ws.at_of.EXTCAP_ARG_MULTICHECK => .Many { names }
+        ws.at_of.EXTCAP_ARG_TABLE => {
+            for x in a.values { if x.on { ext_fact(mut facts, "value", a.call, "${x.call}\t${x.label}") } }
+            if c.bool(a.p + ws.at_of.extcap_arg_configurable) { ext_fact(mut facts, "config", a.call, "") }
+            let p = c.u32(a.p + ws.at_of.extcap_arg_prefix)
+            .Rows { table: if p == 0 { "" } else { text_at(c, p) } }
+        }
+        ws.at_of.EXTCAP_ARG_FILESELECT => .File { save: !c.bool(a.p + ws.at_of.extcap_arg_fileexists) }
+        ws.at_of.EXTCAP_ARG_FOLDERSELECT => .Folder
+        ws.at_of.EXTCAP_ARG_TIMESTAMP => {
+            value = ext_time(mut c, std.num.parse_i64(value) ?? c.time(0))?
+            first = ext_time(mut c, std.num.parse_i64(first) ?? 0i64)?
+            .Time
+        }
+        _ => .Line
+    }
+    let reload = c.bool(a.p + ws.at_of.extcap_arg_reload) && (a.kind == ws.at_of.EXTCAP_ARG_SELECTOR || a.kind == ws.at_of.EXTCAP_ARG_EDIT_SELECTOR)
+    let hint = ext_word(c, c.u32(a.p + ws.at_of.extcap_arg_placeholder))
+    let help = ext_word(c, c.u32(a.p + ws.at_of.extcap_arg_tooltip))
+    let like = if a.kind == ws.at_of.EXTCAP_ARG_STRING || a.kind == ws.at_of.EXTCAP_ARG_PASSWORD { ext_word(c, c.u32(a.p + ws.at_of.extcap_arg_regexp)) } else { "" }
+    if c.bool(a.p + ws.at_of.extcap_arg_is_sufficient) { ext_fact(mut facts, "enough", a.call, "") }
+    let label = text_at(c, c.u32(a.p + ws.at_of.extcap_arg_display))
+    to.push(vamptap.data.Item { id: a.call.clone(), label, help: help.clone(), control: move control, value: value.clone(), first, fault: ext_fault(mut c, a, value)?, hint: if reload { "" } else { hint.clone() }, must: a.must, like })
+    if a.kind == ws.at_of.EXTCAP_ARG_EDIT_SELECTOR { to.push(vamptap.data.Item { id: "${a.call}/own", label: "Other value", help: help.clone(), control: .Line, value: own, first: "", fault: "", depth: 1u8 }) }
+    if reload { to.push(vamptap.data.Item { id: "${a.call}/again", label: if hint.is_empty() { "Reload data" } else { hint }, help: "Asks the program again for this list, with the values as they are now.", control: .Button, value: "", first: "", fault: "", depth: 1u8 }) }
+}
+
+// ---------------------------------------------------------------------------
+// What was typed
+// ---------------------------------------------------------------------------
+
+/// The value the program is called with, and the one that is stored: they differ for a flag.
+priv fn ext_said(mut c: rt.Cx, a: ExtArg, p: Vec<(str, str)>) -> (str, str) needs { rt.World } fails { rt.Thrown } {
+    let raw = value_in(p, a.call)
+    match a.kind {
+        ws.at_of.EXTCAP_ARG_BOOLEAN => { let v = if vamptap.form.is_on(raw) { "true" } else { "false" }; (v.clone(), v) }
+        ws.at_of.EXTCAP_ARG_BOOLFLAG => ("", if vamptap.form.is_on(raw) { "true" } else { "false" })
+        ws.at_of.EXTCAP_ARG_EDIT_SELECTOR => { let v = if raw == OWN { value_in(p, "${a.call}/own") } else { raw }; (v.clone(), v) }
+        ws.at_of.EXTCAP_ARG_TIMESTAMP => { let v = ext_secs(mut c, raw)?; (v.clone(), v) }
+        _ => (raw.clone(), raw)
+    }
+}
+
+/// The values by the names of the arguments, as `extcap.c` calls the program with them. What is as the program
+/// has it anyway is left out unless it is required.
+priv fn ext_call(mut c: rt.Cx, args: Vec<ExtArg>, p: Vec<(str, str)>) -> Vec<(str, str)> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<(str, str)> = []
+    for a in args {
+        if a.call.is_empty() { continue }
+        let (value, kept) = ext_said(mut c, a, p)?
+        // Wireshark 5.0.1 gives a flag even when it is not ticked. Without the window it does not, and neither do we.
+        if a.kind == ws.at_of.EXTCAP_ARG_BOOLFLAG { if kept == "true" { out.push((a.call.clone(), "")) }; continue }
+        if value.is_empty() || (value == a.default && !a.must) { continue }
+        out.push((a.call.clone(), value))
+    }
+    out
+}
+/// The same as C has it: a table of texts, which frees them.
+priv fn ext_table(mut c: rt.Cx, list: Vec<(str, str)>) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let t = c.g_hash_table_new_full(ws.f.g_str_hash, ws.f.g_str_equal, ws.f.g_free, ws.f.g_free)?
+    for x in list {
+        let k = give_text(mut c, x.0)
+        let v = if x.1.is_empty() { 0u32 } else { give_text(mut c, x.1) }
+        let _ = c.g_hash_table_insert(t, k, v)?
+    }
+    t
+}
+
+/// Keeps the values in the preferences, under the name of the interface or of a new bookmark for it. True for a new bookmark.
+priv fn ext_store(mut c: rt.Cx, args: Vec<ExtArg>, p: Vec<(str, str)>, name: str, option: str, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let owner = name.clone()
+    let new = false
+    let wanted = value_in(p, "bookmark").trim().clone()
+    if option.is_empty() && !wanted.is_empty() {
+        let n = give_text(mut c, name)
+        let has = c.extcap_get_bookmark_name(n)?
+        if (if has == 0 { "" } else { take_text(mut c, has) }) != wanted {
+            let w = give_text(mut c, wanted)
+            let made = c.extcap_set_bookmark(n, w)?
+            c.free(w)
+            if made != 0 { owner = take_text(mut c, made); new = true }
+        }
+        c.free(n)
+    }
+    if !option.is_empty() {
+        let plain: Vec<u8> = []
+        for b in std.bytes.of_str(value.lower()) { if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 { plain.push(b) } }
+        owner = "${owner}_${option}_${std.text.from_utf8_lossy(plain.view_of())}"
+    }
+    let list: Vec<(str, str)> = []
+    let o = give_text(mut c, owner)
+    for a in args {
+        if !a.saves { continue }
+        let pref = c.extcap_pref_for_argument(o, a.p)?
+        if pref == 0 { continue }
+        list.push((text_at(c, c.prefs_get_name(pref)?), ext_said(mut c, a, p)?.1))
+    }
+    c.free(o)
+    if list.is_empty() { return new }
+    // An empty one is stored as such.
+    let t = c.g_hash_table_new_full(ws.f.g_str_hash, ws.f.g_str_equal, ws.f.g_free, ws.f.g_free)?
+    for x in list { let k = give_text(mut c, x.0); let v = give_text(mut c, x.1); let _ = c.g_hash_table_insert(t, k, v)? }
+    let module = give_text(mut c, "extcap")
+    let _ = c.prefs_store_ext_multiple(module, t)?
+    c.free(module)
+    c.g_hash_table_unref(t)?
+    new
+}
+
+@overflow(wrap)
+fn extcap_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let .Some(i) = report_of(s, win) else { return }
+    if s.reports[i].others.len() < 3 { return }
+    let args = ext_args(mut c, s.reports[i].data)?
+    let (name, option, of) = (text_at(c, s.reports[i].others[0]), text_at(c, s.reports[i].others[1]), text_at(c, s.reports[i].others[2]))
+    let p = pairs_in(value)
+    match verb {
+        "extcap.reload" => {
+            let id = value_in(p, "item")
+            for a in args {
+                if a.call != id { continue }
+                let known: Vec<(str, str)> = []
+                for x in args { let v = ext_said(mut c, x, p)?.1; if !v.is_empty() && !x.call.is_empty() { known.push((x.call.clone(), v)) } }
+                let t = ext_table(mut c, known)?
+                let n = give_text(mut c, name)
+                let w = give_text(mut c, if id.starts_with("--") { id[2..id.len()].clone() } else { id })
+                let list = c.extcap_get_if_configuration_values(n, w, t)?
+                let text = id.clone()
+                let number = c.i32(a.p + ws.at_of.extcap_arg_arg_num)
+                let mine = true
+                for v in list_at(c, list) { if v == 0 || c.i32(v + ws.at_of.extcap_value_arg_num) != number { mine = false } }
+                if mine { for v in ext_values(c, list) { text = "$text\n${v.call}\t${v.label}${if v.first { "\t" } else { "" }}" } }
+                for v in list_at(c, list) { if v != 0 { for f in [ws.at_of.extcap_value_call, ws.at_of.extcap_value_display, ws.at_of.extcap_value_parent] { c.free(c.u32(v + f)) }; c.free(v) } }
+                c.g_list_free(list)?
+                c.g_hash_table_unref(t)?
+                c.free(n)
+                c.free(w)
+                tell(mut c, out, .Text { win, verb: "extcap.values", text })
+            }
+        }
+        // Whether a file or a folder is there: the program would only say so after the start.
+        "extcap.path" => {
+            let at = value.find(": ") ?? value.len()
+            let id = value[0..at]
+            let path = if at < value.len() { value[at + 2..value.len()].trim() } else { "" }
+            for a in args { if a.call == id { tell(mut c, out, .Text { win, verb: "extcap.path", text: "$id\n${ext_fault(mut c, a, path)?}" }) } }
+        }
+        "extcap.words" => {
+            let text = ""
+            for x in ext_call(mut c, args, p)? { text = "$text${if text.is_empty() { "" } else { " " }}${x.0}${if x.1.is_empty() { "" } else { " ${x.1}" }}" }
+            let _ = ext_store(mut c, args, p, name, option, of)?
+            let to = value_in(p, "to").split(" ")
+            if to.len() == 2 { tell(mut c, out, .Text { win: (std.num.parse_u64(to[0]) ?? 0u64).to_u32(), verb: "extcap.words", text: "${to[1]} $text" }) }
+            tell(mut c, out, .Text { win, verb: "extcap.saved", text })
+        }
+        "extcap.save" | "extcap.start" => {
+            let d = device_named(c, name)
+            if d == 0 { return }
+            let t = ext_table(mut c, ext_call(mut c, args, p)?)?
+            let slot = d + ws.at_of.interface_t_external_cap_args_settings
+            if c.u32(slot) != 0 { c.g_hash_table_unref(c.u32(slot))? }
+            c.set_u32(slot, t)
+            let keep = value_in(p, "keep") == "TRUE"
+            if keep != c.bool(ws.g.prefs + ws.at_of.e_prefs_extcap_save_on_start) { c.set_bool(ws.g.prefs + ws.at_of.e_prefs_extcap_save_on_start, keep); s.unsaved = true }
+            if verb == "extcap.save" {
+                if ext_store(mut c, args, p, name, "", "")? { look_for_interfaces(mut c, mut s, out)? }
+                redraw_interfaces(mut s)
+                tell(mut c, out, .Text { win, verb: "extcap.saved", text: "" })
+                return
+            }
+            if keep { let _ = ext_store(mut c, args, p, name, "", "")? }
+            if !c.bool(d + ws.at_of.interface_t_selected) { select_device(mut c, d, true) }
+            // What it needs was asked for just now, whether it is stored or not.
+            s.live.settled = name
+            let ok = live_start(mut c, mut s, out, win, false)?
+            s.live.settled = ""
+            if ok { tell(mut c, out, .Text { win, verb: "capture.started", text: "" }) }
+        }
+        _ => {}
+    }
+}

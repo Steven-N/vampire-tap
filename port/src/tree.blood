@@ -1,0 +1,469 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// Clang's syntax tree, read from the JSON that `clang -Xclang -ast-dump=json` prints
+// ============================================================================
+
+/// A piece of the JSON text, still with its escapes.
+@derive(Copy)
+pub struct Span { at: u32, len: u32 }
+pub const NONE: Span = Span { at: 0u32, len: 0u32 }
+
+@derive(Copy, Eq)
+pub enum K {
+    Null, Other,
+    // declarations
+    TranslationUnit, Function, Var, Parm, Typedef, Record, Enum, EnumConst, Field, IndirectField, Label, StaticAssert,
+    // statements
+    Compound, If, While, Do, For, Switch, Case, Default, Break, Continue, Return, Goto, LabelStmt, DeclStmt, NullStmt, Attributed, Asm,
+    // expressions
+    Int, Char, Float, Str, Ref, Member, Index, Call, Unary, Binary, Assign, Cond, BinCond, Implicit, Cast, Paren,
+    InitList, Compound2, ImplicitInit, SizeOf, OffsetOf, StmtExpr, VaArg, Predefined, Generic, Const, Opaque, Atomic, NullPtr, AddrLabel, Choose,
+    // attributes and types that matter
+    Packed, Aligned, MaxAlign, GnuInline, Constructor, AlwaysInline, NoInline, TypeNode,
+}
+
+pub const F_ARROW: u32 = 1u32
+pub const F_POSTFIX: u32 = 2u32
+pub const F_STATIC: u32 = 4u32
+pub const F_EXTERN: u32 = 8u32
+pub const F_INLINE: u32 = 16u32
+pub const F_COMPLETE: u32 = 32u32
+pub const F_BITFIELD: u32 = 64u32
+pub const F_ELSE: u32 = 128u32
+pub const F_INIT: u32 = 256u32
+pub const F_VARIADIC: u32 = 512u32
+pub const F_UNION: u32 = 1024u32
+pub const F_RANGE: u32 = 2048u32
+pub const F_FILLER: u32 = 4096u32
+pub const F_MACRO: u32 = 8192u32
+pub const F_CONDVAR: u32 = 16384u32
+/// The begin of the node comes from an argument of a macro, not from its text.
+pub const F_MACRO_ARG: u32 = 32768u32
+/// On a function: GNU's old `extern inline`, where each unit keeps a copy to itself.
+pub const F_OWN_COPY: u32 = 65536u32
+/// On a function: `__attribute__((constructor))`, it runs before `main`.
+pub const F_STARTS: u32 = 131072u32
+/// On a function: `__attribute__((always_inline))`.
+pub const F_ALWAYS_INLINE: u32 = 262144u32
+/// On a function: `__attribute__((noinline))`.
+pub const F_NO_INLINE: u32 = 524288u32
+
+@derive(Copy)
+pub struct Node {
+    kind: K
+    flags: u32
+    file: u16
+    end_file: u16
+    child: u32
+    next: u32
+    line: u32
+    end_line: u32
+    /// Where the node begins and ends in its file, macros counted at the place of their use.
+    at: u32
+    end: u32
+    end_len: u32
+    col: u32
+    id: u64
+    /// The declaration that a reference means, a member's field, a goto's label.
+    to: u64
+    name: Span
+    /// The type as written, and without typedefs.
+    ty: Span
+    dty: Span
+    /// The operator, the kind of cast, the value of a literal, the name of a type trait.
+    val: Span
+    /// `sizeof`'s argument type, a compound assignment's type of calculation.
+    ty2: Span
+    to_kind: K
+    to_ty: Span
+    /// Where the text of a node that a macro made is written.
+    sp_file: u16
+    sp_at: u32
+}
+
+pub fn Node.has(n: Node, f: u32) -> bool { (n.flags & f) != 0u32 }
+
+pub struct Tree {
+    pub src: Vec<u8>
+    pub nodes: Vec<Node>
+    pub files: Vec<str>
+    p: u64
+    file: u16
+    line: u32
+}
+
+@derive(Copy)
+priv struct Loc { file: u16, line: u32, col: u32, at: u32, len: u32, mac: bool, arg: bool, sp_file: u16, sp_at: u32 }
+
+pub struct BadTree { at: u64 }
+
+priv fn Tree.ws(mut t: Tree) {
+    let s = t.src.view_of()
+    let p = t.p
+    while p < s.len() && s[p] <= 32u8 { p += 1u64 }
+    t.p = p
+}
+
+priv fn Tree.want(mut t: Tree, ch: u8) fails { BadTree } {
+    t.ws()
+    if t.p >= t.src.len() || t.src[t.p] != ch { fail BadTree { at: t.p } }
+    t.p += 1u64
+}
+
+/// Skips `,`; false when the object or array ends (and passes its closing bracket).
+priv fn Tree.more(mut t: Tree) -> bool fails { BadTree } {
+    t.ws()
+    if t.p >= t.src.len() { fail BadTree { at: t.p } }
+    let ch = t.src[t.p]
+    if ch == '}' || ch == ']' { t.p += 1u64; return false }
+    if ch == ',' { t.p += 1u64; t.ws() }
+    true
+}
+
+priv fn Tree.string(mut t: Tree) -> Span fails { BadTree } {
+    t.want('"')?
+    let s = t.src.view_of()
+    let from = t.p
+    let p = from
+    while p < s.len() && s[p] != '"' { p += if s[p] == '\\' { 2u64 } else { 1u64 } }
+    if p >= s.len() { fail BadTree { at: from } }
+    t.p = p + 1u64
+    Span { at: from.to_u32(), len: (p - from).to_u32() }
+}
+
+priv fn Tree.skip(mut t: Tree) fails { BadTree } {
+    t.ws()
+    if t.p >= t.src.len() { fail BadTree { at: t.p } }
+    let ch = t.src[t.p]
+    if ch == '"' { let _ = t.string()?; return }
+    if ch == '{' || ch == '[' {
+        let depth: u64 = 0u64
+        while true {
+            if t.p >= t.src.len() { fail BadTree { at: t.p } }
+            let b = t.src[t.p]
+            if b == '"' { let _ = t.string()?; continue }
+            t.p += 1u64
+            if b == '{' || b == '[' { depth += 1u64 }
+            if b == '}' || b == ']' { depth -= 1u64; if depth == 0u64 { return } }
+        }
+    }
+    let s = t.src.view_of()
+    let p = t.p
+    while p < s.len() && s[p] != ',' && s[p] != '}' && s[p] != ']' && s[p] > 32u8 { p += 1u64 }
+    t.p = p
+}
+
+priv fn Tree.number(mut t: Tree) -> u32 fails { BadTree } {
+    t.ws()
+    let s = t.src.view_of()
+    let p = t.p
+    let v: u32 = 0u32
+    while p < s.len() && s[p] >= '0' && s[p] <= '9' { v = v * 10u32 + (s[p] - '0').to_u32(); p += 1u64 }
+    if p == t.p { fail BadTree { at: p } }
+    t.p = p
+    v
+}
+
+priv fn Tree.truth(mut t: Tree) -> bool fails { BadTree } {
+    t.ws()
+    let yes = t.p < t.src.len() && t.src[t.p] == 't'
+    t.skip()?
+    yes
+}
+
+pub fn Tree.raw(t: Tree, s: Span) -> [u8] { t.src.view_of()[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()] }
+
+/// The text of a span, its JSON escapes undone.
+pub fn Tree.text(t: Tree, s: Span) -> str {
+    let r = t.raw(s)
+    let o = std.bytes.Bytes.with_capacity(r.len())
+    let i: u64 = 0u64
+    while i < r.len() {
+        let ch = r[i]
+        if ch != '\\' { o.push_byte(ch); i += 1u64; continue }
+        let e = r[i + 1u64]
+        i += 2u64
+        if e == 'n' { o.push_byte('\n') } else if e == 't' { o.push_byte('\t') } else if e == 'r' { o.push_byte('\r') }
+        else if e == 'b' { o.push_byte(8u8) } else if e == 'f' { o.push_byte(12u8) }
+        else if e == 'u' {
+            let v: u32 = 0u32
+            for k in 0u64..4u64 { v = v * 16u32 + hex_of(r[i + k]) }
+            i += 4u64
+            if v < 128u32 { o.push_byte(v.to_u8()) }
+            else if v < 2048u32 { o.push_byte((192u32 | (v >> 6u32)).to_u8()); o.push_byte((128u32 | (v & 63u32)).to_u8()) }
+            else { o.push_byte((224u32 | (v >> 12u32)).to_u8()); o.push_byte((128u32 | ((v >> 6u32) & 63u32)).to_u8()); o.push_byte((128u32 | (v & 63u32)).to_u8()) }
+        } else { o.push_byte(e) }
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+pub fn hex_of(ch: u8) -> u32 {
+    if ch >= '0' && ch <= '9' { return (ch - '0').to_u32() }
+    if ch >= 'a' && ch <= 'f' { return (ch - 'a').to_u32() + 10u32 }
+    if ch >= 'A' && ch <= 'F' { return (ch - 'A').to_u32() + 10u32 }
+    0u32
+}
+
+priv fn Tree.ident(t: Tree, s: Span) -> u64 {
+    let r = t.raw(s)
+    let v: u64 = 0u64
+    let i: u64 = 2u64
+    while i < r.len() { v = v * 16u64 + hex_of(r[i]).to_u64(); i += 1u64 }
+    v
+}
+
+priv fn Tree.file_of(mut t: Tree, s: Span) -> u16 {
+    let name = t.text(s)
+    let i = t.files.len()
+    while i > 0u64 {
+        i -= 1u64
+        if t.files[i] == name { return i.to_u16() }
+    }
+    t.files.push(name)
+    (t.files.len() - 1u64).to_u16()
+}
+
+/// A place in the sources. Clang writes the file and the line only when they changed since the last
+/// place it wrote, so every place has to be read, in order.
+priv fn Tree.loc(mut t: Tree) -> Loc fails { BadTree } {
+    let l = Loc { file: t.file, line: 0u32, col: 0u32, at: 0u32, len: 0u32, mac: false, arg: false, sp_file: 0u16, sp_at: 0u32 }
+    let inside: Option<Loc> = .None
+    let seen = false
+    t.want('{')?
+    while t.more()? {
+        let k = t.string()?
+        t.want(':')?
+        let key = t.raw(k)
+        if key == b"offset" { l.at = t.number()?; seen = true }
+        else if key == b"file" { let f = t.string()?; t.file = t.file_of(f) }
+        else if key == b"line" { t.line = t.number()? }
+        else if key == b"col" { l.col = t.number()? }
+        else if key == b"tokLen" { l.len = t.number()? }
+        else if key == b"spellingLoc" { let e = t.loc()?; l.sp_file = e.file; l.sp_at = e.at }
+        else if key == b"expansionLoc" { let e = t.loc()?; e.mac = true; inside = .Some(e) }
+        else if key == b"isMacroArgExpansion" { l.arg = t.truth()? }
+        else { t.skip()? }
+    }
+    if inside is .Some(e) { return Loc { sp_file: l.sp_file, sp_at: l.sp_at, ..e } }
+    l.file = t.file
+    l.line = if seen { t.line } else { 0u32 }
+    l
+}
+
+priv fn Tree.type_pair(mut t: Tree) -> (Span, Span) fails { BadTree } {
+    let q = NONE
+    let d = NONE
+    t.want('{')?
+    while t.more()? {
+        let k = t.string()?
+        t.want(':')?
+        let key = t.raw(k)
+        if key == b"qualType" { q = t.string()? }
+        else if key == b"desugaredQualType" { d = t.string()? }
+        else { t.skip()? }
+    }
+    if d.len == 0u32 { d = q }
+    (q, d)
+}
+
+/// Reads one node (an object) and everything below it; returns its number.
+pub fn Tree.node(mut t: Tree) -> u32 fails { BadTree } {
+    let me = t.nodes.len().to_u32()
+    let n = Node {
+        kind: .Null, flags: 0u32, file: 0u16, end_file: 0u16, child: 0u32, next: 0u32, line: 0u32, end_line: 0u32, at: 0u32, end: 0u32,
+        end_len: 0u32, col: 0u32, id: 0u64, to: 0u64, name: NONE, ty: NONE, dty: NONE, val: NONE, ty2: NONE, to_kind: .Null, to_ty: NONE, sp_file: 0u16, sp_at: 0u32,
+    }
+    t.nodes.push(n)
+    t.want('{')?
+    while t.more()? {
+        let k = t.string()?
+        t.want(':')?
+        let key = t.raw(k)
+        if key.len() == 2u64 && key == b"id" { let s = t.string()?; n.id = t.ident(s) }
+        else if key == b"kind" { let s = t.string()?; n.kind = kind_of(t.raw(s)) }
+        else if key == b"range" {
+            t.want('{')?
+            while t.more()? {
+                let e = t.string()?
+                t.want(':')?
+                let first = t.raw(e) == b"begin"
+                let l = t.loc()?
+                if first {
+                    n.file = l.file; n.line = l.line; n.at = l.at; n.col = l.col
+                    if l.mac { n.flags = n.flags | F_MACRO; n.sp_file = l.sp_file; n.sp_at = l.sp_at }
+                    if l.arg { n.flags = n.flags | F_MACRO_ARG }
+                } else { n.end = l.at; n.end_len = l.len; n.end_line = l.line; n.end_file = l.file }
+            }
+        }
+        else if key == b"loc" { let l = t.loc()?; if l.line > 0u32 { n.col = l.col } }
+        else if key == b"inner" {
+            t.want('[')?
+            let last: u32 = 0u32
+            // the parts after `inner` refer to n, so save it first
+            while t.more()? {
+                let ch = t.node()?
+                if t.nodes[ch.to_u64()].kind == .GnuInline { n.flags = n.flags | F_OWN_COPY }
+                if t.nodes[ch.to_u64()].kind == .Constructor { n.flags = n.flags | F_STARTS }
+                if t.nodes[ch.to_u64()].kind == .AlwaysInline { n.flags = n.flags | F_ALWAYS_INLINE }
+                if t.nodes[ch.to_u64()].kind == .NoInline { n.flags = n.flags | F_NO_INLINE }
+                if last == 0u32 { n.child = ch } else { t.nodes[last.to_u64()].next = ch }
+                last = ch
+            }
+        }
+        else if key == b"array_filler" {
+            // the value of the elements that are not listed, then the listed ones
+            t.want('[')?
+            let last: u32 = 0u32
+            while t.more()? {
+                let ch = t.node()?
+                if last == 0u32 { n.child = ch } else { t.nodes[last.to_u64()].next = ch }
+                last = ch
+            }
+            n.flags = n.flags | F_FILLER
+        }
+        else if key == b"name" { n.name = t.string()? }
+        else if key == b"type" { let (q, d) = t.type_pair()?; n.ty = q; n.dty = d }
+        else if key == b"argType" || key == b"computeLHSType" { let (q, _) = t.type_pair()?; n.ty2 = q }
+        else if key == b"opcode" || key == b"castKind" { n.val = t.string()? }
+        else if key == b"value" {
+            t.ws()
+            if t.src[t.p] == '"' { n.val = t.string()? } else { let from = t.p; t.skip()?; n.val = Span { at: from.to_u32(), len: (t.p - from).to_u32() } }
+        }
+        else if key == b"referencedDecl" || key == b"decl" || key == b"ownedTagDecl" || key == b"field" {
+            t.want('{')?
+            while t.more()? {
+                let e = t.string()?
+                t.want(':')?
+                let sub = t.raw(e)
+                if sub == b"id" { let s = t.string()?; n.to = t.ident(s) }
+                else if sub == b"kind" { let s = t.string()?; n.to_kind = kind_of(t.raw(s)) }
+                else if sub == b"name" { let s = t.string()?; if n.name.len == 0u32 { n.name = s } }
+                else if sub == b"type" { let (q, _) = t.type_pair()?; n.to_ty = q }
+                else { t.skip()? }
+            }
+        }
+        else if key == b"referencedMemberDecl" || key == b"targetLabelDeclId" || key == b"declId" { let s = t.string()?; n.to = t.ident(s) }
+        else if key == b"isArrow" { if t.truth()? { n.flags = n.flags | F_ARROW } }
+        else if key == b"isPostfix" { if t.truth()? { n.flags = n.flags | F_POSTFIX } }
+        else if key == b"storageClass" {
+            let s = t.string()?
+            if t.raw(s) == b"static" { n.flags = n.flags | F_STATIC }
+            if t.raw(s) == b"extern" { n.flags = n.flags | F_EXTERN }
+        }
+        else if key == b"inline" { if t.truth()? { n.flags = n.flags | F_INLINE } }
+        else if key == b"completeDefinition" { if t.truth()? { n.flags = n.flags | F_COMPLETE } }
+        else if key == b"isBitfield" { if t.truth()? { n.flags = n.flags | F_BITFIELD } }
+        else if key == b"hasElse" { if t.truth()? { n.flags = n.flags | F_ELSE } }
+        else if key == b"hasInit" { if t.truth()? { n.flags = n.flags | F_INIT } }
+        else if key == b"hasVar" { if t.truth()? { n.flags = n.flags | F_CONDVAR } }
+        else if key == b"init" { n.flags = n.flags | F_INIT; t.skip()? }
+        else if key == b"variadic" { if t.truth()? { n.flags = n.flags | F_VARIADIC } }
+        else if key == b"selected" { if t.truth()? { n.flags = n.flags | F_ELSE } }
+        else if key == b"isGNURange" { if t.truth()? { n.flags = n.flags | F_RANGE } }
+        else if key == b"tagUsed" { let s = t.string()?; if t.raw(s) == b"union" { n.flags = n.flags | F_UNION } }
+        else { t.skip()? }
+    }
+    t.nodes[me.to_u64()] = Node { next: t.nodes[me.to_u64()].next, ..n }
+    me
+}
+
+pub fn Tree.read(move src: Vec<u8>) -> Tree fails { BadTree } {
+    let cap = src.len() / 400u64 + 16u64
+    let t = Tree { src: move src, nodes: Vec.with_capacity<Node>(cap), files: Vec.new<str>(), p: 0u64, file: 0u16, line: 0u32 }
+    t.files.push("")
+    // node 0 is "no node"
+    t.nodes.push(Node {
+        kind: .Null, flags: 0u32, file: 0u16, end_file: 0u16, child: 0u32, next: 0u32, line: 0u32, end_line: 0u32, at: 0u32, end: 0u32,
+        end_len: 0u32, col: 0u32, id: 0u64, to: 0u64, name: NONE, ty: NONE, dty: NONE, val: NONE, ty2: NONE, to_kind: .Null, to_ty: NONE, sp_file: 0u16, sp_at: 0u32,
+    })
+    let _ = t.node()?
+    t
+}
+
+@inline pub fn Tree.at(t: Tree, n: u32) -> Node { t.nodes[n.to_u64()] }
+
+fn kind_of(s: [u8]) -> K {
+    if s.ends_with(b"Decl") {
+        if s == b"FunctionDecl" { return .Function }
+        if s == b"VarDecl" { return .Var }
+        if s == b"ParmVarDecl" { return .Parm }
+        if s == b"FieldDecl" { return .Field }
+        if s == b"EnumConstantDecl" { return .EnumConst }
+        if s == b"TypedefDecl" { return .Typedef }
+        if s == b"RecordDecl" { return .Record }
+        if s == b"EnumDecl" { return .Enum }
+        if s == b"IndirectFieldDecl" { return .IndirectField }
+        if s == b"LabelDecl" { return .Label }
+        if s == b"TranslationUnitDecl" { return .TranslationUnit }
+        if s == b"StaticAssertDecl" { return .StaticAssert }
+        return .Other
+    }
+    if s.ends_with(b"Expr") {
+        if s == b"ImplicitCastExpr" { return .Implicit }
+        if s == b"DeclRefExpr" { return .Ref }
+        if s == b"MemberExpr" { return .Member }
+        if s == b"CallExpr" { return .Call }
+        if s == b"ParenExpr" { return .Paren }
+        if s == b"CStyleCastExpr" { return .Cast }
+        if s == b"InitListExpr" { return .InitList }
+        if s == b"ArraySubscriptExpr" { return .Index }
+        if s == b"ConstantExpr" { return .Const }
+        if s == b"ImplicitValueInitExpr" { return .ImplicitInit }
+        if s == b"UnaryExprOrTypeTraitExpr" { return .SizeOf }
+        if s == b"CompoundLiteralExpr" { return .Compound2 }
+        if s == b"OffsetOfExpr" { return .OffsetOf }
+        if s == b"VAArgExpr" { return .VaArg }
+        if s == b"PredefinedExpr" { return .Predefined }
+        if s == b"GenericSelectionExpr" { return .Generic }
+        if s == b"OpaqueValueExpr" { return .Opaque }
+        if s == b"AtomicExpr" { return .Atomic }
+        if s == b"CXXNullPtrLiteralExpr" { return .NullPtr }
+        if s == b"AddrLabelExpr" { return .AddrLabel }
+        if s == b"ChooseExpr" { return .Choose }
+        if s == b"ObjCAvailabilityCheckExpr" { return .NullPtr }
+        if s == b"StmtExpr" { return .StmtExpr }
+        return .Other
+    }
+    if s.ends_with(b"Stmt") {
+        if s == b"CompoundStmt" { return .Compound }
+        if s == b"IfStmt" { return .If }
+        if s == b"DeclStmt" { return .DeclStmt }
+        if s == b"ReturnStmt" { return .Return }
+        if s == b"BreakStmt" { return .Break }
+        if s == b"CaseStmt" { return .Case }
+        if s == b"DefaultStmt" { return .Default }
+        if s == b"SwitchStmt" { return .Switch }
+        if s == b"ForStmt" { return .For }
+        if s == b"WhileStmt" { return .While }
+        if s == b"DoStmt" { return .Do }
+        if s == b"ContinueStmt" { return .Continue }
+        if s == b"GotoStmt" { return .Goto }
+        if s == b"LabelStmt" { return .LabelStmt }
+        if s == b"NullStmt" { return .NullStmt }
+        if s == b"AttributedStmt" { return .Attributed }
+        if s == b"GCCAsmStmt" { return .Asm }
+        return .Other
+    }
+    if s == b"BinaryOperator" { return .Binary }
+    if s == b"CompoundAssignOperator" { return .Assign }
+    if s == b"UnaryOperator" { return .Unary }
+    if s == b"ConditionalOperator" { return .Cond }
+    if s == b"BinaryConditionalOperator" { return .BinCond }
+    if s == b"IntegerLiteral" { return .Int }
+    if s == b"CharacterLiteral" { return .Char }
+    if s == b"FloatingLiteral" { return .Float }
+    if s == b"StringLiteral" { return .Str }
+    if s == b"PackedAttr" { return .Packed }
+    if s == b"AlignedAttr" { return .Aligned }
+    if s == b"GNUInlineAttr" { return .GnuInline }
+    if s == b"ConstructorAttr" { return .Constructor }
+    if s == b"AlwaysInlineAttr" { return .AlwaysInline }
+    if s == b"NoInlineAttr" { return .NoInline }
+    if s == b"MaxFieldAlignmentAttr" { return .MaxAlign }
+    if s.ends_with(b"Type") { return .TypeNode }
+    .Other
+}

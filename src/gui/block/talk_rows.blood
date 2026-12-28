@@ -1,0 +1,502 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The forms are those of Wireshark (ui/qt/follow_stream_dialog.cpp, ui/qt/show_packet_bytes_dialog.cpp)
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.talk
+
+// ============================================================================
+// A stream cut into the rows of the window
+// ============================================================================
+//
+// Only the rows on the screen are made into text. Which bytes a row has is found by going from row to row; every 64th is
+// remembered, so any row is at most 63 steps away. A long stream is gone through a piece at a time, see `Book.grow`.
+
+/// A place in the text that stays the same when the window gets wider or the find field opens. In text `at` is the byte the
+/// character starts with and `col` is 0; in a form that we lay out `at` is the first byte of the row and `col` counts characters.
+@derive(Copy, Eq) pub struct Spot { part: u32 = 0u32, zone: u8 = 0u8, at: u64 = 0u64, col: u32 = 0u32 }
+
+/// Rows before the bytes of a part, its bytes, and rows after them.
+priv const LEAD: u8 = 0u8
+priv const DATA: u8 = 1u8
+priv const TAIL: u8 = 2u8
+
+pub fn Spot.before(a: Spot, b: Spot) -> bool {
+    if a.part != b.part { return a.part < b.part }
+    if a.zone != b.zone { return a.zone < b.zone }
+    if a.at != b.at { return a.at < b.at }
+    a.col < b.col
+}
+
+/// Turns that run on: bytes with nothing between them. They are of one side, but for keys that are echoed as they are typed.
+@derive(Copy) pub struct Part {
+    at: u64
+    len: u64
+    /// Bytes of this side before it, and turns of this side before it.
+    base: u64
+    num: u32
+    turn: u32
+    turns: u32
+    side: u8
+    /// Bytes of both sides are in it.
+    mixed: bool
+    /// Rows before the bytes; the first may be the gap to the part above.
+    lead: u8
+    gap: bool
+    tail: u8
+    /// Seconds since the turn before it, when that is shown.
+    delta: Option<f64>
+}
+
+/// One row: bytes `at..to` of the part, and where the row after it starts. `fresh` at the start of a line.
+@derive(Copy) pub struct Row { part: u32, zone: u8, at: u64, to: u64, next: u64, fresh: bool }
+
+@derive(Copy) priv struct Mark { row: Row, line: u64 }
+
+/// A character on the screen: its place in the text, and where in the row it is drawn.
+@derive(Copy) pub struct Cell { ch: u32, at: u64, col: u32, x: u32, wide: u32, tone: u8, side: u8 }
+
+/// How a character is drawn.
+pub const T_PLAIN: u8 = 0u8
+pub const T_SOFT: u8 = 1u8
+pub const T_FAINT: u8 = 2u8
+
+/// Rows between two marks.
+priv const STEP: u64 = 64u64
+/// The longest row when lines are not wrapped.
+priv const MOST: u64 = 4096u64
+
+pub struct Book {
+    kind: Kind
+    form: Form = .Ascii
+    who: Who = .Both
+    times: Delta = .None
+    wrap: bool = true
+    /// Characters in a row.
+    wide: u64 = 100u64
+    read: Read = .Ascii
+    chart: Vec<u32> = []
+    /// Bytes to show in place of the stream's own, with their turns: one side alone, or text that was made from the bytes.
+    made: Option<Vec<u8>> = .None
+    own: Vec<vamptap.data.Turn> = []
+    parts: Vec<Part> = []
+    marks: Vec<Mark> = []
+    rows: u64 = 0u64
+    lines: u64 = 0u64
+    last: Option<Row> = .None
+    done: bool = true
+    all: u64 = 0u64
+}
+
+pub fn Book.new(kind: Kind) -> Book { Book { kind } }
+
+/// What the rows are made of.
+pub fn Book.bytes(b: Book, d: vamptap.data.Talk) -> [u8] from { b, d } { if b.made is .Some(m) { m.view_of() } else { d.bytes.view_of() } }
+
+/// Whether rows of this form are wrapped.
+fn Book.folds(b: Book) -> bool { b.form.flows() || b.form == .Raw }
+
+/// The turns the rows are made of.
+pub fn Book.turns(b: Book, d: vamptap.data.Talk) -> [vamptap.data.Turn] from { b, d } { if b.made is .Some(_) { b.own.view_of() } else { d.turns.view_of() } }
+
+/// Up to this many bytes at once are taken for keys, and stay on the line of the other side's text.
+priv const KEYS: u64 = 4u64
+
+/// Makes the parts again, after the bytes, the form, the side or the times have changed.
+pub fn Book.cut(mut b: Book, d: vamptap.data.Talk) {
+    b.read = b.form.reads(b.kind)
+    // "UTF-16" and "UTF-32" do not say which byte is first; a mark at the start may.
+    if b.form is .Page { n } && (n == 0u8 || n == 3u8) && d.bytes.len() >= 4u64 && d.bytes[0u64] == 0xFFu8 && d.bytes[1u64] == 0xFEu8 && (n == 0u8 || (d.bytes[2u64] == 0u8 && d.bytes[3u64] == 0u8)) { b.read = .Units { size: if n == 0u8 { 2u8 } else { 4u8 }, big: false } }
+    b.chart = b.form.chart()
+    let flows = b.form.flows()
+    b.made = .None
+    b.own.clear()
+    if b.form.remakes() {
+        let (text, read) = remade(b.form, d.bytes.view_of())
+        b.read = read
+        b.made = .Some(move text)
+    } else if flows && b.who != .Both && d.turns.len() > 0u64 {
+        // One side alone: its bytes are put together, so that its lines run on.
+        let side: u8 = if b.who == .Server { 1u8 } else { 0u8 }
+        let own = std.bytes.Bytes.new()
+        for t in d.turns { if (t.side != 0u8) == (side != 0u8) { b.own.push(vamptap.data.Turn { at: own.len(), ..t }); own.push_bytes(d.bytes[t.at..(t.at + t.len)]) } }
+        b.made = .Some(own.into_vec())
+    }
+    b.parts.clear()
+    // A picture has no rows.
+    if b.form == .Image { b.all = 0u64; b.again(); return }
+    let whole: u64 = 0u64
+    let turns = b.turns(d)
+    let parts: Vec<Part> = Vec.new()
+    if turns.len() == 0u64 {
+        let n = b.bytes(d).len()
+        if n > 0u64 || (!flows && b.kind == .Bytes) { parts.push(Part { at: 0u64, len: n, base: 0u64, num: 0u32, turn: 0u32, turns: 1u32, side: 0u8, mixed: false, lead: 0u8, gap: false, tail: 0u8, delta: .None }) }
+        whole = n
+    } else {
+        let base: [u64; 2] = [0u64, 0u64]
+        let num: [u32; 2] = [0u32, 0u32]
+        let before: f64 = 0.0
+        let was: u8 = 0u8
+        // How much the side that spoke last has said without a break.
+        let said: u64 = 0u64
+        for k in 0u64..turns.len() {
+            let t: vamptap.data.Turn = turns[k]
+            let side: u64 = if t.side != 0u8 { 1u64 } else { 0u64 }
+            if !flows && ((b.who == .Client && side == 1u64) || (b.who == .Server && side == 0u64)) { continue }
+            let first = parts.len() == 0u64
+            let turned = !first && was != side.to_u8()
+            let since: Option<f64> = if first || !(flows || b.form == .Hex) { .None } else if b.times == .All || (b.times == .Turns && turned) { .Some(if t.time == 0.0 { 0.0 } else { t.time - before }) } else { .None }
+            if t.time != 0.0 { before = t.time }
+            was = side.to_u8()
+            let n = parts.len()
+            // Where the other side has ended its line, and this one does not end it once more, there are no keys to keep together.
+            let fresh = turned && flows && t.at > 0u64 && t.len > 0u64 && b.bytes(d)[t.at - 1u64] == '\n' && b.bytes(d)[t.at] != '\r' && b.bytes(d)[t.at] != '\n'
+            let keys = turned && !fresh && (said <= KEYS || t.len <= KEYS) && t.len > 0u64
+            said = if turned { t.len } else { said + t.len }
+            if flows && !first && since is .None && (!turned || keys) && parts[n - 1u64].at + parts[n - 1u64].len == t.at {
+                parts[n - 1u64].len += t.len
+                parts[n - 1u64].turns += 1u32
+                if turned { parts[n - 1u64].mixed = true }
+            } else if !flows || t.len > 0u64 {
+                // No empty row where the text above already ends with one.
+                let blank = turned && flows
+                parts.push(Part {
+                    at: t.at, len: t.len, base: base[side], num: num[side], turn: k.to_u32(), turns: 1u32, side: side.to_u8(), mixed: false
+                    lead: 0u8, gap: since is .Some(_) || blank, tail: 0u8, delta: since
+                })
+            }
+            base[side] += t.len
+            num[side] += 1u32
+            whole += t.len
+        }
+    }
+    for k in 0u64..parts.len() {
+        let gap: u8 = if parts[k].gap { 1u8 } else { 0u8 }
+        parts[k].lead = gap + (match b.form { .CArray | .Rust => 1u8, .Yaml => if b.kind == .Bytes { 1u8 } else if k == 0u64 { 13u8 } else { 5u8 }, _ => 0u8 })
+        parts[k].tail = if b.kind == .Bytes && (b.form == .CArray || b.form == .Rust) { 1u8 } else { 0u8 }
+    }
+    b.parts = move parts
+    b.all = whole
+    b.again()
+}
+
+/// Which turn a byte of the stream belongs to.
+pub fn Book.turn_at(b: Book, d: vamptap.data.Talk, part: u64, at: u64) -> Option<u64> {
+    if part >= b.parts.len() { return .None }
+    let p: Part = b.parts[part]
+    let turns = b.turns(d)
+    let lo = p.turn.to_u64()
+    if lo >= turns.len() { return .None }
+    if p.turns == 1u32 { return .Some(lo) }
+    let hi = std.num.min(turns.len(), lo + p.turns.to_u64())
+    let x = p.at + at
+    while hi - lo > 1u64 { let m = (lo + hi) / 2u64; if turns[m].at <= x { lo = m } else { hi = m } }
+    .Some(lo)
+}
+
+/// Forgets the rows, after the width has changed.
+fn Book.again(mut b: Book) {
+    b.marks.clear()
+    b.rows = 0u64
+    b.lines = 0u64
+    b.last = .None
+    b.done = b.parts.len() == 0u64
+}
+
+// ----------------------------------------------------------------------------
+// From row to row
+// ----------------------------------------------------------------------------
+
+/// Where a line that starts at `at` ends in the window, and where the next one starts.
+fn Book.cut_line(b: Book, x: [u8], at: u64, end: u64) -> (u64, u64) {
+    let room = if b.wrap { b.wide } else { MOST }
+    let at2 = at
+    let cells: u64 = 0u64
+    // The usual case: letters of one byte, up to the next line feed.
+    if b.read == .Ascii || b.read == .Utf8 {
+        let most = std.num.min(at + room, end)
+        let k = std.bytes.find_byte3(x, at, most, '\n', '\r', '\t')
+        if b.read == .Utf8 { k = std.bytes.find_non_ascii(x, at, k) }
+        if k == end { return (k, k) }
+        if x[k] == '\n' || x[k] == '\r' { return (k, after_break(x, k, end)) }
+        if k == most { return b.word_end(x, at, k) }
+        at2 = k
+        cells = k - at
+    }
+    while at2 < end {
+        let s = b.read.sign(b.chart, x, at2, end)
+        if s.ch == '\n' || s.ch == '\r' {
+            let next = at2 + s.len
+            if s.ch == '\r' && next < end { let t = b.read.sign(b.chart, x, next, end); if t.ch == '\n' { next += t.len } }
+            return (at2, next)
+        }
+        let w = cell_width(s.ch, cells)
+        if cells + w > room && cells > 0u64 { return b.word_end(x, at, at2) }
+        cells += w
+        at2 += s.len
+    }
+    (end, end)
+}
+
+priv fn after_break(x: [u8], k: u64, end: u64) -> u64 { if x[k] == '\r' && k + 1u64 < end && x[k + 1u64] == '\n' { k + 2u64 } else { k + 1u64 } }
+
+/// Text for reading is broken between words; a stream is broken anywhere, as in Wireshark.
+fn Book.word_end(b: Book, x: [u8], from: u64, k: u64) -> (u64, u64) {
+    if b.kind != .Text || b.read != .Utf8 { return (k, k) }
+    let j = k
+    while j > from + (k - from) / 2u64 { if x[j - 1u64] == ' ' { return (j, j) }; j -= 1u64 }
+    (k, k)
+}
+
+/// How many columns a character takes.
+@inline pub fn cell_width(ch: u32, x: u64) -> u64 {
+    if ch == 9u32 { return 8u64 - x % 8u64 }
+    if ch < 0x300u32 { return 1u64 }
+    if std.text.Char.check(ch) is .Some(c) { std.text.char_width(c) } else { 1u64 }
+}
+
+/// How many bytes a row of a laid out form has.
+fn Book.per_row(b: Book) -> u64 {
+    match b.form { .Hex => 16u64, .CArray | .Rust => 8u64, .Yaml => 57u64, _ => if b.wrap { std.num.max(b.wide / 2u64, 4u64) } else { MOST / 2u64 } }
+}
+
+fn Book.data_row(b: Book, d: vamptap.data.Talk, part: u64, at: u64, fresh: bool) -> Row {
+    let p: Part = b.parts[part]
+    if b.form.flows() {
+        let (to, next) = b.cut_line(b.bytes(d), p.at + at, p.at + p.len)
+        Row { part: part.to_u32(), zone: DATA, at, to: to - p.at, next: next - p.at, fresh }
+    } else {
+        let to = std.num.min(at + b.per_row(), p.len)
+        Row { part: part.to_u32(), zone: DATA, at, to, next: to, fresh }
+    }
+}
+
+/// The first row of a part or of one after it. `zone` says which of its rows are already behind us.
+pub fn Book.start(b: Book, d: vamptap.data.Talk, part: u64, zone: u8) -> Option<Row> {
+    let k = part
+    let z = zone
+    while k < b.parts.len() {
+        let p: Part = b.parts[k]
+        if z == LEAD && p.lead > 0u8 { return .Some(Row { part: k.to_u32(), zone: LEAD, at: 0u64, to: 0u64, next: 1u64, fresh: true }) }
+        // An empty turn still has a line in the forms that print one.
+        if z <= DATA && (p.len > 0u64 || b.form == .Raw || (b.form == .CArray && b.kind != .Bytes)) { return .Some(b.data_row(d, k, 0u64, true)) }
+        if p.tail > 0u8 && z <= TAIL { return .Some(Row { part: k.to_u32(), zone: TAIL, at: 0u64, to: 0u64, next: 1u64, fresh: true }) }
+        k += 1u64
+        z = LEAD
+    }
+    .None
+}
+
+pub fn Book.next(b: Book, d: vamptap.data.Talk, r: Row) -> Option<Row> {
+    let k = r.part.to_u64()
+    let p: Part = b.parts[k]
+    if r.zone == LEAD { return if r.at + 1u64 < p.lead.to_u64() { .Some(Row { at: r.at + 1u64, next: r.at + 2u64, ..r }) } else { b.start(d, k, DATA) } }
+    if r.zone == TAIL { return if r.at + 1u64 < p.tail.to_u64() { .Some(Row { at: r.at + 1u64, next: r.at + 2u64, ..r }) } else { b.start(d, k + 1u64, LEAD) } }
+    if r.next < p.len { return .Some(b.data_row(d, k, r.next, if b.form.flows() { r.next > r.to } else { b.form != .Raw })) }
+    b.start(d, k, TAIL)
+}
+
+/// Goes on finding rows until about `room` bytes were looked at. False when all are known.
+pub fn Book.grow(mut b: Book, d: vamptap.data.Talk, room: u64) -> bool {
+    let left = room
+    while !b.done {
+        let r: Row = if b.last is .Some(l) { let .Some(n) = b.next(d, l) else { b.done = true; break }; n } else { let .Some(n) = b.start(d, 0u64, LEAD) else { b.done = true; break }; n }
+        if b.rows % STEP == 0u64 { b.marks.push(Mark { row: r, line: b.lines }) }
+        if r.fresh { b.lines += 1u64 }
+        b.rows += 1u64
+        b.last = .Some(r)
+        let cost = r.next - r.at + 24u64
+        if cost >= left { return true }
+        left -= cost
+    }
+    false
+}
+
+/// How many rows there will be: known when `done`, and judged by the bytes seen until then.
+pub fn Book.guess(b: Book) -> u64 {
+    if b.done { return b.rows }
+    let .Some(r) = b.last else { return 1u64 }
+    let p: Part = b.parts[r.part.to_u64()]
+    let seen = p.at + r.next
+    let whole = if b.parts.len() > 0u64 { let z: Part = b.parts[b.parts.len() - 1u64]; z.at + z.len } else { 1u64 }
+    std.num.max(b.rows, (b.rows.to_f64() * whole.to_f64() / std.num.max(seen, 1u64).to_f64()).to_u64())
+}
+
+/// Row number `n`, which must be known.
+pub fn Book.row(b: Book, d: vamptap.data.Talk, n: u64) -> Option<Row> {
+    if n >= b.rows { return .None }
+    let r: Row = b.marks[n / STEP].row
+    for _ in 0u64..(n % STEP) { let .Some(x) = b.next(d, r) else { return .None }; r = x }
+    .Some(r)
+}
+
+@inline fn Row.spot(r: Row) -> Spot { Spot { part: r.part, zone: r.zone, at: r.at } }
+
+/// The row a place is in, and its number. .None while that part of the stream was not gone through.
+pub fn Book.find(b: Book, d: vamptap.data.Talk, s: Spot) -> Option<(u64, Row)> {
+    if b.rows == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi = b.marks.len()
+    // The last mark that is not after the place.
+    while hi - lo > 1u64 { let m = (lo + hi) / 2u64; if s.before(b.marks[m].row.spot()) { hi = m } else { lo = m } }
+    let n = lo * STEP
+    let r: Row = b.marks[lo].row
+    loop {
+        let x = b.next(d, r)
+        let .Some(y) = x else { return .Some((n, r)) }
+        if s.before(y.spot()) { return .Some((n, r)) }
+        n += 1u64
+        if n >= b.rows { return .None }
+        r = y
+    }
+}
+
+/// The number of the line a row is in, from 1.
+pub fn Book.line(b: Book, d: vamptap.data.Talk, n: u64) -> u64 {
+    if n >= b.rows { return 0u64 }
+    let m: Mark = b.marks[n / STEP]
+    let line = m.line
+    let r: Row = m.row
+    for k in 0u64..=(n % STEP) {
+        if r.fresh { line += 1u64 }
+        if k < n % STEP { let .Some(x) = b.next(d, r) else { return line }; r = x }
+    }
+    line
+}
+
+// ----------------------------------------------------------------------------
+// The characters of a row
+// ----------------------------------------------------------------------------
+
+priv fn put_lead(mut o: std.bytes.Bytes, b: Book, d: vamptap.data.Talk, k: u64, line: u64) {
+    let p: Part = b.parts[k]
+    let n = line
+    if p.gap {
+        if n == 0u64 { if p.delta is .Some(t) { put_fixed(mut o, t, 6u64); o.push_byte('s') }; return }
+        n -= 1u64
+    }
+    let who: u64 = p.side.to_u64()
+    match b.form {
+        .CArray => o.push_str(if b.kind == .Bytes { "char packet_bytes[] = {" } else { "char peer${who}_${p.num}[] = { /* Packet ${b.frame_of(d, p.turn)} */" })
+        .Rust => o.push_str("let packet_bytes: [u8; _] = [")
+        .Yaml => {
+            if b.kind == .Bytes { o.push_str("# Packet Bytes: !!binary |"); return }
+            if k == 0u64 {
+                if n < 8u64 {
+                    if n == 0u64 { o.push_str("peers:"); return }
+                    if n == 7u64 { o.push_str("packets:"); return }
+                    let side = (n - 1u64) / 3u64
+                    let (host, port) = host_and_port(if side < d.sides.len() { d.sides[side] } else { "" })
+                    o.push_str(match (n - 1u64) % 3u64 { 0u64 => "  - peer: $side", 1u64 => "    host: $host", _ => "    port: $port" })
+                    return
+                }
+                n -= 8u64
+            }
+            match n {
+                0u64 => o.push_str("  - packet: ${b.frame_of(d, p.turn)}")
+                1u64 => o.push_str("    peer: $who")
+                2u64 => o.push_str("    index: ${p.num}")
+                3u64 => { o.push_str("    timestamp: "); put_fixed(mut o, if p.turn.to_u64() < d.turns.len() { d.turns[p.turn.to_u64()].time } else { 0.0 }, 9u64) }
+                _ => o.push_str("    data: !!binary |")
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn Book.frame_of(b: Book, d: vamptap.data.Talk, turn: u32) -> u32 { let t = b.turns(d); if turn.to_u64() < t.len() { t[turn.to_u64()].frame } else { 0u32 } }
+
+/// The digits of a hex dump's offset: Show Packet Bytes takes four while they are enough.
+fn Book.digits(b: Book) -> u64 { if b.kind == .Bytes && b.all <= 65536u64 { 4u64 } else { 8u64 } }
+
+/// The text of a row of a laid out form.
+priv fn put_laid(mut o: std.bytes.Bytes, b: Book, d: vamptap.data.Talk, r: Row) {
+    let k = r.part.to_u64()
+    let p: Part = b.parts[k]
+    if r.zone == LEAD { put_lead(mut o, b, d, k, r.at); return }
+    if r.zone == TAIL { o.push_str(if b.form == .Rust { "];" } else { "};" }); return }
+    let x = b.bytes(d)[(p.at + r.at)..(p.at + r.to)]
+    match b.form {
+        .Hex => {
+            // The server is set in, so that the text can still be told apart after it was copied.
+            if p.side == 1u8 && b.who == .Both { o.push_str("    ") }
+            put_hex_row(mut o, x, p.base + r.at, b.digits(), if b.kind == .Bytes { "·" } else { "." })
+        }
+        .CArray if b.kind != .Bytes => put_c_row(mut o, x, r.to < p.len)
+        .CArray | .Rust => {
+            o.push_byte(' ')
+            for k in 0u64..x.len() { o.push_str(" 0x"); low(mut o, x[k]); if r.at + k + 1u64 < p.len { o.push_byte(',') } }
+        }
+        .Yaml => { o.push_str(if b.kind == .Bytes { "  " } else { "      " }); put_base64(mut o, x) }
+        .Raw => for c in x { low(mut o, c) }
+        _ => {}
+    }
+}
+
+/// How the characters of a laid out row are drawn: what is not from the bytes stays in the background.
+fn Book.tone(b: Book, r: Row, col: u64, ch: u32) -> u8 {
+    if r.zone != DATA { return if b.parts[r.part.to_u64()].gap && r.at == 0u64 { T_FAINT } else { T_SOFT } }
+    if b.form != .Hex { return if ch == ',' { T_FAINT } else { T_PLAIN } }
+    let c = if b.parts[r.part.to_u64()].side == 1u8 && b.who == .Both { if col < 4u64 { return T_PLAIN }; col - 4u64 } else { col }
+    let start = b.digits() + 2u64
+    if c < start { return T_FAINT }
+    if c >= start + 50u64 { return if ch == '.' || ch == DOT { T_FAINT } else { T_SOFT } }
+    T_PLAIN
+}
+
+/// The characters of a row and where they stand.
+pub fn Book.cells(b: Book, d: vamptap.data.Talk, r: Row, mut out: Vec<Cell>) {
+    out.clear()
+    let x: u64 = 0u64
+    if b.form.flows() && r.zone == DATA {
+        let t = b.bytes(d)
+        let p: Part = b.parts[r.part.to_u64()]
+        let at = p.at + r.at
+        let side = p.side
+        let turns = b.turns(d)
+        // Where the side has to be looked up again.
+        let until = if p.mixed { at } else { p.at + p.len }
+        let turn = if p.mixed { b.turn_at(d, r.part.to_u64(), r.at).unwrap_or(0u64) } else { 0u64 }
+        while at < p.at + r.to {
+            while at >= until && turn < turns.len() {
+                if at < turns[turn].at + turns[turn].len { until = turns[turn].at + turns[turn].len; side = if turns[turn].side != 0u8 { 1u8 } else { 0u8 }; break }
+                turn += 1u64
+            }
+            let s = b.read.sign(b.chart, t, at, p.at + p.len)
+            let w = cell_width(s.ch, x)
+            out.push(Cell { ch: s.ch, at: at - p.at, col: 0u32, x: x.to_u32(), wide: w.to_u32(), tone: if s.dim || (s.ch < 32u32 && s.ch != 9u32) || s.ch == 127u32 { T_FAINT } else { T_PLAIN }, side })
+            x += w
+            at += s.len
+        }
+        return
+    }
+    let o = std.bytes.Bytes.with_capacity(128u64)
+    put_laid(mut o, b, d, r)
+    let t = o.view_of()
+    let at: u64 = 0u64
+    while at < t.len() {
+        let s = utf8_at(t, at, t.len())
+        let w = cell_width(s.ch, x)
+        out.push(Cell { ch: s.ch, at: r.at, col: x.to_u32(), x: x.to_u32(), wide: w.to_u32(), tone: b.tone(r, x, s.ch), side: b.parts[r.part.to_u64()].side })
+        x += w
+        at += s.len
+    }
+}
+
+/// The place behind the last character of a row.
+pub fn Book.end_of(b: Book, r: Row, cells: [Cell]) -> Spot {
+    if b.form.flows() && r.zone == DATA { Spot { at: r.to, ..r.spot() } } else { Spot { col: cells.len().to_u32(), ..r.spot() } }
+}
+
+/// The place nearest to column `x` of a row.
+pub fn Book.spot_at(b: Book, r: Row, cells: [Cell], x: f32) -> Spot {
+    for c in cells { if x < c.x.to_f64().to_f32() + c.wide.to_f64().to_f32() / 2.0 { return Spot { part: r.part, zone: r.zone, at: c.at, col: c.col } } }
+    b.end_of(r, cells)
+}
+
+/// The column where a place of this row is drawn.
+pub fn column_of(cells: [Cell], s: Spot) -> u64 {
+    for c in cells { if c.at > s.at || (c.at == s.at && c.col >= s.col) { return c.x.to_u64() } }
+    if cells.len() == 0u64 { 0u64 } else { let c: Cell = cells[cells.len() - 1u64]; (c.x + c.wide).to_u64() }
+}

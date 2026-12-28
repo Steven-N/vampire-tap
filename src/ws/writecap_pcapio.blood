@@ -1,0 +1,777 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's writecap/pcapio.c by port/. Do not edit.
+//   pcapio.c
+//   Our own private code for writing libpcap files when capturing.
+//
+//   We have these because we want a way to open a stream for output given
+//   only a file descriptor.  libpcap 0.9[.x] has "pcap_dump_fopen()", which
+//   provides that, but
+//
+//   1) earlier versions of libpcap doesn't have it
+//
+//   and
+//
+//   2) WinPcap/Npcap don't have it, because a file descriptor opened
+//   by code built for one version of the MSVC++ C library
+//   can't be used by library routines built for another version
+//   (e.g., threaded vs. unthreaded).
+//
+//   Libpcap's pcap_dump() also doesn't return any error indications.
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   Derived from code in the Wiretap Library
+//   Copyright (c) 1998 by Gilbert Ramirez <gram@alumni.rice.edu>
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.writecap_pcapio
+
+const S: u32 = ws.at.writecap_pcapio_ro
+const D: u32 = ws.at.writecap_pcapio_rw
+const F: u32 = ws.at.writecap_pcapio_fn
+
+const PCAP_NSEC_MAGIC: u32 = 2712812621
+const PCAP_MAGIC: u32 = 2712847316
+const EINVAL: i32 = 22
+const EBADMSG: i32 = 94
+const SECTION_HEADER_BLOCK_TYPE: u32 = 168627466
+const PCAPNG_MAGIC: u32 = 439041101
+const PCAPNG_MAJOR_VERSION: u16 = 1
+const PCAPNG_MINOR_VERSION: u16 = 0
+const OPT_COMMENT: u16 = 1
+const SHB_HARDWARE: u16 = 2
+const SHB_OS: u16 = 3
+const SHB_USERAPPL: u16 = 4
+const OPT_ENDOFOPT: u16 = 0
+const INTERFACE_DESCRIPTION_BLOCK_TYPE: u32 = 1
+const IDB_NAME: u16 = 2
+const IDB_DESCRIPTION: u16 = 3
+const IDB_IF_SPEED: u16 = 8
+const IDB_TSRESOL: u16 = 9
+const IDB_FILTER: u16 = 11
+const IDB_OS: u16 = 12
+const IDB_HARDWARE: u16 = 15
+const UINT64_MAX: u64 = 18446744073709551615
+const INTERFACE_STATISTICS_BLOCK_TYPE: u32 = 5
+const ISB_STARTTIME: u16 = 2
+const ISB_ENDTIME: u16 = 3
+const ISB_IFRECV: u16 = 4
+const ISB_IFDROP: u16 = 5
+const ENHANCED_PACKET_BLOCK_TYPE: u32 = 6
+const EPB_FLAGS: u16 = 2
+const EPB_PROCESSID_THREADID: u16 = 8
+const CUSTOM_BLOCK_TYPE: u32 = 2989
+const PEN_WIRESHARK: u32 = 32622
+const PIB_NAME: u16 = 2
+const PIB_PATH: u16 = 3
+const PIB_CMDLINE: u16 = 4
+const PIB_PPID: u16 = 5
+const PIB_UID: u16 = 6
+const PIB_USER: u16 = 7
+const PIB_STARTTIME: u16 = 9
+const TRUE: i32 = 1
+const UINT16_MAX: u32 = 65535
+const pib_append_option_padding: u32 = S + 0
+
+/// Write the file header to a dump file.
+/// Returns true on success, false on failure.
+/// Sets "*err" to an error code, or 0 for a short write, on failure
+@overflow(wrap)
+pub fn rt.Cx.libpcap_write_file_header(mut c: rt.Cx, pfile: u32, linktype: i32, snaplen: i32, ts_nsecs: bool, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(24)?
+    let file_hdr = fp
+    c.set_u32(file_hdr, if ts_nsecs { PCAP_NSEC_MAGIC } else { PCAP_MAGIC })
+    // current "libpcap" format is 2.4
+    c.set_u16(file_hdr + 4, 2)
+    c.set_u16(file_hdr + 6, 4)
+    c.set_i32(file_hdr + 8, 0)
+    // XXX - current offset?
+    c.set_u32(file_hdr + 12, 0)
+    // unknown, but also apparently unused
+    c.set_u32(file_hdr + 16, snaplen.to_u32())
+    c.set_u32(file_hdr + 20, linktype.to_u32())
+    let _r: bool = c.ws_cwstream_write(pfile, file_hdr, 24, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+/// Write a record for a packet to a dump file.
+/// Returns true on success, false on failure.
+@overflow(wrap)
+pub fn rt.Cx.libpcap_write_packet(mut c: rt.Cx, pfile: u32, sec: i64, usec: u32, caplen: u32, len: u32, pd: u32, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    let rec_hdr = fp
+    c.set_u32(rec_hdr, sec.to_u32())
+    // Y2.038K issue in pcap format....
+    c.set_u32(rec_hdr + 4, usec)
+    c.set_u32(rec_hdr + 8, caplen)
+    c.set_u32(rec_hdr + 12, len)
+    if !c.ws_cwstream_write(pfile, rec_hdr, 16, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    let _r: bool = c.ws_cwstream_write(pfile, pd, caplen, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+/// Write a pre-formatted pcapng block directly to the output file
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_block(mut c: rt.Cx, pfile: u32, data: u32, length: u32, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let block_length: u32 = 0
+    let end_length: u32 = 0
+    // Check
+    // - length and data are aligned to 4 bytes
+    // - block_total_length field is the same at the start and end of the block
+    //
+    // The block_total_length is not checked against the provided length but
+    // getting the trailing block_total_length from the length argument gives
+    // us an implicit check of correctness without needing to do an endian swap
+    if (length & 3) != 0 || (data.to_i32() & 3) != 0 {
+        c.set_i32(err, EINVAL)
+        return false
+    }
+    block_length = c.u32(data + 4)
+    end_length = c.u32(data + length - 4)
+    if block_length != end_length {
+        c.set_i32(err, EBADMSG)
+        return false
+    }
+    return c.ws_cwstream_write(pfile, data, length, bytes_written, err)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_section_header_block(mut c: rt.Cx, pfile: u32, comments: u32, hw: u32, os: u32, appname: u32, section_length: u64, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(32)?
+    let shb = fp
+    let option = fp + 24
+    let block_total_length = fp + 28
+    let options_length: u32 = 0
+    // Size of base header
+    c.set_u32(block_total_length, 28)
+    options_length = 0
+    if comments != 0 {
+        let i: u32 = 0
+        while i < c.u32(comments + 4) {
+            options_length += pcapng_count_string_option(mut c, c.u32(c.u32(comments) + i * 4))
+            i += 1
+        }
+    }
+    options_length += pcapng_count_string_option(mut c, hw)
+    options_length += pcapng_count_string_option(mut c, os)
+    options_length += pcapng_count_string_option(mut c, appname)
+    // If we have options add size of end-of-options
+    if options_length != 0 {
+        options_length += 4
+    }
+    c.set_u32(block_total_length, c.u32(block_total_length) + options_length)
+    // write shb header
+    c.set_u32(shb, SECTION_HEADER_BLOCK_TYPE)
+    c.set_u32(shb + 4, c.u32(block_total_length))
+    c.set_u32(shb + 8, PCAPNG_MAGIC)
+    c.set_u16(shb + 12, PCAPNG_MAJOR_VERSION)
+    c.set_u16(shb + 14, PCAPNG_MINOR_VERSION)
+    c.set_u64(shb + 16, section_length)
+    if !c.ws_cwstream_write(pfile, shb, 24, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if comments != 0 {
+        let i_2: u32 = 0
+        while i_2 < c.u32(comments + 4) {
+            if !pcapng_write_string_option(mut c, pfile, OPT_COMMENT, c.u32(c.u32(comments) + i_2 * 4), bytes_written, err)? {
+                c.leave(fp)
+                return false
+            }
+            i_2 += 1
+        }
+    }
+    if !pcapng_write_string_option(mut c, pfile, SHB_HARDWARE, hw, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if !pcapng_write_string_option(mut c, pfile, SHB_OS, os, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if !pcapng_write_string_option(mut c, pfile, SHB_USERAPPL, appname, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if options_length != 0 {
+        // write end of options
+        c.set_u16(option, OPT_ENDOFOPT)
+        c.set_u16(option + 2, 0)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    // write the trailing block total length
+    let _r: bool = c.ws_cwstream_write(pfile, block_total_length, 4, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_interface_description_block(mut c: rt.Cx, pfile: u32, comment: u32, name: u32, descr: u32, filter: u32, os: u32, hardware: u32, link_type: i32, snap_len: i32, bytes_written: u32, if_speed: u64, tsresol: u8, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(40)?
+    let if_speed_at = fp
+    let tsresol_at = fp + 8
+    let idb = fp + 12
+    let option = fp + 28
+    let block_total_length = fp + 32
+    let padding = fp + 36
+    c.set_u64(if_speed_at, if_speed)
+    c.set_u8(tsresol_at, tsresol)
+    let options_length: u32 = 0
+    c.set_u32(padding, 0)
+    let option_padding_length: u32 = 0
+    c.set_u32(block_total_length, 20)
+    options_length = 0
+    // 01 - OPT_COMMENT
+    options_length += pcapng_count_string_option(mut c, comment)
+    // 02 - IDB_NAME
+    options_length += pcapng_count_string_option(mut c, name)
+    // 03 - IDB_DESCRIPTION
+    options_length += pcapng_count_string_option(mut c, descr)
+    // 08 - IDB_IF_SPEED
+    if c.u64(if_speed_at) != 0 {
+        options_length += 12
+    }
+    // 09 - IDB_TSRESOL
+    if c.u8(tsresol_at).to_i32() != 0 {
+        options_length += 8
+    }
+    // 11 - IDB_FILTER
+    if filter != 0 && c.strlen(filter) > 0 && c.strlen(filter) < 65534 {
+        // No, this isn't a string, it has an extra type byte
+        options_length += 4 + ((c.strlen(filter) + 1 + 3) >> 2 << 2).to_u16().to_u32()
+    }
+    // 12 - IDB_OS
+    options_length += pcapng_count_string_option(mut c, os)
+    // 15 - IDB_HARDWARE
+    options_length += pcapng_count_string_option(mut c, hardware)
+    // If we have options add size of end-of-options
+    if options_length != 0 {
+        options_length += 4
+    }
+    c.set_u32(block_total_length, c.u32(block_total_length) + options_length)
+    // write block header
+    c.set_u32(idb, INTERFACE_DESCRIPTION_BLOCK_TYPE)
+    c.set_u32(idb + 4, c.u32(block_total_length))
+    c.set_u16(idb + 8, link_type.to_u16())
+    c.set_u16(idb + 10, 0)
+    c.set_u32(idb + 12, snap_len.to_u32())
+    if !c.ws_cwstream_write(pfile, idb, 16, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // 01 - OPT_COMMENT - write comment string if applicable
+    if !pcapng_write_string_option(mut c, pfile, OPT_COMMENT, comment, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // 02 - IDB_NAME - write interface name string if applicable
+    if !pcapng_write_string_option(mut c, pfile, IDB_NAME, name, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // 03 - IDB_DESCRIPTION
+    // write interface description string if applicable
+    if !pcapng_write_string_option(mut c, pfile, IDB_DESCRIPTION, descr, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // 08 - IDB_IF_SPEED
+    if c.u64(if_speed_at) != 0 {
+        c.set_u16(option, IDB_IF_SPEED)
+        c.set_u16(option + 2, 8)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, if_speed_at, 8, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    // 09 - IDB_TSRESOL
+    if c.u8(tsresol_at).to_i32() != 0 {
+        c.set_u16(option, IDB_TSRESOL)
+        c.set_u16(option + 2, 1)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, tsresol_at, 1, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, padding, 3, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    // 11 - IDB_FILTER - write filter string if applicable
+    // We write out the libpcap filter expression, not the
+    // generated BPF code.
+    if filter != 0 && c.strlen(filter) > 0 && c.strlen(filter) < 65534 {
+        c.set_u16(option, IDB_FILTER)
+        c.set_u16(option + 2, (c.strlen(filter) + 1).to_u16())
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        // The first byte of the Option Data keeps a code of the filter used, 0 = libpcap filter string
+        if !c.ws_cwstream_write(pfile, padding, 1, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, filter, c.strlen(filter).to_i32().to_u32(), bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        option_padding_length = (4 - (c.strlen(filter) + 1) % 4) % 4
+        if option_padding_length != 0 {
+            if !c.ws_cwstream_write(pfile, padding, option_padding_length, bytes_written, err)? {
+                c.leave(fp)
+                return false
+            }
+        }
+    }
+    // 12 - IDB_OS - write os string if applicable
+    if !pcapng_write_string_option(mut c, pfile, IDB_OS, os, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // 15 - IDB_HARDWARE - write hardware string if applicable
+    if !pcapng_write_string_option(mut c, pfile, IDB_HARDWARE, hardware, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if options_length != 0 {
+        // write end of options
+        c.set_u16(option, OPT_ENDOFOPT)
+        c.set_u16(option + 2, 0)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    // write the trailing Block Total Length
+    let _r: bool = c.ws_cwstream_write(pfile, block_total_length, 4, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_interface_statistics_block(mut c: rt.Cx, pfile: u32, interface_id: u32, bytes_written: u32, comment: u32, isb_starttime: u64, isb_endtime: u64, isb_ifrecv: u64, isb_ifdrop: u64, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(80)?
+    let isb_ifrecv_at = fp
+    let isb_ifdrop_at = fp + 8
+    let isb = fp + 16
+    let now = fp + 40
+    let option = fp + 56
+    let block_total_length = fp + 60
+    let high = fp + 64
+    let low = fp + 68
+    let high_2 = fp + 72
+    let low_2 = fp + 76
+    c.set_u64(isb_ifrecv_at, isb_ifrecv)
+    c.set_u64(isb_ifdrop_at, isb_ifdrop)
+    let options_length: u32 = 0
+    let timestamp: u64 = 0
+    // Current time, represented as 100-nanosecond intervals since
+    // January 1, 1601, 00:00:00 UTC.
+    //
+    // I think DWORD might be signed, so cast both parts of "now"
+    // to uint32_t so that the sign bit doesn't get treated specially.
+    //
+    // Windows 8 provides GetSystemTimePreciseAsFileTime which we
+    // might want to use instead.
+    // Convert to same thing but as 1-microsecond, i.e. 1000-nanosecond,
+    // intervals.
+    // Subtract difference, in microseconds, between January 1, 1601
+    // 00:00:00 UTC and January 1, 1970, 00:00:00 UTC.
+    // Current time, represented as seconds and microseconds since
+    // January 1, 1970, 00:00:00 UTC.
+    c.gettimeofday(now, 0)
+    // Convert to delta in microseconds.
+    timestamp = c.i64(now).to_u64() * 1000000 + c.i32(now + 8).to_u64()
+    c.set_u32(block_total_length, 24)
+    options_length = 0
+    if c.u64(isb_ifrecv_at) != UINT64_MAX {
+        options_length += 12
+    }
+    if c.u64(isb_ifdrop_at) != UINT64_MAX {
+        options_length += 12
+    }
+    // OPT_COMMENT
+    options_length += pcapng_count_string_option(mut c, comment)
+    if isb_starttime != 0 {
+        options_length += 12
+    }
+    // ISB_STARTTIME
+    if isb_endtime != 0 {
+        options_length += 12
+    }
+    // ISB_ENDTIME
+    // If we have options add size of end-of-options
+    if options_length != 0 {
+        options_length += 4
+    }
+    c.set_u32(block_total_length, c.u32(block_total_length) + options_length)
+    c.set_u32(isb, INTERFACE_STATISTICS_BLOCK_TYPE)
+    c.set_u32(isb + 4, c.u32(block_total_length))
+    c.set_u32(isb + 8, interface_id)
+    c.set_u32(isb + 12, ((timestamp >> 32) & 4294967295).to_u32())
+    c.set_u32(isb + 16, (timestamp & 4294967295).to_u32())
+    if !c.ws_cwstream_write(pfile, isb, 20, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // write comment string if applicable
+    if !pcapng_write_string_option(mut c, pfile, OPT_COMMENT, comment, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if isb_starttime != 0 {
+        c.set_u16(option, ISB_STARTTIME)
+        c.set_u16(option + 2, 8)
+        c.set_u32(high, ((isb_starttime >> 32) & 4294967295).to_u32())
+        c.set_u32(low, (isb_starttime & 4294967295).to_u32())
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, high, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, low, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    if isb_endtime != 0 {
+        c.set_u16(option, ISB_ENDTIME)
+        c.set_u16(option + 2, 8)
+        c.set_u32(high_2, ((isb_endtime >> 32) & 4294967295).to_u32())
+        c.set_u32(low_2, (isb_endtime & 4294967295).to_u32())
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, high_2, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, low_2, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    if c.u64(isb_ifrecv_at) != UINT64_MAX {
+        c.set_u16(option, ISB_IFRECV)
+        c.set_u16(option + 2, 8)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, isb_ifrecv_at, 8, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    if c.u64(isb_ifdrop_at) != UINT64_MAX {
+        c.set_u16(option, ISB_IFDROP)
+        c.set_u16(option + 2, 8)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, isb_ifdrop_at, 8, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    if options_length != 0 {
+        // write end of options
+        c.set_u16(option, OPT_ENDOFOPT)
+        c.set_u16(option + 2, 0)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    let _r: bool = c.ws_cwstream_write(pfile, block_total_length, 4, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+/// Write a record for a packet to a dump file.
+/// Returns true on success, false on failure.
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_enhanced_packet_block(mut c: rt.Cx, pfile: u32, comment: u32, sec: i64, usec: u32, caplen: u32, len: u32, interface_id: u32, ts_mul: u32, pd: u32, flags: u32, process_ids: u32, num_process_ids: u32, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(60)?
+    let flags_at = fp
+    let epb = fp + 4
+    let option = fp + 32
+    let block_total_length = fp + 36
+    let padding = fp + 40
+    let buff = fp + 44
+    let procid_threadid = fp + 52
+    c.set_u32(flags_at, flags)
+    let num_process_ids = num_process_ids
+    let timestamp: u64 = 0
+    let options_length: u32 = 0
+    c.set_u32(padding, 0)
+    let i: u8 = 0
+    let pad_len: u8 = 0
+    c.set_u32(block_total_length, 28 + ((caplen + 3) >> 2 << 2) + 4)
+    options_length = 0
+    options_length += pcapng_count_string_option(mut c, comment)
+    if c.u32(flags_at) != 0 {
+        options_length += 8
+    }
+    if process_ids == 0 {
+        num_process_ids = 0
+    }
+    options_length += num_process_ids * 12
+    // If we have options add size of end-of-options
+    if options_length != 0 {
+        options_length += 4
+    }
+    c.set_u32(block_total_length, c.u32(block_total_length) + options_length)
+    timestamp = sec.to_u64() * ts_mul.to_u64() + usec.to_u64()
+    c.set_u32(epb, ENHANCED_PACKET_BLOCK_TYPE)
+    c.set_u32(epb + 4, c.u32(block_total_length))
+    c.set_u32(epb + 8, interface_id)
+    c.set_u32(epb + 12, ((timestamp >> 32) & 4294967295).to_u32())
+    c.set_u32(epb + 16, (timestamp & 4294967295).to_u32())
+    c.set_u32(epb + 20, caplen)
+    c.set_u32(epb + 24, len)
+    if !c.ws_cwstream_write(pfile, epb, 28, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if !c.ws_cwstream_write(pfile, pd, caplen, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    // Use more efficient write in case of no "extras"
+    pad_len = ((4 - caplen % 4) % 4).to_u8()
+    // If we have no options to write, just write out the padding and
+    // the block total length with one fwrite() call.
+    if comment == 0 && c.u32(flags_at) == 0 && options_length == 0 {
+        // Put padding in the buffer
+        i = 0
+        while i.to_i32() < pad_len.to_i32() {
+            c.set_u8(buff + i.to_u32(), 0)
+            i += 1
+        }
+        // Write the total length
+        c.memcpy(buff + i.to_u32(), block_total_length, 4)
+        i += 4
+        let _r: bool = c.ws_cwstream_write(pfile, buff, i.to_u32(), bytes_written, err)?
+        c.leave(fp)
+        return _r
+    }
+    if pad_len != 0 {
+        if !c.ws_cwstream_write(pfile, padding, pad_len.to_u32(), bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    if !pcapng_write_string_option(mut c, pfile, OPT_COMMENT, comment, bytes_written, err)? {
+        c.leave(fp)
+        return false
+    }
+    if c.u32(flags_at) != 0 {
+        c.set_u16(option, EPB_FLAGS)
+        c.set_u16(option + 2, 4)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, flags_at, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    let n: u32 = 0
+    while n < num_process_ids {
+        // The process ID, then the thread ID, which is not known.
+        c.zero(procid_threadid, 8); c.set_u32(procid_threadid, c.u32(process_ids + n * 4)); c.set_u32(procid_threadid + 4, 0)
+        c.set_u16(option, EPB_PROCESSID_THREADID)
+        c.set_u16(option + 2, 8)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, procid_threadid, 8, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        n += 1
+    }
+    if options_length != 0 {
+        // write end of options
+        c.set_u16(option, OPT_ENDOFOPT)
+        c.set_u16(option + 2, 0)
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+    }
+    let _r: bool = c.ws_cwstream_write(pfile, block_total_length, 4, bytes_written, err)?
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+pub fn rt.Cx.pcapng_write_process_information_block(mut c: rt.Cx, pfile: u32, process: u32, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(36)?
+    let block_type = fp
+    let pen = fp + 4
+    let block_total_length = fp + 8
+    let entry_type = fp + 12
+    let entry_length = fp + 16
+    let value32 = fp + 20
+    let value64 = fp + 24
+    let option = fp + 32
+    let block: u32 = 0
+    c.set_u32(block_type, CUSTOM_BLOCK_TYPE)
+    c.set_u32(pen, PEN_WIRESHARK)
+    let entry_length_offset: u32 = 0
+    let entry_offset: u32 = 0
+    let successful: bool = false
+    // The block header and the PEN are in the byte order of the section,
+    // that is ours; the block entry type and length and the entry itself,
+    // the body of a process information block, are little-endian.
+    block = c.g_byte_array_new()?
+    c.g_byte_array_append(block, block_type, 4)?
+    c.g_byte_array_set_size(block, c.u32(block + 4) + 4)?
+    // filled in below
+    c.g_byte_array_append(block, pen, 4)?
+    c.set_u32(entry_type, 3)
+    c.g_byte_array_append(block, entry_type, 4)?
+    entry_length_offset = c.u32(block + 4)
+    c.g_byte_array_set_size(block, c.u32(block + 4) + 4)?
+    // filled in below
+    entry_offset = c.u32(block + 4)
+    c.set_u32(value32, c.u32(process))
+    c.g_byte_array_append(block, value32, 4)?
+    pib_append_option(mut c, block, PIB_NAME, c.u32(process + 20), if c.u32(process + 20) != 0 { c.strlen(c.u32(process + 20)) } else { 0 })?
+    pib_append_option(mut c, block, PIB_PATH, c.u32(process + 24), if c.u32(process + 24) != 0 { c.strlen(c.u32(process + 24)) } else { 0 })?
+    pib_append_option(mut c, block, PIB_CMDLINE, c.u32(process + 32), c.u32(process + 36))?
+    if c.bool(process + 4) {
+        c.set_u32(value32, c.u32(process + 8))
+        pib_append_option(mut c, block, PIB_PPID, value32, 4)?
+    }
+    if c.bool(process + 12) {
+        c.set_u32(value32, c.u32(process + 16))
+        pib_append_option(mut c, block, PIB_UID, value32, 4)?
+    }
+    pib_append_option(mut c, block, PIB_USER, c.u32(process + 28), if c.u32(process + 28) != 0 { c.strlen(c.u32(process + 28)) } else { 0 })?
+    if c.u64(process + 40) != 0 {
+        c.set_u64(value64, c.u64(process + 40))
+        pib_append_option(mut c, block, PIB_STARTTIME, value64, 8)?
+    }
+    if c.u32(block + 4) > entry_offset + 4 {
+        // There are options; end them.
+        c.set_u16(option, OPT_ENDOFOPT)
+        c.set_u16(option + 2, 0)
+        let _ = c.g_byte_array_append(block, option, 4)?
+    }
+    c.set_u32(entry_length, c.u32(block + 4) - entry_offset)
+    c.memcpy(c.u32(block) + entry_length_offset, entry_length, 4)
+    c.set_u32(block_total_length, c.u32(block + 4) + 4)
+    c.memcpy(c.u32(block) + 4, block_total_length, 4)
+    c.g_byte_array_append(block, block_total_length, 4)?
+    successful = c.ws_cwstream_write(pfile, c.u32(block), c.u32(block + 4), bytes_written, err)?
+    c.g_byte_array_free(block, TRUE)?
+    c.leave(fp)
+    return successful
+}
+
+/// Writing pcapng files
+@inline(always) @overflow(wrap)
+fn pcapng_count_string_option(mut c: rt.Cx, option_value: u32) -> u32 needs { rt.World } {
+    if option_value != 0 && c.strlen(option_value) > 0 && c.strlen(option_value) < UINT16_MAX {
+        // There's a value to write; get its length
+        return 4 + ((c.strlen(option_value) + 3) >> 2 << 2).to_u16().to_u32()
+    }
+    return 0
+}
+
+@overflow(wrap)
+fn pcapng_write_string_option(mut c: rt.Cx, pfile: u32, option_type: u16, option_value: u32, bytes_written: u32, err: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let option = fp
+    let padding = fp + 4
+    let option_value_length: u32 = 0
+    c.set_u32(padding, 0)
+    let option_padding_length: u32 = 0
+    if option_value == 0 {
+        c.leave(fp)
+        return true
+    }
+    // nothing to write
+    option_value_length = c.strlen(option_value)
+    if option_value_length > 0 && option_value_length < UINT16_MAX {
+        // something to write
+        c.set_u16(option, option_type)
+        c.set_u16(option + 2, option_value_length.to_u16())
+        if !c.ws_cwstream_write(pfile, option, 4, bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        if !c.ws_cwstream_write(pfile, option_value, option_value_length.to_i32().to_u32(), bytes_written, err)? {
+            c.leave(fp)
+            return false
+        }
+        option_padding_length = (4 - option_value_length % 4) % 4
+        if option_padding_length != 0 {
+            if !c.ws_cwstream_write(pfile, padding, option_padding_length, bytes_written, err)? {
+                c.leave(fp)
+                return false
+            }
+        }
+    }
+    c.leave(fp)
+    return true
+}
+
+/// Append an option of a process information block body to the block being
+/// built: everything in it is little-endian, and the value is padded to a
+/// multiple of 4 bytes. Nothing is appended for an empty or oversized value.
+@overflow(wrap)
+fn pib_append_option(mut c: rt.Cx, block: u32, type_: u16, value: u32, length: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let option = fp
+    if value == 0 || length == 0 || length > UINT16_MAX {
+        c.leave(fp)
+        return
+    }
+    c.set_u16(option, type_)
+    c.set_u16(option + 2, length.to_u16())
+    c.g_byte_array_append(block, option, 4)?
+    c.g_byte_array_append(block, value, length)?
+    let _ = c.g_byte_array_append(block, pib_append_option_padding, (4 - length % 4) % 4)?
+    c.leave(fp)
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

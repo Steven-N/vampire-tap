@@ -1,0 +1,611 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Drawing a graph. Everything is made anew for each frame from what is seen; what that costs depends on the size of the window.
+
+namespace vamptap.graph
+
+/// The drawn field is this much larger than the graph on each side, so that a line on its edge is whole.
+priv const EDGE: f32 = 3.0
+priv const HEAD: f32 = 24.0
+priv const NO_HEAD: f32 = 8.0
+priv const ACROSS: f32 = 26.0
+priv const CHIP: f32 = 22.0
+/// Between two graphs that stand under one another.
+priv const BETWEEN: f32 = 8.0
+
+// ============================================================================
+// Colours
+// ============================================================================
+
+priv const NIGHT: [u32; 7] = [0x4C8FE0u32, 0xE0702Eu32, 0x2BA58Eu32, 0xB98A12u32, 0xC45A9Eu32, 0x6F9A3Au32, 0x9B7BE8u32]
+priv const DAY: [u32; 7] = [0x257DE0u32, 0xD9601Fu32, 0x0A9C80u32, 0xB67C00u32, 0xD1548Fu32, 0x4A8A1Cu32, 0x6A4CE2u32]
+
+/// The colour of a line. After the seventh they begin again, and such a line is broken.
+pub fn ink_of(ink: vamptap.data.Ink, l: vamptap.Look) -> (ui.Color, bool) {
+    match ink {
+        .Plain => (l.text, false)
+        .Series { n } => { let k = n.to_u64() % 7u64; (ui.Color.from_rgb(if l.dark { NIGHT[k] } else { DAY[k] }, 1.0), n >= 7u8) }
+        .Kind { k } => (l.ink(k), false)
+        .Level { severity } => (match severity { 3u8 => l.bad, 2u8 => l.warn, 1u8 => l.note, _ => l.soft }, false)
+        .Exact { fg, .. } => (ui.Color.from_rgb(fg, 1.0), false)
+    }
+}
+
+// ============================================================================
+// Where everything stands
+// ============================================================================
+
+/// One chip of the legend.
+priv struct Chip { pane: u64, curve: u64, row: u64, w: f32 }
+
+priv struct Plan {
+    /// Of one graph, without its axes.
+    w: f32
+    h: f32
+    head: f32
+    left: f32
+    right: f32
+    chips: Vec<Chip>
+    rows: u64
+    /// Free room beside the chips of each row.
+    rest: Vec<f32>
+    above: bool
+    ups: Vec<Ticks>
+    rights: Vec<Ticks>
+    across: Ticks
+}
+
+priv fn small() -> ui.Font { vamptap.face(11.0, ui.FACE_REGULAR) }
+priv fn words() -> ui.Font { vamptap.face(11.5, ui.FACE_REGULAR) }
+
+/// A name that fits, with a sign that something is missing.
+pub fn fitted<M>(mut v: ui.View<M>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let lo: u64 = 0u64
+    let hi = text.len()
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let k = mid
+        while k > 0u64 && k < text.len() && (text.byte(k) & 0xC0u8) == 0x80u8 { k -= 1u64 }
+        if k > lo && v.measure_text("${text[0u64..k]}…", font) <= room { lo = k } else { hi = mid - 1u64 }
+    }
+    "${text[0u64..lo]}…"
+}
+
+priv const MOST_ROWS: u64 = 3
+priv const MOST_NAME: f32 = 220.0
+
+/// `measure` says how wide a text is, on the screen or on paper.
+fn Plan.of(s: State, w: f32, h: f32, measure: |str, ui.Font| -> f32) -> Plan {
+    let p = Plan { w: 0.0, h: 0.0, head: NO_HEAD, left: 12.0, right: 14.0, chips: Vec.new(), rows: 0u64, rest: Vec.new(), above: true, ups: Vec.new(), rights: Vec.new(), across: Ticks { list: Vec.new(), between: Vec.new(), from: "" } }
+    if s.legend {
+        let x: f32 = 0.0
+        let room = w - 10.0
+        for a in 0u64..s.panes.len() {
+            for k in 0u64..s.panes[a].curves.len() {
+                let name = s.panes[a].curves[k].name
+                if name.len() == 0u64 { continue }
+                let need = std.num.min(std.f32.ceil(measure(name, words())), MOST_NAME) + 34.0
+                if p.rows == 0u64 || x + need > room {
+                    if p.rows == MOST_ROWS { break }
+                    if p.rows > 0u64 { p.rest.push(room - x) }
+                    p.rows += 1u64
+                    x = 0.0
+                }
+                p.chips.push(Chip { pane: a, curve: k, row: p.rows - 1u64, w: need })
+                x += need
+            }
+        }
+        if p.rows > 0u64 { p.rest.push(room - x) }
+        p.above = match s.legend_at { .TopLeft | .Top | .TopRight => true, _ => false }
+    }
+    for one in s.panes { if one.up.title.len() > 0u64 || one.note.len() > 0u64 || one.right is .Some(_) { p.head = HEAD } }
+    let n = std.num.max(s.panes.len(), 1u64).to_f32()
+    let used = p.rows.to_f32() * CHIP + (if p.rows > 0u64 { 8.0 } else { 0.0 }) + ACROSS + (if s.top_axis { ACROSS } else { 0.0 }) + (p.head + EDGE) * n + BETWEEN * (n - 1.0)
+    p.h = std.num.max(std.f32.floor((h - used) / n), 20.0)
+    let high = p.h.to_f64()
+    // Closer lines on a low graph, so that it has more than one.
+    let apart = std.num.clamp(high / 7.0, 30.0, 60.0)
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for one in s.panes {
+        let t = ticks(s.up(one, high), high, apart, s.script_up(one.up))
+        if s.kind != .Player { for k in t.list { left = std.num.max(left, measure(k.text, small())) } }
+        p.ups.push(move t)
+        if one.right is .Some(axis) {
+            let t = ticks(s.up_right(one, high), high, apart, s.script_up(axis))
+            for k in t.list { right = std.num.max(right, measure(k.text, small())) }
+            p.rights.push(move t)
+        } else { p.rights.push(Ticks { list: Vec.new(), between: Vec.new(), from: "" }) }
+    }
+    // In steps of eight, so that the graph does not tremble while the numbers change.
+    if left > 0.0 { p.left = std.f32.ceil((left + 20.0) / 8.0) * 8.0 }
+    if right > 0.0 { p.right = std.f32.ceil((right + 20.0) / 8.0) * 8.0 }
+    p.w = std.num.max(w - p.left - p.right, 20.0)
+    p.across = ticks(s.across(p.w.to_f64()), p.w.to_f64(), if s.script().clock { 104.0 } else { 92.0 }, s.script())
+    p
+}
+
+// ============================================================================
+// The whole
+// ============================================================================
+
+/// Draws the graph `w` by `h` points large. It takes the keyboard when it is pressed; `focus_id` names it.
+pub fn draw(mut v: ui.View<Act>, key: str, s: State, look: vamptap.Look, w: f32, h: f32) {
+    let page = v.style(ui.Style { bg: .Some(look.page) })
+    if s.empty() || w < 80.0 || h < 80.0 { draw_empty(mut v, key, s, look, w, h); return }
+    let p = Plan.of(s, w, h, |t, f| v.measure_text(t, f))
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: page }) { mut v =>
+        if p.rows > 0u64 && p.above { draw_legend(mut v, s, p, look, w) }
+        for k in 0u64..s.panes.len() { draw_pane(mut v, k, s, p, look, w) }
+        draw_across(mut v, "across", s, p, look, w, false)
+        if p.rows > 0u64 && !p.above { draw_legend(mut v, s, p, look, w) }
+    }
+}
+
+/// The name of the first graph, for `Effect.Focus`. `parent` is where the screen draws it: `ui.Id.root().child("graph")` for a scope of that name.
+pub fn focus_id(parent: ui.Id, key: str) -> ui.Id { parent.child(key).child("pane").index(0u64).child("row").child("plot") }
+
+priv fn draw_empty(mut v: ui.View<Act>, key: str, s: State, look: vamptap.Look, w: f32, h: f32) {
+    let why = if s.panes.len() > 0u64 && s.panes[0u64].note.len() > 0u64 { s.panes[0u64].note.clone() } else { "There is nothing to draw." }
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(look.page) }) }) { mut v =>
+        // A quiet picture of a graph that waits: its lines, and no numbers.
+        let (left, wide, top, high) = (28.0f32, w - 56.0, 28.0f32, h - 56.0)
+        if wide > 0.0 && high > 0.0 {
+            for k in 0u64..4u64 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left, y: std.f32.round(top + high * k.to_f32() / 3.0), w: wide, h: 1.0 }, fill: ui.Color.with_alpha(look.line, if k == 3u64 { 1.0 } else { 0.55 }) })
+            }
+            let font = vamptap.face(12.5, ui.FACE_REGULAR)
+            let text = fitted(mut v, why, font, wide)
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: 0.0, y: std.f32.round(top + high / 2.0) - 8.0, w, h: 16.0 }, color: look.soft, font: ui.Font { align: .Center, ..font } })
+        }
+    }
+    v.describe(0u8, why)
+}
+
+// ============================================================================
+// Legend
+// ============================================================================
+
+priv fn draw_legend(mut v: ui.View<Act>, s: State, p: Plan, look: vamptap.Look, w: f32) {
+    v.col("legend", ui.Box { w: .Fixed(w), h: .Fixed(p.rows.to_f32() * CHIP + 8.0), style: v.style(ui.Style { pad: ui.Insets { left: 5.0, right: 5.0, top: if p.above { 6.0 } else { 0.0 }, bottom: if p.above { 2.0 } else { 8.0 } } }) }) { mut v =>
+        for r in 0u64..p.rows {
+            let before = match s.legend_at { .TopLeft | .BottomLeft => 0.0, .Top | .Bottom => std.f32.floor(p.rest[r] / 2.0), _ => p.rest[r] }
+            v.row_ix(r, ui.Box { h: .Fixed(CHIP), align: .Center }) { mut v =>
+                if before > 0.0 { v.spacer("before", .Fixed(before), .Fixed(1.0)) }
+                for c in p.chips { if c.row == r { draw_chip(mut v, s, c, look) } }
+            }
+        }
+    }
+}
+
+priv fn draw_chip(mut v: ui.View<Act>, s: State, chip: Chip, look: vamptap.Look) {
+    let c = s.panes[chip.pane].curves[chip.curve]
+    let (ink, broken) = ink_of(c.ink, look)
+    let on = c.shown
+    let ink = if on { ink } else { look.faint }
+    v.row_ix(c.key, ui.Box { w: .Fixed(chip.w), h: .Fixed(20.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(look.hover) }) }) { mut v =>
+        v.on_click(.Toggle { key: c.key })
+        let y: f32 = 10.0
+        match c.mark {
+            .Line | .Steps => {
+                if broken { for k in 0u64..3u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 7.0 + 5.0 * k.to_f32(), y: y - 1.0, w: 3.5, h: 2.0 }, fill: ink, radius: 1.0 }) } } else {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 7.0, y: y - 1.0, w: 14.0, h: 2.0 }, fill: ink, radius: 1.0 })
+                }
+                if c.dots { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 11.5, y: y - 2.5, w: 5.0, h: 5.0 }, fill: ink, radius: 2.5 }) }
+            }
+            .Bar | .StackedBar => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 9.0, y: y - 4.5, w: 9.0, h: 9.0 }, fill: ink, radius: 2.0 }) }
+            .Impulse | .Span => { for k in 0u64..3u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 9.0 + 4.0 * k.to_f32(), y: y - 4.0 + (if k == 1u64 { 0.0 } else { 2.0 }), w: 1.5, h: if k == 1u64 { 8.0 } else { 6.0 } }, fill: ink }) } }
+            _ => {
+                let m = vamptap.mesh.Mesh.new()
+                if sign_of(c.mark) is .Some(what) { m.sign(what, 14.0, 10.0, 3.5, ink, vamptap.mesh.edge_here()) }
+                v.tris(m.tris.view_of())
+                for d in m.dots { let _ = v.paint_rect(d) }
+            }
+        }
+        let lit = if s.lit is .Some(k) { k == c.key } else { false }
+        let name = fitted(mut v, c.name, words(), chip.w - 34.0 + 1.0)
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect { x: 26.0, y: 0.0, w: chip.w - 26.0, h: 20.0 }, color: if !on { look.faint } else if lit { look.text } else { ui.Color.mix_srgb(look.text, look.soft, 0.35) }, font: words(), pin_y: .Center })
+    }
+    let key = c.key
+    v.on_input(|move e| -> ui.Reply<Act> {
+        match e.kind {
+            .Move => if s.lit is .Some(k) && k == key { .Pass } else { .Send(.Light { key: .Some(key) }) }
+            .Leave => .Send(.Light { key: .None })
+            _ => .Pass
+        }
+    })
+    v.describe(if on { ui.CHECKED } else { 0u8 }, c.name)
+}
+
+// ============================================================================
+// The axis at the bottom
+// ============================================================================
+
+/// `Time (s)` when the marks have no unit of their own, `Time` when they do.
+priv fn title_of(a: vamptap.data.Axis, from: str) -> str {
+    let t = a.title.clone()
+    if a.unit is .Seconds { for end in [" (s)", " (ms)"] { if t.ends_with(end) { t = t[0u64..t.len() - end.len()].clone() } } }
+    if from.len() == 0u64 { t } else if t.len() == 0u64 { from.clone() } else { "$t  ·  $from" }
+}
+
+priv fn draw_across(mut v: ui.View<Act>, key: str, s: State, p: Plan, look: vamptap.Look, w: f32, top: bool) {
+    let r = s.across(p.w.to_f64())
+    let axis = if s.panes.len() > 0u64 { s.panes[0u64].across.clone() } else { vamptap.data.Axis { title: "" } }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(ACROSS) }) { mut v =>
+        let end = p.left + p.w
+        let clock = s.script().clock
+        let from = if p.across.from.len() > 0u64 && !clock { "from ${p.across.from}" } else { p.across.from.clone() }
+        let title = title_of(axis, from)
+        let tw = if title.len() > 0u64 { v.measure_text(title, small()) } else { 0.0 }
+        let free = if tw > 0.0 { end - tw - 12.0 } else { w }
+        for t in p.across.list {
+            let x = p.left + ((t.at - r.lo) / r.size()).to_f32() * p.w
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: std.f32.round(x * 2.0) / 2.0 - 0.5, y: if top { ACROSS - 5.0 } else { 0.0 }, w: 1.0, h: 4.0 }, fill: look.faint })
+            let half = v.measure_text(t.text, small()) / 2.0
+            if x + half > free || x - half < 2.0 { continue }
+            let _ = v.paint_text(t.text, ui.PaintText { at: ui.Rect { x: x - 60.0, y: 6.0 - (if top { 4.0 } else { 0.0 }), w: 120.0, h: 14.0 }, color: look.soft, font: ui.Font { align: .Center, ..small() } })
+        }
+        if tw > 0.0 { let _ = v.paint_text(title, ui.PaintText { at: ui.Rect { x: end - tw - 4.0, y: 6.0 - (if top { 4.0 } else { 0.0 }), w: tw + 4.0, h: 14.0 }, color: look.faint, font: ui.Font { align: .Right, ..small() } }) }
+        if s.crosshairs && s.grab is .None { if s.pointer is .Some(q) { tag(mut v, place_text(r.lo + r.size() * q.x / p.w.to_f64(), s.script(), r.size() / p.w.to_f64()), p.left + q.x.to_f32(), 3.0, w, ACROSS, look) } }
+    }
+    let (left, wide, high) = (p.left, p.w.to_f64(), p.h.to_f64())
+    v.on_input(|move e| -> ui.Reply<Act> { heard(s, e, 0u64, .Across, left, 0.0, wide, high) })
+    v.describe(0u8, axis.title)
+}
+
+/// A value on an axis, at the pointer.
+priv fn tag(mut v: ui.View<Act>, text: str, x: f32, y: f32, w: f32, h: f32, look: vamptap.Look) {
+    v.stack("tag", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+    let wide = std.f32.ceil(v.measure_text(text, small())) + 12.0
+    let at = ui.Rect { x: std.num.clamp(x - wide / 2.0, 2.0, std.num.max(w - wide - 2.0, 2.0)), y, w: wide, h: 18.0 }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: look.text, radius: 4.0 })
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: at.x, y: at.y + 2.0, w: wide, h: 14.0 }, color: look.page, font: ui.Font { align: .Center, ..small() } })
+    }
+}
+
+// ============================================================================
+// One graph
+// ============================================================================
+
+priv fn draw_pane(mut v: ui.View<Act>, k: u64, s: State, p: Plan, look: vamptap.Look, w: f32) {
+    let one = s.panes[k]
+    v.col_at("pane", k, ui.Box { w: .Fixed(w), h: .Fixed(p.head + p.h + EDGE + (if s.top_axis && k == 0u64 { ACROSS } else { 0.0 }) + (if k + 1u64 < s.panes.len() { BETWEEN } else { 0.0 })) }) { mut v =>
+        draw_head(mut v, one, p, k, look, w)
+        if s.top_axis && k == 0u64 { draw_across(mut v, "top", s, p, look, w, true) }
+        v.row("row", ui.Box { w: .Fixed(w), h: .Fixed(p.h + EDGE * 2.0) }) { mut v =>
+            draw_side(mut v, "up", s, one, k, p, look, false)
+            draw_plot(mut v, s, one, k, p, look)
+            draw_side(mut v, "right", s, one, k, p, look, true)
+        }
+    }
+}
+
+/// With two axes the words have the colour of the line they belong to.
+priv fn head_ink(one: Pane, at_right: bool, look: vamptap.Look) -> ui.Color {
+    let n: u64 = 0u64
+    let ink = look.soft
+    for c in one.curves { if c.right == at_right && c.shown { n += 1u64; let (i, _) = ink_of(c.ink, look); ink = i } }
+    if one.right is .Some(_) && n == 1u64 { ink } else { look.soft }
+}
+
+priv fn draw_head(mut v: ui.View<Act>, one: Pane, p: Plan, k: u64, look: vamptap.Look, w: f32) {
+    v.stack("head", ui.Box { w: .Fixed(w), h: .Fixed(p.head - EDGE) }) { mut v =>
+        let font = small()
+        let up = title_of(one.up, if p.ups[k].from.len() > 0u64 { "from ${p.ups[k].from}" } else { "" })
+        if up.len() > 0u64 { let _ = v.paint_text(up, ui.PaintText { at: ui.Rect { x: 12.0, y: 3.0, w: w / 2.0 - 12.0, h: 14.0 }, color: head_ink(one, false, look), font }) }
+        if one.right is .Some(a) {
+            let t = title_of(a, if p.rights[k].from.len() > 0u64 { "from ${p.rights[k].from}" } else { "" })
+            let _ = v.paint_text(t, ui.PaintText { at: ui.Rect { x: w / 2.0, y: 3.0, w: w / 2.0 - 12.0, h: 14.0 }, color: head_ink(one, true, look), font: ui.Font { align: .Right, ..font } })
+        }
+        else if one.note.len() > 0u64 { let _ = v.paint_text(one.note, ui.PaintText { at: ui.Rect { x: w / 2.0, y: 3.0, w: w / 2.0 - p.right, h: 14.0 }, color: look.faint, font: ui.Font { align: .Right, ..font } }) }
+    }
+}
+
+priv fn draw_side(mut v: ui.View<Act>, key: str, s: State, one: Pane, k: u64, p: Plan, look: vamptap.Look, at_right: bool) {
+    let wide = (if at_right { p.right } else { p.left }) - EDGE
+    let has = if at_right { one.right is .Some(_) } else { s.kind != .Player }
+    v.stack(key, ui.Box { w: .Fixed(wide), h: .Fixed(p.h + EDGE * 2.0) }) { mut v =>
+        if has {
+            let map = s.frame(one, at_right, p.w.to_f64(), p.h.to_f64()).map()
+            for t in (if at_right { p.rights[k] } else { p.ups[k] }).list {
+                let y = map.py(t.at).to_f32() + EDGE
+                if at_right { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0 - EDGE, y: std.f32.round(y * 2.0) / 2.0 - 0.5, w: 4.0, h: 1.0 }, fill: look.faint }) }
+                // The number on the lowest line would run into the axis below.
+                let _ = v.paint_text(t.text, ui.PaintText { at: ui.Rect { x: if at_right { 5.0 } else { 0.0 }, y: y - 7.0, w: if at_right { wide - 5.0 } else { wide - 5.0 }, h: 14.0 }, color: look.soft, font: ui.Font { align: if at_right { .Left } else { .Right }, ..small() } })
+            }
+            if s.crosshairs && s.grab is .None { if s.pointer is .Some(q) && q.pane == k {
+                let f = s.frame(one, at_right, p.w.to_f64(), p.h.to_f64())
+                let unit = if at_right { if one.right is .Some(a) { a.unit.clone() } else { one.up.unit.clone() } } else { one.up.unit.clone() }
+                let text = value_text(rounded(f.value_at(q.y), if f.log { f.value_at(q.y) } else { f.y.size() }), unit)
+                let tw = std.f32.ceil(v.measure_text(text, small())) + 12.0
+                tag(mut v, text, if at_right { 2.0 + tw / 2.0 } else { wide - 2.0 - tw / 2.0 }, q.y.to_f32() + EDGE - 9.0, wide, p.h + EDGE * 2.0, look)
+            } }
+        }
+    }
+    if has {
+        let (pw, ph) = (p.w.to_f64(), p.h.to_f64())
+        let area: Area = if at_right { .Right } else { .Up }
+        v.on_input(|move e| -> ui.Reply<Act> { heard(s, e, k, area, 0.0, EDGE, pw, ph) })
+    }
+}
+
+/// Turns raw input into what the graph understands. `left` and `top` are where the graph begins in the node.
+priv fn heard(s: State, e: ui.InputEvent, pane: u64, area: Area, left: f32, top: f32, w: f64, h: f64) -> ui.Reply<Act> {
+    let x = (e.x - left).to_f64()
+    let y = (e.y - top).to_f64()
+    match e.kind {
+        .Down { button, clicks } => .Send(.Down { pane, area, x, y, w, h, right: button is .Right || e.mods.ctrl, clicks })
+        .Move => if area == .Plot || !(s.grab is .None) || s.pointer is .Some(_) { .Send(.Move { pane, area, x, y, w, h }) } else { .Pass }
+        .Up { .. } => .Send(.Up { pane, area, x, y, w, h, win_x: e.rect.x + e.x, win_y: e.rect.y + e.y })
+        .Cancel => .Send(.Cancel)
+        .Leave => .Send(.Leave)
+        // A wheel gives whole lines, a finger points.
+        .Wheel { dx, dy, precise } => { let k = if precise { 40.0 } else { 1.0 }; .Send(.Wheel { pane, area, x, y, w, h, dx: dx.to_f64() * (if precise { 1.0 } else { 30.0 }), dy: dy.to_f64() / k, only_x: e.mods.shift, only_y: e.mods.opt }) }
+        .Key { key, .. } => {
+            if key is .Escape && !(s.grab is .None) { return .Send(.Cancel) }
+            if key_does(s.kind, key, e.mods) is .Some(what) { .Send(.Run { what, w, h }) } else { .Pass }
+        }
+        .Text { text } => if letter_does(s.kind, text, e.mods) is .Some(what) { .Send(.Run { what, w, h }) } else { .Pass }
+        .Focus => .Send(.Focus { on: true })
+        .Blur => .Send(.Focus { on: false })
+        _ => .Pass
+    }
+}
+
+priv fn sign_of(mark: vamptap.data.Mark) -> Option<vamptap.mesh.Sign> {
+    match mark { .Dot => .Some(.Dot), .Circle => .Some(.Ring), .Square => .Some(.Square), .Diamond => .Some(.Diamond), .Cross => .Some(.Cross), .Plus => .Some(.Plus), .Triangle => .Some(.Triangle), _ => .None }
+}
+
+/// What all lines of one graph have in common.
+struct Bunch { lines: u64 = 0u64, others: u64 = 0u64, width: f64 = 1.5, column: f64 = 1.0 }
+
+fn Bunch.of(one: Pane, edge: vamptap.mesh.Edge) -> Bunch {
+    let b = Bunch {}
+    for c in one.curves { if c.shown { match c.mark { .Line | .Steps => { b.lines += 1u64 }, _ => { b.others += 1u64 } } } }
+    if b.lines > 4u64 { b.width = 1.25 }
+    // With a rim each piece costs three times as much.
+    b.column = (if b.lines <= 3u64 { 0.5 } else { 1.0 }) * (if edge == .Rim { 2.0 } else { 1.0 })
+    b
+}
+
+/// Bars lie under spans, spans under lines, lines under signs.
+const LAYERS: u8 = 4
+const LAYER_LINES: u8 = 2
+
+/// All lines of a graph as triangles and boxes.
+pub fn State.mesh(s: State, pane: u64, look: vamptap.Look, w: f64, h: f64, top: f64 = 0.0) -> vamptap.mesh.Mesh {
+    let m = vamptap.mesh.Mesh.at(0.0, top)
+    let one = s.panes[pane]
+    let left = s.frame(one, false, w, h)
+    let right = s.frame(one, true, w, h)
+    let b = Bunch.of(one, left.edge)
+    for layer in 0u8..LAYERS {
+        for c in one.curves {
+            if !c.shown || c.line.len() == 0u64 { continue }
+            let f = if c.right { right } else { left }
+            let (ink, broken) = ink_of(c.ink, look)
+            if s.lit is .Some(k) && k != c.key { ink = ui.Color.mix_srgb(ink, look.page, 0.75) }
+            if layer != LAYER_LINES { let _ = s.lay(mut m, one, c, layer, f, ink, b, look); continue }
+            let steps = c.mark is .Steps
+            if steps || c.mark is .Line { m.line(c.line, f, ink, b.width, steps, b.column, broken) }
+        }
+    }
+    m
+}
+
+/// What one line has in a layer, but for the line itself. Gives back the colour of it.
+fn State.lay(s: State, mut m: vamptap.mesh.Mesh, one: Pane, c: Curve, layer: u8, f: vamptap.mesh.Frame, ink: ui.Color, b: Bunch, look: vamptap.Look) -> ui.Color {
+    match c.mark {
+        .Bar | .StackedBar | .Impulse => {
+            if layer != 0u8 { return ink }
+            let wide = if c.mark is .Impulse { 0.0 } else if c.line.step > 0.0 { c.line.step } else { f.x.size() / 4.0 }
+            let ink = if b.lines > 0u64 && !(c.mark is .Impulse) { ui.Color.mix_srgb(ink, look.page, 0.22) } else { ink }
+            m.bars(c.line, f, ink, wide, if c.mark is .Impulse { 1.5 } else { 1.0 }, .Bar)
+            return ink
+        }
+        .Span => { if layer == 1u8 { if s.kind == .Player { m.bars(c.line, f, ink, c.line.step, 1.0, .Wave, if one.curves.len() <= 4u64 { 0.5 } else { 1.0 }) } else { m.bars(c.line, f, ink, 0.0, 1.25, .Span) } } }
+        .Line | .Steps => {
+            if layer == 1u8 && b.lines == 1u64 && b.others == 0u64 && !s.log { m.veil(c.line, f, ink, if look.dark { 0.17 } else { 0.14 }, c.mark is .Steps) }
+            if layer == 3u8 && c.dots {
+                let (from, end) = c.line.window(f)
+                let each = f.w / std.num.max(end - from, 1u64).to_f64()
+                if each > 7.0 { m.signs(c.line, f, .Dot, ink, 2.5) } else if each > 3.0 { m.signs(c.line, f, .Dot, ink, 1.5) }
+            }
+        }
+        _ => {
+            if layer != 3u8 { return ink }
+            let (from, end) = c.line.window(f)
+            let n = end - from
+            let r: f64 = if n < 400u64 { 2.75 } else if n < 3000u64 { 2.0 } else { 1.25 }
+            if sign_of(c.mark) is .Some(what) { m.signs(c.line, f, what, ink, if what == .Dot || n < 400u64 { r } else { r + 0.75 }) }
+        }
+    }
+    ink
+}
+
+priv fn draw_plot(mut v: ui.View<Act>, s: State, one: Pane, k: u64, p: Plan, look: vamptap.Look) {
+    let (pw, ph) = (p.w.to_f64(), p.h.to_f64())
+    v.stack("plot", ui.Box { w: .Fixed(p.w + EDGE * 2.0), h: .Fixed(p.h + EDGE * 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let f = s.frame(one, false, pw, ph)
+        let map = f.map()
+        if s.kind != .Player {
+            for t in p.ups[k].between { across_line(mut v, map.py(t).to_f32(), p.w, ui.Color.with_alpha(look.line, 0.4)) }
+            for t in p.ups[k].list { across_line(mut v, map.py(t.at).to_f32(), p.w, if t.at == 0.0 { ui.Color.mix_srgb(look.line, look.faint, 0.6) } else { look.line }) }
+        }
+        across_line(mut v, p.h - 0.5, p.w, ui.Color.mix_srgb(look.line, look.faint, 0.35))
+        v.row("lines", ui.Box { w: .Fixed(p.w + EDGE), h: .Fixed(p.h + EDGE * 2.0), style: v.style(ui.Style { pad: ui.Insets { left: EDGE, right: 0.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+            v.stack("mesh", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h + EDGE * 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                let m = s.mesh(k, look, pw, ph, EDGE.to_f64())
+                for d in m.dots { let _ = v.paint_rect(d) }
+                v.tris(m.tris.view_of())
+            }
+        }
+        v.stack("over", ui.Box { w: .Fixed(p.w + EDGE * 2.0), h: .Fixed(p.h + EDGE * 2.0) }) { mut v => draw_over(mut v, s, one, k, p, look) }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { heard(s, e, k, .Plot, EDGE, EDGE, pw, ph) })
+    v.describe(0u8, one.up.title)
+}
+
+priv fn across_line(mut v: ui.View<Act>, y: f32, w: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE, y: std.f32.round((y + EDGE) * 2.0) / 2.0 - 0.5, w, h: 1.0 }, fill: color })
+}
+
+// ============================================================================
+// What lies over the lines
+// ============================================================================
+
+priv fn upright(mut v: ui.View<Act>, x: f32, h: f32, w: f32, color: ui.Color, dashed: bool) {
+    let x = std.f32.round((x + EDGE) * 2.0) / 2.0 - w / 2.0
+    if !dashed { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: EDGE, w, h }, fill: color }); return }
+    let y = EDGE
+    while y < h + EDGE { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h: std.num.min(3.0, h + EDGE - y) }, fill: color }); y += 6.0 }
+}
+
+priv fn spot(mut v: ui.View<Act>, x: f64, y: f64, r: f32, ink: ui.Color, look: vamptap.Look) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.to_f32() + EDGE - r - 1.5, y: y.to_f32() + EDGE - r - 1.5, w: r * 2.0 + 3.0, h: r * 2.0 + 3.0 }, fill: look.page, radius: r + 1.5 })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.to_f32() + EDGE - r, y: y.to_f32() + EDGE - r, w: r * 2.0, h: r * 2.0 }, fill: ink, radius: r })
+}
+
+priv fn draw_over(mut v: ui.View<Act>, s: State, one: Pane, k: u64, p: Plan, look: vamptap.Look) {
+    let (pw, ph) = (p.w.to_f64(), p.h.to_f64())
+    let left = s.frame(one, false, pw, ph).map()
+    let right = s.frame(one, true, pw, ph).map()
+    for r in s.rules {
+        let x = left.px(r.at)
+        if x < 0.0 || x > pw { continue }
+        let (ink, _) = ink_of(r.ink, look)
+        upright(mut v, x.to_f32(), p.h, r.width, ink, r.dashed)
+    }
+    // The packet that is selected in the main window.
+    for (pane, curve, point) in s.picks {
+        if pane != k || !one.curves[curve].shown { continue }
+        let c = one.curves[curve]
+        let x = left.px(c.line.x[point])
+        let y = (if c.right { right } else { left }).py(c.line.y[point])
+        if x < -4.0 || x > pw + 4.0 || y < -4.0 || y > ph + 4.0 { continue }
+        if solid(c.mark) { upright(mut v, x.to_f32(), p.h, 1.0, ui.Color.with_alpha(look.text, 0.7), false); continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.to_f32() + EDGE - 6.0, y: y.to_f32() + EDGE - 6.0, w: 12.0, h: 12.0 }, fill: ui.Color.clear(), radius: 6.0, border_w: 1.75, border_color: look.text })
+    }
+    draw_flags(mut v, s, one, k, p, look, left, right)
+    if s.grab is .Box { pane, x, y, to_x, to_y } && pane == k { draw_box(mut v, x, y, to_x, to_y, p, look); return }
+    if !(s.grab is .None) && !(s.grab is .Press { .. }) { return }
+    let .Some(q) = s.pointer else { return }
+    let .Some(f) = s.found() else { return }
+    let share = ui.Color.with_alpha(look.text, 0.45)
+    let x = if s.crosshairs { q.x } else { left.px(f.x) }
+    if x >= -0.5 && x <= pw + 0.5 { upright(mut v, x.to_f32(), p.h, 1.0, share, !s.crosshairs) }
+    if q.pane != k { return }
+    if s.crosshairs { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE, y: std.f32.round(q.y.to_f32() * 2.0) / 2.0 + EDGE - 0.5, w: p.w, h: 1.0 }, fill: share }) }
+    let said = s.said(f)
+    for one_said in said {
+        let c = one.curves[one_said.curve]
+        let (ink, _) = ink_of(c.ink, look)
+        let y = (if c.right { right } else { left }).py(c.line.y[one_said.point])
+        let at = left.px(if c.mark is .Steps { std.num.max(c.line.x[one_said.point], f.x) } else { c.line.x[one_said.point] })
+        if y >= -1.0 && y <= ph + 1.0 && at >= -1.0 && at <= pw + 1.0 { spot(mut v, at, y, if one_said.curve == f.curve { 3.5 } else { 2.5 }, ink, look) }
+    }
+    draw_card(mut v, s, one, f, said, x.to_f32(), p, look)
+}
+
+/// What every line says at the cross, beside it and never under the pointer.
+priv fn draw_card(mut v: ui.View<Act>, s: State, one: Pane, f: Found, said: Vec<Said>, x: f32, p: Plan, look: vamptap.Look) {
+    let most = std.num.min(12u64, std.num.max((p.h / 18.0).to_u64(), 3u64) - 2u64)
+    let shown = std.num.min(said.len(), std.num.max(most, 1u64))
+    let r = s.across(p.w.to_f64())
+    let head = vamptap.face(11.5, ui.FACE_SEMIBOLD)
+    let title = place_text(f.x, s.script(), r.size() / p.w.to_f64())
+    if f.frame != 0u32 { title.push("  ·  packet ${vamptap.commas(f.frame.to_u64())}") }
+    let names: Vec<str> = []
+    let name_w: f32 = 0.0
+    let value_w: f32 = 0.0
+    for k in 0u64..shown {
+        let n = fitted(mut v, one.curves[said[k].curve].name, words(), 180.0)
+        name_w = std.num.max(name_w, v.measure_text(n, words()))
+        value_w = std.num.max(value_w, v.measure_text(said[k].value, words()))
+        names.push(move n)
+    }
+    let more = if said.len() > shown { "and ${said.len() - shown} more" } else { "" }
+    let w = std.f32.ceil(std.num.max(name_w + value_w + 18.0 + 18.0, v.measure_text(title, head)) + 22.0)
+    let h = 16.0 + 16.0 + 18.0 * shown.to_f32() + (if more.len() > 0u64 { 16.0 } else { 0.0 })
+    let at_x = if x + 14.0 + w <= p.w { x + 14.0 } else if x - 14.0 - w >= 0.0 { x - 14.0 - w } else { std.num.max(p.w - w, 0.0) }
+    let c = ui.Rect { x: std.f32.round(at_x) + EDGE, y: EDGE + 6.0, w, h }
+    // A soft shadow of three boxes, for the page lies very near.
+    for k in 0u64..3u64 { let d = k.to_f32() + 1.0; let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: c.x - d, y: c.y - d + 1.5, w: c.w + d * 2.0, h: c.h + d * 2.0 }, fill: ui.Color { r: 0.0, g: 0.0, b: 0.0, a: if look.dark { 0.12 } else { 0.03 } }, radius: 7.0 + d }) }
+    let _ = v.paint_rect(ui.PaintRect { at: c, fill: if look.dark { look.head } else { look.page }, radius: 7.0, border_w: 1.0, border_color: look.line })
+    let _ = v.paint_text(title, ui.PaintText { at: ui.Rect { x: c.x + 11.0, y: c.y + 8.0, w: w - 20.0, h: 15.0 }, color: look.text, font: head })
+    for k in 0u64..shown {
+        let y = c.y + 28.0 + 18.0 * k.to_f32()
+        let (ink, _) = ink_of(one.curves[said[k].curve].ink, look)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: c.x + 11.0, y: y + 4.5, w: 8.0, h: 8.0 }, fill: ink, radius: 2.5 })
+        let _ = v.paint_text(names[k], ui.PaintText { at: ui.Rect { x: c.x + 26.0, y, w: name_w + 4.0, h: 16.0 }, color: look.soft, font: words() })
+        let _ = v.paint_text(said[k].value, ui.PaintText { at: ui.Rect { x: c.x + 11.0, y, w: w - 22.0, h: 16.0 }, color: look.text, font: ui.Font { align: .Right, ..words() } })
+    }
+    if more.len() > 0u64 { let _ = v.paint_text(more, ui.PaintText { at: ui.Rect { x: c.x + 26.0, y: c.y + 28.0 + 18.0 * shown.to_f32(), w: w - 30.0, h: 14.0 }, color: look.faint, font: small() }) }
+}
+
+priv fn draw_box(mut v: ui.View<Act>, x: f64, y: f64, to_x: f64, to_y: f64, p: Plan, look: vamptap.Look) {
+    let (across, up) = box_sides(x, y, to_x, to_y)
+    if !across && !up { return }
+    // A flat box goes over the whole height: only the time is zoomed.
+    let x0 = if across { std.num.min(x, to_x).to_f32() } else { 0.0 }
+    let x1 = if across { std.num.max(x, to_x).to_f32() } else { p.w }
+    let y0 = if up { std.num.min(y, to_y).to_f32() } else { 0.0 }
+    let y1 = if up { std.num.max(y, to_y).to_f32() } else { p.h }
+    let veil = ui.Color.with_alpha(look.page, 0.55)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE, y: EDGE, w: p.w, h: y0 }, fill: veil })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE, y: EDGE + y1, w: p.w, h: p.h - y1 }, fill: veil })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE, y: EDGE + y0, w: x0, h: y1 - y0 }, fill: veil })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE + x1, y: EDGE + y0, w: p.w - x1, h: y1 - y0 }, fill: veil })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE + x0, y: EDGE + y0, w: x1 - x0, h: y1 - y0 }, fill: ui.Color.clear(), radius: 2.0, border_w: 1.0, border_color: look.soft })
+}
+
+/// What a line has at a marker, and where that is in the graph.
+struct AtFlag { x: f32, y: f32, ink: vamptap.data.Ink, text: str }
+
+fn State.at_flag(s: State, one: Pane, at: f64, left: vamptap.mesh.Frame, w: f32) -> Vec<AtFlag> {
+    let all: Vec<AtFlag> = []
+    let map = left.map()
+    for c in one.curves {
+        if !c.shown { continue }
+        let .Some(i) = c.line.nearest(at) else { continue }
+        let (x, y) = (map.px(c.line.x[i]), (if c.right { s.frame(one, true, left.w, left.h).map() } else { map }).py(c.line.y[i]))
+        if (x - map.px(at)).abs() > 8.0 || !(y >= 0.0 && y <= left.h) { continue }
+        let unit = if c.right { if one.right is .Some(a) { a.unit.clone() } else { one.up.unit.clone() } } else { one.up.unit.clone() }
+        all.push(AtFlag { x: x.to_f32(), y: y.to_f32(), ink: c.ink.clone(), text: "(${place_text(c.line.x[i], s.script(), s.across(w.to_f64()).size() / 1000.0)}, ${value_text(c.value(i), unit)})" })
+    }
+    all
+}
+
+priv fn draw_flags(mut v: ui.View<Act>, s: State, one: Pane, k: u64, p: Plan, look: vamptap.Look, left: vamptap.mesh.Map, right: vamptap.mesh.Map) {
+    let _ = right
+    for n in 0u64..s.flags.len() {
+        let f = s.flags[n]
+        let x = left.px(f.at)
+        if x < 0.0 || x > p.w.to_f64() { continue }
+        let held = if s.grab is .Flag { which } { which == n } else { false }
+        upright(mut v, x.to_f32(), p.h, if held { 1.5 } else { 1.0 }, look.text, false)
+        if s.flag_values {
+            for q in s.at_flag(one, f.at, s.frame(one, false, p.w.to_f64(), p.h.to_f64()), p.w) {
+                spot(mut v, q.x.to_f64(), q.y.to_f64(), 3.0, ink_of(q.ink, look).0, look)
+                let tw = v.measure_text(q.text, small())
+                let tx = if x.to_f32() + tw + 14.0 < p.w { x.to_f32() + 9.0 } else { x.to_f32() - tw - 9.0 }
+                let _ = v.paint_text(q.text, ui.PaintText { at: ui.Rect { x: tx + EDGE, y: q.y + EDGE - 15.0, w: tw + 4.0, h: 14.0 }, color: look.text, font: small() })
+            }
+        }
+        if k != 0u64 { continue }
+        let tw = std.f32.ceil(v.measure_text(f.name, small())) + 10.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x.to_f32() + EDGE - tw / 2.0, y: EDGE, w: tw, h: 16.0 }, fill: look.text, radius: 4.0 })
+        let _ = v.paint_text(f.name, ui.PaintText { at: ui.Rect { x: x.to_f32() + EDGE - tw / 2.0, y: EDGE + 1.0, w: tw, h: 14.0 }, color: look.page, font: ui.Font { align: .Center, ..small() } })
+    }
+    if !s.flag_differences || s.flags.len() < 2u64 || k != 0u64 { return }
+    let list = s.differences()
+    let y = EDGE + 24.0
+    for d in list {
+        let tw = std.f32.ceil(v.measure_text(d, small())) + 14.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: EDGE + p.w - tw - 4.0, y, w: tw, h: 18.0 }, fill: look.head, radius: 4.0 })
+        let _ = v.paint_text(d, ui.PaintText { at: ui.Rect { x: EDGE + p.w - tw - 4.0, y: y + 2.0, w: tw, h: 14.0 }, color: look.text, font: ui.Font { align: .Center, ..small() } })
+        y += 21.0
+    }
+}

@@ -1,0 +1,485 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The profiles as they are changed in the window. Nothing happens on the disk before OK, except to import.
+//
+// From Wireshark's ui/qt/models/profile_model.cpp, Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.profiles
+
+/// Where a profile comes from: made here with the settings Wireshark begins with, a copy, or on the disk already.
+pub enum Origin { New, Copy, Disk }
+
+/// `ProfileItem`.
+pub struct Item {
+    key: u64
+    /// The last part of the name. The profile above it, by its key.
+    leaf: str
+    above: Option<u64> = .None
+    /// The name on the disk, or of what it is a copy of.
+    reference: str
+    origin: Origin = .Disk
+    global: bool = false
+    from_global: bool = false
+    deleted: bool = false
+    import: bool = false
+    filter: str = ""
+    filter_changed: bool = false
+    /// Where it was when the window opened.
+    folder: str = ""
+    was_leaf: str = ""
+    was_above: Option<u64> = .None
+}
+
+pub struct Model { items: Vec<Item>, next: u64 }
+
+pub const TOP_NAME: str = "Default"
+priv const NOWHERE: u64 = 0xffffffffffffffff
+priv const NEW_NAME: str = "New profile"
+
+/// Every name with those above it, as Wireshark writes it: `Office/Lab`.
+fn Model.names(m: Model) -> Vec<str> {
+    let places: std.Map<u64, u64> = std.Map.new()
+    for i in 0u64..m.items.len() { places.insert(m.items[i].key, i) }
+    let out: Vec<str> = Vec.with_capacity(m.items.len())
+    for i in 0u64..m.items.len() {
+        let name = m.items[i].leaf.clone()
+        let up = m.items[i].above
+        // More than there can be, so that a ring would end.
+        let left = 64u64
+        while up is .Some(k) && left > 0u64 {
+            let at = places.get(k) ?? i
+            name = "${m.items[at].leaf}/$name"
+            up = m.items[at].above
+            left -= 1u64
+        }
+        out.push(name)
+    }
+    out
+}
+fn Model.name(m: Model, i: u64) -> str {
+    let name = m.items[i].leaf.clone()
+    let up = m.items[i].above
+    let left = 64u64
+    while up is .Some(k) && left > 0u64 { let .Some(at) = m.place(k) else { break }; name = "${m.items[at].leaf}/$name"; up = m.items[at].above; left -= 1u64 }
+    name
+}
+fn Model.place(m: Model, key: u64) -> Option<u64> { for i in 0u64..m.items.len() { if m.items[i].key == key { return .Some(i) } }; .None }
+
+fn deep(name: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(name) { if b == '/' { n += 1u64 } }; n }
+fn above_of(name: str) -> str { let at = name.len(); while at > 0u64 { at -= 1u64; if name.byte(at) == '/' { return name[0u64..at].clone() } }; "" }
+fn leaf_of(name: str) -> str { let up = above_of(name); if up.is_empty() { name.clone() } else { name[up.len() + 1u64..name.len()].clone() } }
+
+fn Item.is_default(i: Item) -> bool { !i.global && i.origin is .Disk && i.reference == TOP_NAME }
+fn Item.is_moved(i: Item) -> bool { i.origin is .Disk && !i.is_default() && (i.leaf != i.was_leaf || i.above != i.was_above) }
+
+/// The profile with this name: one that is not deleted if there is one. `findByNameAndVisibility`.
+fn Model.find(m: Model, name: str, global: bool = false, exact: bool = false) -> Option<u64> {
+    let wanted = if exact { name.clone() } else { name.lower() }
+    let deleted: Option<u64> = .None
+    let names = m.names()
+    for i in 0u64..names.len() {
+        if m.items[i].global != global || (if exact { names[i].clone() } else { names[i].lower() }) != wanted { continue }
+        if !m.items[i].deleted { return .Some(i) }
+        if deleted is .None { deleted = .Some(i) }
+    }
+    deleted
+}
+
+/// The profiles as the desk sent them.
+pub fn model_of(s: vamptap.data.Sheet) -> Model {
+    let m = Model { items: [], next: 0u64 }
+    for r in 0u64..s.len() {
+        let name = s.words(r, 0u64)
+        let global = s.words(r, 1u64) == "Global"
+        let above: Option<u64> = .None
+        let up = above_of(name)
+        if !up.is_empty() && m.find(up, global, true) is .Some(k) { above = .Some(m.items[k].key) }
+        let leaf = if above is .Some(_) { leaf_of(name) } else { name.clone() }
+        m.items.push(Item {
+            key: m.next, leaf: leaf.clone(), above, reference: name, global, filter: s.words(r, 2u64), folder: s.words(r, 3u64), was_leaf: leaf, was_above: above
+        })
+        m.next += 1u64
+    }
+    m
+}
+
+// ============================================================================
+// What is wrong, and what will happen
+// ============================================================================
+
+fn fault_in(leaf: str) -> str {
+    for b in std.bytes.of_str(leaf) { if b == '/' { return "A profile name cannot have a “/” in it. New Sub-Profile makes a profile inside another one." } }
+    if leaf == "." || leaf == ".." { return "A profile cannot be named “.” or “..”." }
+    if leaf.is_empty() { return "A profile needs a name." }
+    ""
+}
+
+/// What is wrong with each profile, nothing for most: `isDataValid` and `checkDuplicate`.
+fn Model.faults(m: Model) -> Vec<str> {
+    let names = m.names()
+    let seen: std.Map<str, Vec<u64>> = std.Map.new()
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        out.push("")
+        if m.items[i].deleted { continue }
+        if !m.items[i].global { out[i] = fault_in(m.items[i].leaf) }
+        let word = "${if m.items[i].global { "g" } else { "p" }}${names[i].lower()}"
+        let others: Vec<u64> = try { seen.get(word)?.clone() } catch { _ => [] }
+        for k in others {
+            // Two folders whose names differ in their letters only were there before.
+            let a = m.items[i]
+            let b = m.items[k]
+            let apart = a.origin is .Disk && b.origin is .Disk && a.reference.lower() == b.reference.lower() && names[i] != names[k]
+            if apart { continue }
+            // Only the one that was changed is to blame, as in Wireshark.
+            let blamed = if a.origin is .Disk && !a.is_moved() && !(b.origin is .Disk && !b.is_moved()) { k } else { i }
+            out[blamed] = "There is a profile “${names[blamed]}” already."
+        }
+        others.push(i)
+        seen.insert(word, others)
+    }
+    out
+}
+
+/// What OK does with a profile, in a few words. `ProfileModel::dataPath`.
+fn Model.fate(m: Model, i: u64) -> str {
+    let p = m.items[i]
+    if p.deleted {
+        if p.is_default() { return "Will be reset" }
+        return if p.is_moved() { "Will be deleted, was “${p.reference}”" } else { "Will be deleted" }
+    }
+    if p.import { return "Imported" }
+    match p.origin {
+        .New => "New, with the first settings"
+        .Copy => {
+            if p.from_global && m.find(p.reference, true, true) is .Some(_) { return "Copy of “${p.reference}”, which comes with the program" }
+            let of: Option<u64> = .None
+            for k in 0u64..m.items.len() { if !m.items[k].global && m.items[k].origin is .Disk && m.items[k].reference == p.reference { of = .Some(k) } }
+            let .Some(k) = of else { return "Copy of “${p.reference}”" }
+            if m.items[k].deleted && !m.items[k].is_default() { return "Copy of “${p.reference}”, which will be deleted" }
+            if m.items[k].is_moved() { "Copy of “${p.reference}”, now “${m.name(k)}”" } else { "Copy of “${p.reference}”" }
+        }
+        .Disk => { if !p.is_moved() { "" } else if p.leaf == p.was_leaf { "Moved from “${p.reference}”" } else { "Was “${p.reference}”" } }
+    }
+}
+
+/// Whether OK has something to do for the profiles.
+fn Model.is_changed(m: Model) -> bool {
+    for p in m.items { if p.deleted || p.filter_changed || p.is_moved() || !(p.origin is .Disk) { return true } }
+    false
+}
+
+// ============================================================================
+// Changes
+// ============================================================================
+
+/// The profile and all below it, those above first.
+fn Model.family(m: Model, key: u64) -> Vec<u64> {
+    let out: Vec<u64> = [key]
+    let at: u64 = 0
+    while at < out.len() { let k = out[at]; for p in m.items { if p.above == .Some(k) { out.push(p.key) } }; at += 1u64 }
+    out
+}
+
+/// Puts an item at the end, below the profile its name says. Gives its key.
+fn Model.push(mut m: Model, name: str, reference: str, origin: Origin, from_global: bool, import: bool) -> u64 {
+    let up = above_of(name)
+    let above: Option<u64> = .None
+    if !up.is_empty() && m.find(up, false, true) is .Some(k) { above = .Some(m.items[k].key) }
+    let leaf = if above is .Some(_) { leaf_of(name) } else { name.clone() }
+    let key = m.next
+    m.next += 1u64
+    m.items.push(Item { key, leaf: leaf.clone(), above, reference: reference.clone(), origin: origin.clone(), from_global, import, was_leaf: leaf, was_above: above })
+    key
+}
+
+/// A new profile below another, or at the top. `addNewProfile`.
+fn Model.add(mut m: Model, above: Option<u64>) -> u64 {
+    let base: str = NEW_NAME
+    if above is .Some(k) && m.place(k) is .Some(at) { base = "${m.name(at)}/$NEW_NAME" }
+    let name = base.clone()
+    let n: u64 = 1
+    while m.find(name) is .Some(_) { name = "$base $n"; n += 1u64 }
+    m.push(name, name, .New, false, false)
+}
+
+/// Without ` (copy)` and ` (copy 2)`.
+fn without_copy(name: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < name.len() {
+        let k = at
+        while k < name.len() && name.byte(k) == ' ' { k += 1u64 }
+        let end = k
+        if k > at && name[k..name.len()].starts_with("(") {
+            let j = k + 1u64
+            while j < name.len() && name.byte(j) == ' ' { j += 1u64 }
+            if name[j..name.len()].starts_with("copy") {
+                j += 4u64
+                while j < name.len() && name.byte(j) == ' ' { j += 1u64 }
+                while j < name.len() && name.byte(j) >= '0' && name.byte(j) <= '9' { j += 1u64 }
+                if j < name.len() && name.byte(j) == ')' { end = j + 1u64 }
+            }
+        }
+        if end > k { at = end; continue }
+        // One whole character, or the spaces before it.
+        let next = if k > at { k } else { at + 1u64 }
+        while next < name.len() && name.byte(next) & 0xC0u8 == 0x80u8 { next += 1u64 }
+        out.push(name[at..next])
+        at = next
+    }
+    out
+}
+
+/// A copy with all below it. `duplicateEntry`. Gives its key.
+fn Model.duplicate(mut m: Model, key: u64, called: str = "") -> Option<u64> {
+    let .Some(i) = m.place(key) else { return .None }
+    let p = m.items[i].clone()
+    // A copy of what is new itself begins anew.
+    if p.origin is .Copy && !p.global && m.find(p.reference, false, true) is .Some(k) && m.items[k].origin is .New { let from = m.items[k].key; return m.duplicate(from, called) }
+    let name = m.name(i)
+    let from = if p.is_moved() || (!p.global && !(p.origin is .New)) { p.reference.clone() } else { name.clone() }
+    let base = without_copy(if p.origin is .Disk && !p.is_moved() { from.clone() } else { name.clone() })
+    let new = called.clone()
+    if new.is_empty() {
+        new = if p.global && m.find(base) is .None { base.clone() } else { "$base (copy)" }
+        let n: u64 = 1
+        while m.find(new) is .Some(_) { new = "$base (copy $n)"; n += 1u64 }
+    }
+    // A global one below others keeps its path: they become personal ones too.
+    let up = above_of(new)
+    if !up.is_empty() {
+        let part = ""
+        for one in up.split("/") {
+            part = if part.is_empty() { one.clone() } else { "$part/$one" }
+            if m.find(part) is .Some(k) && !m.items[k].deleted { continue }
+            let is_global = m.find(part, true, true) is .Some(_)
+            let _ = m.push(part, part, if is_global { .Copy } else { .New }, is_global, false)
+        }
+    }
+    let children: Vec<(u64, str)> = []
+    for c in m.items { if c.above == .Some(key) && (!c.deleted || p.deleted) { children.push((c.key, c.leaf.clone())) } }
+    let made = m.push(new, from, if p.origin is .New { .New } else { .Copy }, p.global || p.from_global, p.import)
+    if m.place(made) is .Some(at) { m.items[at].import = false }
+    for (k, leaf) in children { let _ = m.duplicate(k, "$new/$leaf") }
+    .Some(made)
+}
+
+/// Marks profiles as deleted with all below them; what is not on the disk is gone at once. `deleteEntries`.
+fn Model.delete(mut m: Model, keys: Vec<u64>) {
+    let all: Vec<u64> = []
+    for k in keys { for f in m.family(k) { if !all.contains(f) { all.push(f) } } }
+    let deepest: Vec<(u64, u64)> = []
+    for k in all { if m.place(k) is .Some(i) && !m.items[i].global { deepest.push((deep(m.name(i)), k)) } }
+    deepest.sort_by({ a, b => b.0.cmp(a.0) })
+    for (_, k) in deepest {
+        let .Some(i) = m.place(k) else { continue }
+        let below = false
+        for p in m.items { if p.above == .Some(k) { below = true } }
+        if !(m.items[i].origin is .Disk) && !below { m.items.retain({ p => p.key != k }) } else { m.items[i].deleted = true }
+    }
+}
+/// Takes that back, with all below them and those above. `restoreEntries`.
+fn Model.restore(mut m: Model, keys: Vec<u64>) {
+    for k in keys {
+        for f in m.family(k) { if m.place(f) is .Some(i) { m.items[i].deleted = false } }
+        let up: Option<u64> = .Some(k)
+        while up is .Some(u) { let .Some(i) = m.place(u) else { break }; m.items[i].deleted = false; up = m.items[i].above }
+    }
+}
+
+/// Gives a profile another name; false if it cannot have it. `setData`.
+fn Model.rename(mut m: Model, key: u64, leaf: str) -> bool {
+    let .Some(i) = m.place(key) else { return false }
+    if leaf.is_empty() || m.items[i].global || m.items[i].is_default() || (m.items[i].above is .None && leaf.lower() == TOP_NAME.lower()) { return false }
+    m.items[i].leaf = leaf.clone()
+    m.items[i].deleted = false
+    true
+}
+
+/// Whether a profile can go into another one, or to the top. `canMove`.
+fn Model.can_move(m: Model, key: u64, to: Option<u64>) -> bool {
+    let .Some(i) = m.place(key) else { return false }
+    let p = m.items[i]
+    if p.global || p.is_default() || p.deleted || p.above == to { return false }
+    let base = ""
+    if to is .Some(t) {
+        let .Some(k) = m.place(t) else { return false }
+        if m.items[k].global || m.items[k].is_default() || m.items[k].deleted || m.family(key).contains(t) { return false }
+        base = m.name(k)
+    }
+    let own = deep(m.name(i))
+    let levels: u64 = 1
+    for f in m.family(key) { if m.place(f) is .Some(k) { levels = std.num.max(levels, deep(m.name(k)) - own + 1u64) } }
+    if (if base.is_empty() { 0u64 } else { deep(base) + 1u64 }) + levels > vamptap.desk.PROFILES_DEEP { return false }
+    if m.find(if base.is_empty() { p.leaf.clone() } else { "$base/${p.leaf}" }) is .Some(k) { m.items[k].deleted } else { true }
+}
+fn Model.move_to(mut m: Model, key: u64, to: Option<u64>) { if m.can_move(key, to) && m.place(key) is .Some(i) { m.items[i].above = to } }
+
+/// Whether a profile can have others below it.
+fn Model.can_hold(m: Model, key: u64) -> bool {
+    let .Some(i) = m.place(key) else { return false }
+    let p = m.items[i]
+    !p.global && !p.is_default() && !p.deleted && deep(m.name(i)) + 1u64 < vamptap.desk.PROFILES_DEEP
+}
+
+/// Those that were just copied to the disk. `addParents`, `addNewProfile`.
+fn Model.imported(mut m: Model, names: Vec<str>) -> Vec<u64> {
+    let made: Vec<u64> = []
+    for name in names {
+        let part = ""
+        let up = above_of(name)
+        if !up.is_empty() { for one in up.split("/") {
+            part = if part.is_empty() { one.clone() } else { "$part/$one" }
+            if m.find(part, false, true) is .Some(k) { let key = m.items[k].key; let i: Option<u64> = .Some(key); while i is .Some(u) { let .Some(at) = m.place(u) else { break }; m.items[at].deleted = false; i = m.items[at].above } }
+            else { made.push(m.push(part, part, .Disk, false, true)) }
+        } }
+        let free = name.clone()
+        let n: u64 = 1
+        while m.find(free) is .Some(_) { free = "$name $n"; n += 1u64 }
+        let key = m.push(free, name, .Disk, false, true)
+        if free != name && m.place(key) is .Some(i) { m.items[i].was_leaf = leaf_of(name) }
+        made.push(key)
+    }
+    made
+}
+
+/// Whether a profile can be exported: it is on the disk, and it is one of the user's own. `isExportable`.
+fn Model.can_export(m: Model, i: u64) -> bool {
+    let p = m.items[i]
+    !p.global && !p.is_default() && !p.deleted && !p.import && p.origin is .Disk
+}
+/// What goes into a zip file: the name there and the name on the disk. `exportFileList`.
+fn Model.for_export(m: Model, keys: Vec<u64>, with_below: bool) -> Vec<Vec<str>> {
+    let all: Vec<u64> = []
+    for k in keys { if with_below { for f in m.family(k) { if !all.contains(f) { all.push(f) } } } else if !all.contains(k) { all.push(k) } }
+    let out: Vec<Vec<str>> = []
+    for k in all {
+        let .Some(i) = m.place(k) else { continue }
+        if !m.can_export(i) { continue }
+        // The path begins at the topmost one that goes along.
+        let root = i
+        let up = m.items[i].above
+        while up is .Some(u) { let .Some(at) = m.place(u) else { break }; if all.contains(u) { root = at }; up = m.items[at].above }
+        let before = m.name(root).len() - m.items[root].leaf.len()
+        let name = m.name(i)
+        out.push([name[before..name.len()].clone(), m.items[i].reference.clone()])
+    }
+    out
+}
+
+/// All but the global ones as the desk reads them, those above first, and where a profile is among them.
+fn Model.rows(m: Model, key: Option<u64>) -> (Vec<Vec<str>>, Option<u64>) {
+    let order: Vec<(u64, u64)> = []
+    let names = m.names()
+    for i in 0u64..m.items.len() { if !m.items[i].global { order.push((deep(names[i]), i)) } }
+    order.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let places: std.Map<u64, u64> = std.Map.new()
+    let out: Vec<Vec<str>> = []
+    for (_, i) in order {
+        let p = m.items[i]
+        let above = ""
+        if p.above is .Some(u) { let at = places.get(u) ?? NOWHERE; if at != NOWHERE { above = "$at" } }
+        places.insert(p.key, out.len())
+        out.push([
+            p.leaf.clone(), above, p.reference.clone(), match p.origin { .New => "new", .Copy => "copy", .Disk => "existing" }, if p.deleted { "1" } else { "" }, if p.from_global { "1" } else { "" }
+            p.filter.clone(), if p.filter_changed { "1" } else { "" }, if p.import { "1" } else { "" }
+        ])
+    }
+    let at = places.get(key ?? NOWHERE) ?? NOWHERE
+    (out, if at == NOWHERE { .None } else { .Some(at) })
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn made(rows: [(str, str)]) -> Model {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "" }, vamptap.data.Column { id: "type", title: "" }, vamptap.data.Column { id: "filter", title: "" }, vamptap.data.Column { id: "folder", title: "" }])
+    for k in 0u64..rows.len() {
+        let (name, kind) = rows[k]
+        s.add(k)
+        s.push_text(0u64, name)
+        s.push_text(1u64, kind)
+        s.push_text(2u64, "")
+        s.push_text(3u64, "/tmp/$name")
+    }
+    model_of(s)
+}
+fn office() -> Model { made([("Default", "Default"), ("Lab", "Personal"), ("Office", "Personal"), ("Office/Desk", "Personal"), ("Office/Desk/Old", "Personal"), ("Bluetooth", "Global"), ("Bluetooth/Audio", "Global")]) }
+fn key_of(m: Model, name: str, global: bool = false) -> u64 { if m.find(name, global) is .Some(i) { m.items[i].key } else { 0xffffffffu64 } }
+/// The names of the user's own, in the order they are in.
+fn told_names(m: Model) -> str { let out: Vec<str> = []; let n = m.names(); for i in 0u64..n.len() { if !m.items[i].global { out.push("${if m.items[i].deleted { "-" } else { "" }}${n[i]}") } }; std.text.join(out, ", ") }
+
+test "new profiles and copies get names nobody has" {
+    let m = office()
+    let a = m.add(.None)
+    let b = m.add(.None)
+    let c = m.add(.Some(key_of(m, "Office")))
+    assert told_names(m) == "Default, Lab, Office, Office/Desk, Office/Desk/Old, New profile, New profile 1, Office/New profile"
+    assert a != b && c > b
+    let _ = m.duplicate(key_of(m, "Lab"))
+    let _ = m.duplicate(key_of(m, "Lab (copy)"))
+    let _ = m.duplicate(key_of(m, "Lab"))
+    assert m.find("Lab (copy 1)") is .Some(_) && m.find("Lab (copy 2)") is .Some(_) && m.find("Lab (copy) (copy)") is .None
+    assert without_copy("Straße (copy 12) x (copy") == "Straße x (copy"
+}
+
+test "a copy takes along what is below, and a global one keeps its path" {
+    let m = office()
+    let _ = m.duplicate(key_of(m, "Office"))
+    let _ = m.duplicate(key_of(m, "Bluetooth/Audio", true))
+    assert told_names(m) == "Default, Lab, Office, Office/Desk, Office/Desk/Old, Office (copy), Office (copy)/Desk, Office (copy)/Desk/Old, Bluetooth, Bluetooth/Audio"
+    let .Some(i) = m.find("Bluetooth/Audio") else { return }
+    assert m.items[i].from_global && m.fate(i) == "Copy of “Bluetooth/Audio”, which comes with the program"
+    let (rows, _) = m.rows(.None)
+    // Those above first: the copy of Desk points to the copy of Office.
+    assert rows[2u64][0u64] == "Office" && rows[3u64][0u64] == "Office (copy)" && rows[3u64][3u64] == "copy"
+}
+
+test "what is deleted can come back until OK, what was new is gone" {
+    let m = office()
+    let new = m.add(.Some(key_of(m, "Office/Desk")))
+    m.delete([key_of(m, "Office"), new, key_of(m, "Bluetooth", true)])
+    assert told_names(m) == "Default, Lab, -Office, -Office/Desk, -Office/Desk/Old"
+    m.restore([key_of(m, "Office/Desk")])
+    assert told_names(m) == "Default, Lab, Office, Office/Desk, Office/Desk/Old" && !m.is_changed()
+}
+
+test "a name that is taken or cannot be is a fault" {
+    let m = office()
+    assert !m.rename(key_of(m, "Lab"), "default") && !m.rename(key_of(m, "Lab"), "") && !m.rename(key_of(m, "Default"), "Home")
+    let lab = key_of(m, "Lab")
+    assert m.rename(lab, "office")
+    assert std.text.join(m.faults(), "") == "There is a profile “office” already."
+    assert m.rename(lab, "a/b") && m.faults()[1u64].starts_with("A profile name cannot have a “/”")
+    assert m.rename(lab, "Lab") && std.text.join(m.faults(), "") == "" && !m.is_changed()
+}
+
+test "a profile goes into another one, but not into itself and not too deep" {
+    let m = office()
+    let office_key = key_of(m, "Office")
+    let lab = key_of(m, "Lab")
+    assert !m.can_move(office_key, .Some(key_of(m, "Office/Desk"))) && !m.can_move(lab, .None) && !m.can_move(lab, .Some(key_of(m, "Default")))
+    m.move_to(office_key, .Some(lab))
+    assert told_names(m) == "Default, Lab, Lab/Office, Lab/Office/Desk, Lab/Office/Desk/Old"
+    let .Some(i) = m.find("Lab/Office") else { return }
+    assert m.fate(i) == "Moved from “Office”"
+    // Those below were not moved themselves: they go along.
+    assert !m.items[m.find("Lab/Office/Desk") ?? 0u64].is_moved()
+    let at = key_of(m, "Lab/Office/Desk/Old")
+    for _ in 0u64..4u64 { at = m.add(.Some(at)) }
+    assert !m.can_hold(at) && m.can_hold(lab)
+}
+
+test "an export begins at the topmost profile that goes along" {
+    let m = office()
+    let rows = m.for_export([key_of(m, "Office/Desk"), key_of(m, "Lab"), key_of(m, "Default")], true)
+    let out = ""
+    for w in rows { out = "$out ${w[0]}<${w[1]}" }
+    assert out == " Desk<Office/Desk Desk/Old<Office/Desk/Old Lab<Lab"
+    let _ = m.imported(["Mill", "Office/Mill/Wheel"])
+    assert told_names(m) == "Default, Lab, Office, Office/Desk, Office/Desk/Old, Mill, Office/Mill, Office/Mill/Wheel"
+    assert m.for_export([key_of(m, "Mill")], true).is_empty() && !m.is_changed()
+}

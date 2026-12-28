@@ -1,0 +1,404 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The wording follows Wireshark's epan/dissectors/packet-ipv6.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Packet details: IPv6 and its extension headers
+// ============================================================================
+
+/// A block of addresses IANA set aside, and what may be done with it: a source, a destination,
+/// forwarded, reached from everywhere, special to the protocol.
+priv struct Block { name: str, src: bool, dst: bool, forward: bool, global: bool, reserved: bool }
+
+priv fn block(name: str, rules: str) -> Option<Block> {
+    .Some(Block {
+        name: name.clone(), src: rules.byte(0u64) == 49u8, dst: rules.byte(1u64) == 49u8, forward: rules.byte(2u64) == 49u8
+        global: rules.byte(3u64) == 49u8, reserved: rules.byte(4u64) == 49u8
+    })
+}
+
+/// The special-purpose block address `at` belongs to, if any.
+priv fn special_block(b: [u8], at: u64) -> Option<Block> {
+    let hi = r64(b, at)
+    let lo = r64(b, at + 8u64)
+    if hi == 0u64 {
+        if lo == 1u64 { return block("Loopback Address", "00001") }
+        if lo == 0u64 { return block("Unspecified Address", "10001") }
+        if (lo >> 32u64) == 0xffffu64 { return block("IPv4-mapped Address", "00001") }
+    }
+    if hi == 0x0064ff9b00000000u64 && (lo >> 32u64) == 0u64 { return block("IPv4-IPv6 Translat.", "11110") }
+    if (hi >> 16u64) == 0x0064ff9b0001u64 { return block("IPv4-IPv6 Translat.", "11100") }
+    if hi == 0x0100000000000000u64 { return block("Discard-Only Address Block", "11100") }
+    if hi == 0x0100000000000001u64 { return block("Dummy IPv6 Prefix", "10000") }
+    let top = hi >> 32u64
+    if top == 0x20010001u64 && hi == 0x2001000100000000u64 {
+        if lo == 1u64 { return block("Port Control Protocol Anycast", "11110") }
+        if lo == 2u64 { return block("Traversal Using Relays around NAT Anycast", "11110") }
+        if lo == 3u64 { return block("DNS-SD Service Registration Protocol Anycast", "11110") }
+    }
+    if top == 0x20010000u64 { return block("TEREDO", "11100") }
+    if (hi >> 16u64) == 0x200100020000u64 { return block("Benchmarking", "11100") }
+    if top == 0x20010003u64 { return block("AMT", "11110") }
+    if (hi >> 16u64) == 0x200100040112u64 { return block("AS112-v6", "11110") }
+    if (top >> 4u64) == 0x2001002u64 { return block("ORCHIDv2", "11110") }
+    if (top >> 4u64) == 0x2001003u64 { return block("Drone Remote ID Protocol Entity Tags (DETs) Prefix", "11110") }
+    if top == 0x20010db8u64 { return block("Documentation", "00000") }
+    if (hi >> 48u64) == 0x2002u64 { return block("6to4", "11100") }
+    if (hi >> 16u64) == 0x2620004f8000u64 { return block("Direct Delegation AS112 Service", "11110") }
+    if (hi >> 44u64) == 0x3fff0u64 { return block("Documentation", "00000") }
+    if (hi >> 48u64) == 0x5f00u64 { return block("Segment Routing (SRv6) SIDs", "11100") }
+    if (hi >> 57u64) == (0xfcu64 >> 1u64) { return block("Unique-Local", "11100") }
+    if (hi >> 54u64) == (0xfe80u64 >> 6u64) { return block("Link-Local Unicast", "11001") }
+    .None
+}
+
+priv fn yes_no(mut t: Tree, field: str, at: u64, label: str, v: bool) {
+    t.say(field, at, 16u64, label, if v { "True" } else { "False" })
+    t.val(if v { 1u64 } else { 0u64 })
+    t.gen()
+}
+
+priv fn scope_name(v: u64) -> str {
+    match v {
+        1u64 => "Interface-Local scope", 2u64 => "Link-Local scope", 3u64 => "Realm-Local scope", 4u64 => "Admin-Local scope"
+        5u64 => "Site-Local scope", 8u64 => "Organization-Local scope", 14u64 => "Global scope", 0u64 | 15u64 => "Reserved", _ => "Unassigned"
+    }
+}
+
+/// An address and what its first bits say about it. `side` is `src` or `dst`.
+priv fn addr_rows(mut t: Tree, b: [u8], at: u64, side: str, label: str) {
+    t.ip6("ipv6.$side", b, at, label)
+    t.down()
+    let first = r8(b, at)
+    let space: str = if first == 255u64 { "Multicast" } else if (r16(b, at) & 0xffc0u64) == 0xfe80u64 { "Link-Local Unicast" }
+        else if (first & 0x30u64) == 0x20u64 { "Global Unicast" } else if (first & 0xfeu64) == 0xfcu64 { "Unique Local Unicast" } else { "Reserved by IETF" }
+    t.say("ipv6.${side}_addr_space", at, if first == 255u64 { 1u64 } else { 2u64 }, "Address Space", space)
+    t.gen()
+    if first == 255u64 {
+        if side == "src" { t.expert("ipv6.src_addr.not_multicast", SEV_WARN, "Protocol", "Source address must not be a multicast address") }
+        let v = r16(b, at)
+        let f = (v >> 4u64) & 15u64
+        let k = "ipv6.${side}_multicast_flags"
+        t.bits(k, at, 2u64, v, 0xf0u64, 16u64, "Multicast Flags")
+        t.o.push_str("0x${hx(f, 1u64)}")
+        if (f & 4u64) != 0u64 { t.o.push_str(", Rendezvous Point (RP)") }
+        if (f & 2u64) != 0u64 { t.o.push_str(", Network Prefix") }
+        if (f & 1u64) != 0u64 { t.o.push_str(", Transient") }
+        t.gen()
+        t.down()
+        t.bits("$k.reserved", at, 2u64, v, 0x80u64, 16u64, "Reserved")
+        t.o.push_u64(f >> 3u64)
+        t.flag("$k.embed_rp", at, 2u64, v, 0x40u64, 16u64, "Rendezvous Point (RP)", "True", "False")
+        t.flag("$k.network_prefix", at, 2u64, v, 0x20u64, 16u64, "Network Prefix", "True", "False")
+        t.flag("$k.transient", at, 2u64, v, 0x10u64, 16u64, "Transient", "True", "False")
+        t.up()
+        t.bits("ipv6.${side}_multicast_scope", at, 2u64, v, 15u64, 16u64, "Multicast Scope")
+        t.o.push_str("${scope_name(v & 15u64)} (0x${hx(v & 15u64, 1u64)})")
+        t.gen()
+    }
+    if special_block(b, at) is .Some(x) {
+        let k = "ipv6.${side}_special_purpose"
+        t.say(k, at, 16u64, "Special-Purpose Allocation", x.name)
+        t.gen()
+        t.down()
+        yes_no(mut t, "${k}_source", at, "Source", x.src)
+        yes_no(mut t, "${k}_destination", at, "Destination", x.dst)
+        yes_no(mut t, "${k}_forwardable", at, "Forwardable", x.forward)
+        yes_no(mut t, "${k}_global", at, "Globally Reachable", x.global)
+        yes_no(mut t, "${k}_reserved", at, "Reserved-by-Protocol", x.reserved)
+        t.up()
+    }
+    t.up()
+}
+
+/// Addresses that carry another address inside them: 6to4, Teredo, SLAAC, ISATAP and NAT64.
+priv fn hidden_rows(mut t: Tree, b: [u8], src: u64, dst: u64) {
+    let ends = [("Source", "src", src), ("Destination", "dst", dst)]
+    for (word, side, at) in ends {
+        if r16(b, at) != 0x2002u64 { continue }
+        t.ip4("ipv6.${side}_6to4_gw_ipv4", at + 2u64, "$word 6to4 Gateway IPv4", r32(b, at + 2u64))
+        t.gen()
+        t.num("ipv6.${side}_6to4_sla_id", at + 6u64, 2u64, "$word 6to4 SLA ID", r16(b, at + 6u64))
+        t.gen()
+    }
+    for (word, side, at) in ends {
+        if r32(b, at) != 0x20010000u64 { continue }
+        t.ip4("ipv6.${side}_ts_ipv4", at + 4u64, "$word Teredo Server IPv4", r32(b, at + 4u64))
+        t.gen()
+        t.num("ipv6.${side}_tc_port", at + 10u64, 2u64, "$word Teredo Port", r16(b, at + 10u64) ^ 0xffffu64)
+        t.gen()
+        t.ip4("ipv6.${side}_tc_ipv4", at + 12u64, "$word Teredo Client IPv4", r32(b, at + 12u64) ^ 0xffffffffu64)
+        t.gen()
+    }
+    for (word, side, at) in ends {
+        if (r8(b, at + 8u64) & 2u64) == 0u64 || r16(b, at + 11u64) != 0xfffeu64 { continue }
+        let mac = ((r24(b, at + 8u64) ^ 0x020000u64) << 24u64) | r24(b, at + 13u64)
+        t.item("ipv6.${side}_slaac_mac", at + 8u64, 8u64, "$word SLAAC MAC")
+        t.val(mac)
+        for k in 0u64..6u64 {
+            if k > 0u64 { t.o.push_byte(58u8) }
+            hex(mut t.o, (mac >> (40u64 - k * 8u64)) & 255u64, 2u64)
+        }
+        t.gen()
+    }
+    for (word, side, at) in ends {
+        if (r32(b, at + 8u64) & 0xfcffffffu64) != 0x5efeu64 { continue }
+        t.ip4("ipv6.${side}_isatap_ipv4", at + 12u64, "$word ISATAP IPv4", r32(b, at + 12u64))
+        t.gen()
+    }
+    for (word, side, at) in ends {
+        if r64(b, at) != 0x0064ff9b00000000u64 || r32(b, at + 8u64) != 0u64 { continue }
+        t.bytes("ipv6.embed_ipv4_prefix", b, at, 12u64, "Embedded IPv4 Prefix")
+        t.gen()
+        t.ip4("ipv6.${side}_embed_ipv4", at + 12u64, "$word Embedded IPv4", r32(b, at + 12u64))
+        t.gen()
+        t.ip4("ipv6.embed_ipv4", at + 12u64, "Embedded IPv4", r32(b, at + 12u64))
+        t.gen()
+    }
+}
+
+fn ip6_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s0: Span, x0: Ctx) fails { Cut } {
+    let s: Span = s0
+    let x: Ctx = x0
+    let a = s.at
+    t.now = "IPv6"
+    t.layer("ipv6")
+    s.need(a, 1u64)?
+    t.line("ipv6", a, min64(40u64, s.cap - a), "Internet Protocol Version 6")
+    let top = t.nodes.len() - 1u64
+    t.down()
+    let first = r8(b, a)
+    t.bits("ipv6.version", a, 1u64, first, 0xf0u64, 8u64, "Version")
+    t.o.push_u64(first >> 4u64)
+    if (first >> 4u64) != 6u64 {
+        t.expert("ipv6.bogus_ipv6_version", SEV_ERROR, "Malformed", "Bogus IPv6 version")
+        t.up()
+        // Wireshark takes this for "not IPv6 after all".
+        if t.protos.view_of().ends_with(b":ipv6") { t.protos.truncate(t.protos.len() - 5u64) }
+        data_rows(mut t, b, s)
+        return
+    }
+    if s.end - a < 40u64 {
+        t.up()
+        t.expert_on("ipv6.invalid_header", SEV_ERROR, "Malformed", "IPv6 header must be exactly 40 bytes", a, 0u64)
+        t.down()
+    }
+    s.need(a, 4u64)?
+    let word = r32(b, a)
+    let tc = (word >> 20u64) & 255u64
+    let short = dscp_short(tc >> 2u64)
+    let name = dscp_name(tc >> 2u64)
+    t.bits("ipv6.tclass", a, 4u64, word, 0x0ff00000u64, 32u64, "Traffic Class")
+    t.o.push_str("0x${hx(tc, 2u64)} (DSCP: ${if short.len() > 0u64 { short } else { "Unknown" }}, ECN: ${ecn_short(tc & 3u64)})")
+    t.down()
+    t.bits("ipv6.tclass.dscp", a, 4u64, word, 0x0fc00000u64, 32u64, "Differentiated Services Codepoint")
+    t.o.push_str("${if name.len() > 0u64 { name } else { "Unknown" }} (${tc >> 2u64})")
+    t.bits("ipv6.tclass.ecn", a, 4u64, word, 0x00300000u64, 32u64, "Explicit Congestion Notification")
+    t.o.push_str("${ecn_name(tc & 3u64)} (${tc & 3u64})")
+    t.up()
+    t.bits("ipv6.flow", a + 1u64, 3u64, word & 0xffffffu64, 0xfffffu64, 24u64, "Flow Label")
+    t.o.push_str("0x${hx(word & 0xfffffu64, 5u64)}")
+    s.need(a + 4u64, 3u64)?
+    let said = r16(b, a + 4u64)
+    let next = r8(b, a + 6u64)
+    let room = sat_sub(s.end, a + 40u64)
+    t.num("ipv6.plen", a + 4u64, 2u64, "Payload Length", said)
+    let missing = false
+    if said == 0u64 && next == 0u64 && a + 40u64 <= s.cap {
+        said = ip6_len(b, a)
+        if said > 0u64 { t.o.push_str(" (Jumbogram)") } else { missing = true }
+    }
+    if said == 0u64 && next != 0u64 && next != 59u64 { t.expert("ipv6.plen_zero", SEV_CHAT, "Protocol", "IPv6 payload length equals 0 (maybe because of \"TCP segmentation offload\" (TSO))") }
+    if missing { t.expert("ipv6.opt.jumbo.missing", SEV_ERROR, "Malformed", "IPv6 payload length equals 0 and Hop-By-Hop present and Jumbo Payload option missing") }
+    if !x.err && said > room && s.end >= a + 40u64 { t.expert("ipv6.plen_exceeds_framing", SEV_WARN, "Protocol", "IPv6 payload length exceeds framing length ($room bytes)") }
+    t.say("ipv6.nxt", a + 6u64, 1u64, "Next Header", "${proto_name(next)} ($next)")
+    s.need(a + 7u64, 1u64)?
+    t.num("ipv6.hlim", a + 7u64, 1u64, "Hop Limit", r8(b, a + 7u64))
+    s.need(a + 8u64, 16u64)?
+    addr_rows(mut t, b, a + 8u64, "src", "Source Address")
+    s.need(a + 24u64, 16u64)?
+    addr_rows(mut t, b, a + 24u64, "dst", "Destination Address")
+    t.append(top, ", Src: ${ip6_str(b, a + 8u64)}, Dst: ${ip6_str(b, a + 24u64)}")
+    hidden_rows(mut t, b, a + 8u64, a + 24u64)
+    let e = ends_at(b, a, 6u8)
+    if cap.ip6s.find(ip_key(e, 6u8)) is .Some(k) {
+        t.num("ipv6.stream", a, 0u64, "Stream index", k)
+        t.gen()
+    }
+    s.end = min64(s.end, a + 40u64 + said)
+    s.cap = min64(s.cap, s.end)
+    if !x.err { t.end = min64(t.end, s.end) }
+    x.net = 6u8
+    x.ttl = r8(b, a + 7u64)
+    x.high = src_is_high(flow_ends(b, a, 6u8), 0u64, 0u64)
+    x.pseudo = a + 8u64
+    x.bound = ip6_dst_at(b, a)
+    s.at = a + 40u64
+    let more = true
+    while more {
+        if s.at >= s.end { break }
+        if next == 0u64 || next == 60u64 { next = option_header(mut t, b, mut s, next == 0u64)? }
+        else if next == 43u64 { next = routing_header(mut t, b, mut s)? }
+        else if next == 44u64 {
+            let split = false
+            next = fragment_header(mut t, b, mut s, mut split)?
+            t.now = "IPv6"
+            if split { t.up(); data_rows(mut t, b, s); return }
+        } else { more = false }
+    }
+    t.up()
+    if s.at >= s.end { return }
+    transport(mut t, d, cap, deep, b, s, x, next)?
+}
+
+priv fn ext_name(k: u64) -> str {
+    match k {
+        0u64 => "Pad1", 1u64 => "PadN", 4u64 => "Tunnel Encapsulation Limit", 5u64 => "Router Alert", 7u64 => "CALIPSO", 8u64 => "SMF_DPD"
+        15u64 => "Performance and Diagnostic Metrics", 0x1eu64 => "Experimental (0x1E)", 0x23u64 => "RPL Option", 0x26u64 => "Quick-Start"
+        0x30u64 => "Path MTU Option", 0x31u64 => "IOAM Option", 0x3eu64 => "Experimental (0x3E)", 0x5eu64 => "Experimental (0x5E)"
+        0x63u64 => "RPL Option (deprecated)", 0x6du64 => "MPL Option", 0x7eu64 => "Experimental (0x7E)", 0x8au64 => "Endpoint Identification"
+        0x8bu64 => "ILNP Nonce", 0x8cu64 => "Line-Identification Option", 0x9eu64 => "Experimental (0x9E)", 0xbeu64 => "Experimental (0xBE)"
+        0xc2u64 => "Jumbo Payload", 0xc9u64 => "Home Address", 0xdeu64 => "Experimental (0xDE)", 0xeeu64 => "IP_DFF", 0xfeu64 => "Experimental (0xFE)", _ => ""
+    }
+}
+
+/// The hop-by-hop and destination option headers. Returns the header that follows.
+priv fn option_header(mut t: Tree, b: [u8], mut s: Span, hop: bool) -> u64 fails { Cut } {
+    let a = s.at
+    let key: str = if hop { "ipv6.hopopts" } else { "ipv6.dstopts" }
+    t.now = if hop { "IPv6 Hop-by-Hop" } else { "IPv6 Destination" }
+    t.layer(key)
+    s.need(a, 2u64)?
+    let next = r8(b, a)
+    let n = (r8(b, a + 1u64) + 1u64) * 8u64
+    t.line(key, a, n, if hop { "IPv6 Hop-by-Hop Option" } else { "Destination Options for IPv6" })
+    t.down()
+    t.say("$key.nxt", a, 1u64, "Next Header", "${proto_name(next)} ($next)")
+    t.num("$key.len", a + 1u64, 1u64, "Length", r8(b, a + 1u64))
+    t.say("$key.len_oct", a + 1u64, 1u64, "Length", "$n bytes")
+    t.val(n)
+    t.gen()
+    let i = a + 2u64
+    while i < a + n {
+        s.need(i, 1u64)?
+        let k = r8(b, i)
+        let known = ext_name(k)
+        if k == 0u64 {
+            t.line("ipv6.opt", i, 1u64, "Pad1")
+            t.down()
+            t.say("ipv6.opt.type", i, 1u64, "Type", "Pad1 (0x00)")
+            t.line("ipv6.opt.pad1", i, 1u64, "Pad1")
+            t.up()
+            i += 1u64
+            continue
+        }
+        s.need(i + 1u64, 1u64)?
+        let size = r8(b, i + 1u64)
+        s.need(i, size + 2u64)?
+        t.line("ipv6.opt", i, size + 2u64, if known.len() > 0u64 { known } else { "Unknown IPv6 Option ($k)" })
+        t.down()
+        t.say("ipv6.opt.type", i, 1u64, "Type", "${if known.len() > 0u64 { known } else { "Unknown" }} (0x${hx(k, 2u64)})")
+        t.down()
+        let act: str = match k >> 6u64 {
+            0u64 => "Skip and continue", 1u64 => "Discard", 2u64 => "Discard and send ICMP Parameter Problem", _ => "Discard and send ICMP if not multicast"
+        }
+        t.bits("ipv6.opt.type.action", i, 1u64, k, 0xc0u64, 8u64, "Action")
+        t.o.push_str("$act (${k >> 6u64})")
+        t.flag("ipv6.opt.type.change", i, 1u64, k, 0x20u64, 8u64, "May Change", "Yes", "No")
+        t.bits("ipv6.opt.type.rest", i, 1u64, k, 0x1fu64, 8u64, "Low-Order Bits")
+        t.o.push_str("0x${hx(k & 0x1fu64, 2u64)}")
+        t.up()
+        t.num("ipv6.opt.length", i + 1u64, 1u64, "Length", size)
+        let v = i + 2u64
+        if k == 1u64 {
+            if size > 0u64 { t.bytes("ipv6.opt.padn", b, v, size, "PadN") } else { t.say("ipv6.opt.padn", v, 0u64, "PadN", "<none>") }
+        } else if k == 5u64 && size == 2u64 {
+            let r = r16(b, v)
+            let what: str = match r { 0u64 => "MLD", 1u64 => "RSVP", 2u64 => "Active Network", _ => "Unknown" }
+            t.say("ipv6.opt.router_alert", v, 2u64, "Router Alert", "$what ($r)")
+        } else if k == 4u64 && size == 1u64 { t.num("ipv6.opt.tel", v, 1u64, "Tunnel Encapsulation Limit", r8(b, v)) }
+        else if k == 0xc2u64 && size == 4u64 { t.num("ipv6.opt.jumbo", v, 4u64, "Payload Length", r32(b, v)) }
+        else if k == 0xc9u64 && size == 16u64 { t.ip6("ipv6.opt.mipv6.home_address", b, v, "MIPv6 Home Address") }
+        else if known.starts_with("Experimental") {
+            if size > 0u64 { t.bytes("ipv6.opt.experimental", b, v, size, "Experimental Option") } else { t.say("ipv6.opt.experimental", v, 0u64, "Experimental Option", "<MISSING>") }
+        } else {
+            if size > 0u64 { t.bytes("ipv6.opt.unknown", b, v, size, "Unknown Option Payload") } else { t.say("ipv6.opt.unknown", v, 0u64, "Unknown Option Payload", "<MISSING>") }
+            t.expert("ipv6.opt.unknown_data.expert", SEV_NOTE, "Undecoded", "Unknown Data (not interpreted)")
+        }
+        t.up()
+        i = v + size
+    }
+    t.up()
+    s.at = a + n
+    next
+}
+
+priv fn routing_header(mut t: Tree, b: [u8], mut s: Span) -> u64 fails { Cut } {
+    let a = s.at
+    t.now = "IPv6 Routing"
+    t.layer("ipv6.routing")
+    s.need(a, 4u64)?
+    let next = r8(b, a)
+    let n = (r8(b, a + 1u64) + 1u64) * 8u64
+    let kind = r8(b, a + 2u64)
+    let left = r8(b, a + 3u64)
+    let name: str = match kind {
+        0u64 => "Source Route", 1u64 => "Nimrod", 2u64 => "Type 2 Routing", 3u64 => "RPL Source Route", 4u64 => "Segment Routing"
+        5u64 => "Compact Routing Header 16", 6u64 => "Compact Routing Header 32", 253u64 => "Experiment 1", 254u64 => "Experiment 2", _ => ""
+    }
+    t.line("ipv6.routing", a, n, "Routing Header for IPv6 (${if name.len() > 0u64 { name } else { "Unknown type $kind" }})")
+    t.down()
+    t.say("ipv6.routing.nxt", a, 1u64, "Next Header", "${proto_name(next)} ($next)")
+    t.num("ipv6.routing.len", a + 1u64, 1u64, "Length", r8(b, a + 1u64))
+    t.say("ipv6.routing.len_oct", a + 1u64, 1u64, "Length", "$n bytes")
+    t.val(n)
+    t.gen()
+    t.say("ipv6.routing.type", a + 2u64, 1u64, "Type", "${if name.len() > 0u64 { name } else { "Unknown" }} ($kind)")
+    if kind == 0u64 && a + n <= s.cap { t.expert("ipv6.routing.deprecated", SEV_NOTE, "Deprecated", "Routing header type is deprecated") }
+    t.num("ipv6.routing.segleft", a + 3u64, 1u64, "Segments Left", left)
+    s.need(a + 4u64, n - 4u64)?
+    if kind == 0u64 || kind == 2u64 {
+        t.bytes("ipv6.routing.src.reserved", b, a + 4u64, 4u64, "Reserved")
+        let i = a + 8u64
+        let k: u64 = 1u64
+        while i + 16u64 <= a + n {
+            t.ip6("ipv6.routing.src.addr", b, i, if kind == 0u64 { "Address[$k]" } else { "Home Address" })
+            i += 16u64
+            k += 1u64
+        }
+    } else {
+        t.bytes("ipv6.routing.unknown_data", b, a + 4u64, n - 4u64, "Type-Specific Data")
+        t.expert("ipv6.routing.undecoded", SEV_NOTE, "Undecoded", "Undecoded IPv6 routing header field")
+    }
+    t.up()
+    s.at = a + n
+    next
+}
+
+/// Sets `split` when the packet is only part of a larger one.
+priv fn fragment_header(mut t: Tree, b: [u8], mut s: Span, mut split: bool) -> u64 fails { Cut } {
+    let a = s.at
+    t.now = "IPv6 Fragment"
+    t.layer("ipv6.fraghdr")
+    s.need(a, 8u64)?
+    let next = r8(b, a)
+    let v = r16(b, a + 2u64)
+    t.line("ipv6.fraghdr", a, 8u64, "Fragment Header for IPv6")
+    t.down()
+    t.say("ipv6.fraghdr.nxt", a, 1u64, "Next header", "${proto_name(next)} ($next)")
+    t.hexed("ipv6.fraghdr.reserved_octet", a + 1u64, 1u64, "Reserved octet", r8(b, a + 1u64), 2u64)
+    t.bits("ipv6.fraghdr.offset", a + 2u64, 2u64, v, 0xfff8u64, 16u64, "Offset")
+    t.o.push_str("${v >> 3u64} (${v & 0xfff8u64} bytes)")
+    t.bits("ipv6.fraghdr.reserved_bits", a + 2u64, 2u64, v, 6u64, 16u64, "Reserved bits")
+    t.o.push_u64((v >> 1u64) & 3u64)
+    t.flag("ipv6.fraghdr.more", a + 2u64, 2u64, v, 1u64, 16u64, "More Fragments", "Yes", "No")
+    t.hexed("ipv6.fraghdr.ident", a + 4u64, 4u64, "Identification", r32(b, a + 4u64), 8u64)
+    t.up()
+    split = (v & 0xfff9u64) != 0u64
+    s.at = a + 8u64
+    next
+}

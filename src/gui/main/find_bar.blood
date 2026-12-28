@@ -1,0 +1,299 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/search_frame.cpp, ui/qt/in_packet_search.cpp
+// Copyright 1998 Gerald Combs
+
+namespace vamptap
+
+// ============================================================================
+// The find bar
+// ============================================================================
+//
+// The library looks for the packet (desk/find.blood) and counts how many there are (desk/find_count.blood). In the packet
+// that is selected it tells the lines that match, and going from one to the next is done here.
+
+pub const FIND_PLACES: [str; 3] = ["Packet list", "Packet details", "Packet bytes"]
+priv const WAYS: [str; 4] = ["Display filter", "Hex value", "String", "Regular Expression"]
+priv const WIDTHS: [str; 3] = ["Narrow & Wide", "Narrow (UTF-8 / ASCII)", "Wide (UTF-16)"]
+priv const TICKS: [str; 4] = ["Case sensitive", "Backwards", "Multiple occurrences", "Find in selected Packet"]
+
+priv const BY_FILTER: u32 = 0u32
+priv const BY_HEX: u32 = 1u32
+priv const BY_STRING: u32 = 2u32
+priv const BY_REGEX: u32 = 3u32
+priv const IN_LIST: u32 = 0u32
+priv const IN_BYTES: u32 = 2u32
+
+// As `recent` has them.
+priv const PLACE_NAMES: [str; 3] = ["PACKET_LIST", "PACKET_DETAILS", "PACKET_BYTES"]
+priv const WAY_NAMES: [str; 4] = ["DISPLAY_FILTER", "HEX_VALUE", "STRING", "REGEX"]
+priv const WIDTH_NAMES: [str; 3] = ["NARROW_AND_WIDE", "NARROW", "WIDE"]
+
+/// What is looked for: it is there again the next time.
+@derive(Eq)
+pub struct Sought {
+    text: str = ""
+    place: u32 = 0u32
+    how: u32 = 0u32
+    wide: u32 = 0u32
+    case: bool = false
+    back: bool = false
+    many: bool = false
+    /// In the packet that is selected only. Then `how` is one of the last two.
+    inside: bool = false
+    /// `how` before that.
+    how_before: u32 = 0u32
+    /// What the library said of the text: whether it can be looked for.
+    good: bool = false
+    /// What was counted, how many of the packets have been looked at, and where it was found.
+    counted: str = ""
+    all: bool = false
+    found: Vec<u32> = []
+    /// The text and the packet that the lines in `App.hits_in` are for.
+    seen: str = ""
+}
+
+/// Everything that a count depends on.
+priv fn Sought.key(q: Sought) -> str { "${q.how} ${q.place} ${q.wide} ${q.case} ${q.text}" }
+priv fn Sought.is_text(q: Sought) -> bool { q.how >= BY_STRING }
+
+/// What can be chosen now: where, the width of letters, and the four ticks. `one`: exactly one packet is selected.
+pub fn Sought.can(q: Sought, one: bool) -> (bool, bool, [bool; 4]) {
+    let place = q.is_text() && !q.inside
+    (place, q.how == BY_STRING && q.place == IN_BYTES && !q.inside, [q.is_text(), !q.inside, !q.inside && ((q.is_text() && q.place != IN_LIST) || q.how == BY_HEX), one])
+}
+
+/// “3 of 17” when the packet selected is one of them, otherwise how many there are.
+pub fn found_words(found: Vec<u32>, all: bool, frame: u32) -> str {
+    if found.len() == 0u64 && all { return "Not found" }
+    let more = if all { "" } else { "…" }
+    let a: u64 = 0u64
+    let b = found.len()
+    while a < b { let mid = (a + b) / 2u64; if found[mid] < frame { a = mid + 1u64 } else { b = mid } }
+    if a < found.len() && found[a] == frame { return "${a + 1u64} of ${found.len()}$more" }
+    if found.len() == 1u64 { "1 match$more" } else { "${found.len()} matches$more" }
+}
+
+pub fn Sought.slip(q: Sought, one: bool) -> vamptap.slip.Slip {
+    let (place, wide, ticks) = q.can(one)
+    let on = [q.case, q.back, q.many, q.inside]
+    let options = vamptap.slip.ticks("ticks", "Options", [(TICKS[k], on[k]) for k in 0u64..4u64])
+    options.can = [ticks[k] for k in 0u64..4u64]
+    let ways: Vec<str> = if q.inside { [WAYS[2].clone(), WAYS[3].clone()] } else { [w.clone() for w in WAYS] }
+    vamptap.slip.Slip.new("find", [
+        vamptap.slip.choice("place", [x.clone() for x in FIND_PLACES], q.place, place)
+        vamptap.slip.choice("how", ways, if q.inside { q.how - BY_STRING } else { q.how })
+        vamptap.slip.field("text", if q.how == BY_FILTER { "Enter a display filter …" } else { "" }, q.text, 0.0, q.how < BY_STRING)
+        vamptap.slip.choice("wide", [x.clone() for x in WIDTHS], q.wide, wide)
+        move options
+        vamptap.slip.press("find", "Find", q.good && q.text.len() > 0u64)
+    ])
+}
+
+/// Something was typed or chosen in it.
+pub fn Front.find_changed(mut f: Front, mut p: vamptap.slip.Slip, typed: bool) {
+    let old = f.app.sought.clone()
+    let q = old.clone()
+    q.text = p.text("text")
+    q.place = p.choice("place")
+    q.how = p.choice("how") + (if old.inside { BY_STRING } else { 0u32 })
+    q.wide = p.choice("wide")
+    q.case = p.ticked("ticks", 0u64)
+    q.back = p.ticked("ticks", 1u64)
+    q.many = p.ticked("ticks", 2u64)
+    q.inside = p.ticked("ticks", 3u64)
+    if q.inside && !old.inside { q.how_before = q.how; if !q.is_text() { q.how = BY_STRING } }
+    if !q.inside && old.inside { q.how = q.how_before }
+    for (name, was, now) in [
+        ("gui.search_in", PLACE_NAMES[old.place.to_u64()], PLACE_NAMES[q.place.to_u64()]), ("gui.search_char_set", WIDTH_NAMES[old.wide.to_u64()], WIDTH_NAMES[q.wide.to_u64()])
+        ("gui.search_case_sensitive", truth(old.case), truth(q.case)), ("gui.search_reverse_dir", truth(old.back), truth(q.back)), ("gui.search_multiple_occurs", truth(old.many), truth(q.many))
+    ] { if was != now { f.app.set(name, now) } }
+    if !q.inside && q.how != old.how { f.app.set("gui.search_type", WAY_NAMES[q.how.to_u64()]) }
+    f.app.sought = move q
+    f.app.find_fits(mut p)
+    if !typed {
+        // The choices depend on one another: the line is made anew around the text that is being typed.
+        let text = std.mem.replace(mut p.parts[2u64].text, ui.TextField {})
+        let next = f.app.sought.slip(f.app.looks_at_one())
+        next.parts[2u64].text = move text
+        p = move next
+    }
+}
+
+/// What was found belongs to what was looked for. Asks what the library thinks of the text now.
+pub fn App.find_fits(mut s: App, mut p: vamptap.slip.Slip) {
+    let q = s.sought.clone()
+    if q.counted.len() > 0u64 && q.counted != q.key() { s.sought.counted = ""; s.sought.found = []; s.sought.all = false }
+    if q.text.len() == 0u64 || !q.inside { s.hits_in = []; s.found_at = .None; s.sought.seen = "" }
+    s.sought.good = q.text.len() > 0u64 && q.how == BY_STRING
+    p.enable("find", s.sought.good)
+    p.wrong("text", false)
+    if q.text.len() == 0u64 { return }
+    if q.how != BY_STRING { s.asks.push(.Do { win: 0u32, verb: "find.check", keys: [q.how.to_u64()], value: q.text.clone() }) }
+    if q.inside { s.look_inside() }
+}
+
+priv fn truth(b: bool) -> str { if b { "TRUE" } else { "FALSE" } }
+
+/// The lines of the packet selected that match.
+priv fn App.look_inside(mut s: App) {
+    let q = s.sought.clone()
+    if s.pick_at(s.row) is .Some(i) && s.looks_at_one() { s.sought.seen = "${i + 1u64} ${q.key()}"; s.asks.push(.Do { win: 0u32, verb: "find.inside", keys: [i + 1u64, if q.how == BY_REGEX { 1u64 } else { 0u64 }, if q.case { 1u64 } else { 0u64 }], value: q.text }) }
+}
+
+/// Return, or the button. True: the bar stays open.
+pub fn Front.find_go(mut f: Front, back: bool) {
+    let q = f.app.sought.clone()
+    if q.text.len() == 0u64 { return }
+    if q.inside { f.app.step_inside(back); return }
+    if !q.good { return }
+    f.asks.push(.Find { text: q.text.clone(), place: q.place.to_u8(), how: q.how.to_u8(), wide: q.wide.to_u8(), case: q.case, back: q.back != back, many: q.many, inside: false })
+    if q.counted != q.key() {
+        f.app.sought.counted = q.key()
+        f.app.sought.found = []
+        f.app.sought.all = false
+        f.asks.push(.Do { win: 0u32, verb: "find.count", keys: [1u64, q.how.to_u64(), q.place.to_u64(), q.wide.to_u64(), if q.case { 1u64 } else { 0u64 }], value: q.text })
+    }
+}
+
+/// To the next line that matches, or the one before, and round.
+priv fn App.step_inside(mut s: App, back: bool) {
+    let q = s.sought.clone()
+    let now = if s.pick_at(s.row) is .Some(i) { "${i + 1u64} ${q.key()}" } else { "" }
+    // A new search goes to the first one by itself.
+    if q.seen != now { s.look_inside(); return }
+    let n = s.hits_in.len()
+    if n == 0u64 { return }
+    let at = s.found_at ?? 0u64
+    let to = if back { (at + n - 1u64) % n } else { (at + 1u64) % n }
+    let hits = s.hits_in.clone()
+    s.pick_line(hits[to].to_u64())
+    s.found_at = .Some(to)
+}
+
+/// Find Next and Find Previous. While the bar is closed they only open it.
+pub fn Front.find_again(mut f: Front, back: bool) {
+    if !f.app.sought.inside && f.app.sought.back != back { f.app.sought.back = back; f.app.set("gui.search_reverse_dir", truth(back)) }
+    if !(f.app.slip is .Some((.Find, _))) { f.open_slip(.Find); return }
+    let q = f.app.sought.clone()
+    if q.inside { f.app.step_inside(back) } else { f.find_go(false) }
+}
+
+/// The bar opens. `text`: the filter to look for, from a menu.
+pub fn Front.find_opens(mut f: Front) -> vamptap.slip.Slip {
+    if f.app.sought.inside && !f.app.looks_at_one() { f.app.sought.inside = false; f.app.sought.how = f.app.sought.how_before }
+    let p = f.app.sought.slip(f.app.looks_at_one())
+    f.app.find_fits(mut p)
+    p
+}
+
+/// The bar is closed: nothing is lit any more.
+pub fn App.find_closes(mut s: App) {
+    if s.sought.inside { s.sought.inside = false; s.sought.how = s.sought.how_before }
+    s.sought.counted = ""
+    s.sought.found = []
+    s.sought.seen = ""
+    s.hits_in = []
+    s.found_at = .None
+}
+
+/// After every step: another packet may be selected now.
+pub fn App.find_follows(mut s: App) {
+    if !(s.slip is .Some((.Find, _))) { return }
+    let one = s.looks_at_one() && s.picks.len() > 0u64
+    let q = s.sought.clone()
+    if q.inside && !one { s.sought.inside = false; s.sought.how = q.how_before; s.sought.seen = ""; s.hits_in = []; s.found_at = .None }
+    let note = ""
+    if q.inside && one {
+        let now = if s.pick_at(s.row) is .Some(i) { "${i + 1u64} ${q.key()}" } else { "" }
+        // Its lines have to be here first.
+        if q.text.len() > 0u64 && q.seen != now && s.facts.len() > 0u64 { s.look_inside() }
+        if q.text.len() > 0u64 && q.seen == now && q.good { note = if s.hits_in.len() == 0u64 { "Not found" } else { "${(s.found_at ?? 0u64) + 1u64} of ${s.hits_in.len()}" } }
+    } else if q.counted.len() > 0u64 { note = found_words(q.found, q.all, if s.looks_at_one() && s.pick_at(s.row) is .Some(i) { (i + 1u64).to_u32() } else { 0u32 }) }
+    let (place, wide, ticks) = s.sought.can(one)
+    let good = s.sought.good
+    let left = !s.sought.inside && q.inside
+    if left { let next = s.sought.slip(one); s.slip = .Some((SlipOf.Find, move next)) }
+    let had = std.mem.replace(mut s.slip, Option<(SlipOf, vamptap.slip.Slip)>.None)
+    if move had is .Some((of, p)) {
+        let slip = move p
+        slip.note = note
+        slip.enable("place", place)
+        slip.enable("wide", wide)
+        slip.enable("find", good)
+        slip.parts[4u64].can = [ticks[k] for k in 0u64..4u64]
+        s.slip = .Some((move of, move slip))
+    }
+}
+
+/// What the library says about it: `find.check`, `find.count`, `find.inside`.
+pub fn App.find_heard(mut s: App, verb: str, text: str) {
+    let cut = text.find("\n") ?? text.len()
+    let first = text[0u64..cut].clone()
+    let rest = text[min64(cut + 1u64, text.len())..text.len()].clone()
+    let q = s.sought.clone()
+    match verb {
+        // `HOW 1`, then the text it is about.
+        "find.check" => {
+            if rest != q.text || first[0u64..1u64] != "${q.how}" { return }
+            s.sought.good = first.ends_with("1")
+            let had = std.mem.replace(mut s.slip, Option<(SlipOf, vamptap.slip.Slip)>.None)
+            if move had is .Some((of, p)) { let slip = move p; slip.wrong("text", !s.sought.good); s.slip = .Some((move of, move slip)) }
+        }
+        // `more` or `all`, and the numbers of packets; then what was looked for.
+        "find.count" => {
+            if rest != q.counted { return }
+            for w in first.split(" ") { if number(w) is .Some(n) { s.sought.found.push(n.to_u32()) } }
+            if first.starts_with("all") { s.sought.all = true }
+        }
+        // The packet and its lines.
+        "find.inside" => {
+            let words = first.split(" ")
+            if !q.inside || !q.seen.starts_with("${words[0u64]} ") || rest != q.text { return }
+            s.hits_in = []
+            for w in words[1u64..words.len()] { if number(w) is .Some(n) && n < s.tree.nodes.len() && !s.tree.nodes[n].hidden { s.hits_in.push(n.to_u32()) } }
+            s.found_at = .None
+            if s.hits_in.len() > 0u64 { let k = s.hits_in[0u64].to_u64(); s.pick_line(k); s.found_at = .Some(0u64) }
+        }
+        _ => {}
+    }
+}
+
+/// The settings it keeps. False when it is none of them.
+pub fn App.find_setting(mut s: App, name: str, value: str) -> bool {
+    let on = value == "TRUE" || value == "true"
+    match name {
+        "gui.search_in" => { s.sought.place = find_place_of(PLACE_NAMES[..], value) }
+        "gui.search_char_set" => { s.sought.wide = find_place_of(WIDTH_NAMES[..], value) }
+        "gui.search_type" => { let k = find_place_of(WAY_NAMES[..], value); if s.sought.inside { s.sought.how_before = k } else { s.sought.how = k } }
+        "gui.search_case_sensitive" => { s.sought.case = on }
+        "gui.search_reverse_dir" => { s.sought.back = on }
+        "gui.search_multiple_occurs" => { s.sought.many = on }
+        _ => { return false }
+    }
+    true
+}
+priv fn find_place_of(list: [str], value: str) -> u32 { for k in 0u64..list.len() { if list[k] == value { return k.to_u32() } }; 0u32 }
+
+test "how many were found, and which of them this is" {
+    assert found_words([], true, 5u32) == "Not found" && found_words([], false, 5u32) == "0 matches…"
+    let v: Vec<u32> = [3u32, 9u32, 20u32]
+    assert found_words(v, true, 9u32) == "2 of 3" && found_words(v, true, 10u32) == "3 matches" && found_words(v, false, 0u32) == "3 matches…"
+    let one: Vec<u32> = [4u32]
+    assert found_words(one, true, 0u32) == "1 match"
+}
+
+test "what can be chosen depends on how is looked for" {
+    let (a, b, c) = Sought { how: BY_FILTER }.can(true)
+    assert !a && !b && !c[0] && c[1] && !c[2] && c[3]
+    let (a, b, c) = Sought { how: BY_HEX }.can(false)
+    assert !a && !b && !c[0] && c[2] && !c[3]
+    let (a, b, c) = Sought { how: BY_STRING, place: IN_BYTES }.can(true)
+    assert a && b && c[0] && c[2]
+    let (a, b, c) = Sought { how: BY_REGEX, place: IN_LIST }.can(true)
+    assert a && !b && c[0] && !c[2]
+    let (a, b, c) = Sought { how: BY_STRING, place: IN_BYTES, inside: true }.can(true)
+    assert !a && !b && c[0] && !c[1] && !c[2] && c[3]
+}

@@ -1,0 +1,731 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// RTP and IAX2 streams packet by packet. Ledger: D-TEL-20 to 37, D-TEL-87 to 100. Made of: Table and Graph.
+// What it can do is from Wireshark's ui/qt/rtp_analysis_dialog.cpp and iax2_analysis_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Wireshark has a tab for each stream and one for the graph. Here the streams are a list at the left, the sums of the current one
+// stand below it, and its packets and the graph are on show together. What the desk sends is described in
+// src/gui/desk/stream_analysis.blood.
+
+namespace vamptap.screen.stream_analysis
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "RtpAnalysisDialog"
+
+/// One stream as its table came: its key, Wireshark's name for it, and its packets unless they are on show.
+pub struct Stream { key: u64, name: str, sheet: vamptap.data.Sheet }
+
+pub struct State {
+    streams: vamptap.pane.Pane
+    packets: vamptap.pane.Pane
+    graph: vamptap.graph.State
+    list: Vec<Stream>
+    /// The stream whose packets are on show, 0 for none, and the streams that are not in the graph.
+    now: u64
+    off: Vec<u64>
+    menu: vamptap.menu.State
+    button: str
+    trouble: str
+}
+
+pub enum Act {
+    Streams { act: vamptap.table.Act }
+    Packets { act: vamptap.table.Act }
+    Graph { act: vamptap.graph.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    /// ⌫
+    Erase
+}
+
+/// Where the sums begin among the columns of the list of streams.
+priv const SUMS_AT: u64 = 7u64
+priv const LINE: f32 = 21.0
+/// The entries of the graph's own menu are numbered from here on.
+priv const M_GRAPH: u32 = 100u32
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let left = vamptap.pane.Pane.new("streams", vamptap.window.inside().child("both").child("left"))
+    left.table.places = [
+        vamptap.table.Place { id: "on", w: 28.0, shown: true }, vamptap.table.Place { id: "number", w: 34.0, shown: true }
+        vamptap.table.Place { id: "from", w: 0.0, shown: true }, vamptap.table.Place { id: "to", w: 0.0, shown: true }
+    ]
+    left.table.sort = [vamptap.table.Sort { column: "number", down: false }]
+    left.table.more = stream_entries(false, false)
+    let right = vamptap.pane.Pane.new("packets", vamptap.window.inside().child("both").child("right"))
+    right.table.copies = .Values
+    right.table.wide = "status"
+    right.table.many = false
+    let iax = about.starts_with("iax2")
+    let s = State { streams: move left, packets: move right, graph: vamptap.graph.State.new(.Rtp), list: [], now: 0u64, off: [], menu: vamptap.menu.State.new(), button: "", trouble: "" }
+    vamptap.windows.Opened {
+        state: move s, title: name_of(iax), about: here.file.clone(), w: 1180.0, h: 760.0
+        report: if iax { "iax2,analysis${about[4u64..about.len()]}" } else if about.is_empty() { "rtp,analysis" } else { "rtp,analysis,$about" }
+    }
+}
+priv fn name_of(iax: bool) -> str { if iax { "IAX2 Stream Analysis" } else { "RTP Stream Analysis" } }
+
+// ----------------------------------------------------------------------------
+// The streams
+// ----------------------------------------------------------------------------
+
+/// The row of the current stream in the list.
+priv fn here_now(s: State) -> Option<u64> {
+    for r in 0u64..s.streams.sheet.len() { if s.streams.sheet.keys[r] == s.now { return .Some(r) } }
+    .None
+}
+priv fn cell(s: State, row: u64, id: str) -> str { if s.streams.sheet.column(id) is .Some(c) { s.streams.sheet.words(row, c) } else { "" } }
+priv fn count(s: State, row: u64, id: str) -> f64 { if s.streams.sheet.column(id) is .Some(c) { s.streams.sheet.num(row, c) } else { 0.0 } }
+priv fn is_iax(s: State, row: u64) -> bool { cell(s, row, "kind") == "IAX2" }
+/// The keys of the RTP streams among these, which other windows take.
+priv fn rtp_of(s: State, keys: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in 0u64..s.streams.sheet.len() { if among(keys, s.streams.sheet.keys[r]) && !is_iax(s, r) { out.push(s.streams.sheet.keys[r]) } }
+    out
+}
+
+priv fn among(keys: [u64], key: u64) -> bool { for k in keys { if k == key { return true } }; false }
+
+/// Shows the packets of another stream.
+priv fn change_to(mut s: State, here: vamptap.windows.Here, key: u64) {
+    if key == s.now && s.packets.filled { return }
+    let k: Option<u64> = .None
+    for i in 0u64..s.list.len() { if s.list[i].key == key { k = .Some(i) } }
+    let .Some(i) = k else { return }
+    let sheet = std.mem.replace(mut s.list[i].sheet, vamptap.data.Sheet.new([]))
+    let old = std.mem.replace(mut s.packets.sheet, vamptap.data.Sheet.new([]))
+    for j in 0u64..s.list.len() { if s.list[j].key == s.now && j != i { s.list[j].sheet = move old; break } }
+    let changed = s.now != key
+    s.now = key
+    if changed { s.packets.table.picked.clear(); s.packets.table.current = .None; s.packets.table.top = 0.0 }
+    let r = rooms(s, here)
+    s.packets.take(here, ui.Rect { x: 0.0, y: 0.0, w: r.right, h: r.table }, move sheet)
+}
+
+/// Lines of streams that are switched off leave the graph.
+priv fn show_lines(mut s: State) {
+    let keys: Vec<(u64, bool)> = []
+    for p in s.graph.panes { for c in p.curves { keys.push((c.key, !has_family(s.off, c.key))) } }
+    for (key, on) in keys { s.graph.show(key, on) }
+}
+/// The lowest two bits of a line's key say which of its stream's lines it is.
+priv fn has_family(set: Vec<u64>, key: u64) -> bool { for k in set { if (k >> 2u64) == (key >> 2u64) { return true } }; false }
+
+// ----------------------------------------------------------------------------
+// Drawing
+// ----------------------------------------------------------------------------
+
+priv struct Rooms { left: f32, list: f32, right: f32, table: f32, plot: f32 }
+/// How the window is divided.
+priv fn rooms(s: State, here: vamptap.windows.Here) -> Rooms {
+    let box = vamptap.window.room(here)
+    let left: f32 = if here.w < 1000.0 { 290.0 } else { 344.0 }
+    let sums = sums_of(s).len().to_f32() * LINE + 52.0
+    let list = vamptap.fmax(box.h - sums, vamptap.fmin(box.h, 94.0))
+    let plot = (box.h * 0.46).floor()
+    Rooms { left, list, right: vamptap.fmax(box.w - left - 1.0, 0.0), table: vamptap.fmax(box.h - plot - 1.0, 0.0), plot }
+}
+
+/// The sums of the current stream: names and texts.
+priv fn sums_of(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(r) = here_now(s) else { return out }
+    for c in SUMS_AT..s.streams.sheet.columns.len() {
+        let words = s.streams.sheet.words(r, c)
+        if words.len() > 0u64 { out.push((s.streams.sheet.columns[c].title.clone(), words)) }
+    }
+    out
+}
+
+priv fn draw_sums(s: State, mut v: ui.View<Act>, l: vamptap.Look, w: f32) {
+    let .Some(r) = here_now(s) else { return }
+    let small = vamptap.face(12.0, ui.FACE_REGULAR)
+    let strong = vamptap.face(12.0, ui.FACE_MEDIUM)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: l.line })
+    v.row("name", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 14.0, right: 14.0 } }) }) { mut v =>
+        let ink = if r < s.streams.sheet.ink.len() { vamptap.graph.ink_of(s.streams.sheet.ink[r], l).0 } else { l.soft }
+        v.col("sign", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { bg: .Some(ink), radius: 4.5 }) }) { mut _v => }
+        v.text("which", "Stream ${cell(s, r, "number")}", v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.5, ui.FACE_SEMIBOLD) }))
+        v.text("kind", cell(s, r, "kind"), v.style(ui.Style { color: .Some(l.soft), font: small }))
+    }
+    for (name, words) in sums_of(s) {
+        // What is not as it should be: packets that never came, and those out of order.
+        let odd = (name == "Lost" && !words.starts_with("0 ")) || (name == "Seq Errs" && words != "0")
+        v.row("sum-$name", ui.Box { w: .Fill, h: .Fixed(LINE), align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 14.0, right: 14.0 } }) }) { mut v =>
+            v.text("name", name, v.style(ui.Style { color: .Some(l.soft), font: small }))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            v.text("value", vamptap.graph.fitted(mut v, words, strong, w - 120.0), v.style(ui.Style { color: .Some(if odd { l.bad } else { l.text }), font: strong }))
+        }
+    }
+}
+
+priv fn facts(s: State) -> Vec<str> {
+    if s.graph.found() is .Some(_) { return [s.graph.hint()] }
+    let .Some(r) = here_now(s) else { return [] }
+    let out: Vec<str> = [vamptap.pane.counted(s.packets.sheet.len(), "packet", "packets")]
+    let odd = count(s, r, "problems").to_u64()
+    out.push(if odd == 0u64 { "no problems" } else { vamptap.pane.counted(odd, "problem", "problems") })
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.list.len() > 0u64
+    let odd = if here_now(s) is .Some(r) { count(s, r, "problems") > 0.0 } else { false }
+    let at = s.packets.table.current is .Some(_)
+    let rtp = rtp_of(s, s.streams.sheet.keys.view_of()).len() > 0u64
+    let m = rooms(s, here)
+    v.key(.Backspace, ui.Mods {}, .Erase)
+    v.key(.Delete, ui.Mods {}, .Erase)
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: facts(s), trouble: s.trouble.clone()
+        actions: [
+            vamptap.window.menu("stream", "Stream", any), vamptap.window.menu("export", "Export", any), vamptap.window.menu("filter", "Prepare Filter", any)
+            vamptap.window.menu("play", "Play Streams", rtp), vamptap.window.press("next", "Next Problem", odd), vamptap.window.press("go", "Go to Packet", at)
+        ]
+    }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if !any { vamptap.window.empty(mut v, "none", l, why(s, here)); return }
+        v.row("both", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(m.left), h: .Fill }) { mut v =>
+                s.streams.draw(mut v, l, m.left, m.list, |move act| -> Act { .Streams { act } })
+                v.col("sums", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_sums(s, mut v, l, m.left) }
+            }
+            v.col("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+            v.col("right", ui.Box { w: .Fixed(m.right), h: .Fill }) { mut v =>
+                s.packets.draw(mut v, l, m.right, m.table, |move act| -> Act { .Packets { act } })
+                v.col("split", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+                v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, m.right, m.plot) })
+            }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        s.streams.draw_menu(mut v, l, |move act| -> Act { .Streams { act } })
+        s.packets.draw_menu(mut v, l, |move act| -> Act { .Packets { act } })
+        let list = entries_of(s)
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list, s.menu, l) })
+    })
+}
+
+/// Why there is nothing to see.
+priv fn why(s: State, here: vamptap.windows.Here) -> str {
+    if here.file.is_empty() { return "No capture is open." }
+    if !s.streams.filled { return "Reading the packets …" }
+    if s.streams.sheet.note.len() > 0u64 { return s.streams.sheet.note.clone() }
+    if here.filter.len() > 0u64 { "No stream is chosen, or the filter hides it." } else { "No stream is chosen. RTP Streams and VoIP Calls can send some here." }
+}
+
+// ----------------------------------------------------------------------------
+// Menus
+// ----------------------------------------------------------------------------
+
+priv fn e(verb: str, words: str, key: str, on: bool) -> (str, str, str, bool) { (verb.clone(), words.clone(), key.clone(), on) }
+/// The menus of the foot: verb, words, key, whether it can be used.
+priv fn entries(s: State) -> Vec<(str, str, str, bool)> {
+    let any = s.list.len() > 0u64
+    let iax = if here_now(s) is .Some(r) { is_iax(s, r) } else { false }
+    match s.button {
+        "stream" => [
+            e("others", "Add the Same Session's Streams, Both Ways", "", rtp_of(s, s.streams.sheet.keys.view_of()).len() > 0u64), e("remove", "Remove from List", if std.os.target() is .MacOs { "⌫" } else { "Del" }, any)
+        ]
+        "export" => {
+            let out = [
+                e("csv.one", "This Stream as CSV …", "", any), e("csv.all", "All Streams as CSV …", "", any), e("", "", "", false)
+                e("graph.pdf", "Graph as PDF …", "", any), e("graph.png", "Graph as PNG …", "", any), e("graph.bmp", "Graph as BMP …", "", any), e("graph.jpeg", "Graph as JPEG …", "", any)
+            ].to_vec()
+            if iax {
+                out.push(e("", "", "", false))
+                out.push(e("audio.both", "Sound of Both Directions as Sun Audio …", "", true))
+                out.push(e("audio.au", "Sound of This Direction as Sun Audio …", "", true))
+                out.push(e("audio.raw", "Sound of This Direction as It Came …", "", true))
+            }
+            out
+        }
+        "filter" => [e("filter.one", "This Stream", "", any), e("filter.all", "All Streams", "", any)]
+        "play" => [e(vamptap.voice.PLAY[0u64].0, vamptap.voice.PLAY[0u64].1, "", any), e(vamptap.voice.PLAY[1u64].0, vamptap.voice.PLAY[1u64].1, "", any), e(vamptap.voice.PLAY[2u64].0, vamptap.voice.PLAY[2u64].1, "", any)]
+        _ => []
+    }
+}
+priv fn entries_of(s: State) -> Vec<vamptap.menu.Entry> { if s.button == "graph" { s.graph.menu(M_GRAPH) } else { vamptap.voice.menu_of(entries(s)) } }
+
+/// The window's own entries of the menu of a stream.
+priv fn stream_entries(some: bool, rtp: bool) -> Vec<vamptap.table.Entry> {
+    let play: Vec<vamptap.table.Entry> = []
+    for (verb, words, _) in vamptap.voice.PLAY { play.push(vamptap.table.Entry { verb: verb.clone(), label: words.clone(), on: rtp }) }
+    [
+        vamptap.table.Entry { verb: "filter", label: "Prepare Filter", on: some }, vamptap.table.Entry { label: "Play Streams", under: move play, on: rtp }
+        vamptap.table.Entry { verb: "others", label: "Add the Same Session's Streams", on: rtp }, vamptap.table.Entry { verb: "remove", label: "Remove from List", keys: if std.os.target() is .MacOs { "⌫" } else { "Del" }, on: some }
+    ]
+}
+
+// ----------------------------------------------------------------------------
+// Files
+// ----------------------------------------------------------------------------
+
+/// A number as Wireshark writes it to such a file: as short as it can be without losing anything.
+priv fn put_num(mut o: std.bytes.Bytes, n: f64) {
+    let t = "$n"
+    o.push_str(if t.ends_with(".0") { t[0u64..t.len() - 2u64] } else { t })
+}
+/// The packets of one stream. RTP: the packet, its sequence number, delta, jitter, skew, bandwidth, marker and status; IAX2: the
+/// packet, delta, jitter, bandwidth, status and length.
+priv fn put_rows(mut o: std.bytes.Bytes, s: vamptap.data.Sheet) {
+    for r in 0u64..s.len() {
+        for c in 0u64..s.columns.len() {
+            if c > 0u64 { o.push_byte(44u8) }
+            let id = s.columns[c].id
+            if id == "marker" { o.push_str(if s.bytes(r, c).len() > 0u64 { "\"SET\"" } else { "\"\"" }) }
+            else if id == "status" { let t = s.words(r, c); o.push_byte(34u8); o.push_str(if t == "✓" { "OK" } else { t }); o.push_byte(34u8) }
+            else { put_num(mut o, s.num(r, c)) }
+        }
+        o.push_byte(10u8)
+    }
+}
+/// One stream as saveCsv() of the two windows writes it. `last`: no other one follows.
+priv fn put_stream(mut o: std.bytes.Bytes, sheet: vamptap.data.Sheet, name: str, all: bool, last: bool) {
+    let rtp = sheet.column("sequence") is .Some(_)
+    if rtp && o.len() == 0u64 { for c in 0u64..sheet.columns.len() { if c > 0u64 { o.push_byte(44u8) }; o.push_str("\"${sheet.columns[c].title}\"") }; o.push_byte(10u8) }
+    o.push_str(if rtp { "\"$name\"\n" } else { "$name\n" })
+    put_rows(mut o, sheet)
+    if all && (rtp || !last) { o.push_byte(10u8) }
+}
+priv fn csv(s: State, all: bool) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(65536u64)
+    for k in 0u64..s.list.len() {
+        if s.list[k].key == s.now { put_stream(mut o, s.packets.sheet, s.list[k].name, all, k + 1u64 == s.list.len()) }
+        else if all { put_stream(mut o, s.list[k].sheet, s.list[k].name, all, k + 1u64 == s.list.len()) }
+    }
+    o.view_of().to_vec()
+}
+
+// ----------------------------------------------------------------------------
+// What is done
+// ----------------------------------------------------------------------------
+
+priv fn ask(here: vamptap.windows.Here, verb: str, move keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } } }
+
+/// The next packet below the current one with something to say about it, from the top again after the last one.
+priv fn next_problem(mut s: State) {
+    let t = s.packets.table
+    let .Some(c) = s.packets.sheet.column("status") else { return }
+    let n = t.seen.len()
+    let from: u64 = 0u64
+    if t.current is .Some(key) { for k in 0u64..n { if s.packets.sheet.keys[t.seen[k].to_u64()] == key { from = k + 1u64 } } }
+    for k in 0u64..n {
+        let row = t.seen[(from + k) % n].to_u64()
+        if s.packets.sheet.words(row, c) == "✓" { continue }
+        let key = s.packets.sheet.keys[row]
+        s.packets.table.select(s.packets.sheet, key)
+        return
+    }
+}
+
+priv fn frame_now(s: State) -> u32 { if s.packets.table.current is .Some(key) { (key & 0xFFFFFFFFu64).to_u32() } else { 0u32 } }
+
+priv fn run(mut s: State, here: vamptap.windows.Here, verb: str, picked: [u64]) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    let all = s.streams.sheet.keys.clone()
+    match verb {
+        "next" => { next_problem(mut s); s.graph.pick(frame_now(s)); [] }
+        "go" => { let n = frame_now(s); if n == 0u32 { [] } else { [.Go { frame: n, field: "" }] } }
+        "others" => [ask(here, "others", [], "")]
+        "remove" => { let k = if picked.len() > 0u64 { picked.to_vec() } else { [s.now].to_vec() }; [ask(here, "order", [], vamptap.voice.order("remove", k.view_of()))] }
+        "filter" => [ask(here, "prepare.is", picked.to_vec(), "")]
+        "filter.one" => [ask(here, "prepare.is", [s.now], "")]
+        "filter.all" => [ask(here, "prepare.is", move all, "")]
+        "csv.one" | "csv.all" => [.Save { verb: "saved", name: if iax_now(s) { "IAX2 Packet Data.csv" } else { "RTP Packet Data.csv" }, bytes: csv(s, verb == "csv.all") }]
+        "audio.both" | "audio.au" => [.Choose { verb: verb.clone(), save: true, name: "Saved RTP Audio.au" }]
+        "audio.raw" => [.Choose { verb: "audio.raw", save: true, name: "Saved RTP Audio.raw" }]
+        _ => {
+            if verb.starts_with("graph.") {
+                let m = rooms(s, here)
+                let form = verb[6u64..verb.len()]
+                return if form == "pdf" { [.Save { verb: "saved", name: "Untitled.pdf", bytes: s.graph.pdf("${here.title}: ${here.file}", m.right, m.plot) }] } else { [.Picture { verb: "saved", name: "Untitled.$form", of: .Graph { s: s.graph.clone() }, w: m.right, h: m.plot }] }
+            }
+            // The menu of the foot is about all streams, that of the list about the chosen ones.
+            let keys = rtp_of(s, if picked.len() > 0u64 { picked } else { all.view_of() })
+            vamptap.voice.handed(verb, keys)
+        }
+    }
+}
+priv fn iax_now(s: State) -> bool { if here_now(s) is .Some(r) { is_iax(s, r) } else { false } }
+
+/// The switches in the list say which streams are in the graph.
+priv fn read_switches(mut s: State) {
+    let .Some(c) = s.streams.sheet.column("on") else { return }
+    let off: Vec<u64> = []
+    for r in 0u64..s.streams.sheet.len() { if !vamptap.table.is_on(std.bytes.of_str(s.streams.sheet.words(r, c, true))) { off.push(s.streams.sheet.keys[r]) } }
+    if off == s.off { return }
+    s.off = move off
+    show_lines(mut s)
+}
+
+/// What the graph wants of the window.
+priv fn wants(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, key } => {
+                for k in 0u64..s.list.len() { if (s.list[k].key >> 2u64) == (key >> 2u64) { let to = s.list[k].key; choose_stream(mut s, here, to); break } }
+                let row: Option<u64> = .None
+                for k in s.packets.sheet.keys { if (k & 0xFFFFFFFFu64) == frame.to_u64() { row = .Some(k); break } }
+                if row is .Some(k) { s.packets.table.select(s.packets.sheet, k) }
+                s.graph.pick(frame)
+                out.push(.Go { frame, field: "" })
+            }
+            .Menu { x, y, .. } => { s.button = "graph"; s.menu.open_at(x, y) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Another stream is current, in the list too.
+priv fn choose_stream(mut s: State, here: vamptap.windows.Here, key: u64) {
+    s.streams.table.select(s.streams.sheet, key)
+    change_to(mut s, here, key)
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let m = rooms(s, here)
+    match move act {
+        .Streams { act } => {
+            if act is .Letters { text } && s.streams.table.find.is_empty() { let c = command(text); if c.len() > 0u64 { return run(mut s, here, c, []) } }
+            let was = s.now
+            let out: Vec<vamptap.windows.Effect> = []
+            for x in move s.streams.hear(here, ui.Rect { x: 0.0, y: 0.0, w: m.left, h: m.list }, move act) { out.push(move x) }
+            for (verb, keys) in move s.streams.asked() { for x in move run(mut s, here, verb, keys) { out.push(move x) } }
+            read_switches(mut s)
+            if s.streams.table.current is .Some(key) && key != was { change_to(mut s, here, key) }
+            settle(mut s)
+            out
+        }
+        .Packets { act } => {
+            if act is .Letters { text } && s.packets.table.find.is_empty() { let c = command(text); if c.len() > 0u64 { return run(mut s, here, c, []) } }
+            let out = s.packets.hear(here, ui.Rect { x: 0.0, y: 0.0, w: m.right, h: m.table }, move act)
+            s.graph.pick(frame_now(s))
+            out
+        }
+        .Graph { act } => { s.graph.hear(move act); wants(mut s, here) }
+        .Erase => { if !s.streams.table.focused { return [] }; let k = s.streams.table.selection(s.streams.sheet); run(mut s, here, "remove", k) }
+        .Foot { id, at } => {
+            if id == "next" || id == "go" { return run(mut s, here, id, []) }
+            s.button = id
+            s.menu.open_under(at)
+            []
+        }
+        .Menu { act } => {
+            let list = entries_of(s)
+            let .Some(k) = s.menu.hear(list, act) else { return [] }
+            if s.button == "graph" { if s.graph.chosen(k, M_GRAPH) is .Some(d) { s.graph.run(d) }; return wants(mut s, here) }
+            let verb = entries(s)[k.to_u64()].0.clone()
+            run(mut s, here, verb, [])
+        }
+    }
+}
+/// Letters that are commands here. Once something is looked for in a table, they are letters again.
+priv fn command(text: str) -> str { match text { "g" => "go", "n" => "next", _ => "" } }
+
+/// What can be done with the chosen streams.
+priv fn settle(mut s: State) {
+    let k = s.streams.table.selection(s.streams.sheet)
+    s.streams.table.more = stream_entries(k.len() > 0u64, rtp_of(s, k.view_of()).len() > 0u64)
+}
+
+/// The key and the name at the head of a table's note.
+priv fn note_of(note: str) -> (u64, str) {
+    for k in 0u64..note.len() { if note.byte(k) == 32u8 { return (std.num.parse_u64(note[0u64..k]) ?? 0u64, note[k + 1u64..note.len()].clone()) } }
+    (0u64, note.clone())
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => {
+            match move body {
+                .Graph { of } => { s.graph.put(0u64, move of); show_lines(mut s); return [] }
+                .Sheet { of } => {
+                if part == 0u16 { return take_list(mut s, here, move of) }
+                let (key, name) = note_of(of.note)
+                let k = part.to_u64() - 2u64
+                let one = Stream { key, name, sheet: move of }
+                if key == s.now {
+                    let r = rooms(s, here)
+                    s.packets.take(here, ui.Rect { x: 0.0, y: 0.0, w: r.right, h: r.table }, std.mem.replace(mut one.sheet, vamptap.data.Sheet.new([])))
+                    s.graph.pick(frame_now(s))
+                }
+                if k < s.list.len() { s.list[k] = move one } else { s.list.push(move one) }
+                // The first stream is on show unless the reader has chosen another one.
+                if k == 0u64 && here_now(s) is .None { choose_stream(mut s, here, key); settle(mut s); return [s.packets.wants_focus()] }
+                }
+                _ => {}
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb == "about" { return if text.is_empty() { [] } else { s.trouble = ""; [ask(here, "order", [], text)] } }
+            if verb.starts_with("audio.") { return [ask(here, "audio", [s.now], if verb == "audio.both" { "both,${ending(text, ".au")}" } else { "one,${ending(text, if verb == "audio.raw" { ".raw" } else { ".au" })}" })] }
+            if verb == "audio" || verb == "saved" { return [] }
+            return vamptap.pane.filtered(here, verb, text)
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+priv fn ending(path: str, end: str) -> str { if path.ends_with(end) { path.clone() } else { "$path$end" } }
+
+/// The list of streams has come; their packets follow.
+priv fn take_list(mut s: State, here: vamptap.windows.Here, move of: vamptap.data.Sheet) -> Vec<vamptap.windows.Effect> {
+    let n = of.len()
+    if of.column("on") is .Some(c) { for r in 0u64..n { if s.off.contains(of.keys[r]) { of.set(r, c, "0") } } }
+    s.list.truncate(n)
+    let iax = n > 0u64
+    s.streams.sheet = move of
+    for r in 0u64..n { if !is_iax(s, r) { iax = false } }
+    let r = rooms(s, here)
+    let sheet = std.mem.replace(mut s.streams.sheet, vamptap.data.Sheet.new([]))
+    s.streams.take(here, ui.Rect { x: 0.0, y: 0.0, w: r.left, h: r.list }, move sheet)
+    if here_now(s) is .None { s.now = 0u64; s.packets.take(here, ui.Rect { x: 0.0, y: 0.0, w: r.right, h: r.table }, vamptap.data.Sheet.new([])); s.packets.filled = false }
+    settle(mut s)
+    if n > 0u64 && here.title != name_of(iax) { [.Title { title: name_of(iax), about: here.file.clone() }] } else { [] }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+priv fn col(id: str, title: str, unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit: unit.clone(), width: 0.0 } }
+
+/// What the desk sends for so many streams with so many packets each. Every 40th packet is out of order, every 100th has the marker.
+fn made(streams: u32, packets: u64, iax: bool) -> Vec<vamptap.data.Body> {
+    let sums: [(str, str, str); 14] = [
+        ("ssrc", "SSRC", "0xd2bd4e3e"), ("max_delta", "Max Delta", "5843.742000 ms @ 2195"), ("max_jitter", "Max Jitter", "7.406751 ms"), ("mean_jitter", "Mean Jitter", "2.517173 ms"), ("max_skew", "Max Skew", "319.289000 ms")
+        ("rtp_packets", "RTP Packets", "548"), ("expected", "Expected", "550"), ("lost", "Lost", "2 (0.36%)"), ("seq_errs", "Seq Errs", "0"), ("start", "Start at", "8.479371 s @ 499"), ("duration", "Duration", "24.12 s")
+        ("clock_drift", "Clock Drift", "303 ms"), ("freq_drift", "Freq Drift", "8202 Hz (1.25%)"), ("payload", "Payload", "g711A")
+    ]
+    let columns: Vec<vamptap.data.Column> = [
+        vamptap.data.Column { id: "on", title: "", unit: .Count, width: 28.0, cell: .Switch }, col("number", "#", .Real { digits: 0u8 }), col("from", "From", .Text), col("to", "To", .Text)
+        col("kind", "Kind", .Text), col("problems", "Problems", .Count), col("packets", "Packets", .Count)
+    ]
+    for (id, title, _) in sums { columns.push(col(id, title, .Text)) }
+    for k in 4u64..columns.len() { columns[k].shown = false }
+    let list = vamptap.data.Sheet.new(move columns)
+    let g = vamptap.data.Graph { across: vamptap.data.Axis { title: "Arrival Time", unit: .Seconds }, up: vamptap.data.Axis { title: "Value (ms)", unit: .Real { digits: 3u8 } }, series: [], note: "" }
+    let out: Vec<vamptap.data.Body> = [.Sheet { of: vamptap.data.Sheet.new([]) }, .Sheet { of: vamptap.data.Sheet.new([]) }]
+    let dice: u64 = 7u64
+    for n in 0u32..streams {
+        let key = 1000u64 * (n + 1u32).to_u64()
+        list.add(key)
+        list.push_num(0u64, 1.0)
+        list.push_num(1u64, (n + 1u32).to_f64())
+        list.push_text(2u64, if n % 2u32 == 0u32 { "200.57.7.204:8000" } else { "200.57.7.196:40376" })
+        list.push_text(3u64, if n % 2u32 == 0u32 { "200.57.7.196:40376" } else { "200.57.7.204:8000" })
+        list.push_text(4u64, if iax { "IAX2" } else { "RTP" })
+        list.push_num(5u64, (packets / 40u64).to_f64())
+        list.push_num(6u64, packets.to_f64())
+        for k in 0u64..sums.len() { list.push_text(7u64 + k, if iax && k % 3u64 == 0u64 { "" } else { sums[k].2 }) }
+        list.ink.push(.Series { n: n.to_u8() })
+        let real: vamptap.data.Unit = .Real { digits: if iax { 2u8 } else { 6u8 } }
+        let whole: vamptap.data.Unit = .Real { digits: 0u8 }
+        let t = vamptap.data.Sheet.new(if iax { [col("packet", "Packet", whole), col("delta", "Delta (ms)", real), col("jitter", "Jitter (ms)", real), col("bandwidth", "Bandwidth", .Real { digits: 2u8 }), col("status", "Status", .Text), col("length", "Length", .Count)] } else { [
+            col("packet", "Packet", whole), col("sequence", "Sequence", whole), col("delta", "Delta (ms)", real), col("jitter", "Jitter (ms)", real), col("skew", "Skew", real), col("bandwidth", "Bandwidth", .Real { digits: 1u8 }), col("marker", "Marker", .Text), col("status", "Status", .Text)
+        ] })
+        let lines: Vec<vamptap.data.Series> = []
+        for k in 0u64..(if iax { 2u64 } else { 3u64 }) {
+            let mark: vamptap.data.Mark = match k { 0u64 => .Circle, 1u64 => .Cross, _ => .Triangle }
+            lines.push(vamptap.data.Series { key: key | k, name: "Stream ${n + 1u32} ${match k { 0u64 => "Jitter", 1u64 => "Difference", _ => "Delta" }}", mark, ink: .Series { n: n.to_u8() }, x: [], y: [], to: [], frame: [] })
+        }
+        let jitter: f64 = 0.0
+        for i in 0u64..packets {
+            dice = (dice * 1103515245u64 + 12345u64) % 2147483648u64
+            let odd = i % 40u64 == 39u64
+            let diff = (dice / 65536u64 % 1000u64).to_f64() / 250.0 + if odd { 14.0 } else { 0.0 }
+            jitter = if i == 0u64 { 0.0 } else { jitter + (diff - jitter) / 16.0 }
+            let delta = if i == 0u64 { 0.0 } else { 20.0 + diff - 2.0 }
+            let frame = 499u64 + i * 5u64 + n.to_u64()
+            t.add((i << 32u64) | frame)
+            t.push_num(0u64, frame.to_f64())
+            if iax { t.push_num(1u64, delta); t.push_num(2u64, jitter); t.push_num(3u64, 81.6); t.push_text(4u64, if odd { "Wrong sequence number" } else { "✓" }); t.push_num(5u64, 206.0) }
+            else {
+                t.push_num(1u64, (i + 1u64).to_f64())
+                t.push_num(2u64, delta)
+                t.push_num(3u64, jitter)
+                t.push_num(4u64, 2.0 - diff)
+                t.push_num(5u64, 81.6)
+                t.push_text(6u64, if i % 100u64 == 0u64 { "•" } else { "" })
+                t.push_text(7u64, if odd { "Wrong sequence number" } else { "✓" })
+            }
+            t.ink.push(if odd { .Level { severity: 4u8 } } else if !iax && i % 100u64 == 0u64 { .Level { severity: 3u8 } } else { .Plain })
+            for k in 0u64..lines.len() {
+                lines[k].x.push(8.479371 + i.to_f64() * 0.02 + n.to_f64() * 0.4)
+                lines[k].y.push(match k { 0u64 => jitter, 1u64 => diff, _ => delta })
+                lines[k].frame.push(frame.to_u32())
+            }
+        }
+        t.note = if iax { "$key ${if n % 2u32 == 0u32 { "Forward" } else { "Reverse" }}" } else { "$key 200.57.7.204:8000 → 200.57.7.196:40376 (0xd2bd4e3e)" }
+        out.push(.Sheet { of: move t })
+        for l in move lines { g.series.push(move l) }
+    }
+    out[0u64] = .Sheet { of: move list }
+    out[1u64] = .Graph { of: move g }
+    out
+}
+fn give(mut b: vamptap.windows.Bench, move bodies: Vec<vamptap.data.Body>) {
+    let part: u16 = 0u16
+    for body in move bodies { b.told(.Body { win: b.id, rev: 1u64, part, body: move body }); part += 1u16 }
+}
+priv fn asks(b: vamptap.windows.Bench) -> str {
+    let last = ""
+    for x in b.did { if x is .Ask { ask } && ask is .Do { verb, keys, value, .. } { last = "$verb $value"; for k in keys { last = "$last #$k" } } }
+    last
+}
+priv fn went(b: vamptap.windows.Bench) -> u32 { let last: u32 = 0u32; for x in b.did { if x is .Go { frame, .. } { last = frame } }; last }
+priv fn saved(b: vamptap.windows.Bench) -> (str, str) {
+    let last = ("", "")
+    for x in b.did { if x is .Save { name, bytes, .. } { last = (name.clone(), std.bytes.Bytes.from_vec(bytes.clone()).into_str_lossy()) } }
+    last
+}
+/// A row of the list of streams, and one of the packets.
+priv fn stream_y(k: u64) -> f32 { vamptap.window.TITLE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (k.to_f32() + 0.5) }
+priv const LIST_X: f32 = 120.0
+priv const PACKET_X: f32 = 400.0
+
+test "streams come from other windows and from a packet" {
+    assert vamptap.windows.Bench.open(.StreamAnalysis, "add 12 34").asked("rtp,analysis,add 12 34")
+    assert vamptap.windows.Bench.open(.StreamAnalysis, "rtp,77").asked("rtp,analysis,rtp,77")
+    assert vamptap.windows.Bench.open(.StreamAnalysis, "").asked("rtp,analysis")
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "iax2,5")
+    assert b.asked("iax2,analysis,5") && b.shows("IAX2 Stream Analysis") && b.shows("Reading the packets")
+    b.told(.Text { win: b.id, verb: "about", text: "rtp,77" })
+    assert asks(b) == "order rtp,77"
+    b.told(.Trouble { win: b.id, title: "", text: "Please select an RTPv2 packet with an SSRC value." })
+    assert b.shows("Please select an RTPv2 packet")
+}
+
+test "the streams, the sums and the packets of the current one" {
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "add 1000 2000")
+    give(mut b, made(2u32, 548u64, false))
+    assert b.shows("200.57.7.204:8000") && b.shows("Stream 1") && b.shows("5843.742000 ms @ 2195") && b.shows("548 packets") && b.shows("13 problems") && b.shows("Freq Drift")
+    assert first(b) == 499u32
+    b.click(LIST_X, stream_y(1u64))
+    assert b.shows("Stream 2") && first(b) == 500u32
+    // The same packets come again when the capture is read again; the choice stays.
+    give(mut b, made(2u32, 600u64, false))
+    assert b.shows("Stream 2") && b.shows("600 packets") && first(b) == 500u32
+    // A stream less: the other one is on show.
+    give(mut b, made(1u32, 548u64, false))
+    assert b.shows("Stream 1") && b.shows("548 packets")
+    give(mut b, made(0u32, 0u64, false))
+    assert b.shows("No stream is chosen")
+}
+
+/// The first packet on show.
+priv fn first(b: vamptap.windows.Bench) -> u32 {
+    for w in b.wins.list { if w.screen is .StreamAnalysis { s } { return (s.packets.sheet.keys[0u64] & 0xFFFFFFFFu64).to_u32() } }
+    0u32
+}
+
+test "from problem to problem, and to the packet" {
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "add 1000")
+    give(mut b, made(1u32, 100u64, false))
+    b.click(PACKET_X, stream_y(2u64))
+    b.type("g")
+    assert went(b) == 509u32
+    b.type("n")
+    b.type("g")
+    assert went(b) == 694u32
+    b.type("n")
+    b.type("g")
+    assert went(b) == 894u32
+    b.type("n")
+    b.type("g")
+    assert went(b) == 694u32
+}
+
+test "streams leave the list and the graph" {
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "add 1000 2000")
+    give(mut b, made(2u32, 50u64, false))
+    assert drawn(b) == 6u64
+    b.click(14.0, stream_y(0u64))
+    assert drawn(b) == 3u64
+    give(mut b, made(2u32, 50u64, false))
+    assert drawn(b) == 3u64
+    b.click(LIST_X, stream_y(1u64))
+    b.press(.Backspace, ui.Mods {})
+    assert asks(b) == "order remove 2000"
+}
+priv fn drawn(b: vamptap.windows.Bench) -> u64 {
+    let n: u64 = 0u64
+    for w in b.wins.list { if w.screen is .StreamAnalysis { s } { for p in s.graph.panes { for c in p.curves { if c.shown { n += 1u64 } } } } }
+    n
+}
+
+test "a click in the graph goes to the packet" {
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "add 1000 2000")
+    give(mut b, made(2u32, 30u64, false))
+    let x: f32 = 420.0
+    while went(b) == 0u32 && x < 1160.0 { let y: f32 = 460.0; while went(b) == 0u32 && y < 700.0 { b.click(x, y); y += 6.0 }; x += 9.0 }
+    let frame = went(b)
+    assert frame >= 499u32
+    for w in b.wins.list { if w.screen is .StreamAnalysis { s } { assert frame_now(s) == frame && s.graph.picked == frame } }
+}
+
+test "files with the packets" {
+    let here = vamptap.windows.Here { win: 7u32, title: "RTP Stream Analysis", look: vamptap.look_of(true), file: "office.pcapng", count: 5000u32, shown: 5000u32, w: 1180.0, h: 760.0 }
+    let s = open("add 1000 2000", here).state
+    let part: u16 = 0u16
+    for body in move made(2u32, 2u64, false) { let _ = told(mut s, here, .Body { win: 7u32, rev: 1u64, part, body: move body }); part += 1u16 }
+    let head = "\"Packet\",\"Sequence\",\"Delta (ms)\",\"Jitter (ms)\",\"Skew\",\"Bandwidth\",\"Marker\",\"Status\"\n"
+    let name = "\"200.57.7.204:8000 → 200.57.7.196:40376 (0xd2bd4e3e)\"\n"
+    let one = std.bytes.Bytes.from_vec(csv(s, false)).into_str_lossy()
+    assert one.starts_with("${head}${name}499,1,0,0,") && one.contains(",81.6,\"SET\",\"OK\"\n504,2,") && one.ends_with(",81.6,\"\",\"OK\"\n")
+    let all = std.bytes.Bytes.from_vec(csv(s, true)).into_str_lossy()
+    assert all.starts_with(one) && all.contains("\"OK\"\n\n${name}500,1,") && all.ends_with("\"OK\"\n\n")
+    assert run(mut s, here, "csv.all", [])[0u64] is .Save { name, .. } && name == "RTP Packet Data.csv"
+    assert run(mut s, here, "filter.all", [])[0u64] is .Ask { ask } && ask is .Do { verb, keys, .. } && verb == "prepare.is" && keys.len() == 2u64
+    assert run(mut s, here, "filter.one", [])[0u64] is .Ask { ask } && ask is .Do { keys, .. } && keys == [1000u64].to_vec()
+    assert run(mut s, here, "play.add", [])[0u64] is .Open { kind, about } && kind == .Player && about == "add 1000 2000"
+    assert run(mut s, here, "graph.png", [])[0u64] is .Picture { name, .. } && name == "Untitled.png"
+    assert run(mut s, here, "graph.pdf", [])[0u64] is .Save { name, bytes, .. } && name == "Untitled.pdf" && bytes.len() > 500u64
+}
+
+test "an IAX2 call and its sound" {
+    let here = vamptap.windows.Here { win: 7u32, title: "IAX2 Stream Analysis", look: vamptap.look_of(true), file: "office.pcapng", count: 5000u32, shown: 5000u32, w: 1180.0, h: 760.0 }
+    let s = open("iax2,5", here).state
+    let part: u16 = 0u16
+    for body in move made(2u32, 2u64, true) { let _ = told(mut s, here, .Body { win: 7u32, rev: 1u64, part, body: move body }); part += 1u16 }
+    let all = std.bytes.Bytes.from_vec(csv(s, true)).into_str_lossy()
+    assert all.starts_with("Forward\n499,0,0,81.6,\"OK\",206\n504,") && all.contains("\"OK\",206\n\nReverse\n500,0,") && all.ends_with(",206\n")
+    s.button = "export"
+    let verbs: Vec<str> = []
+    for (v, _, _, on) in entries(s) { if on { verbs.push(v.clone()) } }
+    assert verbs.contains("audio.both") && verbs.contains("audio.raw")
+    assert run(mut s, here, "audio.both", [])[0u64] is .Choose { name, save, .. } && save && name == "Saved RTP Audio.au"
+    assert told(mut s, here, .Text { win: 7u32, verb: "audio.both", text: "/tmp/x" })[0u64] is .Ask { ask } && ask is .Do { verb, keys, value, .. } && verb == "audio" && value == "both,/tmp/x.au" && keys[0u64] == 1000u64
+    assert run(mut s, here, "play.set", []).len() == 0u64
+}
+
+test "nothing to analyse" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { win: 7u32, look: vamptap.look_of(true), w: 1180.0, h: 760.0 }, .StreamAnalysis, "rtp,1")
+    assert b.shows("No capture is open.")
+    let c = vamptap.windows.Bench.open(.StreamAnalysis, "rtp,1")
+    let none = made(0u32, 0u64, false)
+    if none[0u64] is .Sheet { of } { let t = of.clone(); t.note = "Please select an RTPv2 packet with an SSRC value."; none[0u64] = .Sheet { of: move t } }
+    give(mut c, move none)
+    assert c.shows("Please select an RTPv2 packet with an SSRC value.")
+    c.type("n")
+    c.type("g")
+    assert went(c) == 0u32
+}
+
+test "a hundred thousand packets" {
+    let b = vamptap.windows.Bench.open(.StreamAnalysis, "add 1000")
+    let bodies = made(1u32, 100000u64, false)
+    give(mut b, move bodies)
+    b.type("n")
+    assert b.shows("100,000 packets") && b.shows("2,500 problems")
+    b.click(PACKET_X, stream_y(4u64))
+}

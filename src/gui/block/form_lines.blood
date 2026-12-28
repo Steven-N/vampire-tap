@@ -1,0 +1,304 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A field for several lines of text: comments, keys, regular expressions, a script.
+//
+//     let p = vamptap.lines.Pad.new()             the text and what the reader does with it
+//     p.set(text), p.text                         in and out
+//     p.sized(w)                                  how wide it is; lines that are longer go on below
+//     vamptap.lines.draw(mut v, "note", p, w, h, wrong, look)     h: vamptap.lines.high(p.lines()), or as high as you like
+//     for w in p.hear(act) { … }                  .Copy { text }: for the clipboard. .Paste: answer with p.insert(text). .Came: it has the keyboard
+//
+// Letters are all of one width. Return makes a line, Tab goes on to the next control. The toolkit's own editor needs the
+// window's scene, which a screen does not have; its rules for words and keys (`ui.edit_key`, `ui.edit_step`) are used here.
+
+namespace vamptap.lines
+
+pub const LINE: f32 = 18.0
+priv const PAD_X: f32 = 9.0
+priv const PAD_Y: f32 = 7.0
+/// A letter at 12 points, a little too wide: only drawing can measure.
+priv const LETTER: f32 = 7.3
+priv const PAST: u64 = 200u64
+
+pub struct Pad {
+    text: str = ""
+    anchor: u64 = 0u64
+    caret: u64 = 0u64
+    live: bool = false
+    /// The button is down: the mouse selects.
+    grab: bool = false
+    /// Letters in a line.
+    cols: u64 = 60u64
+    /// Where each line on the screen begins and ends in the text.
+    rows: Vec<(u64, u64)>
+    /// The first line that shows.
+    top: u64 = 0u64
+    shows: u64 = 4u64
+    /// Letters that are being put together, as é from ´ and e.
+    mark: str = ""
+    priv undo: Vec<Was> = []
+    priv redo: Vec<Was> = []
+    /// The last change was typing, which Undo takes back in one piece.
+    priv typing: bool = false
+    /// The column that up and down try to keep.
+    priv keep: Option<u64> = .None
+}
+
+priv struct Was { text: str, caret: u64 }
+
+pub enum Wish { Copy { text: str }, Paste, Came }
+
+pub enum Act {
+    Type { text: str }
+    Mark { text: str }
+    Edit { key: ui.EditKey }
+    Vert { by: i64, extend: bool }
+    /// Pressed at a line on the screen and a column.
+    Down { row: u64, col: u64, extend: bool, clicks: u32 }
+    Drag { row: u64, col: u64 }
+    Let
+    Roll { by: f32 }
+    Live { on: bool }
+}
+
+pub fn Pad.new() -> Pad { Pad { rows: [(0u64, 0u64)] } }
+
+/// How high the field is for so many lines: four at least, twelve at most.
+pub fn high(lines: u64) -> f32 { vamptap.min64(vamptap.max64(lines, 4u64), 12u64).to_f64().to_f32() * LINE + PAD_Y * 2.0 }
+
+pub fn Pad.lines(p: Pad) -> u64 { p.rows.len() }
+
+pub fn Pad.set(mut p: Pad, text: str) {
+    p.text = text.clone()
+    p.anchor = text.len()
+    p.caret = text.len()
+    p.undo = []
+    p.redo = []
+    p.top = 0u64
+    p.cut()
+}
+
+pub fn Pad.sized(mut p: Pad, w: f32) {
+    let cols = vamptap.max64(((w - PAD_X * 2.0 - 4.0) / LETTER).to_f64().to_u64(), 8u64)
+    if cols != p.cols { p.cols = cols; p.cut() }
+}
+
+/// Cuts the text into lines, between words where it can.
+priv fn Pad.cut(mut p: Pad) {
+    let t = p.text
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0u64
+    let gap: u64 = 0u64
+    let n: u64 = 0u64
+    for i in 0u64..t.len() {
+        if !t.is_char_boundary(i) { continue }
+        if t.byte(i) == 10u8 { out.push((from, i)); from = i + 1u64; gap = from; n = 0u64; continue }
+        if n >= p.cols {
+            let at = if gap > from { gap } else { i }
+            out.push((from, at))
+            from = at
+            gap = at
+            n = columns(t, at, i)
+        }
+        n += 1u64
+        if t.byte(i) == 32u8 { gap = i + 1u64 }
+    }
+    out.push((from, t.len()))
+    p.rows = move out
+    p.shows = vamptap.min64(vamptap.max64(p.rows.len(), 4u64), 12u64)
+    if p.top + p.shows > p.rows.len() { p.top = vamptap.sat_sub(p.rows.len(), p.shows) }
+}
+
+priv fn columns(t: str, from: u64, to: u64) -> u64 { let n: u64 = 0u64; for i in from..to { if t.is_char_boundary(i) { n += 1u64 } }; n }
+
+/// The byte at a column of a line.
+priv fn Pad.at(p: Pad, row: u64, col: u64) -> u64 {
+    let k = vamptap.min64(row, p.rows.len() - 1u64)
+    let (from, to) = p.rows[k]
+    let n: u64 = 0u64
+    for i in from..to { if p.text.is_char_boundary(i) { if n == col { return i }; n += 1u64 } }
+    // The end of a line that goes on belongs to the next one; stay in front of its last letter.
+    if k + 1u64 < p.rows.len() && p.rows[k + 1u64].0 == to && to > from { return p.text.floor_char_boundary(to - 1u64) }
+    to
+}
+
+/// The line and column of a byte.
+pub fn Pad.place(p: Pad, byte: u64) -> (u64, u64) {
+    let k = p.rows.len() - 1u64
+    while k > 0u64 && p.rows[k].0 > byte { k -= 1u64 }
+    (k, columns(p.text, p.rows[k].0, byte))
+}
+
+priv fn Pad.low(p: Pad) -> u64 { vamptap.min64(p.anchor, p.caret) }
+priv fn Pad.high(p: Pad) -> u64 { vamptap.max64(p.anchor, p.caret) }
+pub fn Pad.selected(p: Pad) -> str { p.text[p.low()..p.high()].clone() }
+
+/// Puts text in the place of what is selected.
+pub fn Pad.insert(mut p: Pad, text: str) { p.replace(p.low(), p.high(), text.replace("\r\n", "\n"), false) }
+
+priv fn Pad.replace(mut p: Pad, from: u64, to: u64, text: str, typing: bool) {
+    if from == to && text.len() == 0u64 { return }
+    if !(typing && p.typing) {
+        p.undo.push(Was { text: p.text.clone(), caret: p.caret })
+        if p.undo.len() > PAST { let _ = try std.Vec.remove(mut p.undo, 0u64) }
+    }
+    p.typing = typing
+    p.redo = []
+    let next = "${p.text[0u64..from]}$text${p.text[to..p.text.len()]}"
+    p.text = move next
+    p.caret = from + text.len()
+    p.anchor = p.caret
+    p.keep = .None
+    p.cut()
+    p.follow()
+}
+
+/// Keeps the caret in sight.
+priv fn Pad.follow(mut p: Pad) {
+    let (k, _) = p.place(p.caret)
+    if k < p.top { p.top = k }
+    if k >= p.top + p.shows { p.top = k + 1u64 - p.shows }
+}
+
+priv fn Pad.go(mut p: Pad, to: u64, extend: bool) { p.caret = to; if !extend { p.anchor = to }; p.typing = false; p.follow() }
+
+priv fn Pad.travel(mut p: Pad, back: bool) {
+    let n = if back { p.undo.len() } else { p.redo.len() }
+    if n == 0u64 { return }
+    let w = if back { p.undo[n - 1u64].clone() } else { p.redo[n - 1u64].clone() }
+    if back { p.undo.truncate(n - 1u64) } else { p.redo.truncate(n - 1u64) }
+        let now = Was { text: p.text.clone(), caret: p.caret }
+        if back { p.redo.push(now) } else { p.undo.push(now) }
+        p.text = w.text.clone()
+        p.caret = w.caret
+        p.anchor = w.caret
+        p.typing = false
+        p.cut()
+        p.follow()
+}
+
+/// Where a step in one direction ends.
+priv fn Pad.step(p: Pad, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit is .Line { let (k, _) = p.place(p.caret); return if right { p.at(k, 1000000u64) } else { p.rows[k].0 } }
+    ui.edit_step(std.bytes.of_str(p.text), 0u64, p.text.len(), p.caret, right, unit)
+}
+
+pub fn Pad.hear(mut p: Pad, move act: Act) -> Vec<Wish> {
+    let out: Vec<Wish> = []
+    match move act {
+        .Type { text } => { p.mark = ""; p.replace(p.low(), p.high(), text, text != "\n") }
+        .Mark { text } => { p.mark = text }
+        .Live { on } => { p.live = on; p.mark = ""; if on { out.push(.Came) } }
+        .Vert { by, extend } => {
+            let (row, col) = p.place(p.caret)
+            let want = p.keep ?? col
+            let k = row.to_i64() + by
+            let to = if k < 0i64 { 0u64 } else if k >= p.rows.len().to_i64() { p.text.len() } else { p.at(k.to_u64(), want) }
+            p.go(to, extend)
+            p.keep = .Some(want)
+        }
+        .Let => { p.grab = false }
+        .Down { row, col, extend, clicks } => {
+            p.grab = true
+            let at = p.at(row, col)
+            p.keep = .None
+            if clicks == 2u32 { let (a, b) = ui.edit_run(std.bytes.of_str(p.text), 0u64, p.text.len(), at); p.anchor = a; p.caret = b }
+            else if clicks >= 3u32 { let k = vamptap.min64(row, p.rows.len() - 1u64); p.anchor = p.rows[k].0; p.caret = p.rows[k].1 }
+            else { p.go(at, extend) }
+        }
+        .Drag { row, col } => { p.go(p.at(row, col), true) }
+        .Roll { by } => { p.top = vamptap.min64(vamptap.fmax(p.top.to_f64().to_f32() + by / LINE, 0.0).round().to_f64().to_u64(), vamptap.sat_sub(p.rows.len(), p.shows)) }
+        .Edit { key } => {
+            match key {
+                .Move { unit, right, extend } => {
+                    let some = p.anchor != p.caret
+                    let to = if some && !extend && unit is .Grapheme { if right { p.high() } else { p.low() } } else { p.step(unit, right) }
+                    p.keep = .None
+                    p.go(to, extend)
+                }
+                .Delete { unit, right } => {
+                    if p.anchor != p.caret { p.replace(p.low(), p.high(), "", false) }
+                    else { let to = p.step(unit, right); p.replace(vamptap.min64(to, p.caret), vamptap.max64(to, p.caret), "", false) }
+                }
+                .SelectAll => { p.anchor = 0u64; p.caret = p.text.len() }
+                .Copy => { if p.anchor != p.caret { out.push(.Copy { text: p.selected() }) } }
+                .Cut => { if p.anchor != p.caret { out.push(.Copy { text: p.selected() }); p.replace(p.low(), p.high(), "", false) } }
+                .Paste => { out.push(.Paste) }
+                .Undo => { p.travel(true) }
+                .Redo => { p.travel(false) }
+                .Pass => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn draw(mut v: ui.View<Act>, key: str, p: Pad, w: f32, h: f32, wrong: bool, hint: str, l: vamptap.Look) {
+    let font = vamptap.face(12.0, ui.FACE_MONO)
+    let step = v.measure_text("0000000000", font) / 10.0
+    let last = vamptap.min64(p.top + ((h - PAD_Y * 2.0) / LINE).to_f64().to_u64() + 1u64, p.rows.len())
+    let (row, col) = p.place(p.caret)
+    let edge = if wrong { l.bad } else if p.live { l.soft } else { vamptap.parts.edge(l) }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(vamptap.parts.well(l)), border_w: if p.live || wrong { 1.5 } else { 1.0 }, border: .Some(edge), radius: vamptap.parts.ROUND, clip_children: true }) }) { mut v =>
+        if p.text.len() == 0u64 && p.mark.len() == 0u64 { line(mut v, hint, PAD_X, PAD_Y, w, font, l.faint) }
+        for k in p.top..last {
+            let (from, to) = p.rows[k]
+            let y = PAD_Y + (k - p.top).to_f64().to_f32() * LINE
+            if p.low() < p.high() && p.high() > from && p.low() <= to {
+                let a = columns(p.text, from, vamptap.max64(p.low(), from))
+                // A selection that goes over the end of the line shows it.
+                let b = columns(p.text, from, vamptap.min64(p.high(), to)) + if p.high() > to { 1u64 } else { 0u64 }
+                vamptap.parts.fill(mut v, PAD_X + a.to_f64().to_f32() * step, y, (b - a).to_f64().to_f32() * step, LINE, if p.live { l.red_soft } else { l.head }, 2.0)
+            }
+            line(mut v, p.text[from..to], PAD_X, y, w, font, l.text)
+            if p.live && k == row {
+                let x = PAD_X + col.to_f64().to_f32() * step
+                if p.mark.len() > 0u64 {
+                    let long = v.measure_text(p.mark, font)
+                    vamptap.parts.fill(mut v, x, y, long, LINE, vamptap.parts.well(l), 0.0)
+                    line(mut v, p.mark, x, y, w, font, l.text)
+                    vamptap.parts.fill(mut v, x, y + LINE - 2.0, long, 1.0, l.soft, 0.0)
+                } else { vamptap.parts.fill(mut v, x - 0.75, y + 1.0, 1.5, LINE - 2.0, l.red, 0.5) }
+            }
+        }
+    }
+    v.describe(0u8, p.text)
+    let top = p.top
+    let down = p.grab
+    let long = p.rows.len() > p.shows
+    v.on_input(|move e| -> ui.Reply<Act> {
+        let r = top + vamptap.fmax((e.y - PAD_Y) / LINE, 0.0).to_f64().to_u64()
+        let c = vamptap.fmax((e.x - PAD_X) / step + 0.5, 0.0).to_f64().to_u64()
+        match e.kind {
+            .Down { button, clicks } => if button == ui.Button.Left { .Send(.Down { row: r, col: c, extend: e.mods.shift, clicks }) } else { .Pass }
+            .Move => if down { .Send(.Drag { row: r, col: c }) } else { .Pass }
+            .Up { .. } | .Cancel => if down { .Send(.Let) } else { .Pass }
+            .Wheel { dy, .. } => if long { .Send(.Roll { by: dy }) } else { .Pass }
+            .Text { text } => .Send(.Type { text: text.clone() })
+            .Composing { text, .. } => .Send(.Mark { text: text.clone() })
+            .Focus => .Send(.Live { on: true })
+            .Blur => .Send(.Live { on: false })
+            .Key { key, .. } => {
+                let edit = ui.edit_key(key, e.mods)
+                if !(edit is .Pass) { return .Send(.Edit { key: edit }) }
+                if e.mods.cmd || e.mods.ctrl { return .Pass }
+                match key {
+                    .Enter => .Send(.Type { text: "\n" })
+                    .Space => .Send(.Type { text: " " })
+                    .Up => .Send(.Vert { by: -1i64, extend: e.mods.shift })
+                    .Down => .Send(.Vert { by: 1i64, extend: e.mods.shift })
+                    .PageUp => .Send(.Vert { by: -10i64, extend: e.mods.shift })
+                    .PageDown => .Send(.Vert { by: 10i64, extend: e.mods.shift })
+                    _ => .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn line(mut v: ui.View<Act>, text: str, x: f32, y: f32, w: f32, font: ui.Font, color: ui.Color) {
+    if text.len() == 0u64 { return }
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w, h: LINE }, color, font })
+}

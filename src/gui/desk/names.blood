@@ -1,0 +1,92 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Every name a filter can use, for the list below the filter field
+// ============================================================================
+//
+// There are 275,000. They are collected in short pieces when the desk has nothing else to do, and sorted on a thread of their
+// own, which takes a third of a second; then the desk passes them on. So nobody waits for them, and a stop is heard at once.
+
+pub struct NameList { of: vamptap.filter_field.Names, macros: Vec<str> }
+
+/// Collecting them. `todo` are the numbers of the protocols.
+pub struct Naming { on: bool = false, todo: Vec<i32> = [], at: u64 = 0, list: NameList = NameList { of: vamptap.filter_field.Names.new(), macros: [] } }
+
+/// The thread that sorts. It ends when its channel is closed.
+fn sort_names(work: std.sync.Channel<NameList>, done: std.sync.Channel<NameList>, door: i32) needs { rt.Os } {
+    while true {
+        let l = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        l.of.build()
+        let _ = done.send(move l)
+        knock(door, 0)
+    }
+}
+
+/// Starts to collect: after the start, and when Lua scripts or the profile have changed.
+fn begin_names(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    let macros: Vec<str> = []
+    let fp = c.enter(32)?
+    c.dfilter_macro_table_iter_init(fp)?
+    while c.dfilter_macro_table_iter_next(fp, fp.wrapping_add(24), 0)? { macros.push(text_at(c, c.u32(fp.wrapping_add(24)))) }
+    let todo: Vec<i32> = []
+    let i = c.proto_get_first_protocol(fp)?
+    while i != -1 { todo.push(i); i = c.proto_get_next_protocol(fp)? }
+    c.leave(fp)
+    s.naming = Naming { on: true, todo: move todo, list: NameList { of: vamptap.filter_field.Names.new(), macros: move macros } }
+}
+
+/// Collects for a few milliseconds.
+@overflow(wrap)
+fn name_on(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let from = now()
+    let fp = c.enter(16)?
+    while s.naming.at < s.naming.todo.len() && now() - from < 5000000 {
+        let id = s.naming.todo[s.naming.at]
+        s.naming.at = s.naming.at + 1
+        note_name(mut c, mut s.naming.list.of, c.proto_registrar_get_nth(id.to_u32())?)?
+        let hf = c.proto_get_first_protocol_field(id, fp)?
+        while hf != 0 {
+            // Others of the same name differ only in the bits they stand for.
+            if c.i32(hf + ws.at_of.header_field_info_same_name_prev_id) == -1 { note_name(mut c, mut s.naming.list.of, hf)? }
+            hf = c.proto_get_next_protocol_field(id, fp)?
+        }
+    }
+    c.leave(fp)
+    if s.naming.at < s.naming.todo.len() { return }
+    let _ = out.sort.send(s.naming.list.clone())
+    s.naming = Naming {}
+}
+@overflow(wrap)
+priv fn note_name(mut c: rt.Cx, mut n: vamptap.filter_field.Names, hf: u32) needs { rt.World } fails { rt.Thrown } {
+    if hf == 0 { return }
+    let name = text_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev))
+    if !name.is_empty() { n.add(name, text_at(c, c.u32(hf + ws.at_of.header_field_info_name)), text_at(c, c.ftype_name(c.u32(hf + ws.at_of.header_field_info_type))?)) }
+}
+
+/// Passes on what was sorted.
+fn tell_names(mut c: rt.Cx, out: Post) needs { rt.Os } { while out.sorted.try_recv() is .Ok(l) { tell(mut c, out, .Names { of: l.of, macros: l.macros }) } }
+
+/// Capture filters used last, newest first, and those with a name.
+@overflow(wrap)
+fn tell_capture_filters(mut c: rt.Cx, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let last: Vec<str> = []
+    for p in list_at(c, c.recent_get_cfilter_list(0)?) { last.push(text_at(c, p)) }
+    tell(mut c, out, .CaptureFilters { last: move last, saved: saved_filters(mut c, ws.at_of.CFILTER_LIST)? })
+}
+@overflow(wrap)
+fn saved_filters(mut c: rt.Cx, kind: u32) -> Vec<Saved> needs { rt.World } fails { rt.Thrown } {
+    let saved: Vec<Saved> = []
+    let l = c.ws_filter_list_read(kind, c.application_configuration_environment_prefix()?)?
+    if l != 0 {
+        for f in list_at(c, c.u32(l + 4)) {
+            let one = Saved { name: text_at(c, c.u32(f + ws.at_of.filter_def_name)), filter: text_at(c, c.u32(f + ws.at_of.filter_def_strval)) }
+            // The profile's own come in front, and the library has them the wrong way round.
+            if c.u32(f + ws.at_of.filter_def_source_profile) == 0 { saved.insert(0, one) ?? () } else { saved.push(one) }
+        }
+        c.ws_filter_list_free(l)?
+    }
+    saved
+}

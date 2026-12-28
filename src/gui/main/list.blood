@@ -1,0 +1,179 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The packet list: which rows are on the screen, and what is done with them. One row is in row.blood.
+
+namespace vamptap
+
+/// Height of the rows that are pinned, with the line under them. They never take more than a part of the list.
+pub fn App.pins_h(s: App) -> f32 {
+    if s.pins.len() == 0u64 { return 0.0 }
+    let room = fmax((s.panes().list_h * 0.4 / s.look.row_h).to_u64().to_f64().to_f32(), 1.0)
+    fmin(pt(s.pins.len()), room) * s.look.row_h + 3.0
+}
+
+/// Height of the rows that scroll.
+pub fn App.view_h(s: App) -> f32 { fmax(s.panes().list_h - s.pins_h(), 0.0) }
+
+pub fn App.most(s: App) -> f64 {
+    let all = s.picks.len().to_f64() * s.look.row_h.to_f64()
+    let view = s.view_h().to_f64()
+    if all > view { all - view } else { 0.0 }
+}
+
+/// Whether the packet list viewport is at (or within 1 pt of) the bottom.
+pub fn App.at_bottom(s: App) -> bool { s.top >= s.most() - 1.0 }
+
+/// Pins the packet list viewport to the bottom.
+pub fn App.scroll_to_bottom(mut s: App) { s.top = s.most(); s.settle() }
+
+/// The packet in a row, as its place in the file.
+pub fn App.pick_at(s: App, row: u64) -> Option<u64> { if row < s.picks.len() { .Some(s.picks[row].to_u64()) } else { .None } }
+
+/// The packet selected, if v0.1's code can read it: its place in the file, and the packet.
+pub fn App.shown_pkt(s: App) -> Option<(u64, Pkt)> {
+    if !s.looks_at_one() { return .None }
+    let .Some(i) = s.pick_at(s.row) else { return .None }
+    if s.cap is .Some(c) && i < c.count { return .Some((i, c.pkt(i))) }
+    .None
+}
+
+pub fn App.see_row(mut s: App) {
+    let y = s.row.to_f64() * s.look.row_h.to_f64()
+    let h = s.view_h().to_f64()
+    if y < s.top { s.top = y }
+    if y + s.look.row_h.to_f64() > s.top + h { s.top = y + s.look.row_h.to_f64() - h }
+    s.settle()
+}
+
+pub fn App.center_row(mut s: App) {
+    let y = s.row.to_f64() * s.look.row_h.to_f64()
+    let h = s.view_h().to_f64()
+    if y < s.top || y + s.look.row_h.to_f64() > s.top + h { s.top = y - h * 0.4 }
+    s.settle()
+}
+
+pub fn App.go_row(mut s: App, d: [u8], row: u64) { s.pick_row(d, row, PICK_ONLY) }
+
+/// Selects a row, or some, and shows the packet in it. `how`: `PICK_*`
+pub fn App.pick_row(mut s: App, d: [u8], row: u64, how: u8) {
+    if s.picks.len() == 0u64 { return }
+    let r = min64(row, s.picks.len() - 1u64)
+    match how {
+        PICK_TO => { s.picked = Picked.none(); s.picked.add(min64(s.anchor, r), max64(s.anchor, r) + 1u64) }
+        PICK_FLIP => { s.picked.flip(r); s.anchor = r }
+        _ => { s.picked = Picked.one(r); s.anchor = r }
+    }
+    // With several selected none is looked at. The last one left is.
+    let to = if s.looks_at_one() { s.picked.spans[0u64].a } else { r }
+    if to == s.row && s.looks_at_one() && s.tree.nodes.len() > 0u64 { return }
+    s.row = to
+    s.read_packet(d)
+}
+
+/// The packets selected, by Wireshark's numbers. Not more than `most`.
+pub fn App.frames(s: App, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in s.picked.spans { for k in x.a..min64(x.b, s.picks.len()) { if out.len() >= most { return out }; out.push(s.picks[k] + 1u32) } }
+    out
+}
+
+/// Makes the columns in [[App.want_fit]] as wide as what is on the screen. `wide` measures a text of a row.
+pub fn App.fit_columns(mut s: App, d: [u8], wide: |str| -> f32) {
+    let list = std.mem.replace(mut s.want_fit, [])
+    if list.len() == 0u64 { return }
+    let (a, b) = s.rows_seen()
+    let first = if s.spots(1000.0).len() > 0u64 { s.spots(1000.0)[0u64].k } else { 0u64 }
+    for k in list {
+        if k >= s.cols.len() { continue }
+        let most = wide(s.cols[k].title) + 14.0
+        for r in a..b { most = fmax(most, wide(s.cell(d, s.picks[r].to_u64(), s.cols[k]))) }
+        s.cols[k].width = fclamp((most + (if k == first { SIGNS_W } else { 10.0 }) + 9.0) / s.look.zoom, COL_MIN, 900.0)
+        s.cols[k].by_hand = true
+    }
+    s.settle()
+    s.say_columns()
+}
+
+priv fn draw_list(s: App, l: Look, d: [u8], p: Panes, mut v: ui.View<Act>) {
+    let n = s.picks.len()
+    let (first, end) = s.rows_seen()
+    let within = (s.top - first.to_f64() * l.row_h.to_f64()).to_f32()
+    let spots = s.spots(p.list_w)
+    let pins_h = s.pins_h()
+    v.col("list", ui.Box { w: .Fixed(p.list_w), h: .Fixed(p.list_h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        if n == 0u64 {
+            if s.busy is .None { write(mut v, if s.used.len() > 0u64 { "No packet matches this filter." } else { "No packets." }, 0.0, p.list_w, 20.0, ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), l.soft) }
+            return
+        }
+        if pins_h > 0.0 {
+            v.col("pins", ui.Box { h: .Fixed(pins_h), style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+                let shown = ((pins_h - 3.0) / l.row_h + 0.5).to_u64()
+                for k in 0u64..min64(shown, s.pins.len()) { draw_row(s, l, d, k, s.pins[k].to_u64(), spots, p.list_w, true, mut v) }
+                fill(mut v, 0.0, pins_h - 3.0, p.list_w, 3.0, l.line, 0.0)
+            }
+        }
+        v.col("view", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: 0.0 - within, sticky: .None, count: n }) { mut v =>
+                for k in first..end { draw_row(s, l, d, k, s.picks[k].to_u64(), spots, p.list_w, false, mut v) }
+            }
+        }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { s.list_input(d, l, p, pins_h, e) })
+}
+
+priv fn App.list_input(s: App, d: [u8], l: Look, p: Panes, pins_h: f32, move e: ui.InputEvent) -> ui.Reply<Act> {
+    let y = s.top + (e.y - pins_h).to_f64()
+    let row = if y > 0.0 { (y / l.row_h.to_f64()).to_u64() } else { 0u64 }
+    let here = row < s.picks.len() && e.y >= pins_h
+    match e.kind {
+        .Down { button, clicks } => {
+            if e.y < pins_h {
+                let k = (e.y / l.row_h).to_u64()
+                if button is .Right { return .Send(.AskMenu { of: .Pinned { k }, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                return if clicks == 2u32 { .Send(.OpenPacket) } else { .Send(.Pinned { k }) }
+            }
+            if button is .Middle { return if here { .Send(.TurnMark { row }) } else { .Take } }
+            if button is .Right { return if here { .Send(.AskMenu { of: .Packet { row }, x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Take } }
+            if clicks == 2u32 && here && !e.mods.cmd && !e.mods.shift { return .Send(.OpenPacket) }
+            .Send(.Pick { row, how: if e.mods.shift { PICK_TO } else if e.mods.cmd || (e.mods.ctrl && !vamptap.commands.on_mac()) { PICK_FLIP } else { PICK_ONLY }, x: e.x, y: e.y })
+        }
+        .Move => {
+            if s.grab == GRAB_HAND { return .Send(.CarryField { x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            // Sideways inside the row that was pressed, its cell comes along. Up or down selects more rows.
+            if s.grab == GRAB_LIST && row == s.row && s.pressed is .Some((x0, _)) && (e.x - x0).abs() > 8.0 && s.cell_col is .Some(col) { return .Send(.CarryCell { col, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            if s.grab == GRAB_LIST { return if row != s.row { .Send(.Sweep { row }) } else { .Take } }
+            let over: Option<u64> = if here && s.opt.hover && s.grab == GRAB_NONE { .Some(row) } else { .None }
+            if over != s.over { .Send(.Over { row: over }) } else { .Pass }
+        }
+        .Leave => if s.over is .Some(_) { .Send(.Over { row: .None }) } else { .Pass }
+        .Up { .. } => if s.grab == GRAB_HAND { .Send(.LetGo { x: e.rect.x + e.x, y: e.rect.y + e.y, mods: e.mods }) } else { .Send(.Grab { what: GRAB_NONE }) }
+        .Cancel => .Send(.Grab { what: GRAB_NONE })
+        .Wheel { dx, dy, precise } => {
+            if dx == 0.0 && dy == 0.0 { return .Take }
+            if dx.abs() > dy.abs() || e.mods.shift { let by = if dx.abs() > dy.abs() { dx } else { dy }; return .Send(.Slide { by: if precise { by } else { by * 40.0 } }) }
+            .Send(.ScrollList { by: if precise { dy.to_f64() } else { dy.to_f64() * 44.0 } })
+        }
+        .Key { key, .. } => list_key(key, e.mods, max64((s.view_h() / l.row_h).to_u64(), 2u64).to_i64() - 1)
+        // Letters begin a filter.
+        .Text { text } => if text.len() > 0u64 && text.byte(0u64) > 32u8 { .Send(.TypeFilter { text }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn list_key(key: ui.KeyIn, m: ui.Mods, page: i64) -> ui.Reply<Act> {
+    let all: i64 = 4294967296
+    match key {
+        .Down => .Send(.Move { by: 1, more: m.shift })
+        .Up => .Send(.Move { by: -1, more: m.shift })
+        .PageDown | .Space => .Send(.Move { by: page, more: m.shift })
+        .PageUp => .Send(.Move { by: 0 - page, more: m.shift })
+        .Home => .Send(.Move { by: 0 - all, more: m.shift })
+        .End => .Send(.Move { by: all, more: m.shift })
+        .Left => .Send(.Slide { by: -60.0 })
+        .Right => .Send(.Slide { by: 60.0 })
+        .Enter => .Send(.OpenPacket)
+        .Char { ch } => if ch == 'a' && (m.cmd || m.ctrl) { .Send(.PickAll) } else { .Pass }
+        _ => .Pass
+    }
+}

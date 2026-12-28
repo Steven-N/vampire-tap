@@ -1,0 +1,131 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's ui/export_pdu_ui_utils.c, ui/qt/export_pdu_dialog.cpp, strip_headers_dialog.cpp and
+// wireshark_main_window_slots.cpp, and calls ui/tap_export_pdu.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Screen: src/gui/screen/export_pdus.blood. Ledger: D-FILE-54 to 60.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Export PDUs, Strip Headers, Export TLS Session Keys
+// ============================================================================
+//
+//     export-pdus, strip-headers     a Form: `pdus` the layers that can be written alone, `strip` the inner packets that can be
+//                                    freed of what is around them, `keys` how many TLS keys there are
+//
+// What a verb needs stands in the value, `id: value` a line:
+//
+//     export-pdus.make    tap, filter: writes a new capture and opens it. Answers with the number of packets
+//     export-pdus.keys    path: writes the TLS keys as an NSS key log. Answers with how many
+
+/// `exp_pdu_t`: six words. The last one is the number of the packet that comes next, from 1.
+priv const PDU_SIZE: u32 = 24
+priv const PDU_COUNT: u32 = 20
+/// `WTAP_ENCAP_WIRESHARK_UPPER_PDU`
+priv const PDU_LINK: i32 = 155
+
+fn export_pdus_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { r.heed = .File; "" }
+fn export_pdus_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+fn export_pdus_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+fn export_pdus_body(mut c: rt.Cx, mut _r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let pdus: Vec<str> = []
+    let strip: Vec<str> = []
+    for p in list_at(c, c.get_export_pdu_tap_list()?) {
+        let name = text_at(c, p)
+        if c.export_pdu_tap_get_encap(p)? == PDU_LINK { pdus.push(name) } else { strip.push(name) }
+    }
+    let tls = give_text(mut c, "TLS")
+    let keys = c.secrets_get_count(tls)?
+    c.free(tls)
+    let a = if pdus.is_empty() { "" } else { pdus[0].clone() }
+    let b = if strip.is_empty() { "" } else { strip[0].clone() }
+    [.Form { of: vamptap.data.Form { title: "", ok: "Export", items: [
+        vamptap.data.Item { id: "pdus", label: "", help: "", control: .Choice { names: pdus }, value: a.clone(), first: a, fault: "" }
+        vamptap.data.Item { id: "strip", label: "", help: "", control: .Choice { names: strip }, value: b.clone(), first: b, fault: "" }
+        vamptap.data.Item { id: "keys", label: "", help: "", control: .Line, value: "$keys", first: "", fault: "" }
+    ] } }]
+}
+
+fn export_pdus_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let v = pairs_in(value)
+    match verb {
+        "export-pdus.make" => export_pdus_make(mut c, mut s, out, win, verb, value_in(v, "tap"), value_in(v, "filter"))?
+        "export-pdus.keys" => export_tls_keys(mut c, out, win, verb, value_in(v, "path"))?
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn export_pdus_make(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, tap: str, filter: str) needs { rt.World } fails { rt.Thrown } {
+    let state = state_of(c)
+    if state == ws.at_of.FILE_CLOSED { return }
+    if state == ws.at_of.FILE_READ_IN_PROGRESS { refuse(mut c, out, win, "", "The capture is still being read."); return }
+    let data = c.malloc(PDU_SIZE)
+    c.memset(data, 0, PDU_SIZE)
+    let tap_p = give_text(mut c, tap)
+    let filter_p = give_text(mut c, filter.trim())
+    let why = c.exp_pdu_pre_open(tap_p, if filter.trim().is_empty() { 0 } else { filter_p }, data)?
+    let e = c.enter(16)?
+    let (name, err, info) = (e, e + 4, e + 8)
+    c.memset(e, 0, 16)
+    let made = ""
+    let count = 0u32
+    if why != 0 { refuse(mut c, out, win, "", text_at(c, why)); c.g_free(why)? }
+    else {
+        let start = give_text(mut c, "Wireshark_PDU_")
+        let fd = c.create_tempfile(c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_temp_dir), name, start, 0, err)?
+        c.free(start)
+        if fd < 0 {
+            refuse(mut c, out, win, "", "Temporary file could not be created: ${if c.u32(err) != 0 { text_at(c, c.u32(c.u32(err) + 8)) } else { "" }}")
+            if c.u32(err) != 0 { c.g_error_free(c.u32(err))? }
+            let _ = c.remove_tap_listener(data)?
+        } else {
+            c.set_u32(err, 0)
+            let ft = c.wtap_pcapng_file_type_subtype()?
+            let note = give_text(mut c, "Dump of PDUs from ${text_at(c, c.u32(CF + ws.at_of.capture_file_filename))}")
+            let good = c.exp_pdu_open(data, c.u32(name), ft, fd, note, err, info)?
+            c.free(note)
+            if !good { c.report_cfile_dump_open_failure(c.u32(name), c.i32(err), c.u32(info), ft)? }
+            else {
+                run_taps(mut c, mut s, out)?
+                count = c.u32(data + PDU_COUNT)
+                made = text_at(c, c.u32(name))
+                if !c.exp_pdu_close(data, err, info)? { c.report_cfile_close_failure(c.u32(name), c.i32(err), c.u32(info))? }
+            }
+        }
+        c.g_free(c.u32(name))?
+    }
+    c.leave(e)
+    for p in [tap_p, filter_p, data] { c.free(p) }
+    if made.is_empty() { return }
+    if count == 0 {
+        // Wireshark opens an empty capture then.
+        hex_dump_away(mut c, made)
+        refuse(mut c, out, win, "", "No packet has anything to export.")
+        return
+    }
+    if open_path(mut c, mut s, out, made, 0, "", true)? { tell(mut c, out, .Text { win, verb: verb.clone(), text: "$count" }) }
+    else { refuse(mut c, out, win, "", "The new capture could not be opened.") }
+}
+
+@overflow(wrap)
+priv fn export_tls_keys(mut c: rt.Cx, out: Post, win: u32, verb: str, path: str) needs { rt.World } fails { rt.Thrown } {
+    if path.is_empty() { return }
+    let tls = give_text(mut c, "TLS")
+    let e = c.enter(16)?
+    c.memset(e, 0, 16)
+    let how = c.secrets_export(tls, e, e + 4, e + 8)?
+    let (keys, len, count) = (c.u32(e), c.u32(e + 4), c.u32(e + 8))
+    c.leave(e)
+    c.free(tls)
+    if how != ws.at_of.SECRETS_EXPORT_SUCCESS { refuse(mut c, out, win, "", "There are no TLS Session Keys to save."); return }
+    let whole = bytes_at(c, keys, len).to_vec()
+    c.g_free(keys)?
+    if !write_whole(mut c, path, whole.view_of())? { refuse(mut c, out, win, "", "The keys were not written."); return }
+    note_folder(mut c, path)?
+    tell(mut c, out, .Text { win, verb: verb.clone(), text: "$count" })
+}

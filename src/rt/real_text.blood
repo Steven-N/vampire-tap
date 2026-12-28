@@ -1,0 +1,234 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// The digits of a double, exactly, rounded to the nearest with ties to even
+// ============================================================================
+//
+// A double is a whole number times a power of two, so its decimal digits end somewhere. They are
+// made nine at a time: the part before the point first, then the rest times 10^9, again and again.
+
+/// Where digits are put together, in the memory that is `rt`'s own. The longest double has 767 digits.
+priv const DIGITS: u32 = 0x4000u32
+
+/// Digits as text at `at`, without zeros at the end. The point is after `point` of them.
+@derive(Copy) priv struct Digits { at: u32, n: i32, point: i32 }
+
+/// The digits of the double with these bits (not infinite, not NaN; the sign is not looked at).
+/// `whole`: `n` digits in all. Otherwise `n` digits after the point.
+@overflow(wrap) priv fn real_digits(mut c: Cx, bits: u64, whole: bool, n: i32) -> Digits {
+    let raw_e = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    let m = (bits & 0xfffffffffffffu64) | (if raw_e != 0i32 { 0x10000000000000u64 } else { 0u64 })
+    if m == 0u64 {
+        c.set_u8(DIGITS, '0')
+        return Digits { at: DIGITS, n: 1i32, point: 1i32 }
+    }
+    let e = (if raw_e == 0i32 { 1i32 } else { raw_e }) - 1075i32
+    let zeros = m.trailing_zeros()
+    m = m >> zeros
+    e = e + zeros.to_i32()
+
+    let have = 0i32
+    let point = 0i32
+    // What comes after the digits made so far is not zero.
+    let rest = false
+    if e > 11i32 {
+        have = big_digits(mut c, m, e)
+        point = have
+    } else if e < -128i32 {
+        let (h, p, r) = tiny_digits(mut c, m, 0i32 - e, whole, n)
+        have = h
+        point = p
+        rest = r
+    } else {
+        // The part after the point, as 128 bits.
+        let ip = if e >= 0i32 { m << e.to_u64() } else if e > -64i32 { m >> (0i32 - e).to_u64() } else { 0u64 }
+        let hi = 0u64
+        let lo = 0u64
+        if e < 0i32 {
+            let k = (0i32 - e).to_u64()
+            if k < 64u64 { hi = m << (64u64 - k) }
+            else if k == 64u64 { hi = m }
+            else {
+                hi = if k == 128u64 { 0u64 } else { m >> (k - 64u64) }
+                lo = m << (128u64 - k)
+            }
+        }
+        if ip != 0u64 {
+            have = count_digits(ip).to_i32()
+            put_digits(mut c, DIGITS, ip, have.to_u32())
+            point = have
+        }
+        while (hi | lo) != 0u64 && have < (if whole { n + 1i32 } else { point + n + 1i32 }) {
+            let a = lo * 1000000000u64
+            let a2 = lo.mul_hi(1000000000u64)
+            let b = hi * 1000000000u64
+            let b2 = hi.mul_hi(1000000000u64)
+            lo = a
+            hi = b + a2
+            if hi < b { b2 = b2 + 1u64 }
+            let (h, p) = put_nine(mut c, b2.to_u32(), have, point)
+            have = h
+            point = p
+        }
+        rest = (hi | lo) != 0u64
+    }
+
+    let cut = if whole { n } else { point + n }
+    if cut < have {
+        if cut < 0i32 { return Digits { at: DIGITS, n: 0i32, point: 0i32 - n } }
+        let at = DIGITS + cut.to_u32()
+        let next = c.u8(at)
+        let up = next > '5'
+        if next == '5' {
+            up = rest || (cut > 0i32 && (c.u8(at - 1u32) & 1u8) != 0u8)
+            let q = at + 1u32
+            while !up && q < DIGITS + have.to_u32() { up = c.u8(q) != '0'; q = q + 1u32 }
+        }
+        have = cut
+        if up {
+            while have > 0i32 && c.u8(DIGITS + have.to_u32() - 1u32) == '9' { have = have - 1i32 }
+            if have == 0i32 {
+                c.set_u8(DIGITS, '1')
+                return Digits { at: DIGITS, n: 1i32, point: point + 1i32 }
+            }
+            let last = DIGITS + have.to_u32() - 1u32
+            c.set_u8(last, c.u8(last) + 1u8)
+            return Digits { at: DIGITS, n: have, point }
+        }
+        if have == 0i32 { return Digits { at: DIGITS, n: 0i32, point: 0i32 - n } }
+        if whole && e >= 0i32 && zeros_stay(bits, point, n) { return Digits { at: DIGITS, n: have, point } }
+    }
+    while have > 0i32 && c.u8(DIGITS + have.to_u32() - 1u32) == '0' { have = have - 1i32 }
+    Digits { at: DIGITS, n: have, point }
+}
+
+/// A whole number below 10^15 cut off near a half keeps the zeros at its end on macOS: `%.4g` of 99005
+/// is `9.900e+04`, while 99003 gives `9.9e+04`. That is because its fast way (David M. Gay's dtoa,
+/// with doubles) cannot decide, and its next way forgets to drop them. This is that fast way.
+@cold @overflow(wrap) priv fn zeros_stay(bits: u64, point: i32, n: i32) -> bool {
+    if point > 15i32 || point <= n || n > 14i32 { return false }
+    let tens: [f64; 15] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14]
+    let d = std.f64.from_bits(bits & 0x7fffffffffffffffu64) / tens[(point - 1i32).to_u64()]
+    let eps = (2.0 * d + 7.0) * std.f64.EPSILON * tens[(n - 1i32).to_u64()]
+    for i in 1i32..=n {
+        d = d - std.f64.floor(d)
+        if d == 0.0 { return false }
+        if i < n { d = d * 10.0 }
+    }
+    d <= 0.5 + eps && d >= 0.5 - eps
+}
+
+/// Adds nine digits after `have`; zeros in front of everything only move the point.
+@inline @overflow(wrap) priv fn put_nine(mut c: Cx, v: u32, have: i32, point: i32) -> (i32, i32) {
+    if have != 0i32 {
+        put_digits(mut c, DIGITS + have.to_u32(), v.to_u64(), 9u32)
+        return (have + 9i32, point)
+    }
+    if v == 0u32 { return (0i32, point - 9i32) }
+    let n = count_digits(v.to_u64())
+    put_digits(mut c, DIGITS, v.to_u64(), n)
+    (n.to_i32(), point - (9i32 - n.to_i32()))
+}
+
+/// All the digits of m * 2^e. Returns how many there are.
+@cold @overflow(wrap) priv fn big_digits(mut c: Cx, m: u64, e: i32) -> i32 {
+    // Nine digits in each, the lowest first.
+    let w: [u32; 40] = [0u32; 40]
+    w[0] = (m % 1000000000u64).to_u32()
+    w[1] = (m / 1000000000u64).to_u32()
+    let n = 2u64
+    let left = e
+    while left > 0i32 {
+        let s = std.num.min(left, 29i32)
+        let carry = 0u64
+        for i in 0u64..n {
+            let x = (w[i].to_u64() << s.to_u64()) + carry
+            w[i] = (x % 1000000000u64).to_u32()
+            carry = x / 1000000000u64
+        }
+        if carry != 0u64 && n < 40u64 { w[n] = carry.to_u32(); n = n + 1u64 }
+        left = left - s
+    }
+    let have = 0i32
+    while n > 0u64 {
+        n = n - 1u64
+        let (h, _) = put_nine(mut c, w[n], have, 0i32)
+        have = h
+    }
+    have
+}
+
+/// Digits of m / 2^k, for k above 128: how many, where the point is, and whether more would follow.
+@cold @overflow(wrap) priv fn tiny_digits(mut c: Cx, m: u64, k: i32, whole: bool, n: i32) -> (i32, i32, bool) {
+    // The number as words, the lowest first; all of it is behind the point.
+    let w: [u64; 18] = [0u64; 18]
+    let words = ((k + 63i32) / 64i32).to_u64()
+    let s = words * 64u64 - k.to_u64()
+    w[0] = m << s
+    if s != 0u64 { w[1] = m >> (64u64 - s) }
+    let low = 0u64
+    let top = 2u64
+    let have = 0i32
+    let point = 0i32
+    while low < top && have < (if whole { n + 1i32 } else { point + n + 1i32 }) {
+        let carry = 0u64
+        for i in low..top {
+            let x = w[i]
+            let a = x * 1000000000u64 + carry
+            carry = x.mul_hi(1000000000u64) + (if a < carry { 1u64 } else { 0u64 })
+            w[i] = a
+        }
+        let out = 0u64
+        if top < words { if carry != 0u64 { w[top] = carry; top = top + 1u64 } } else { out = carry }
+        while low < top && w[low] == 0u64 { low = low + 1u64 }
+        let (h, p) = put_nine(mut c, out.to_u32(), have, point)
+        have = h
+        point = p
+    }
+    (have, point, low < top)
+}
+
+// ---------------------------------------------------------------------------
+// Whole numbers
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap) priv fn count_digits(v: u64) -> u32 {
+    if v < 10u64 { return 1u32 }
+    if v < 100u64 { return 2u32 }
+    if v < 1000u64 { return 3u32 }
+    if v < 10000u64 { return 4u32 }
+    if v < 100000u64 { return 5u32 }
+    count_more_digits(v)
+}
+@overflow(wrap) priv fn count_more_digits(v: u64) -> u32 {
+    let n = 5u32
+    let x = v / 100000u64
+    while x >= 1000u64 { x = x / 1000u64; n = n + 3u32 }
+    if x >= 100u64 { n + 3u32 } else if x >= 10u64 { n + 2u32 } else if x > 0u64 { n + 1u32 } else { n }
+}
+
+/// "00" to "99", each as the two bytes of a number.
+priv const PAIRS: [u16; 100] = pairs()
+priv fn pairs() -> [u16; 100] {
+    let t: [u16; 100] = [0u16; 100]
+    for i in 0u64..100u64 { t[i] = (0x3030u64 + i / 10u64 + ((i % 10u64) << 8u64)).to_u16() }
+    t
+}
+
+/// The last `n` digits of `v`, with zeros in front if it has fewer.
+@inline @overflow(wrap) priv fn put_digits(mut c: Cx, p: u32, v: u64, n: u32) {
+    let at = p.to_u64() + n.to_u64()
+    if at > c.m.len() || p < RT_LO { c.fault = true; return }
+    let from = p.to_u64()
+    let x = v
+    while at >= from + 2u64 {
+        let q = x / 100u64
+        at = at - 2u64
+        std.bytes.store_u16_le_slice(mut c.m, at, PAIRS[x - q * 100u64])
+        x = q
+    }
+    if at > from { c.m[from] = 48u8 + (x % 10u64).to_u8() }
+}

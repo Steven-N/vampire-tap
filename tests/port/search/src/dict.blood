@@ -1,0 +1,237 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace search
+
+// ============================================================================
+// What is known about the protocols: tables made by dict.sh
+// ============================================================================
+
+pub const NONE: u32 = 0xffffffffu32
+
+@overflow(wrap)
+pub fn hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for x in b { h = (h ^ x.to_u64()) * 0x100000001b3u64 }
+    h ^ (h >> 29u64)
+}
+
+/// Numbers names by their hash, in the order they come.
+pub struct Names { slots: Vec<u32>, hashes: Vec<u64>, bits: u64 }
+
+pub fn Names.sized(bits: u64) -> Names { Names { slots: Vec.filled<u32>(1u64 << bits, 0u32), hashes: Vec.new(), bits } }
+
+pub fn Names.find(n: Names, h: u64) -> u32 {
+    let mask = (1u64 << n.bits) - 1u64
+    let at = h & mask
+    while n.slots[at] != 0u32 {
+        let id = n.slots[at] - 1u32
+        if n.hashes[id.to_u64()] == h { return id }
+        at = (at + 1u64) & mask
+    }
+    NONE
+}
+
+pub fn Names.add(mut n: Names, h: u64) -> u32 {
+    let old = n.find(h)
+    if old != NONE { return old }
+    let mask = (1u64 << n.bits) - 1u64
+    let at = h & mask
+    while n.slots[at] != 0u32 { at = (at + 1u64) & mask }
+    n.hashes.push(h)
+    n.slots[at] = n.hashes.len().to_u32()
+    n.hashes.len().to_u32() - 1u32
+}
+
+pub fn Names.len(n: Names) -> u64 { n.hashes.len() }
+
+@derive(Copy)
+pub struct Range { lo: u32, hi: u32 }
+
+pub struct Dict {
+    fields: Names,
+    proto: Vec<u32>,
+    mask: Vec<u64>,
+    vals_of: Vec<Range>,
+    vals: Vec<u64>,
+    /// Whether the name says that the field is a length
+    is_length: Vec<bool>,
+    protos: Names,
+    proto_names: Vec<Vec<u8>>,
+    /// The source file of a protocol or dissector, by its name
+    names: Names,
+    file_of: Vec<u32>,
+    files: Names,
+    ints_of: Vec<Range>,
+    ints: Vec<u64>,
+    texts_of: Vec<Range>,
+    texts: Vec<Vec<u8>>,
+}
+
+/// The number that starts at `at`, decimal or with 0x. A minus sign is taken too.
+@overflow(wrap)
+pub fn number(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = from
+    let less = at < to && b[at] == '-'
+    if less { at += 1u64 }
+    if at >= to { return .None }
+    let v: u64 = 0u64
+    if at + 2u64 < to && b[at] == '0' && (b[at + 1u64] == 'x' || b[at + 1u64] == 'X') {
+        at += 2u64
+        while at < to {
+            let c = b[at]
+            let x = if c >= '0' && c <= '9' { c - 48u8 } else if c >= 'a' && c <= 'f' { c - 87u8 } else if c >= 'A' && c <= 'F' { c - 55u8 } else { return .None }
+            v = (v << 4u64) | x.to_u64()
+            at += 1u64
+        }
+    } else {
+        while at < to {
+            let c = b[at]
+            if c < '0' || c > '9' { return .None }
+            v = v * 10u64 + (c - 48u8).to_u64()
+            at += 1u64
+        }
+    }
+    .Some(if less { 0u64 - v } else { v })
+}
+
+/// The parts of a line between tabs, as positions. The last one takes the rest.
+pub fn cut(b: [u8], from: u64, to: u64, most: u64) -> Vec<Range> {
+    let out: Vec<Range> = Vec.new()
+    let at = from
+    while out.len() + 1u64 < most {
+        let end = std.bytes.find_byte(b, at, to, 9u8)
+        out.push(Range { lo: at.to_u32(), hi: end.to_u32() })
+        if end >= to { return out }
+        at = end + 1u64
+    }
+    out.push(Range { lo: at.to_u32(), hi: to.to_u32() })
+    out
+}
+
+pub fn part(b: [u8], r: Range) -> [u8] { b[r.lo.to_u64()..r.hi.to_u64()] }
+
+/// Turns \r, \n and the like into the characters they mean in C.
+priv fn unescaped(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            let c = b[i + 1u64]
+            if c == 'x' && i + 3u64 < b.len() {
+                out.push((digit(b[i + 2u64]) << 4u8) | digit(b[i + 3u64]))
+                i += 4u64
+                continue
+            }
+            out.push(if c == 'r' { 13u8 } else if c == 'n' { 10u8 } else if c == 't' { 9u8 } else if c == '0' { 0u8 } else { c })
+            i += 2u64
+        } else {
+            out.push(b[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn digit(c: u8) -> u8 { if c > 57u8 { (c | 32u8) - 87u8 } else { c - 48u8 } }
+
+priv fn Dict.file(mut d: Dict, name: [u8]) -> u32 {
+    let id = d.files.add(hash(name))
+    while d.ints_of.len() <= id.to_u64() {
+        d.ints_of.push(Range { lo: 0u32, hi: 0u32 })
+        d.texts_of.push(Range { lo: 0u32, hi: 0u32 })
+    }
+    id
+}
+
+pub fn Dict.open(dir: str) -> Dict needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = Dict {
+        fields: Names.sized(20u64), proto: Vec.new(), mask: Vec.new(), vals_of: Vec.new(), vals: Vec.new(), is_length: Vec.new(),
+        protos: Names.sized(14u64), proto_names: Vec.new(), names: Names.sized(14u64), file_of: Vec.new(), files: Names.sized(13u64),
+        ints_of: Vec.new(), ints: Vec.new(), texts_of: Vec.new(), texts: Vec.new(),
+    }
+    let b: Vec<u8> = std.sys.Fs.read("$dir/protocols.tsv")?
+    let at: u64 = 0u64
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let w = cut(b, at, end, 6u64)
+        if w.len() >= 3u64 {
+            let id = d.protos.add(hash(part(b, w[2])))
+            if id.to_u64() == d.proto_names.len() {
+                let name: Vec<u8> = Vec.new()
+                for c in part(b, w[2]) { name.push(c) }
+                d.proto_names.push(move name)
+            }
+        }
+        at = end + 1u64
+    }
+    b = std.sys.Fs.read("$dir/files.tsv")?
+    at = 0u64
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let w = cut(b, at, end, 2u64)
+        if w.len() == 2u64 {
+            let f = d.file(part(b, w[1]))
+            let id = d.names.add(hash(part(b, w[0])))
+            if id.to_u64() == d.file_of.len() { d.file_of.push(f) }
+        }
+        at = end + 1u64
+    }
+    b = std.sys.Fs.read("$dir/fields.tsv")?
+    at = 0u64
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let w = cut(b, at, end, 5u64)
+        if w.len() == 5u64 {
+            let id = d.fields.add(hash(part(b, w[0])))
+            if id.to_u64() == d.proto.len() {
+                d.proto.push(d.protos.find(hash(part(b, w[1]))))
+                let name = part(b, w[0])
+                d.is_length.push(std.bytes.find(name, 0u64, name.len(), "len") < name.len() || std.bytes.find(name, 0u64, name.len(), "size") < name.len())
+                d.mask.push(number(b, w[2].lo.to_u64(), w[2].hi.to_u64()) ?? 0u64)
+                let lo = d.vals.len().to_u32()
+                let v = w[4].lo.to_u64()
+                while v < end {
+                    let e = std.bytes.find_byte(b, v, end, ',')
+                    if number(b, v, e) is .Some(x) { d.vals.push(x) }
+                    v = e + 1u64
+                }
+                d.vals_of.push(Range { lo, hi: d.vals.len().to_u32() })
+            }
+        }
+        at = end + 1u64
+    }
+    b = std.sys.Fs.read("$dir/words.tsv")?
+    at = 0u64
+    let last: u32 = NONE
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let w = cut(b, at, end, 3u64)
+        if w.len() == 3u64 && w[2].hi > w[2].lo {
+            let f = d.file(part(b, w[0]))
+            if f != last {
+                last = f
+                d.ints_of[f.to_u64()] = Range { lo: d.ints.len().to_u32(), hi: d.ints.len().to_u32() }
+                d.texts_of[f.to_u64()] = Range { lo: d.texts.len().to_u32(), hi: d.texts.len().to_u32() }
+            }
+            if b[w[1].lo.to_u64()] == 'I' {
+                if number(b, w[2].lo.to_u64(), w[2].hi.to_u64()) is .Some(x) {
+                    d.ints.push(x)
+                    d.ints_of[f.to_u64()].hi = d.ints.len().to_u32()
+                }
+            } else {
+                d.texts.push(unescaped(part(b, w[2])))
+                d.texts_of[f.to_u64()].hi = d.texts.len().to_u32()
+            }
+        }
+        at = end + 1u64
+    }
+    d
+}
+
+/// The source file that registers `name`
+pub fn Dict.file_named(d: Dict, name: [u8]) -> u32 {
+    let id = d.names.find(hash(name))
+    if id == NONE { NONE } else { d.file_of[id.to_u64()] }
+}

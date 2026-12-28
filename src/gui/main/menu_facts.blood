@@ -1,0 +1,206 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// What the menus go by, and the menus that open at the pointer
+// ============================================================================
+
+fn n32(v: u64) -> u32 { if v > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { v.to_u32() } }
+
+pub fn Front.facts_now(f: Front) -> vamptap.commands.Facts {
+    let s = f.app
+    let here = s.pick_at(s.row)
+    let frame: u32 = if here is .Some(i) { i.to_u32() + 1u32 } else { 0u32 }
+    let (a, b) = s.chosen_bytes()
+    let k = (s.line ?? 0u32).to_u64()
+    let on_line = s.line is .Some(_) && k < s.tree.nodes.len()
+    let field = if on_line { f.field_name() } else { "" }
+    let filter = if frame > 0u32 { f.field_filter() } else { "" }
+    let kind = if on_line && k < s.facts.len() { s.facts[k].kind.clone() } else { "" }
+    let i = here ?? 0u64
+    let set = in_file_set(s.name)
+    vamptap.commands.Facts {
+        file_set: s.open, next_in_set: set, previous_in_set: set,
+        open: s.open, capturing: s.info.live, interfaces: n32(s.chosen.len()), can_save: s.info.unsaved, can_save_as: s.open, can_write: s.open
+        recent: n32(s.recent.len()), packets: n32(s.total), shown: n32(s.picks.len()), selected: n32(if s.open { s.picked.count() } else { 0u64 })
+        protocols: s.protocols(), marked: n32(s.marked.count), other_mark: s.picked.count() <= 1u64 && s.marked.count > (if here is .Some(_) && s.marked.has(i) { 1u64 } else { 0u64 }), ignored: n32(s.ignored.count)
+        references: n32(s.refs.count), other_reference: s.picked.count() <= 1u64 && s.refs.count > (if here is .Some(_) && s.refs.has(i) { 1u64 } else { 0u64 }), can_comment: s.open && s.info.comment, packet_comments: n32(s.comments.len()), comments: s.info.comments
+        temp_colours: s.coloured, pinned: n32(s.pins.len()), pin: s.pinning(), panes: s.held(), zoom: s.zoom, groups: s.groups, forward: !(s.trail_next(false) is .None), back: !(s.trail_next(true) is .None)
+        filter: s.typed(), field: field.clone(), field_filter: filter, field_bytes: n32(b - a), subtree: on_line && s.has_more(k), link: on_line && !(s.link_of(k) is .None)
+        number: kind.contains("nteger") || kind.contains("loating"), duration: kind.contains("offset"), colour_line: field == "frame.coloring_rule.name" || field == "frame.coloring_rule.string"
+        view: vamptap.commands.View { full: s.full, list: s.view.list && s.held()[0u64], details: s.view.details && s.held()[1u64], bytes: s.view.bytes && s.held()[2u64], going: if s.slip is .Some((.GoTo, _)) { true } else { false }, ..s.view.clone() }
+        here: f.menu_here()
+    }
+}
+
+/// The thing the menu is about.
+priv fn Front.menu_here(f: Front) -> vamptap.commands.Here {
+    let s = f.app
+    let out = vamptap.commands.Here { columns: n32(s.cols.len()), annotated: !(s.note_meant() is .None), offsets: !(s.ends[0u64] is .None) || !(s.ends[1u64] is .None), saved: !(s.books.display.saved_as(s.typed()) is .None) }
+    if s.col_at is .Some(k) && k < s.cols.len() { out.align = s.cols[k].align; out.aligned = s.cols[k].aligned; out.form = s.cols[k].form; out.strings = s.cols[k].strings; out.details = s.cols[k].details; out.frozen = s.cols[k].frozen }
+    if s.button_at is .Some(k) && k < s.buttons.len() { out.own = s.buttons[k].from.len() == 0u64 }
+    out
+}
+
+/// Which of list, details and bytes the arrangement has.
+fn App.held(s: App) -> [bool; 3] {
+    let h = s.layout.holds
+    let out = [false, false, false]
+    for k in 0u64..3u64 { match h[k] { HOLD_LIST => { out[0u64] = true }, HOLD_TREE => { out[1u64] = true }, HOLD_HEX => { out[2u64] = true }, _ => {} } }
+    out
+}
+
+/// As selectedRowsPinAction in ui/qt/packet_list.cpp: all of them or none.
+fn App.pinning(s: App) -> vamptap.commands.Pinning {
+    if !s.open { return .None }
+    let most = vamptap.commands.MOST_PINNED
+    let n = s.picked.count()
+    if n == 0u64 { return .None }
+    if n > most { return .TooMany }
+    let new: u64 = 0u64
+    for f in s.frames(most + 1u64) { if !s.pins.contains(f - 1u32) { new += 1u64 } }
+    if new == 0u64 { .Unpin } else if s.pins.len() + new > most { .TooMany } else { .Pin }
+}
+
+/// The protocols of the packet selected, outermost first: what C has in pi.layers, which `frame.protocols` tells. One that is
+/// inside another, like the TCP header an ICMP error brings back, has no line at the top of the details.
+pub fn App.protocols(s: App) -> str {
+    for k in 0u64..std.num.min(s.tree.nodes.len(), 60u64) {
+        if s.tree.field(k) != "frame.protocols" { continue }
+        let t = s.tree.text(k)
+        let at = (t.find(": ") ?? t.len()) + 2u64
+        let end = if t.ends_with("]") { t.len() - 1u64 } else { t.len() }
+        if at < end { return t[at..end].clone() }
+    }
+    let o = std.bytes.Bytes.with_capacity(64u64)
+    for k in 0u64..s.tree.nodes.len() {
+        if s.tree.nodes[k].depth != 0u8 || s.tree.nodes[k].hidden { continue }
+        if o.len() > 0u64 { o.push_byte(58u8) }
+        o.push_str(s.tree.field(k))
+    }
+    done(move o)
+}
+
+/// The rows of the menus that are only known now.
+pub fn Front.live_now(f: Front) -> Vec<vamptap.commands.Found> {
+    let s = f.app
+    let out: Vec<vamptap.commands.Found> = []
+    for x in move vamptap.commands.recent([vamptap.commands.RecentFile { path: r.path.clone(), show: base_name(r.path), missing: r.missing } for r in s.recent]) { out.push(move x) }
+    for x in move vamptap.commands.objects(["dicom", "ftp-data", "http", "imf", "smb", "tftp", "x509af", "zipfile"], s.open) { out.push(move x) }
+    for x in move s.lua_live() { out.push(move x) }
+    for x in move vamptap.commands.comments(s.comments) { out.push(move x) }
+    for x in move vamptap.commands.conversations([(x.name.clone(), x.filter.len() > 0u64) for x in s.streams]) { out.push(move x) }
+    let named = f.setting_now("gui.packet_header_column_definition.enabled").lower() != "false"
+    for x in move vamptap.commands.columns([vamptap.commands.ColumnTick { id: c.id.clone(), title: c.title.clone(), shown: c.shown, about: if named { c.made_of() } else { "" } } for c in s.cols]) { out.push(move x) }
+    for x in move vamptap.commands.profiles(s.profiles, s.profile) { out.push(move x) }
+    for x in move vamptap.commands.translators(["pcap filter"]) { out.push(move x) }
+    for x in move vamptap.commands.saved_filters([(x.name.clone(), x.text.clone()) for x in s.books.display.saved]) { out.push(move x) }
+    let kinds: Vec<(str, bool)> = []
+    for x in s.interfaces { let known = false; for j in 0u64..kinds.len() { if kinds[j].0 == x.kind { known = true; } }; if !known { kinds.push((x.kind.clone(), !s.type_hidden(x.kind))) } }
+    for x in move vamptap.commands.interface_types(kinds) { out.push(move x) }
+    for x in move vamptap.commands.interface_bars(s.bar_ticks()) { out.push(move x) }
+    if s.pick_at(s.row) is .Some(i) && s.kept.contains(i.to_u32()) { if s.line_at_pick(i) is .Some(x) { for y in move vamptap.commands.tags([(t.text.clone(), t.url.clone()) for t in x.tags]) { out.push(move y) } } }
+    out
+}
+
+/// Opens a context menu.
+pub fn Front.open_menu(mut f: Front, of: MenuOf, x: f32, y: f32) {
+    f.app.fell = ""
+    f.app.col_at = if of is .Header { k } { .Some(k) } else { f.app.col_at }
+    f.app.pinned_at = if of is .Pinned { k } { .Some(k) } else { .None }
+    f.app.button_at = if of is .Button { k } { .Some(k) } else { .None }
+    f.app.byte_at = if of is .Bytes { at } { at } else { .None }
+    if of is .Recent { path } { f.app.recent_at = .Some(path.clone()) }
+    if of is .Interface { name } { f.app.interface_at = .Some(name.clone()) }
+    f.facts = f.facts_now()
+    f.live = f.live_now()
+    f.app.menu_on_line = of is .Details { .. }
+    if of is .Packet { .. } || of is .Pinned { .. } || of is .Details { .. } { for x in move f.app.settings_live() { f.live.push(move x) }; f.fresh = true }
+    let a = f.facts
+    let b = f.live
+    f.built = match of {
+        .Packet { .. } => vamptap.menus.packet_menu(a, b)
+        .Pinned { .. } => vamptap.menus.packet_menu(a, b, true)
+        .Header { .. } => vamptap.menus.header_menu(a, b)
+        .Details { .. } => vamptap.menus.details_menu(a, b)
+        .Bytes { .. } => vamptap.menus.bytes_menu(a, b)
+        .Diagram => vamptap.menus.diagram_menu(a, b)
+        .Join { filter, apply } => { f.app.fell = filter.clone(); vamptap.menus.join_menu(vamptap.commands.Facts { field_filter: filter.clone(), ..a.clone() }, apply) }
+        .Main => vamptap.menus.main_menu(a, b)
+        .Button { .. } => vamptap.menus.button_menu(a, b)
+        .Group { name } => f.buttons_menu([k for k in 0u64..f.app.buttons.len() if f.app.buttons[k].on && f.app.buttons[k].name.starts_with("$name//")], name.len() + 2u64)
+        .Buttons { from } => {
+            let all = f.app.pills()
+            let list: Vec<u64> = []
+            for j in from..all.len() { for k in all[j].of { list.push(k) } }
+            f.buttons_menu(list, 0u64)
+        }
+        .Profile => vamptap.menus.profile_menu(a, b, false)
+        .Profiles => vamptap.menus.profile_menu(a, b, true)
+        .Bars => vamptap.menus.bars_menu(a, b)
+        .Recent { .. } => vamptap.menus.recent_menu(a, b)
+        .Interface { .. } => vamptap.menus.interface_menu(a, b)
+        .Types => vamptap.menus.types_menu(a, b)
+        .Nothing => { return }
+    }
+    if f.built.entries.len() > 0u64 { f.menu.open_at(x, y) }
+}
+
+/// Filter buttons as a menu.
+priv fn Front.buttons_menu(f: Front, of: Vec<u64>, cut: u64) -> vamptap.menus.Built {
+    let out = vamptap.menus.Built { entries: [], runs: [] }
+    for k in of {
+        let b = f.app.buttons[k]
+        out.entries.push(vamptap.menu.entry(if cut > 0u64 && cut < b.name.len() { b.name[cut..b.name.len()].clone() } else { b.name.replace("//", " › ") }, out.runs.len().to_u32()))
+        out.runs.push(.UseFilter { text: b.filter.clone() })
+    }
+    out
+}
+
+/// The window for a report, as `tshark -z` names it.
+pub fn window_of(report: str) -> Option<(vamptap.windows.Kind, str)> {
+    for c in vamptap.commands.COMMANDS[..] { if c.run is .Window { kind, about } && about.len() > 0u64 && kind == .Counters && (report == about || report.starts_with("$about,")) { return .Some((kind, report.clone())) } }
+    let first = report[0u64..(report.find(",") ?? report.len())].clone()
+    let rest = if first.len() < report.len() { report[(first.len() + 1u64)..report.len()].clone() } else { "" }
+    match first {
+        "conv" | "endpoints" => .Some((.Traffic, report.clone()))
+        "expert" => .Some((.Expert, ""))
+        "follow" => .Some((.Follow, rest))
+        "flow" => .Some((.Flow, rest))
+        "credentials" => .Some((.Credentials, ""))
+        "io" => if rest.starts_with("phs") { .Some((.Hierarchy, "")) } else { .Some((.IoGraph, "")) }
+        "rtp" | "rtpevent" => .Some((.RtpStreams, ""))
+        "sctp" => .Some((.Sctp, "all"))
+        "voip" | "voip_calls" => .Some((.Voip, "voip"))
+        "sip" => .Some((.Voip, "sip"))
+        "lua" => if rest == "debug" { .Some((.LuaDebugger, "")) } else { .Some((.LuaWindows, rest)) }
+        "hosts" | "manuf" => .Some((.Addresses, ""))
+        "wlan" => .Some((.Wlan, ""))
+        "multicast" => .Some((.Multicast, ""))
+        "mac-3gpp" => .Some((.Lte, "mac"))
+        "rlc-3gpp" => .Some((.Lte, "rlc"))
+        "distribution" => .Some((.Plots, "distribution"))
+        _ => .Some((.Counters, report.clone()))
+    }
+}
+
+/// `NAME_00001_20260102130405.pcapng`, as fileset_filename_match_pattern has it: files that were captured one after the other.
+pub fn in_file_set(name: str) -> bool {
+    let end = name.len()
+    for k in 0u64..name.len() { if name.byte(k) == 46u8 { end = k; break } }
+    ends_in(name, end, 5u64, 14u64) || ends_in(name, end, 14u64, 5u64) || ends_in(name, end, 20u64, 20u64)
+}
+
+/// `_`, `a` digits, `_`, `b` digits.
+priv fn ends_in(name: str, end: u64, a: u64, b: u64) -> bool {
+    if end < a + b + 2u64 { return false }
+    let first = end - a - b - 2u64
+    for k in first..end { if (k == first || k == first + a + 1u64) { if name.byte(k) != 95u8 { return false } } else if name.byte(k) < 48u8 || name.byte(k) > 57u8 { return false } }
+    true
+}
+
+test "a file of a set is known by its name" {
+    assert in_file_set("trace_00001_20260102130405.pcapng") && in_file_set("a_12345_20260102130405") && in_file_set("b_20260102130405_00002.pcap") && !in_file_set("dhcp.pcap") && !in_file_set("a_1234_20260102130405.pcap")
+}

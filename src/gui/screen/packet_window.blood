@@ -1,0 +1,338 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// One packet in its own window, which stays while the main window moves on. Ledger: D-VIEW-69, M-WIN-05 to 10. Made of: the panes of
+// the main window (packet_window_panes.blood).
+//
+//   Opened with a packet's number.
+//
+// Ported from Wireshark: ui/qt/packet_dialog.cpp, .ui, in_packet_find_bar.cpp, in_packet_search.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.packet_window
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "PacketDialog"
+
+pub struct State {
+    frame: u32
+    app: vamptap.App
+    /// The packet is here.
+    got: bool = false
+    /// Its line in the list: said in the foot while no field is selected.
+    cells: Vec<str> = []
+    titles: Vec<str> = []
+    /// The capture was closed, or another opened. What is shown stays.
+    left: bool = false
+    file: str = ""
+    seeking: bool = false
+    find: ui.TextField = ui.TextField {}
+    pattern: bool = false
+    exact: bool = false
+    /// What is wrong with the regular expression.
+    fault: str = ""
+    menu: vamptap.menu.State
+    built: vamptap.menus.Built
+    /// The open menu is the one of the button in the foot.
+    layout: bool = false
+    /// Words for some bytes.
+    ask: Option<vamptap.window.Question> = .None
+    trouble: str = ""
+}
+
+pub enum Act {
+    Pane { act: vamptap.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Ask { act: vamptap.window.Asked }
+    Type { change: ui.FieldChange }
+    How { pattern: bool }
+    Exact
+    Next { back: bool }
+    /// Opens the find bar, or closes it.
+    Seek
+    /// Escape: closes the find bar, and if there is none the window.
+    Shut
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let frame = (std.num.parse_u64(about) ?? 0u64).to_u32()
+    let s = State { frame, app: vamptap.App.for_packet(here.look, vamptap.window.TITLE_H), file: here.file.clone(), menu: vamptap.menu.State.new(), built: vamptap.menus.Built { entries: [], runs: [] } }
+    s.name()
+    vamptap.windows.Opened { state: move s, title: "Packet $frame", about: here.file.clone(), w: 1000.0, h: 680.0
+        first: [.Ask { ask: .Packet { win: here.win, frame } }, .Ask { ask: .LinesOf { win: here.win, frames: [frame] } }] }
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+priv fn State.hint(s: State) -> str {
+    let out = s.app.packet_hint()
+    if out.len() == 0u64 {
+        let facts: Vec<str> = []
+        for k in 0u64..vamptap.min64(s.cells.len(), s.titles.len()) { if s.cells[k].len() > 0u64 { facts.push("${s.titles[k]}: ${s.cells[k]}") } }
+        out = vamptap.window.joined(facts.view_of())
+    }
+    if s.left { "[${s.file} closed]  ·  $out" } else { out }
+}
+
+/// The head of the details: the packet as the list shows it, without its number.
+priv fn State.name(mut s: State) {
+    let parts: Vec<str> = []
+    for k in 1u64..s.cells.len() { if s.cells[k].len() > 0u64 { parts.push(s.cells[k].clone()) } }
+    s.app.said = if parts.is_empty() { "Packet Details" } else { std.text.join(parts, "   ·   ") }
+}
+
+priv fn State.count(s: State) -> str {
+    if s.find.value.len() == 0u64 || s.fault.len() > 0u64 { return "" }
+    let n = s.app.hits_in.len()
+    if n == 0u64 { "Not found" } else { "${(s.app.found_at ?? 0u64) + 1u64} of $n" }
+}
+
+priv fn layouts(beside: bool) -> Vec<vamptap.menu.Entry> {
+    [vamptap.menu.Entry { words: "Vertical (Stacked)", what: 0u32, mark: .Dot, on: !beside }, vamptap.menu.Entry { words: "Horizontal (Side-by-side)", what: 1u32, mark: .Dot, on: beside }]
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let mac = std.os.target() is .MacOs
+    let beside = s.app.view.packet_beside
+    let bytes = s.app.view.bytes
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts: [s.hint()], trouble: s.trouble.clone(), actions: [
+        vamptap.window.switch("find", "Find in Packet", s.seeking), vamptap.window.switch("bytes", "Show Packet Bytes", bytes), vamptap.window.menu("layout", if beside { "Side-by-side" } else { "Stacked" }, bytes)
+    ] }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Escape, ui.Mods {}, .Shut)
+        v.key(.Char { ch: 'f' }, if mac { ui.Mods { cmd: true, opt: true } } else { ui.Mods { ctrl: true, opt: true } }, .Seek)
+        v.key(.Char { ch: 'f' }, if mac { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }, .Seek)
+        v.key(.Char { ch: 'c' }, if mac { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }, .Pane { act: .Copy })
+        if s.seeking { draw_find(s, l, here.w < 720.0, mut v) }
+        if s.got { v.scope("panes", |move act: vamptap.Act| -> Act { .Pane { act } }, |mut v: ui.View<vamptap.Act>| -> () { vamptap.draw_packet_panes(s.app, mut v) }) }
+        else { vamptap.window.empty(mut v, "none", l, if here.file.len() == 0u64 || s.frame == 0u32 { "No packet is open." } else { "Reading packet ${s.frame}…" }) }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() {
+            let entries = if s.layout { layouts(beside) } else { s.built.entries.clone() }
+            v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries.view_of(), s.menu, l) })
+        }
+        if s.ask is .Some(q) { v.scope("ask", |move act: vamptap.window.Asked| -> Act { .Ask { act } }, |mut v: ui.View<vamptap.window.Asked>| -> () { vamptap.window.ask(mut v, "ask", q, l) }) }
+    })
+}
+
+priv fn draw_find(s: State, l: vamptap.Look, narrow: bool, mut v: ui.View<Act>) {
+    let plain = ui.Mods {}
+    v.row("find", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: if narrow { 8.0 } else { 12.0 }, style: v.style(ui.Style { bg: .Some(l.bar), pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        v.row("box", ui.Box { w: .Fill, h: .Hug, max_w: 420.0 }) { mut v =>
+            vamptap.window.field(mut v, "text", "Find in this packet", s.find, 0.0, l, |move change| -> Act { .Type { change } }, s.fault.len() > 0u64)
+            v.on_key(.Enter, plain, .Next { back: false })
+            v.on_key(.Enter, ui.Mods { shift: true }, .Next { back: true })
+            v.on_key(.Escape, plain, .Shut)
+        }
+        vamptap.parts.segments(mut v, "how", ["String", if narrow { "Regex" } else { "Regular Expression" }], if s.pattern { 1u64 } else { 0u64 }, true, l) { k => .How { pattern: k == 1u64 } }
+        vamptap.window.tick(mut v, "exact", if narrow { "Case" } else { "Case sensitive" }, s.exact, l, .Exact)
+        if !narrow { v.spacer("gap", .Fill, .Fixed(1.0)) }
+        let many = s.app.hits_in.len() > 0u64
+        v.text("count", s.count(), v.style(ui.Style { color: .Some(if many { l.soft } else { l.warn }), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+        v.describe_live_polite()
+        vamptap.parts.sign_button(mut v, "back", "Find the one before", .Up, many, l, .Next { back: true })
+        vamptap.parts.sign_button(mut v, "next", "Find the next one", .Down, many, l, .Next { back: false })
+        vamptap.parts.sign_button(mut v, "shut", "Close the find bar", .Cross, true, l, .Seek)
+    }
+}
+
+// ============================================================================
+// What is done
+// ============================================================================
+
+priv fn panes_id() -> ui.Id { vamptap.window.inside().child("panes") }
+priv fn find_id() -> ui.Id { vamptap.window.inside().child("find").child("box").child("text") }
+
+priv fn State.sized(mut s: State, here: vamptap.windows.Here) {
+    s.app.look = here.look.clone()
+    s.app.from_top = .Some(vamptap.window.TITLE_H + if s.seeking { vamptap.window.LINE_H } else { 0.0 })
+    s.app.sized(here.w, here.h - vamptap.window.FOOT_H)
+    s.app.settle()
+}
+
+priv fn State.seek(mut s: State) { s.fault = s.app.packet_seek(s.find.value, s.pattern, s.exact) }
+
+priv fn State.close_find(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.seeking = false
+    s.find = ui.TextField {}
+    s.seek()
+    s.sized(here)
+    [.Focus { id: s.app.packet_pane(panes_id(), false) }]
+}
+
+/// What the panes left to be done.
+priv fn State.wants(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    if std.mem.replace(mut s.app.want_copy, Option<str>.None) is .Some(text) { out.push(.Copy { text: text.clone() }) }
+    if std.mem.replace(mut s.app.want_page, Option<str>.None) is .Some(url) { out.push(.Page { url: url.clone() }) }
+    if std.mem.replace(mut s.app.want_frame, Option<u32>.None) is .Some(frame) { out.push(.Go { frame, field: "" }) }
+    if std.mem.replace(mut s.app.want_menu, Option<(vamptap.MenuOf, f32, f32)>.None) is .Some(m) {
+        s.built = s.app.packet_menu(m.0.clone())
+        s.layout = false
+        if s.built.entries.len() > 0u64 { s.menu.open_at(m.1, m.2) }
+    }
+    let _ = here
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    match move act {
+        .Pane { act } => {
+            // Return on a line, as the button in the main window's foot: a filter for it.
+            if act is .UseLine { return s.app.packet_run(s.frame, here.filter, .UseField { how: .Selected, apply: true }) }
+            let _ = s.app.hear_packet(b"", act)
+            s.wants(here)
+        }
+        .Foot { id, at } => match id {
+            "find" => if s.seeking { s.close_find(here) } else { s.seeking = true; s.sized(here); [.Focus { id: find_id() }] }
+            "bytes" => { let on = !s.app.view.bytes; s.show_bytes(on); [.Ask { ask: .Set { name: SHOW_BYTES, value: if on { "TRUE" } else { "FALSE" } } }] }
+            _ => { s.layout = true; s.menu.open_under(at); [] }
+        }
+        .Menu { act } => {
+            let entries = if s.layout { layouts(s.app.view.packet_beside) } else { s.built.entries.clone() }
+            let .Some(what) = s.menu.hear(entries.view_of(), act) else { return [] }
+            if s.layout { s.app.beside(what == 1u32); return [.Ask { ask: .Set { name: LAYOUT, value: if what == 1u32 { "horizontal" } else { "vertical" } } }] }
+            let run = s.built.runs[what.to_u64()].clone()
+            if run is .Annotate { what } && what != .Remove {
+                s.ask = .Some(vamptap.window.Question { title: "Annotation", label: "What to say about these bytes", value: ui.TextField { value: s.app.packet_remark_at() }, answers: [vamptap.window.cancel(), vamptap.window.agree("say", "Add")] })
+                return [.Focus { id: vamptap.window.ask_field(ui.key("window").child("ask"), "ask") }]
+            }
+            let out = s.app.packet_run(s.frame, here.filter, run)
+            for e in move s.wants(here) { out.push(move e) }
+            out
+        }
+        .Ask { act } => {
+            let q = s.ask.clone() ?? vamptap.window.Question { title: "", answers: [] }
+            let given = q.hear(move act)
+            s.ask = if given is .None { .Some(move q) } else { .None }
+            if given is .Some(g) && g.id == "say" { s.app.packet_remark(g.text) }
+            []
+        }
+        .Type { change } => {
+            let was = s.find.value.clone()
+            let _ = s.find.apply_change(change)
+            if s.find.value != was { s.seek() }
+            []
+        }
+        .How { pattern } => { s.pattern = pattern; s.seek(); [.Focus { id: find_id() }] }
+        .Exact => { s.exact = !s.exact; s.seek(); [.Focus { id: find_id() }] }
+        .Next { back } => { s.app.packet_next(back); [] }
+        .Seek => if s.seeking { s.close_find(here) } else { s.seeking = true; s.sized(here); [.Focus { id: find_id() }] }
+        .Shut => if s.seeking { s.close_find(here) } else { [.Close] }
+    }
+}
+
+priv const SHOW_BYTES: str = "gui.show_byteview_in_dialog"
+priv const LAYOUT: str = "gui.packet_dialog_layout"
+
+priv fn State.show_bytes(mut s: State, on: bool) { s.app.view.bytes = on; s.app.view.packet_bytes = on; s.app.settle() }
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Packet { frame, parts, .. } => {
+            if frame != s.frame { return [] }
+            let first = !s.got
+            s.got = true
+            s.app.take_parts(move parts)
+            s.sized(here)
+            if first { return [.Focus { id: s.app.packet_pane(panes_id(), false) }] }
+        }
+        .Lines { lines, .. } => { for x in lines { if x.frame == s.frame { s.cells = x.cells.clone() } }; s.name() }
+        .Columns { of } => { s.titles = [c.title.clone() for c in of]; s.name() }
+        .File { name, .. } => { if s.got && name != s.file { s.left = true } else if s.file.len() == 0u64 { s.file = name } }
+        .Settings { of } => {
+            for x in of {
+                if x.name == SHOW_BYTES { s.show_bytes(x.value == "TRUE") }
+                else if x.name == LAYOUT { let on = x.value.upper().starts_with("HORIZONTAL"); if on != s.app.view.packet_beside { s.app.beside(on) } }
+                // What is on show here does not depend on what the main window shows.
+                else if !x.name.starts_with("gui.") || !(x.name.ends_with("_show")) { let _ = s.app.setting(x.name, x.value) }
+            }
+            s.sized(here)
+        }
+        .Text { verb, .. } => { if verb == "sized" { s.sized(here) } }
+        .Trouble { title, text, .. } => { s.trouble = if title.len() > 0u64 { "$title $text" } else { text } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv fn add(mut t: vamptap.Tree, mut facts: Vec<vamptap.desk.Fact>, depth: u64, field: str, at: u64, len: u64, text: str, filter: str, name: str) {
+    t.depth = depth
+    t.line(field, at, len, text)
+    facts.push(vamptap.desk.Fact { name: name.clone(), about: "", filter: filter.clone(), value: "", kind: "Unsigned integer (8 bits)", branch: if depth == 0u64 { facts.len().to_i64().to_i32() } else { -1i32 }, open: depth == 0u64 })
+}
+priv fn some_packet() -> vamptap.desk.Parts {
+    let t = vamptap.Tree.new()
+    let facts: Vec<vamptap.desk.Fact> = []
+    add(mut t, mut facts, 0u64, "eth", 0u64, 14u64, "Ethernet II, Src: Apple_1b:2c:3d, Dst: Netgear_4e:5f:60", "eth", "Ethernet")
+    add(mut t, mut facts, 1u64, "eth.dst", 0u64, 6u64, "Destination: Netgear_4e:5f:60 (a0:40:a0:4e:5f:60)", "eth.dst == a0:40:a0:4e:5f:60", "Destination")
+    add(mut t, mut facts, 1u64, "eth.src", 6u64, 6u64, "Source: Apple_1b:2c:3d (3c:22:fb:1b:2c:3d)", "eth.src == 3c:22:fb:1b:2c:3d", "Source")
+    add(mut t, mut facts, 0u64, "ip", 14u64, 20u64, "Internet Protocol Version 4, Src: 10.0.0.7, Dst: 10.0.0.1", "ip", "Internet Protocol Version 4")
+    add(mut t, mut facts, 1u64, "ip.ttl", 22u64, 1u64, "Time to Live: 64", "ip.ttl == 64", "Time to Live")
+    add(mut t, mut facts, 1u64, "ip.src", 26u64, 4u64, "Source Address: 10.0.0.7", "ip.src == 10.0.0.7", "Source Address")
+    add(mut t, mut facts, 1u64, "ip.dst", 30u64, 4u64, "Destination Address: 10.0.0.1", "ip.dst == 10.0.0.1", "Destination Address")
+    t.seal()
+    let bytes: Vec<u8> = []
+    for k in 0u64..74u64 { bytes.push((k * 7u64 % 251u64).to_u8()) }
+    vamptap.desk.Parts { tree: move t, sources: [vamptap.desk.Source { name: "Frame", bytes }], source_of: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], links: [], facts }
+}
+
+priv fn with_packet() -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.PacketWindow, "12")
+    b.told(.Packet { win: b.id, frame: 12u32, parts: some_packet() })
+    b.told(.Columns { of: [vamptap.data.Column { id: "No.", title: "No." }, vamptap.data.Column { id: "Time", title: "Time" }, vamptap.data.Column { id: "Source", title: "Source" }, vamptap.data.Column { id: "Protocol", title: "Protocol" }, vamptap.data.Column { id: "Info", title: "Info" }] })
+    b.told(.Lines { win: b.id, first: 0u32, lines: [vamptap.desk.Line { frame: 12u32, cells: ["12", "0.034218", "10.0.0.7", "TCP", "50212 → 443 [ACK] Seq=1 Ack=1 Win=2058 Len=0"], inks: [], flags: 0u16, related: 0u8 }] })
+    b
+}
+/// How often a setting was sent.
+priv fn sets(b: vamptap.windows.Bench, name: str, value: str) -> bool { for e in b.did { if e is .Ask { ask } && ask is .Set { name: n, value: x } && n == name && x == value { return true } }; false }
+
+test "a packet has a window of its own" {
+    let b = with_packet()
+    assert b.shows("Packet 12") && b.shows("office.pcapng") && b.shows("Time to Live: 64") && b.shows("Show Packet Bytes")
+    let asked = false
+    for e in b.did { if e is .Ask { ask } && ask is .Packet { frame, .. } && frame == 12u32 { asked = true } }
+    assert asked
+    // Another capture is opened: the packet stays, and the foot says so.
+    b.told(.File { name: "other.pcap", count: 3u32, shown: 3u32, dropped: 0u32 })
+    assert b.shows("[office.pcapng closed]") && b.shows("Time to Live: 64")
+}
+
+test "the find bar looks in the details" {
+    let b = with_packet()
+    b.press(.Char { ch: 'f' }, if std.os.target() is .MacOs { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } })
+    assert b.shows("Find in this packet")
+    b.type("address")
+    assert b.shows("1 of 2")
+    b.press(.Enter)
+    assert b.shows("2 of 2")
+    b.press(.Enter)
+    assert b.shows("1 of 2")
+    b.type(" x")
+    assert b.shows("Not found")
+    b.press(.Escape)
+    assert !b.shows("Find in this packet")
+}
+
+test "the bytes can go, and lie beside the details" {
+    let b = with_packet()
+    let h = b.wins.list[0u64].h
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.show_byteview_in_dialog", value: "FALSE" }] })
+    assert !b.shows("0010")
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.show_byteview_in_dialog", value: "TRUE" }, vamptap.desk.Setting { name: "gui.packet_dialog_layout", value: "Horizontal (Side-by-side)" }] })
+    assert b.shows("0010") && b.shows("Side-by-side")
+    b.size(640.0, 420.0)
+    assert b.shows("0010") && h > 420.0
+}

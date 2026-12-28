@@ -1,0 +1,572 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Export of packets, as a capture, as text of several kinds, and on paper. Ledger: D-FILE-15 to 39, 69 to 73. Made of: form.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` is "packets", "text", "csv", "c", "psml", "pdml", "json" or "print". Pills lead from one to the other.
+//
+// Follows Wireshark's ui/qt/export_dissection_dialog.cpp, packet_format_group_box.cpp and print_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.export
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ExportDissectionDialog"
+
+pub struct State {
+    kind: str
+    f: vamptap.data.Form
+    form: vamptap.form.State
+    /// What was chosen, by the names of the items: it stays when one goes to another kind and back.
+    kept: Vec<(str, str)> = []
+    /// The range at first.
+    usual: str = ""
+    /// From the desk: formats to save in, compressions, and a name.
+    formats: Vec<vamptap.screen.open.Format> = []
+    packs: Vec<(str, str, str)> = []
+    name: str = ""
+    counts: vamptap.range.Counts
+    /// The first packets as text, the question they answer, and how far they are scrolled.
+    text: str = ""
+    pages: Vec<Vec<str>> = []
+    asked: str = ""
+    came: bool = false
+    top: f32 = 0.0
+    /// The page as wide as there is room, instead of all of it.
+    near: bool = false
+    going: bool = false
+    /// The PDF shall be opened when it is written.
+    opens: bool = false
+    said: str = ""
+    trouble: str = ""
+    menu: vamptap.menu.State
+}
+
+pub enum Act {
+    Form { act: vamptap.form.Act }
+    Foot { id: str }
+    Kind { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Scroll { by: f32 }
+    Near
+    Enter
+}
+
+/// The kinds, with the end of their files.
+priv fn kinds() -> Vec<(str, str, str)> {
+    [("packets", "Capture", ""), ("text", "Plain Text", "txt"), ("csv", "CSV", "csv"), ("c", "C Arrays", "c"), ("psml", "PSML", "psml"), ("pdml", "PDML", "pdml"), ("json", "JSON", "json"), ("print", "Print", "pdf")]
+}
+priv fn known(about: str) -> str { for k in kinds() { if k.0 == about { return about.clone() } }; "packets" }
+priv fn pills() -> Vec<vamptap.window.Pill> { [vamptap.window.Pill { id: k.0.clone(), words: k.1.clone() } for k in kinds()] }
+
+priv const FORM_W: f32 = 430.0
+priv const PAD: f32 = 18.0
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let s = State { kind: known(about), f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new(), counts: vamptap.range.Counts.none(), menu: vamptap.menu.State.new() }
+    // As in Wireshark: the packets a filter shows, when there is one.
+    s.usual = vamptap.range.Choice { displayed: here.filter.len() > 0u64 }.text()
+    s.build()
+    let first = s.first(here)
+    vamptap.windows.Opened { state: move s, title: "Export", about: vamptap.files.leaf(here.file), w: 940.0, h: 620.0, report: "export", first: move first }
+}
+
+priv fn selected(here: vamptap.windows.Here) -> Vec<u32> { if here.picked.len() > 0u64 { here.picked.clone() } else if here.frame > 0u32 { [here.frame] } else { [] } }
+
+priv fn State.first(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = [.Ask { ask: .Count { win: here.win, selected: selected(here), typed: s.typed() } }]
+    out.append_move(s.look(here))
+    out
+}
+priv fn State.typed(s: State) -> str { vamptap.range.Choice.of(s.of("range")).typed.clone() }
+
+/// Whether this kind is shown before it is written.
+priv fn State.previews(s: State) -> bool { s.kind == "text" || s.kind == "print" }
+/// How wide the form is.
+priv fn State.form_w(s: State, w: f32) -> f32 { if s.previews() && w >= 700.0 { FORM_W } else { w } }
+
+priv fn State.fit(mut s: State, here: vamptap.windows.Here) {
+    s.form.sized(s.f, s.form_w(here.w), vamptap.fmax(here.h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H, 80.0))
+}
+
+// ============================================================================
+// The form
+// ============================================================================
+
+/// What an item has now, or had when it was seen last.
+priv fn State.of(s: State, id: str) -> str { for k in s.kept { if k.0 == id { return k.1.clone() } }; "" }
+priv fn State.on(s: State, id: str) -> bool { vamptap.form.is_on(s.of(id)) }
+
+priv fn State.keep(mut s: State, id: str, value: str) {
+    for k in 0u64..s.kept.len() { if s.kept[k].0 == id { s.kept[k].1 = value.clone(); return } }
+    s.kept.push((id.clone(), value.clone()))
+}
+
+priv fn State.add(mut s: State, id: str, label: str, move control: vamptap.data.Control, first: str, help: str = "", depth: u8 = 0u8) {
+    let v = if s.of(id).len() > 0u64 { s.of(id) } else { s.keep(id, first); first.clone() }
+    s.f.items.push(vamptap.data.Item { id: id.clone(), label: label.clone(), help: help.clone(), control, value: v, first: first.clone(), fault: "", depth })
+}
+priv fn State.head(mut s: State, label: str) { s.f.items.push(vamptap.data.Item { id: "head-${s.f.items.len()}", label: label.clone(), help: "", control: .Heading, value: "", first: "", fault: "" }) }
+
+/// Makes the form for this kind. The words are Wireshark's.
+priv fn State.build(mut s: State) {
+    s.f.items = []
+    s.add("range", "", .Range, s.usual)
+    match s.kind {
+        "packets" => {
+            if s.formats.len() > 0u64 {
+                s.head("File")
+                let names = ["${x.name}\t${x.words}" for x in s.formats]
+                s.add("type", "Format", .Choice { names }, s.formats[0u64].name)
+                if s.packs.len() > 1u64 { s.add("compression", "Compression", .Choice { names: ["${p.0}\t${if p.0 == "none" { "None" } else { p.1.clone() }}" for p in s.packs] }, "none") }
+            }
+        }
+        "text" | "print" => {
+            s.head("Packet format")
+            s.add("text.summary", "Summary line", .Switch, "TRUE", "Packet summary lines similar to the packet list")
+            s.add("text.headings", "Include column headings", .Switch, "TRUE", "", 1u8)
+            s.add("text.shows", "Details", .Switch, "TRUE", "Packet details similar to the protocol tree")
+            s.add("text.details", "Branches", .Choice { names: ["collapsed\tAll collapsed", "displayed\tAs displayed", "expanded\tAll expanded"] }, "displayed", "As displayed: open and shut as they are in the main window", 1u8)
+            s.add("text.bytes", "Bytes", .Switch, "FALSE", "A hexdump of the packet data similar to the packet bytes view")
+            s.add("text.sources", "Include secondary data sources", .Switch, "TRUE", "Hexdumps for reassembled or decrypted buffers in addition to the frame", 1u8)
+            s.add("text.timestamp", "Include timestamp preamble", .Switch, "FALSE", "Each frame’s timestamp before its hexdump, in the time format of the packet list", 1u8)
+            if s.kind == "print" {
+                s.head("Paper")
+                s.add("print.paper", "Size", .Choice { names: ["a4\tA4", "letter\tLetter"] }, "a4")
+                s.add("print.page-each", "Print each packet on a new page", .Switch, "FALSE")
+                s.add("print.header", "Capture information header", .Switch, "TRUE", "Print capture file information on each page")
+            }
+        }
+        "csv" => {
+            s.head("Packet format")
+            s.add("csv.encoding", "Text encoding", .Choice { names: ["ascii\tASCII", "utf8\tUTF-8"] }, "utf8", "ASCII: escapes for letters that are not in it, and for whitespace")
+            s.add("csv.bom", "Include Byte Order Mark", .Switch, "FALSE", "At the beginning of the file, for Windows")
+            s.add("csv.whitespace", "Escape whitespace", .Switch, "TRUE", "Tabs, newlines and the like as C-style escapes")
+            s.add("csv.formulas", "Escape spreadsheet formulas", .Switch, "FALSE", "An apostrophe before values that begin with “=”, “+”, “-” or “@”, so that a spreadsheet doesn’t run them")
+        }
+        "c" => {
+            s.head("Packet format")
+            s.add("c.sources", "Include secondary data sources", .Switch, "TRUE", "Arrays for reassembled or decrypted buffers in addition to the frame")
+            s.add("c.index", "Include index", .Switch, "FALSE", "An array to index into the list of frames")
+        }
+        "json" => {
+            s.head("Packet format")
+            s.add("json.values", "Values", .Switch, "TRUE", "A name/value pair for each field with the field value")
+            s.add("json.bytes", "Raw Bytes", .Switch, "FALSE", "A name/value pair for each field with the hex bytes of its packet data")
+            s.add("json.unique", "No duplicate keys", .Switch, "FALSE", "A list for sibling fields with the same key")
+            s.add("json.compact", "Compact (no indentation)", .Switch, "FALSE", "Significantly faster and smaller")
+        }
+        _ => {}
+    }
+    s.settle()
+    s.form.show(s.f)
+}
+
+/// What belongs to a switch can only be used while it is on.
+priv fn State.settle(mut s: State) {
+    let packs = false
+    for x in s.formats { if x.name == s.of("type") { packs = x.packs } }
+    for k in 0u64..s.f.items.len() {
+        s.f.items[k].on = match s.f.items[k].id {
+            "text.headings" => s.on("text.summary"), "text.details" => s.on("text.shows"), "text.sources" | "text.timestamp" => s.on("text.bytes")
+            "csv.bom" | "csv.whitespace" => s.of("csv.encoding") == "utf8", "compression" => packs, _ => true
+        }
+    }
+}
+
+priv fn flag(name: str, on: bool) -> str { "\n$name: ${if on { "1" } else { "0" }}" }
+
+/// The lines for the desk, without the path.
+priv fn State.value(s: State) -> str {
+    let o = "range: ${s.of("range")}"
+    match s.kind {
+        "packets" => { o = "$o\ntype: ${s.of("type")}\ncompression: ${if s.packing() { s.of("compression") } else { "none" }}" }
+        "text" | "print" => {
+            o = "$o${flag("summary", s.on("text.summary"))}${flag("headings", s.on("text.summary") && s.on("text.headings"))}\ndetails: ${if s.on("text.shows") { s.of("text.details") } else { "none" }}"
+            o = "$o${flag("bytes", s.on("text.bytes"))}${flag("sources", s.on("text.sources"))}${flag("timestamp", s.on("text.bytes") && s.on("text.timestamp"))}"
+            if s.kind == "print" { o = "$o${flag("page-each", s.on("print.page-each"))}${flag("header", s.on("print.header"))}\npaper: ${s.of("print.paper")}" }
+        }
+        "csv" => { let wide = s.of("csv.encoding") == "utf8"; o = "$o${flag("utf8", wide)}${flag("bom", wide && s.on("csv.bom"))}${flag("formulas", s.on("csv.formulas"))}${flag("whitespace", !wide || s.on("csv.whitespace"))}" }
+        "c" => { o = "$o${flag("sources", s.on("c.sources"))}${flag("index", s.on("c.index"))}" }
+        "json" => { o = "$o${flag("unique", s.on("json.unique"))}${flag("compact", s.on("json.compact"))}${flag("values", s.on("json.values"))}${flag("bytes", s.on("json.bytes"))}" }
+        _ => {}
+    }
+    o
+}
+
+priv fn State.packing(s: State) -> bool { for x in s.formats { if x.name == s.of("type") { return x.packs && s.of("compression") != "none" && s.of("compression").len() > 0u64 } }; false }
+
+/// How many packets will be written.
+priv fn State.total(s: State) -> u32 { vamptap.range.Choice.of(s.of("range")).total(s.counts) }
+
+/// Why nothing can be written now, or nothing.
+priv fn State.why_not(s: State) -> str {
+    if s.previews() && !s.on("text.summary") && !s.on("text.shows") && !s.on("text.bytes") { return "Choose the summary line, the details or the bytes." }
+    if s.kind == "json" && !s.on("json.values") && !s.on("json.bytes") { return "Choose values or raw bytes." }
+    ""
+}
+
+/// The name that is offered: that of the capture with the end of this kind.
+priv fn State.file_name(s: State) -> str {
+    let bare = vamptap.screen.open.bare_name(s.formats, s.packs, vamptap.files.leaf(s.name))
+    let end = ""
+    for k in kinds() { if k.0 == s.kind { end = k.2.clone() } }
+    if s.kind == "packets" {
+        for x in s.formats { if x.name == s.of("type") { end = x.ending.clone() } }
+        if s.packing() { for p in s.packs { if p.0 == s.of("compression") && p.2.len() > 0u64 { end = "$end.${p.2}" } } }
+    }
+    let bare = if bare.len() == 0u64 { "packets" } else { bare }
+    if end.len() > 0u64 { "$bare.$end" } else { bare }
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let n = s.total()
+    let facts: Vec<str> = []
+    let why = s.why_not()
+    let help = s.form.help(s.f)
+    if s.going { facts.push(if s.said.len() > 0u64 { s.said.clone() } else { "Writing…" }) }
+    else if why.len() > 0u64 { facts.push(why.clone()) }
+    else if help.len() > 0u64 { facts.push(help) }
+    else if here.file.len() > 0u64 { facts.push(if n == 1u32 { "1 packet" } else { "${vamptap.commas(n.to_u64())} packets" }) }
+    let can = n > 0u32 && why.len() == 0u64 && !s.going && s.form.good(s.f) && (s.kind != "packets" || s.formats.len() > 0u64)
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.press("cancel", "Cancel")]
+    if s.kind == "print" { actions.push(vamptap.window.press("print", "Print…", can)) }
+    actions.push(vamptap.window.main("save", if s.kind == "print" { "Save as PDF…" } else { "Export…" }, can))
+    let kinds_ = pills()
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Foot { id: "cancel" })
+        vamptap.window.pills(mut v, "kinds", l, here.w, kinds_.view_of(), s.kind, 0.0, |id, at| -> Act { .Kind { id: id.clone(), at } }) { mut _v => }
+        if here.file.len() == 0u64 { vamptap.window.empty(mut v, "none", l, "No capture is open."); return }
+        v.row("across", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(s.form_w(here.w)), h: .Fill }) { mut v =>
+                v.scope("form", |move act: vamptap.form.Act| -> Act { .Form { act } }, |mut v: ui.View<vamptap.form.Act>| -> () { vamptap.form.draw(mut v, "form", s.f, s.form, l) })
+            }
+            if s.form_w(here.w) < here.w { draw_preview(mut v, s, here, here.w - s.form_w(here.w), here.h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() {
+            let list = vamptap.window.behind(kinds_.view_of(), s.kind)
+            v.scope("kinds-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// How the page stands in its place: how much larger than in points, and how tall all is.
+priv fn State.page_scale(s: State, w: f32, h: f32) -> f32 {
+    let (pw, ph) = paper_size(s.of("print.paper"))
+    let whole = vamptap.fmin((w - PAD * 2.0) / pw, (h - PAD * 2.0) / ph)
+    if s.near { vamptap.fmax((w - PAD * 2.0) / pw, whole) } else { whole }
+}
+priv const TEXT_LINE: f32 = 16.0
+priv fn State.tall(s: State, w: f32, h: f32) -> f32 {
+    if s.kind == "print" { paper_size(s.of("print.paper")).1 * s.page_scale(w, h) + PAD * 2.0 } else { (if s.pages.len() > 0u64 { s.pages[0u64].len() } else { 0u64 }).to_f64().to_f32() * TEXT_LINE + PAD * 2.0 }
+}
+/// The place of the preview, for scrolling.
+priv fn State.room(s: State, here: vamptap.windows.Here) -> (f32, f32) { (here.w - s.form_w(here.w), here.h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H) }
+
+priv fn draw_preview(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here, w: f32, h: f32) {
+    let l = here.look
+    v.stack("preview", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(if s.kind == "print" { l.bar } else { l.page }), clip_children: true }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h }, fill: l.line })
+        let lines: Vec<str> = if s.pages.len() > 0u64 { s.pages[0u64].clone() } else { [] }
+        if s.text.len() == 0u64 {
+            let words = if s.why_not().len() > 0u64 { "" } else if s.came { "No packets in this range." } else { "Reading…" }
+            let font = vamptap.face(12.5, ui.FACE_REGULAR)
+            let _ = v.paint_text(words, ui.PaintText { at: ui.Rect { x: 0.0, y: h / 2.0 - 9.0, w, h: 18.0 }, color: l.soft, font: ui.Font { align: .Center, ..font }, pin_y: .Start })
+        } else if s.kind == "print" {
+            let k = s.page_scale(w, h)
+            let (pw, ph) = paper_size(s.of("print.paper"))
+            let x = (w - pw * k) / 2.0
+            let y = vamptap.fmax((h - ph * k) / 2.0, PAD) - s.top
+            let ink = ui.Color.from_rgb(0x1A1A1Au32, 1.0)
+            // Paper is white in the dark too.
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w: pw * k, h: ph * k }, fill: ui.Color.from_rgb(0xFFFFFFu32, 1.0), radius: 2.0, border_w: 1.0, border_color: l.edge })
+            let at = y + EDGE * k
+            if s.on("print.header") {
+                let _ = v.paint_text(header_of(vamptap.files.leaf(here.file), here.count, here.shown), ui.PaintText { at: ui.Rect { x: x + EDGE * k, y: at, w: (pw - EDGE * 2.0) * k, h: 13.0 * k }, color: ink, font: vamptap.face(9.0 * k, ui.FACE_SEMIBOLD), pin_y: .Start })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + EDGE * k, y: at + 15.0 * k, w: (pw - EDGE * 2.0) * k, h: 0.5 }, fill: ui.Color.from_rgb(0x808080u32, 1.0) })
+                at += TOP * k
+            }
+            // The letters of the screen are not as wide as Courier: made so that a line ends where it will on paper.
+            let ten = v.measure_text("0000000000", vamptap.face(10.0, ui.FACE_MONO))
+            let size = if ten > 0.0 { WIDE * 100.0 / ten } else { LETTERS }
+            write_lines(mut v, lines, x + EDGE * k, at, (pw - EDGE) * k, LINE * k, vamptap.face(size * k, ui.FACE_MONO), ink, h)
+        } else { write_lines(mut v, lines, PAD, PAD - s.top, w - PAD, TEXT_LINE, vamptap.face(11.5, ui.FACE_MONO), l.text, h) }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Scroll { by: dy })
+            .Down { button, .. } => if button == ui.Button.Left { .Send(.Near) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, "Preview")
+}
+
+priv fn write_lines(mut v: ui.View<Act>, lines: Vec<str>, x: f32, y: f32, w: f32, step: f32, font: ui.Font, ink: ui.Color, h: f32) {
+    for k in 0u64..lines.len() {
+        let at = y + k.to_f64().to_f32() * step
+        if at + step < 0.0 || at > h || lines[k].len() == 0u64 { continue }
+        let _ = v.paint_text(lines[k], ui.PaintText { at: ui.Rect { x, y: at, w, h: step + 2.0 }, color: ink, font, pin_y: .Start })
+    }
+}
+
+// ============================================================================
+// Doing
+// ============================================================================
+
+/// Asks for the first packets as they will be, when something about them has changed.
+priv fn State.look(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if !s.previews() || here.file.len() == 0u64 { return [] }
+    let q = s.value()
+    if q == s.asked { return [] }
+    s.asked = q.clone()
+    s.top = 0.0
+    if s.why_not().len() > 0u64 { s.text = ""; s.pages = []; return [] }
+    s.came = false
+    [.Ask { ask: .Do { win: here.win, verb: "export.preview", keys: [x.to_u64() for x in selected(here)], value: q } }]
+}
+
+priv fn State.write(mut s: State, here: vamptap.windows.Here, path: str) -> vamptap.windows.Effect {
+    s.going = true
+    // No path: the desk makes a file for a time, and says where.
+    s.opens = path.len() == 0u64
+    s.said = "Writing…"
+    s.trouble = ""
+    .Ask { ask: .Do { win: here.win, verb: "export.${s.kind}", keys: [x.to_u64() for x in selected(here)], value: "${s.value()}\npath: $path" } }
+}
+
+priv fn State.turn(mut s: State, here: vamptap.windows.Here, kind: str) -> Vec<vamptap.windows.Effect> {
+    if s.kind == kind { return [] }
+    s.kind = kind.clone()
+    s.trouble = ""
+    s.asked = ""
+    s.text = ""
+    s.pages = []
+    s.build()
+    s.fit(here)
+    s.look(here)
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    match move act {
+        .Form { act } => {
+            s.form.hear(mut s.f, here.books, move act)
+            let out: Vec<vamptap.windows.Effect> = []
+            for w in move s.form.wanted() {
+                match move w {
+                    .Changed { id } => {
+                        if vamptap.form.item_at(s.f, id) is .Some(k) { let v = s.f.items[k].value.clone(); s.keep(id, v) }
+                        s.trouble = ""
+                        s.settle()
+                        s.form.show(s.f)
+                    }
+                    .Count { typed } => out.push(.Ask { ask: .Count { win: here.win, selected: selected(here), typed } })
+                    .Copy { text } => out.push(.Copy { text })
+                    .Paste { id } => out.push(.Paste { verb: "paste $id" })
+                    _ => {}
+                }
+            }
+            if s.form.focus(vamptap.window.inside().child("across").child("left").child("form").child("form")) is .Some(id) { out.push(.Focus { id }) }
+            out.append_move(s.look(here))
+            out
+        }
+        .Foot { id } => match id {
+            "cancel" => [.Close]
+            "save" => [.Choose { verb: "path", save: true, name: s.file_name() }]
+            // The file is opened by the program that the system has for PDF: that one knows printers, papers and margins.
+            "print" => [s.write(here, "")]
+            _ => []
+        }
+        .Enter => { if s.total() > 0u32 && s.why_not().len() == 0u64 && !s.going && s.form.good(s.f) { [.Choose { verb: "path", save: true, name: s.file_name() }] } else { [] } }
+        .Kind { id, at } => { if id == "more" { s.menu.open_under(at); [] } else { s.turn(here, id) } }
+        .Menu { act } => {
+            let list = pills()
+            let entries = vamptap.window.behind(list.view_of(), s.kind)
+            if s.menu.hear(entries.view_of(), act) is .Some(k) { let id = list[k.to_u64()].id.clone(); return s.turn(here, id) }
+            []
+        }
+        .Scroll { by } => { let (w, h) = s.room(here); s.top = vamptap.fclamp(s.top + by, 0.0, vamptap.fmax(s.tall(w, h) - h, 0.0)); [] }
+        .Near => { if s.kind == "print" { s.near = !s.near; s.top = 0.0 }; [] }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Form { of } {
+                let (formats, at) = vamptap.screen.open.formats_in(of)
+                let (packs, _) = vamptap.screen.open.packs_in(of)
+                if s.of("type").len() == 0u64 && at < formats.len() { s.keep("type", formats[at].name) }
+                s.formats = formats
+                s.packs = packs
+                s.name = vamptap.screen.open.value(of, "name")
+                s.build()
+            }
+        }
+        .Counts { of, .. } => { s.counts = of.clone(); s.form.counts(move of) }
+        .Text { verb, text, .. } => {
+            if verb == "path" { if text.len() > 0u64 { return [s.write(here, text)] } }
+            else if verb == "about" { let kind = known(text); return s.turn(here, kind) }
+            else if verb == "export.preview" {
+                s.text = text
+                s.came = true
+                s.top = 0.0
+                s.pages = if s.kind == "print" { lay(s.text, paper_size(s.of("print.paper")), s.on("print.header"), 1u64) } else { [s.text.split("\n")] }
+            }
+            else if verb.starts_with("paste ") { s.form.pasted(mut s.f, here.books, verb[6u64..verb.len()].clone(), text); return s.taken(here) }
+            else if verb == "export.print" && s.opens { return [.Page { url: text }, .Close] }
+            else if verb.starts_with("export.") { return [.Close] }
+        }
+        .Trouble { title, text, .. } => { s.going = false; s.trouble = if text.len() > 0u64 { text } else { title } }
+        .File { .. } | .Shown { .. } => { s.asked = ""; return s.first(here) }
+        _ => {}
+    }
+    []
+}
+
+/// After something was pasted into the form.
+priv fn State.taken(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    for w in move s.form.wanted() { if move w is .Changed { id } && vamptap.form.item_at(s.f, id) is .Some(k) { let v = s.f.items[k].value.clone(); s.keep(id, v) } }
+    s.settle()
+    s.form.show(s.f)
+    s.first(here)
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn item(id: str, move control: vamptap.data.Control, value: str) -> vamptap.data.Item { vamptap.data.Item { id: id.clone(), label: "", help: "", control, value: value.clone(), first: value.clone(), fault: "" } }
+
+priv fn bench(about: str) -> vamptap.windows.Bench {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "/home/anna/office.pcapng", count: 1000u32, shown: 60u32, filter: "http", frame: 7u32, picked: [7u32, 9u32] }
+    let b = vamptap.windows.Bench.open_in(here, .Export, about)
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Form { of: vamptap.data.Form { title: "", ok: "", items: [
+        item("type", .Choice { names: ["pcapng\tWireshark/... - pcapng", "pcap\tWireshark/tcpdump/... - pcap", "k12text\tK12 text file"] }, "pcapng")
+        item("ends", .Lines, "pcapng\tpcapng\tpcapng ntar\t1\t1\npcap\tpcap\tpcap cap dmp\t0\t1\nk12text\ttxt\ttxt\t0\t0")
+        item("compression", .Choice { names: ["none\tUncompressed", "gzip\tgzip", "zstd\tzstd", "lz4\tLZ4"] }, "none"), item("packed", .Lines, "gzip\tgz\nzstd\tzst\nlz4\tlz4")
+        item("name", .Line, "office.pcapng")
+    ] } } })
+    b.told(.Counts { win: b.id, of: vamptap.range.Counts { all: vamptap.range.Row { captured: 1000u32, displayed: 60u32 }, selected: vamptap.range.Row { captured: 2u32, displayed: 1u32 }, marked: vamptap.range.Row {}, first_to_last: vamptap.range.Row {}, range: vamptap.range.Row {}, typed: "" } })
+    b
+}
+
+/// What the desk was asked to do last: the verb, how many packets were selected, the value.
+priv fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), keys.len(), value.clone()) } }
+    out
+}
+priv fn named(b: vamptap.windows.Bench) -> str { let out = ""; for e in b.did { if e is .Choose { name, .. } { out = name.clone() } }; out }
+priv fn closes(b: vamptap.windows.Bench) -> bool { for e in b.did { if e is .Close { return true } }; false }
+
+priv const PRINTED: str = """
+No.     Time           Source                Destination           Protocol Length Info
+      7 0.031422       10.0.0.5              93.184.216.34         HTTP     438    GET /index.html HTTP/1.1
+
+Frame 7: Packet, 438 bytes on wire (3504 bits), 438 bytes captured (3504 bits) on interface en0, id 0
+Ethernet II, Src: Apple_12:34:56 (a4:83:e7:12:34:56), Dst: AVM_ab:cd:ef (3c:a6:2f:ab:cd:ef)
+Internet Protocol Version 4, Src: 10.0.0.5, Dst: 93.184.216.34
+Transmission Control Protocol, Src Port: 51824, Dst Port: 80, Seq: 1, Ack: 1, Len: 372
+Hypertext Transfer Protocol
+    GET /index.html HTTP/1.1\\r\\n
+    Host: www.example.org\\r\\n
+    User-Agent: curl/8.7.1\\r\\n
+    Accept: */*\\r\\n
+"""
+
+test "text goes to the desk with all it needs, and is shown before" {
+    let b = bench("text")
+    assert b.asked("export") && b.shows("60 packets") && b.shows("Reading…")
+    let (verb, n, value) = last_do(b)
+    assert verb == "export.preview" && n == 2u64
+    assert value.ends_with("\nsummary: 1\nheadings: 1\ndetails: displayed\nbytes: 0\nsources: 1\ntimestamp: 0")
+    b.told(.Text { win: b.id, verb: "export.preview", text: PRINTED })
+    assert b.shows("Hypertext Transfer Protocol")
+    b.press(.Enter)
+    assert named(b) == "office.txt"
+    b.told(.Text { win: b.id, verb: "path", text: "/tmp/office.txt" })
+    let (verb, _, value) = last_do(b)
+    assert verb == "export.text" && value.ends_with("\npath: /tmp/office.txt") && b.shows("Writing…")
+    b.told(.Trouble { win: b.id, title: "", text: "The disk is full." })
+    assert b.shows("The disk is full.") && !closes(b)
+    b.told(.Text { win: b.id, verb: "path", text: "/tmp/office.txt" })
+    b.told(.Text { win: b.id, verb: "export.text", text: "/tmp/office.txt" })
+    assert closes(b)
+}
+
+test "each kind has its own questions and its own end" {
+    for (kind, name, lines) in [("csv", "office.csv", "\nutf8: 1\nbom: 0\nformulas: 0\nwhitespace: 1"), ("c", "office.c", "\nsources: 1\nindex: 0"), ("psml", "office.psml", ""), ("pdml", "office.pdml", "")
+        ("json", "office.json", "\nunique: 0\ncompact: 0\nvalues: 1\nbytes: 0"), ("packets", "office.pcapng", "\ntype: pcapng\ncompression: none")] {
+        let b = bench("text")
+        assert b.pill("kinds", kind)
+        assert b.act("save")
+        assert named(b) == name
+        b.told(.Text { win: b.id, verb: "path", text: "/tmp/x" })
+        let (verb, _, value) = last_do(b)
+        assert verb == "export.$kind" && value.ends_with("$lines\npath: /tmp/x")
+    }
+}
+
+test "what depends on something is off with it, and what was chosen stays" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "a.pcap" }
+    let o = open("text", here)
+    let s = move o.state
+    s.keep("text.summary", "FALSE")
+    s.keep("text.bytes", "TRUE")
+    s.keep("text.timestamp", "TRUE")
+    s.build()
+    let k = vamptap.form.item_at(s.f, "text.headings") ?? 0u64
+    assert !s.f.items[k].on && s.value().ends_with("\nsummary: 0\nheadings: 0\ndetails: displayed\nbytes: 1\nsources: 1\ntimestamp: 1")
+    s.keep("text.shows", "FALSE")
+    s.keep("text.bytes", "FALSE")
+    assert s.why_not().len() > 0u64
+    let _ = s.turn(here, "csv")
+    s.keep("csv.encoding", "ascii")
+    s.settle()
+    assert s.value().ends_with("\nutf8: 0\nbom: 0\nformulas: 0\nwhitespace: 1")
+    let _ = s.turn(here, "text")
+    assert s.of("text.bytes") == "FALSE" && s.of("text.summary") == "FALSE"
+    s.formats = [vamptap.screen.open.Format { name: "pcapng", words: "", ending: "pcapng", ends: ["pcapng"], packs: true }]
+    s.packs = [("none", "", ""), ("gzip", "gzip", "gz")]
+    s.name = "a.pcapng"
+    let _ = s.turn(here, "packets")
+    s.keep("compression", "gzip")
+    assert s.file_name() == "a.pcapng.gz"
+}
+
+test "printing makes a file and opens it" {
+    let b = bench("print")
+    let (_, _, value) = last_do(b)
+    assert value.ends_with("\npage-each: 0\nheader: 1\npaper: a4")
+    b.told(.Text { win: b.id, verb: "export.preview", text: PRINTED })
+    assert b.shows("office.pcapng 1000 total packets, 60 shown")
+    b.click(700.0, 300.0)
+    b.wheel(700.0, 300.0, 100.0)
+    assert b.act("print")
+    let (verb, _, value) = last_do(b)
+    assert verb == "export.print" && value.ends_with("\npath: ")
+    b.told(.Text { win: b.id, verb: "export.print", text: "/tmp/x/office.pdf" })
+    let went = false
+    for e in b.did { if e is .Page { url } { went = url == "/tmp/x/office.pdf" } }
+    assert went && closes(b)
+}
+
+test "no file, and no packets" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Export, "csv")
+    assert b.shows("No capture is open.")
+    let _ = b.act("save")
+    assert named(b) == ""
+}

@@ -1,0 +1,351 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The bytes of a packet: what is lit in them, the pointer and the keys. How they are drawn is in dump.blood.
+// What is lit follows ui/qt/widgets/hex_data_source_view.cpp of Wireshark, Copyright 1998 Gerald Combs.
+
+namespace vamptap
+
+/// A remark on some bytes, with a colour. Kept until the capture is closed.
+pub struct Note { source: u64, at: u64, len: u64, colour: u32, text: str, frame: u32 = 0u32 }
+
+/// How a line of bytes is laid out, counted in letters.
+@derive(Copy)
+pub struct Grid { per: u64, off: u64, digits: u64 }
+
+/// Where byte `k` of a line starts: its digits, and its letter.
+pub fn Grid.digit_at(g: Grid, k: u64) -> u64 { g.off + 2u64 + k * (g.digits + 1u64) + (if k >= 8u64 { 1u64 } else { 0u64 }) }
+pub fn Grid.char_at(g: Grid, k: u64) -> u64 { g.digit_at(g.per) + 1u64 + k + (if k >= 8u64 { 1u64 } else { 0u64 }) }
+
+/// The byte of the line under letter `c`. `near`: the nearest one, if there is none exactly there.
+priv fn Grid.byte_at(g: Grid, c: u64, near: bool) -> Option<u64> {
+    if c >= g.char_at(0u64) {
+        for k in 0u64..g.per { if c <= g.char_at(k) { return if c == g.char_at(k) || near { .Some(k) } else { .None } } }
+        return if near { .Some(g.per - 1u64) } else { .None }
+    }
+    if c < g.digit_at(0u64) { return if near { .Some(0u64) } else { .None } }
+    for k in 0u64..g.per { if c < g.digit_at(k) + g.digits + 1u64 { return .Some(k) } }
+    if near { .Some(g.per - 1u64) } else { .None }
+}
+
+/// The room at the left and above the first line.
+pub const DUMP_X: f32 = 12.0
+pub const DUMP_Y: f32 = 6.0
+
+/// Sixteen bytes on a line, or eight where there is no room for more, and for bits.
+pub fn App.grid(s: App) -> Grid {
+    let size = s.size()
+    let g = Grid {
+        per: 16u64, off: if size > 0xFFFFu64 { 8u64 } else { 4u64 }
+        digits: match s.view.base { .Hexadecimal => 2u64, .Bits => 8u64, _ => 3u64 }
+    }
+    // The letters of the fixed-width face are 0.6 of its size wide.
+    if s.view.base == .Bits || pt(g.char_at(15u64) + 1u64) * 7.2 * s.look.zoom + 2.0 * DUMP_X > s.panes().hex.w { g.per = 8u64 }
+    g
+}
+
+pub fn App.per_line(s: App) -> u64 { s.grid().per }
+
+/// The bytes of the tab that is open.
+pub fn App.raw(s: App, d: [u8]) -> [u8] from { s, d } {
+    if s.source < s.sources.len() { return s.sources[s.source].bytes.view_of() }
+    if s.shown_pkt() is .Some((_, p)) { return bytes_of(d, p) }
+    d[0u64..0u64]
+}
+
+pub fn App.size(s: App) -> u64 {
+    if s.source < s.sources.len() { return s.sources[s.source].bytes.len() }
+    if s.shown_pkt() is .Some((_, p)) { p.cap.to_u64() } else { 0u64 }
+}
+
+pub fn App.is_json_source(s: App) -> bool { s.source < s.sources.len() && s.sources[s.source].json }
+
+/// One formatted line of a JSON data source (`M-BYT-03`), with its byte span `[from, to)` in the source buffer.
+pub struct JsonLine { text: str, from: u64, to: u64 }
+
+priv fn json_flush(mut o: Vec<JsonLine>, move buf: std.bytes.Bytes, st: Option<u64>, en: u64) {
+    if buf.len() == 0u64 { return }
+    o.push(JsonLine { text: done(move buf), from: st ?? 0u64, to: en })
+}
+
+priv fn json_indent(mut buf: std.bytes.Bytes, d: u64) {
+    for _ in 0u64..min64(d, 24u64) { buf.push_str("  ") }
+}
+
+/// Splits a JSON data source into indented readable lines while tracking raw byte spans for field selection/highlighting.
+pub fn json_source_lines(b: [u8]) -> Vec<JsonLine> {
+    let out: Vec<JsonLine> = []
+    let n = b.len()
+    let i: u64 = 0u64
+    let depth: u64 = 0u64
+    let in_str = false
+    let esc = false
+    let line = std.bytes.Bytes.with_capacity(128u64)
+    let start: Option<u64> = .None
+    let end: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if in_str {
+            if start is .None { json_indent(mut line, depth); start = .Some(i) }
+            line.push_byte(c)
+            end = i + 1u64
+            if esc { esc = false } else if c == 92u8 { esc = true } else if c == 34u8 { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i += 1u64; continue }
+        if c == 123u8 || c == 91u8 {
+            if start is .None { json_indent(mut line, depth); start = .Some(i) }
+            line.push_byte(c)
+            end = i + 1u64
+            json_flush(mut out, std.mem.replace(mut line, std.bytes.Bytes.with_capacity(128u64)), start, end)
+            start = .None
+            depth += 1u64
+        } else if c == 125u8 || c == 93u8 {
+            if line.len() > 0u64 {
+                json_flush(mut out, std.mem.replace(mut line, std.bytes.Bytes.with_capacity(128u64)), start, end)
+                start = .None
+            }
+            if depth > 0u64 { depth -= 1u64 }
+            json_indent(mut line, depth)
+            start = .Some(i)
+            line.push_byte(c)
+            end = i + 1u64
+        } else if c == 44u8 {
+            if start is .None { json_indent(mut line, depth); start = .Some(i) }
+            line.push_byte(c)
+            end = i + 1u64
+            json_flush(mut out, std.mem.replace(mut line, std.bytes.Bytes.with_capacity(128u64)), start, end)
+            start = .None
+        } else if c == 58u8 {
+            if start is .None { json_indent(mut line, depth); start = .Some(i) }
+            line.push_str(": ")
+            end = i + 1u64
+        } else {
+            if start is .None { json_indent(mut line, depth); start = .Some(i) }
+            line.push_byte(c)
+            end = i + 1u64
+            if c == 34u8 { in_str = true }
+        }
+        i += 1u64
+    }
+    if line.len() > 0u64 { json_flush(mut out, move line, start, end) }
+    out
+}
+
+pub fn App.hex_most(s: App) -> f32 {
+    if s.is_json_source() {
+        let count = json_source_lines(s.sources[s.source].bytes.view_of()).len()
+        return fmax(pt(count) * s.look.hex_h + 2.0 * DUMP_Y - s.panes().hex.h, 0.0)
+    }
+    let n = s.per_line()
+    fmax(((s.size() + n - 1u64) / n).to_f64().to_f32() * s.look.hex_h + 2.0 * DUMP_Y - s.panes().hex.h, 0.0)
+}
+
+/// The source that the bytes of a line are in.
+pub fn App.source_of_line(s: App, k: u64) -> u64 { if k < s.source_of.len() { s.source_of[k].to_u64() } else { 0u64 } }
+
+/// Opens the tab with the bytes of the selected line, and scrolls them into view.
+pub fn App.see_bytes(mut s: App) {
+    if s.line is .Some(k) {
+        let n: Node = s.tree.nodes[k.to_u64()]
+        if n.len == 0u32 { s.settle(); return }
+        let where = s.source_of_line(k.to_u64())
+        if where < s.sources.len() && where != s.source { s.source = where; s.hex_top = 0.0 }
+        s.see_byte(n.at.to_u64())
+    }
+    s.settle()
+}
+
+pub fn App.see_byte(mut s: App, at: u64) {
+    let y = (at / s.per_line()).to_f64().to_f32() * s.look.hex_h
+    let h = s.panes().hex.h
+    if y < s.hex_top || y + s.look.hex_h * 2.0 > s.hex_top + h { s.hex_top = y - h * 0.3 }
+}
+
+/// The line of the details that byte `at` of the open tab belongs to: the last one that covers it.
+pub fn App.field_at(s: App, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in 0u64..s.tree.nodes.len() {
+        let n: Node = s.tree.nodes[k]
+        if n.hidden || n.gen || n.len == 0u32 || at < n.at.to_u64() || at >= n.at.to_u64() + n.len.to_u64() { continue }
+        if s.source_of_line(k) == s.source || s.sources.len() == 0u64 { best = .Some(k) }
+    }
+    best
+}
+
+/// Something was done with a byte: the field it belongs to is selected, or more bytes are.
+pub fn App.pick_byte(mut s: App, at: u64, more: bool) {
+    let size = s.size()
+    if size == 0u64 { return }
+    let at = min64(at, size - 1u64)
+    s.pane = PANE_HEX
+    if more { s.held = .Some((if s.held is .Some((from, _)) { from } else { s.cursor_byte() }, at)); s.see_byte(at); s.settle(); return }
+    let top = s.hex_top
+    if s.field_at(at) is .Some(k) { s.pick_line(k) }
+    s.hex_top = top
+    s.held = .Some((at, at))
+    s.see_byte(at)
+    s.settle()
+}
+
+/// Where the keys start from: the last byte touched, or the first one of the selected field.
+pub fn App.cursor_byte(s: App) -> u64 {
+    if s.held is .Some((_, at)) { return at }
+    if s.line is .Some(k) && s.source_of_line(k.to_u64()) == s.source { s.tree.nodes[k.to_u64()].at.to_u64() } else { 0u64 }
+}
+
+pub fn App.move_byte(mut s: App, by: i64, more: bool) {
+    let n = s.size().to_i64()
+    if n == 0 { return }
+    let to = s.cursor_byte().to_i64() + by
+    s.pick_byte((if to < 0 { 0 } else if to >= n { n - 1 } else { to }).to_u64(), more)
+}
+
+/// Several bytes that were selected one by one: the first, and the one after the last.
+pub fn App.held_range(s: App) -> Option<(u64, u64)> {
+    let .Some((a, b)) = s.held else { return .None }
+    if a == b { return .None }
+    .Some((min64(a, b), max64(a, b) + 1u64))
+}
+
+/// What Copy and Show Packet Bytes take: the bytes selected, those of the field, or all.
+pub fn App.chosen_bytes(s: App) -> (u64, u64) {
+    let size = s.size()
+    if s.held_range() is .Some((a, b)) { return (min64(a, size), min64(b, size)) }
+    if s.line is .Some(k) && s.source_of_line(k.to_u64()) == s.source {
+        let n: Node = s.tree.nodes[k.to_u64()]
+        if n.len > 0u32 { return (min64(n.at.to_u64(), size), min64(n.at.to_u64() + n.len.to_u64(), size)) }
+    }
+    (0u64, size)
+}
+
+/// For the foot: which bytes the pointer or the selection is on.
+pub fn App.byte_text(s: App) -> str {
+    if s.hex_over is .Some(at) { return "Byte $at" }
+    if s.held_range() is .Some((a, b)) { "Bytes $a-${b - 1u64}" } else { "" }
+}
+
+/// The remark on byte `at` that is on top.
+pub fn App.note_at(s: App, at: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for k in 0u64..s.notes.len() { let n = s.notes[k]; if n.source == s.source && at >= n.at && at < n.at + n.len { out = .Some(k) } }
+    out
+}
+
+/// The distance between the two marked bytes.
+pub fn App.offset_text(s: App) -> str {
+    let (.Some((sa, a)), .Some((sb, b))) = (s.ends[0u64], s.ends[1u64]) else { return "" }
+    if sa != sb { return "" }
+    let far = if b >= a { b - a } else { a - b }
+    "Offset ${if b < a { "-" } else { "" }}$far (0x${hx(far, 1u64)})"
+}
+
+/// What is lit in the open tab. Every range is the first byte and the one after the last.
+@derive(Copy)
+pub struct Lit { proto: (u64, u64), parent: (u64, u64), field: (u64, u64), more: (u64, u64), over: (u64, u64), held: (u64, u64), cursor: Option<u64> }
+
+priv const NONE_LIT: (u64, u64) = (0u64, 0u64)
+
+pub fn App.lit(s: App) -> Lit {
+    let out = Lit { proto: NONE_LIT, parent: NONE_LIT, field: NONE_LIT, more: NONE_LIT, over: NONE_LIT, held: s.held_range() ?? NONE_LIT, cursor: .None }
+    if s.held is .Some((_, at)) { out.cursor = .Some(at) }
+    if s.view.hover && s.hex_over is .Some(at) && s.field_at(at) is .Some(k) { out.over = s.tree.nodes[k].range() }
+    let .Some(k) = s.line else { return out }
+    let k = k.to_u64()
+    if s.sources.len() > 0u64 && s.source_of_line(k) != s.source { return out }
+    let x: Node = s.tree.nodes[k]
+    out.field = x.range()
+    if k < s.facts.len() && s.facts[k].more_len > 0u32 { out.more = (s.facts[k].more_at.to_u64(), s.facts[k].more_at.to_u64() + s.facts[k].more_len.to_u64()) }
+    let j = k
+    while j > 0u64 && s.tree.nodes[j].depth > 0u8 {
+        j -= 1u64
+        if s.tree.nodes[j].depth + 1u8 == x.depth && out.parent == NONE_LIT { out.parent = s.tree.nodes[j].range() }
+    }
+    out.proto = s.tree.nodes[j].range()
+    out
+}
+
+priv fn Node.range(n: Node) -> (u64, u64) { (n.at.to_u64(), n.at.to_u64() + n.len.to_u64()) }
+
+pub fn App.hex_input(s: App, l: Look, step: f32, move e: ui.InputEvent) -> ui.Reply<Act> {
+    let g = s.grid()
+    let size = s.size()
+    let y = s.hex_top + e.y - DUMP_Y
+    let col = if e.x > DUMP_X { ((e.x - DUMP_X) / step).to_u64() } else { 0u64 }
+    let row = if y > 0.0 { (y / l.hex_h).to_u64() } else { 0u64 }
+    match e.kind {
+        .Down { button, .. } => {
+            let k: Option<u64> = if y >= 0.0 && e.x > DUMP_X + pt(g.off) * step && col <= g.char_at(g.per - 1u64) + 1u64 { g.byte_at(col, true) } else { .None }
+            let at: Option<u64> = if k is .Some(k) && row * g.per + k < size { .Some(row * g.per + k) } else { .None }
+            if button is .Right { return .Send(.AskMenu { of: .Bytes { at }, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            if at is .Some(at) { .Send(.PickByte { at, more: e.mods.shift, drag: true }) } else { .Send(.PickByte { at: NO_BYTE }) }
+        }
+        .Move => {
+            if s.grab == GRAB_HEX {
+                if size == 0u64 { return .Take }
+                let at = min64(row * g.per + (g.byte_at(col, true) ?? 0u64), size - 1u64)
+                return if s.held is .Some((_, was)) && was == at { .Take } else { .Send(.PickByte { at, more: true, drag: true }) }
+            }
+            if !s.view.hover && !e.mods.cmd { return if s.hex_over is .None { .Pass } else { .Send(.OverByte { at: .None }) } }
+            let at: Option<u64> = if y >= 0.0 && e.x > DUMP_X && g.byte_at(col, false) is .Some(k) && row * g.per + k < size { .Some(row * g.per + k) } else { .None }
+            if at == s.hex_over { .Pass } else { .Send(.OverByte { at }) }
+        }
+        .Leave => if s.hex_over is .None { .Pass } else { .Send(.OverByte { at: .None }) }
+        .Up { .. } | .Cancel => .Send(.Grab { what: GRAB_NONE })
+        .Wheel { dy, precise, .. } => .Send(.ScrollHex { by: if precise { dy } else { dy * 40.0 } })
+        .Key { key, .. } => {
+            let more = e.mods.shift
+            let page = max64((s.panes().hex.h / l.hex_h).to_u64(), 2u64).to_i64() - 1
+            match key {
+                .Left => .Send(.MoveByte { by: -1, more })
+                .Right => .Send(.MoveByte { by: 1, more })
+                .Up => .Send(.MoveByte { by: 0 - g.per.to_i64(), more })
+                .Down => .Send(.MoveByte { by: g.per.to_i64(), more })
+                .PageUp => .Send(.MoveByte { by: 0 - page * g.per.to_i64(), more })
+                .PageDown => .Send(.MoveByte { by: page * g.per.to_i64(), more })
+                .Home => .Send(.MoveByte { by: -1000000000000, more })
+                .End => .Send(.MoveByte { by: 1000000000000, more })
+                _ => .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+pub fn App.json_input(s: App, l: Look, lines: Vec<JsonLine>, move e: ui.InputEvent) -> ui.Reply<Act> {
+    let y = s.hex_top + e.y - DUMP_Y
+    let row = if y > 0.0 { (y / l.hex_h).to_u64() } else { 0u64 }
+    let span: Option<(u64, u64)> = if y >= 0.0 && row < lines.len() { .Some((lines[row].from, lines[row].to)) } else { .None }
+    let at: Option<u64> = if span is .Some((from, to)) && to > from {
+        let hit = from
+        // Prefer an offset inside this line that maps to a dissected field.
+        if s.field_at(hit) is .None {
+            for k in from..to { if s.field_at(k) is .Some(_) { hit = k; break } }
+        }
+        .Some(hit)
+    } else { .None }
+    match e.kind {
+        .Down { button, .. } => {
+            if button is .Right { return .Send(.AskMenu { of: .Bytes { at }, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            if at is .Some(pos) { .Send(.PickByte { at: pos, more: e.mods.shift, drag: false }) } else { .Send(.PickByte { at: NO_BYTE }) }
+        }
+        .Move => {
+            if !s.view.hover && !e.mods.cmd { return if s.hex_over is .None { .Pass } else { .Send(.OverByte { at: .None }) } }
+            if at == s.hex_over { .Pass } else { .Send(.OverByte { at }) }
+        }
+        .Leave => if s.hex_over is .None { .Pass } else { .Send(.OverByte { at: .None }) }
+        .Wheel { dy, precise, .. } => .Send(.ScrollHex { by: if precise { dy } else { dy * 40.0 } })
+        .Key { key, .. } => match key {
+            .PageDown => .Send(.ScrollHex { by: s.panes().hex.h - l.hex_h })
+            .PageUp => .Send(.ScrollHex { by: l.hex_h - s.panes().hex.h })
+            .Home => .Send(.ScrollHex { by: -1.0e9 })
+            .End => .Send(.ScrollHex { by: 1.0e9 })
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+/// Beside the bytes: nothing is selected one by one any more.
+pub const NO_BYTE: u64 = 0xFFFFFFFFFFFFFFFFu64

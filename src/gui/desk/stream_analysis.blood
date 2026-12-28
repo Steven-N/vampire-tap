@@ -1,0 +1,714 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// RTP and IAX2 streams packet by packet, counted by Wireshark's ui/tap-rtp-common.c, ui/tap-rtp-analysis.c and
+// ui/tap-iax2-analysis.c; what is shown is from ui/qt/rtp_analysis_dialog.cpp and iax2_analysis_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Copyright 2003, Alcatel Business Systems; by Lars Ruoff
+//   Based on RTP_analysis.c by Miha Jemec, Iskratel, Slovenia, and Alejandro Vaquero
+//
+// Screen: src/gui/screen/stream_analysis.blood. Ledger: D-TEL-20 to 37, D-TEL-87 to 100.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Streams packet by packet: `rtp,analysis[,ORDER]` and `iax2,analysis[,PACKET]`
+// ============================================================================
+//
+// The report has a list of streams, RTP and IAX2 together. An ORDER changes it; it comes with the name, or later as a verb.
+//
+//     rtp,PACKET                the RTP stream that this packet belongs to is added; without a number, the selected packet
+//     iax2,PACKET               both directions of the IAX2 call are added
+//     add KEY…  set KEY…  remove KEY…      RTP streams by their keys, see [[stream_key]]
+//     KEY[,KEY…]                the same as `add`
+//
+// Part 0 is the list: one row for each stream, with its sums as texts under Wireshark's names; the note says why an order
+// could not be followed. Part 1 is the graph; the key of a line is that of its stream with jitter, difference or delta (0, 1, 2)
+// in the lowest two bits. From part 2 on, one table for each stream in the same order. The note of a table is the key of
+// its stream and Wireshark's name for it, a space between. The key of a row is its place * 2^32 + its packet.
+//
+//     order      value: an ORDER
+//     others     adds the streams that run between the same two ends as those in the list, both ways
+//     filter     answers with a filter for the streams
+//     audio      value: `one,PATH` or `both,PATH`. Writes what was said in an IAX2 stream or in both directions of its call: as Sun
+//                Audio if the name ends in .au, otherwise the bytes as they came. Answers with the path
+
+/// `r.data`, here and in player.blood: C's rtpstream_tapinfo_t for all streams, then the list of those that are looked at, a GArray of
+/// [[TAB]], and the size of a packet in their rows.
+const A_TABS: u32 = 56
+const A_ROW: u32 = 60
+const A_SIZE: u32 = 64
+/// One stream of the list: its key, C's rtpstream_info_t (0 before its first packet), a GArray of its packets ([[ROW]] here), its number,
+/// and in the player its [[VOICE]].
+const TAB: u32 = 32
+const TAB_STREAM: u32 = 8
+const TAB_ROWS: u32 = 12
+const TAB_NUMBER: u32 = 16
+const TAB_VOICE: u32 = 24
+
+/// One packet.
+const ROW: u32 = 72
+const ROW_FRAME: u32 = 0
+/// In IAX2: how many bytes of sound it has.
+const ROW_SEQ: u32 = 4
+const ROW_FLAGS: u32 = 8
+const ROW_PT: u32 = 12
+const ROW_MARKER: u32 = 16
+const ROW_LEN: u32 = 20
+const ROW_TIME: u32 = 24
+const ROW_DELTA: u32 = 32
+const ROW_JITTER: u32 = 40
+const ROW_DIFF: u32 = 48
+const ROW_SKEW: u32 = 56
+const ROW_BANDWIDTH: u32 = 64
+
+/// One IAX2 call, an own listener in `r.others`: the ends as a rtpstream_id_t, and for each direction C's sums, the rows, and what was said.
+const X_SUMS: u32 = 48
+const X_ROWS: u32 = 9920
+const X_SAID: u32 = 9928
+const X_NUMBER: u32 = 9936
+/// Packets were cut when they were captured.
+const X_CUT: u32 = 9940
+const X_SIZE: u32 = 9944
+
+// From ui/tap-rtp-analysis.h.
+const FLAG_FIRST: u32 = 0x001
+const FLAG_MARKER: u32 = 0x002
+const FLAG_WRONG_SEQ: u32 = 0x004
+const FLAG_PT_CHANGE: u32 = 0x008
+const FLAG_PT_CN: u32 = 0x010
+const FLAG_FOLLOW_PT_CN: u32 = 0x020
+const FLAG_REG_PT_CHANGE: u32 = 0x040
+const FLAG_WRONG_TIMESTAMP: u32 = 0x080
+const FLAG_DUP_PKT: u32 = 0x200
+const FLAG_PT_T_EVENT: u32 = 0x100
+
+fn stream_analysis_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    r.data = c.g_malloc0(A_SIZE)?
+    c.set_u32(r.data + A_TABS, c.g_array_new(0, 0, TAB)?)
+    c.set_u32(r.data + A_ROW, ROW)
+    let tap = give_text(mut c, "rtp")
+    let e = listen(mut c, mut r, tap, TAP_LIMIT, ws.f.cb_analysis_reset, ws.f.cb_rtp_row)?
+    c.free(tap)
+    if !e.is_empty() { return e }
+    let rest = cut_at_comma(args).1
+    let how = follow(mut c, mut r, if r.name.starts_with("iax2") { "iax2,$rest" } else { rest })?
+    if how is .Wrong { text } { r.more = give_text(mut c, text) }
+    ""
+}
+
+@overflow(wrap)
+fn stream_analysis_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    for x in r.others.clone() { free_call(mut c, x)? }
+    for t in tabs_of(c, r.data) { free_tab(mut c, t)? }
+    let _ = c.g_array_free(c.u32(r.data + A_TABS), 1)?
+    c.rtpstream_reset(r.data)?
+    c.g_free(r.data)?
+    c.free(r.more)
+}
+
+// ---------------------------------------------------------------------------
+// Counting
+// ---------------------------------------------------------------------------
+
+/// The streams of the list: addresses of [[TAB]]s.
+@overflow(wrap)
+fn tabs_of(c: rt.Cx, data: u32) -> Vec<u32> {
+    let a = c.u32(data + A_TABS)
+    let out: Vec<u32> = []
+    for i in 0..c.u32(a + 4) { out.push(c.u32(a) + i * TAB) }
+    out
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_analysis_reset(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    c.rtpstream_reset(data)?
+    for t in tabs_of(c, data) {
+        c.set_u32(t + TAB_STREAM, 0)
+        empty_tab(mut c, t)?
+    }
+}
+
+/// Counts an RTP packet, and gives the place in the list of the stream it belongs to, or 0. C counts all streams.
+@overflow(wrap)
+fn tab_at(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if c.u32(info + ws.at_of._rtp_info_info_version) != 2 { return 0 }
+    let _ = c.rtpstream_packet_cb(data, pinfo, edt, info, flags)?
+    let id = c.enter(ws.at_of.size_rtpstream_id_t + 4)?
+    c.rtpstream_id_copy_pinfo_shallow(pinfo, id, false)?
+    c.set_u32(id + ws.at_of.rtpstream_id_t_ssrc, c.u32(info + ws.at_of._rtp_info_info_sync_src))
+    let stream = c.rtpstream_info_multihash_lookup(c.u32(data + ws.at_of.rtpstream_tapinfo_t_strinfo_hash), id)?
+    c.leave(id)
+    if stream == 0 { return 0 }
+    let sums = stream + ws.at_of.rtpstream_info_t_rtp_stats
+    let tabs = c.u32(data + A_TABS)
+    // Where it stands in the list is looked up once, and kept in a field that only calls use: 0 for not there.
+    if c.u32(sums + ws.at_of._tap_rtp_stat_t_total_nr) <= 1 {
+        let at: u32 = 0
+        if c.u32(tabs + 4) > 0 {
+            let key = stream_key(mut c, stream)?
+            for i in 0..c.u32(tabs + 4) { if c.u64(c.u32(tabs) + i * TAB) == key { at = i + 1 } }
+        }
+        c.set_u32(stream + ws.at_of.rtpstream_info_t_call_num, at)
+        if at > 0 { c.set_u32(c.u32(tabs) + (at - 1) * TAB + TAB_STREAM, stream) }
+    }
+    let at = c.u32(stream + ws.at_of.rtpstream_info_t_call_num)
+    if at == 0 || at > c.u32(tabs + 4) { 0 } else { c.u32(tabs) + (at - 1) * TAB }
+}
+
+/// One RTP packet: those of the streams in the list get a row.
+@overflow(wrap)
+pub fn rt.Cx.cb_rtp_row(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let tab = tab_at(mut c, data, pinfo, edt, info, flags)?
+    if tab == 0 { return 0 }
+    let sums = c.u32(tab + TAB_STREAM) + ws.at_of.rtpstream_info_t_rtp_stats
+    let first = (c.u32(sums + ws.at_of._tap_rtp_stat_t_flags) & FLAG_FIRST) != 0
+    let row = c.enter(ROW)?
+    c.set_u32(row + ROW_FRAME, c.u32(pinfo + ws.at_of._packet_info_num))
+    c.set_u32(row + ROW_SEQ, c.u16(info + ws.at_of._rtp_info_info_seq_num).to_u32())
+    c.set_u32(row + ROW_FLAGS, c.u32(sums + ws.at_of._tap_rtp_stat_t_flags))
+    c.set_u32(row + ROW_PT, c.u32(sums + ws.at_of._tap_rtp_stat_t_pt))
+    c.set_u32(row + ROW_MARKER, if c.bool(info + ws.at_of._rtp_info_info_marker_set) { 1 } else { 0u32 })
+    c.set_u32(row + ROW_LEN, c.u32(c.u32(pinfo + ws.at_of._packet_info_fd) + ws.at_of.frame_data_pkt_len))
+    c.set_f64(row + ROW_TIME, c.f64(sums + ws.at_of._tap_rtp_stat_t_time) / 1000.0)
+    // The table shows nothing for the first packet, the graph what C has.
+    c.set_f64(row + ROW_DELTA, if first { 0.0 } else { c.f64(sums + ws.at_of._tap_rtp_stat_t_delta) })
+    c.set_f64(row + ROW_JITTER, if first { 0.0 } else { c.f64(sums + ws.at_of._tap_rtp_stat_t_jitter) })
+    c.set_f64(row + ROW_DIFF, c.f64(sums + ws.at_of._tap_rtp_stat_t_diff))
+    c.set_f64(row + ROW_SKEW, if first { 0.0 } else { c.f64(sums + ws.at_of._tap_rtp_stat_t_skew) })
+    c.set_f64(row + ROW_BANDWIDTH, c.f64(sums + ws.at_of._tap_rtp_stat_t_bandwidth))
+    let _ = c.g_array_append_vals(c.u32(tab + TAB_ROWS), row, 1)?
+    c.leave(row)
+    0
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_iax2_reset(mut c: rt.Cx, x: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.memset(x + X_SUMS, 0, ws.at_of.size_tap_iax2_stat_t * 2)
+    for way in 0..2u32 {
+        let sums = x + X_SUMS + way * ws.at_of.size_tap_iax2_stat_t
+        c.set_bool(sums + ws.at_of._tap_iax2_stat_t_first_packet, true)
+        c.set_u32(sums + ws.at_of._tap_iax2_stat_t_reg_pt, 0xFFFFFFFF)
+        let _ = c.g_array_set_size(c.u32(x + X_ROWS + way * 4), 0)?
+        let _ = c.g_array_set_size(c.u32(x + X_SAID + way * 4), 0)?
+    }
+    c.set_u32(x + X_CUT, 0)
+}
+
+/// One IAX2 packet that carries something, of the call or of another one.
+@overflow(wrap)
+pub fn rt.Cx.cb_iax2_row(mut c: rt.Cx, x: u32, pinfo: u32, _edt: u32, info: u32, _flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let long = c.u32(info + ws.at_of._iax2_info_t_payload_len)
+    if long.to_i32() < 1 { return 0 }
+    let way: u32 = if c.rtpstream_id_equal_pinfo(x, pinfo, false)? { 0 } else if c.rtpstream_id_equal_pinfo(x, pinfo, true)? { 1 } else { return 0 }
+    let sums = x + X_SUMS + way * ws.at_of.size_tap_iax2_stat_t
+    c.iax2_packet_analyse(sums, pinfo, info)?
+    let first = (c.u32(sums + ws.at_of._tap_iax2_stat_t_flags) & FLAG_FIRST) != 0
+    let fd = c.u32(pinfo + ws.at_of._packet_info_fd)
+    let row = c.enter(ROW)?
+    c.set_u32(row + ROW_FRAME, c.u32(pinfo + ws.at_of._packet_info_num))
+    c.set_u32(row + ROW_SEQ, long)
+    c.set_u32(row + ROW_FLAGS, c.u32(sums + ws.at_of._tap_iax2_stat_t_flags))
+    c.set_u32(row + ROW_PT, c.u32(sums + ws.at_of._tap_iax2_stat_t_pt))
+    c.set_u32(row + ROW_MARKER, 0)
+    c.set_u32(row + ROW_LEN, c.u32(fd + ws.at_of.frame_data_pkt_len))
+    c.set_f64(row + ROW_TIME, c.f64(sums + ws.at_of._tap_iax2_stat_t_time))
+    // C counts IAX2 in seconds.
+    c.set_f64(row + ROW_DELTA, if first { 0.0 } else { c.f64(sums + ws.at_of._tap_iax2_stat_t_delta) * 1000.0 })
+    c.set_f64(row + ROW_JITTER, if first { 0.0 } else { c.f64(sums + ws.at_of._tap_iax2_stat_t_jitter) * 1000.0 })
+    c.set_f64(row + ROW_DIFF, c.f64(sums + ws.at_of._tap_iax2_stat_t_diff) * 1000.0)
+    c.set_f64(row + ROW_SKEW, 0.0)
+    c.set_f64(row + ROW_BANDWIDTH, c.f64(sums + ws.at_of._tap_iax2_stat_t_bandwidth))
+    let _ = c.g_array_append_vals(c.u32(x + X_ROWS + way * 4), row, 1)?
+    c.leave(row)
+    if c.u32(fd + ws.at_of.frame_data_pkt_len) != c.u32(fd + ws.at_of.frame_data_cap_len) { c.set_u32(x + X_CUT, 1) }
+    else { let _ = c.g_array_append_vals(c.u32(x + X_SAID + way * 4), c.u32(info + ws.at_of._iax2_info_t_payload_data), long)? }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// The list
+// ---------------------------------------------------------------------------
+
+/// Follows an ORDER. The number of the next stream is in `r.next_key`.
+fn follow(mut c: rt.Cx, mut r: Report, text: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if text.trim().is_empty() { return .Nothing }
+    let (head, rest) = cut_at_comma(text)
+    if head == "rtp" || head == "iax2" {
+        let frame = (std.num.parse_u64(rest.trim()) ?? 0u64).to_u32()
+        if frame == 0 { let fd = c.u32(CF + ws.at_of.capture_file_current_frame); if fd != 0 { frame = c.u32(fd + ws.at_of.frame_data_num) } }
+        return if head == "rtp" { add_rtp_at(mut c, mut r, frame)? } else { add_call_at(mut c, mut r, frame)? }
+    }
+    let words = text.split(" ")
+    let how = words[0].clone()
+    let keys: Vec<u64> = []
+    if how == "add" || how == "set" || how == "remove" { keys = keys_in(text[how.len()..text.len()]) } else { for w in text.split(",") { for k in keys_in(w) { keys.push(k) } } }
+    if how == "remove" { drop_streams(mut c, mut r, keys)?; return .Draw }
+    if how == "set" { let all: Vec<u64> = []; for t in tabs_of(c, r.data) { all.push(c.u64(t)) }; for x in r.others.clone() { all.push(call_keys(mut c, x)?.0) }; drop_streams(mut c, mut r, all)? }
+    if add_streams(mut c, mut r, keys)? || how == "set" { .Again } else { .Nothing }
+}
+
+/// Whether there were new ones.
+@overflow(wrap)
+priv fn add_streams(mut c: rt.Cx, mut r: Report, keys: Vec<u64>) -> bool needs { rt.World } fails { rt.Thrown } {
+    let more = false
+    let tab = c.enter(TAB)?
+    let have: std.Set<u64> = std.Set.new()
+    for t in tabs_of(c, r.data) { let _ = have.insert(c.u64(t)) }
+    for k in keys {
+        if have.contains(k) { continue }
+        let _ = have.insert(k)
+        r.next_key = r.next_key + 1
+        c.set_u64(tab, k)
+        c.set_u32(tab + TAB_STREAM, 0)
+        c.set_u32(tab + TAB_ROWS, c.g_array_new(0, 0, c.u32(r.data + A_ROW))?)
+        c.set_u64(tab + TAB_NUMBER, r.next_key)
+        c.set_u32(tab + TAB_VOICE, 0)
+        let _ = c.g_array_append_vals(c.u32(r.data + A_TABS), tab, 1)?
+        more = true
+    }
+    c.leave(tab)
+    more
+}
+
+/// Forgets the packets of a stream.
+fn empty_tab(mut c: rt.Cx, t: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(t + TAB_VOICE) != 0 { empty_voice(mut c, t)? }
+    let _ = c.g_array_set_size(c.u32(t + TAB_ROWS), 0)?
+}
+priv fn free_tab(mut c: rt.Cx, t: u32) needs { rt.World } fails { rt.Thrown } {
+    empty_tab(mut c, t)?
+    if c.u32(t + TAB_VOICE) != 0 { free_voice(mut c, c.u32(t + TAB_VOICE))? }
+    let _ = c.g_array_free(c.u32(t + TAB_ROWS), 1)?
+}
+
+/// Takes streams off the list. An IAX2 call goes with either of its directions.
+@overflow(wrap)
+priv fn drop_streams(mut c: rt.Cx, mut r: Report, keys: Vec<u64>) needs { rt.World } fails { rt.Thrown } {
+    let gone: std.Set<u64> = std.Set.new()
+    for k in keys { let _ = gone.insert(k) }
+    let a = c.u32(r.data + A_TABS)
+    let left: u32 = 0
+    for t in tabs_of(c, r.data) {
+        if gone.contains(c.u64(t)) {
+            free_tab(mut c, t)?
+            if c.u32(t + TAB_STREAM) != 0 { c.set_u32(c.u32(t + TAB_STREAM) + ws.at_of.rtpstream_info_t_call_num, 0) }
+            continue
+        }
+        let to = c.u32(a) + left * TAB
+        for i in 0..TAB / 8 { c.set_u64(to + i * 8, c.u64(t + i * 8)) }
+        left = left + 1
+        if c.u32(to + TAB_STREAM) != 0 { c.set_u32(c.u32(to + TAB_STREAM) + ws.at_of.rtpstream_info_t_call_num, left) }
+    }
+    let _ = c.g_array_set_size(a, left)?
+    for x in r.others.clone() {
+        let (there, back) = call_keys(mut c, x)?
+        if !gone.contains(there) && !gone.contains(back) { continue }
+        c.remove_tap_listener(x)?
+        free_call(mut c, x)?
+        r.others = [o for o in r.others if o != x]
+    }
+}
+
+/// Dissects a packet, and if the filter passes copies its ends to `id`, a rtpstream_id_t that is freed with `rtpstream_id_free`.
+/// Answers with the values of the field there, or one 0 if there is no field; with none if the filter does not pass.
+@overflow(wrap)
+fn ends_at(mut c: rt.Cx, frame: u32, filter: str, field: str, id: u32) -> Vec<u32> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<u32> = []
+    let fd = if frame == 0 { 0u32 } else { frame_at(mut c, frame)? }
+    if fd == 0 { return out }
+    let fp = c.enter(ws.at_of.size_epan_dissect + ws.at_of.size_wtap_rec + 16)?
+    let edt = fp
+    let rec = fp + ws.at_of.size_epan_dissect
+    let code = rec + ws.at_of.size_wtap_rec
+    let words = give_text(mut c, filter)
+    c.set_u32(code, 0)
+    let good = c.dfilter_compile_full(words, code, 0, 6, CF)?
+    c.free(words)
+    if !good { c.leave(fp); return out }
+    let hf: i32 = -1
+    if !field.is_empty() { let f = give_text(mut c, field); hf = c.proto_registrar_get_id_byname(f)?; c.free(f) }
+    c.wtap_rec_init(rec, 2048)?
+    if c.cf_read_record(CF, fd, rec)? {
+        c.epan_dissect_init(edt, c.u32(CF + ws.at_of.capture_file_epan), true, false)?
+        c.epan_dissect_prime_with_dfilter(edt, c.u32(code))?
+        if hf > 0 { c.epan_dissect_prime_with_hfid(edt, hf)? }
+        c.epan_dissect_run(edt, c.u16(CF + ws.at_of.capture_file_cd_t).to_i32(), rec, fd, 0)?
+        if c.dfilter_apply_edt(c.u32(code), edt)? {
+            c.rtpstream_id_copy_pinfo(edt + ws.at_of.epan_dissect_t_pi, id, false)?
+            if hf > 0 {
+                for f in array_at(c, c.proto_get_finfo_ptr_array(c.u32(edt + ws.at_of.epan_dissect_t_tree), hf)?) { out.push(c.fvalue_get_uinteger(c.u32(f + ws.at_of.field_info_value))?) }
+            } else { out.push(0) }
+        }
+        c.epan_dissect_cleanup(edt)?
+    }
+    c.wtap_rec_cleanup(rec)?
+    c.dfilter_free(c.u32(code))?
+    c.leave(fp)
+    out
+}
+
+/// The keys of the RTP streams of a packet, as findRtpStreams() of wireshark_main_window.cpp finds them. None if it is not one.
+fn rtp_keys_at(mut c: rt.Cx, frame: u32) -> Vec<u64> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<u64> = []
+    let id = c.g_malloc0(ws.at_of.size_rtpstream_id_t)?
+    for v in ends_at(mut c, frame, "rtp && rtp.version == 2 && rtp.ssrc && (ip || ipv6)", "rtp.ssrc", id)? {
+        c.set_u32(id + ws.at_of.rtpstream_id_t_ssrc, v)
+        let k = stream_key(mut c, id)?
+        if !out.contains(k) { out.push(k) }
+    }
+    c.rtpstream_id_free(id)?
+    c.g_free(id)?
+    out
+}
+const NO_RTP: str = "Please select an RTPv2 packet with an SSRC value."
+
+priv fn add_rtp_at(mut c: rt.Cx, mut r: Report, frame: u32) -> Done needs { rt.World } fails { rt.Thrown } {
+    let keys = rtp_keys_at(mut c, frame)?
+    if keys.is_empty() { return .Wrong { text: NO_RTP } }
+    if add_streams(mut c, mut r, keys)? { .Again } else { .Nothing }
+}
+
+@overflow(wrap)
+priv fn add_call_at(mut c: rt.Cx, mut r: Report, frame: u32) -> Done needs { rt.World } fails { rt.Thrown } {
+    let x = c.g_malloc0(X_SIZE)?
+    if ends_at(mut c, frame, "iax2 && (ip || ipv6)", "", x)?.is_empty() { c.g_free(x)?; return .Wrong { text: "Please select an IAX2 packet." } }
+    let (there, back) = call_keys(mut c, x)?
+    for o in r.others.clone() { let (a, b) = call_keys(mut c, o)?; if a == there || a == back || b == there { c.rtpstream_id_free(x)?; c.g_free(x)?; return .Nothing } }
+    for way in 0..2u32 {
+        c.set_u32(x + X_ROWS + way * 4, c.g_array_new(0, 0, ROW)?)
+        c.set_u32(x + X_SAID + way * 4, c.g_array_new(0, 0, 1)?)
+    }
+    c.set_u32(x + X_NUMBER, (r.next_key + 1).to_u32())
+    r.next_key = r.next_key + 2
+    c.cb_iax2_reset(x)?
+    let tap = give_text(mut c, "IAX2")
+    let e = listen_too(mut c, mut r, x, tap, "", TAP_LIMIT, ws.f.cb_iax2_reset, ws.f.cb_iax2_row)?
+    c.free(tap)
+    if e.is_empty() { .Again } else { free_call(mut c, x)?; .Wrong { text: e } }
+}
+@overflow(wrap)
+priv fn free_call(mut c: rt.Cx, x: u32) needs { rt.World } fails { rt.Thrown } {
+    for way in 0..2u32 { let _ = c.g_array_free(c.u32(x + X_ROWS + way * 4), 1)?; let _ = c.g_array_free(c.u32(x + X_SAID + way * 4), 1)? }
+    c.rtpstream_id_free(x)?
+    c.g_free(x)?
+}
+/// The ends of a call, `10.0.0.1:4569` and so on.
+priv fn call_ends(mut c: rt.Cx, x: u32) -> ((str, u16), (str, u16)) needs { rt.World } fails { rt.Thrown } {
+    ((address_text(mut c, x + ws.at_of.rtpstream_id_t_src_addr)?, c.u16(x + ws.at_of.rtpstream_id_t_src_port)), (address_text(mut c, x + ws.at_of.rtpstream_id_t_dst_addr)?, c.u16(x + ws.at_of.rtpstream_id_t_dst_port)))
+}
+/// The keys of its two directions. There is no SSRC.
+priv fn call_keys(mut c: rt.Cx, x: u32) -> (u64, u64) needs { rt.World } fails { rt.Thrown } {
+    let (a, b) = call_ends(mut c, x)?
+    (key_of_text("${a.0} ${a.1} ${b.0} ${b.1} 0x0"), key_of_text("${b.0} ${b.1} ${a.0} ${a.1} 0x0"))
+}
+
+// ---------------------------------------------------------------------------
+// What is shown
+// ---------------------------------------------------------------------------
+
+/// What is said of a packet, and its severity: 0 for nothing. As the constructors of the rows of the two windows have it.
+fn remark_on(c: rt.Cx, row: u32, rtp: bool) -> (str, u8) {
+    let flags = c.u32(row + ROW_FLAGS)
+    let pt = c.i32(row + ROW_PT)
+    if rtp && pt == 13 { return ("Comfort noise (PT=13, RFC 3389)", CHAT) }
+    if rtp && pt == 19 { return ("Comfort noise (PT=19, reserved)", CHAT) }
+    if (flags & FLAG_WRONG_SEQ) != 0 { return ("Wrong sequence number", BAD) }
+    if rtp && (flags & FLAG_DUP_PKT) != 0 { return ("Suspected duplicate (MAC address) only delta time calculated", WARN) }
+    if (flags & FLAG_REG_PT_CHANGE) != 0 { return ("Payload changed to PT=$pt${if rtp && (flags & FLAG_PT_T_EVENT) != 0 { " telephone/event" } else { "" }}", WARN) }
+    if (flags & FLAG_WRONG_TIMESTAMP) != 0 { return ("Incorrect timestamp", WARN) }
+    if (flags & FLAG_PT_CHANGE) != 0 && (flags & (FLAG_FIRST | FLAG_PT_CN | FLAG_MARKER)) == 0 && (flags & FLAG_FOLLOW_PT_CN) != 0 { return ("Marker missing?", WARN) }
+    if rtp && (flags & FLAG_PT_T_EVENT) != 0 { return ("PT=$pt telephone/event", NOTE) }
+    ("✓", if (flags & FLAG_MARKER) != 0 { WARN } else { 0u8 })
+}
+// tree.blood's SEV_….
+const CHAT: u8 = 1
+const NOTE: u8 = 2
+const WARN: u8 = 3
+const BAD: u8 = 4
+
+/// A table, and how many of its packets have something to say.
+@overflow(wrap)
+priv fn packet_rows(c: rt.Cx, rows: u32, rtp: bool, ms: u8, kbit: u8, note: str) -> (vamptap.data.Sheet, u32) {
+    let n = c.u32(rows + 4)
+    let number: vamptap.data.Unit = .Real { digits: 0 }
+    let f = if rtp {
+        Filler.new([
+            col("packet", "Packet", number), col("sequence", "Sequence", number), col("delta", "Delta (ms)", .Real { digits: ms }), col("jitter", "Jitter (ms)", .Real { digits: ms })
+            col("skew", "Skew", .Real { digits: ms }), col("bandwidth", "Bandwidth", .Real { digits: kbit }), col("marker", "Marker", .Text), col("status", "Status", .Text)
+        ])
+    } else {
+        Filler.new([
+            col("packet", "Packet", number), col("delta", "Delta (ms)", .Real { digits: 2 }), col("jitter", "Jitter (ms)", .Real { digits: 2 })
+            col("bandwidth", "Bandwidth", .Real { digits: 2 }), col("status", "Status", .Text), col("length", "Length", .Count)
+        ])
+    }
+    let odd: u32 = 0
+    for i in 0..n {
+        let row = c.u32(rows) + i * ROW
+        let frame = c.u32(row + ROW_FRAME)
+        let (said, severity) = remark_on(c, row, rtp)
+        f.row((i.to_u64() << 32) | frame.to_u64(), frame)
+        f.num(frame.to_f64())
+        if rtp { f.num(c.u32(row + ROW_SEQ).to_f64()) }
+        f.num(c.f64(row + ROW_DELTA))
+        f.num(c.f64(row + ROW_JITTER))
+        if rtp { f.num(c.f64(row + ROW_SKEW)) }
+        f.num(c.f64(row + ROW_BANDWIDTH))
+        if rtp { f.text(if c.u32(row + ROW_MARKER) != 0 { "•" } else { "" }) }
+        f.text(said)
+        if !rtp { f.num(c.u32(row + ROW_LEN).to_f64()) }
+        f.sheet.ink.push(if severity == 0 { .Plain } else { .Level { severity } })
+        if said != "✓" { odd = odd + 1 }
+    }
+    f.sheet.note = note.clone()
+    (f.sheet, odd)
+}
+
+/// The lines of one stream.
+@overflow(wrap)
+priv fn packet_lines(c: rt.Cx, mut g: vamptap.data.Graph, rows: u32, key: u64, number: u32, rtp: bool) {
+    let n = c.u32(rows + 4)
+    let kinds: Vec<(str, u32, vamptap.data.Mark)> = [("Jitter", ROW_JITTER, .Circle), ("Difference", ROW_DIFF, .Cross)]
+    if rtp { kinds.push(("Delta", ROW_DELTA, .Triangle)) }
+    for k in 0..kinds.len() {
+        let (name, at, mark) = kinds[k]
+        let s = vamptap.data.Series { key: (key & ~3u64) | k, name: "Stream $number $name", mark, ink: .Series { n: ((number - 1) & 255).to_u8() }, x: [], y: [], to: [], frame: [] }
+        for i in 0..n {
+            let row = c.u32(rows) + i * ROW
+            s.x.push(c.f64(row + ROW_TIME))
+            s.y.push(c.f64(row + at))
+            s.frame.push(c.u32(row + ROW_FRAME))
+        }
+        g.series.push(s)
+    }
+}
+
+priv fn fixed(v: f64, digits: u8) -> str { std.text.fmt_f64_fixed_ties_even(v, digits.to_u64()) }
+priv fn counted(v: f64) -> str { vamptap.data.Unit.words(.Count, v) }
+/// As int_to_qstring(…, 8, 16) writes it.
+priv fn ssrc_text(v: u32) -> str { let h = hex_of(v); let o = std.bytes.Bytes.with_capacity(10); o.push_str("0x"); for _ in h.len()..8 { o.push_byte('0') }; o.push_str(h); o.into_str_lossy() }
+
+/// The sums of a stream that stand beside its table: names and texts.
+const SUMS: [(str, str); 15] = [
+    ("ssrc", "SSRC"), ("max_delta", "Max Delta"), ("max_jitter", "Max Jitter"), ("mean_jitter", "Mean Jitter"), ("max_skew", "Max Skew"), ("rtp_packets", "RTP Packets"), ("iax2_packets", "IAX2 Packets")
+    ("expected", "Expected"), ("lost", "Lost"), ("seq_errs", "Seq Errs"), ("start", "Start at"), ("duration", "Duration"), ("clock_drift", "Clock Drift"), ("freq_drift", "Freq Drift"), ("payload", "Payload")
+]
+
+@overflow(wrap)
+fn stream_analysis_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let ms = places(c, 3)
+    let two = places(c, 1)
+    let columns: Vec<vamptap.data.Column> = [
+        vamptap.data.Column { id: "on", title: "", unit: .Count, width: 28.0, cell: .Switch }, col("number", "#", .Real { digits: 0 }), col("from", "From", .Text), col("to", "To", .Text)
+        col("kind", "Kind", .Text), col("problems", "Problems", .Count), col("packets", "Packets", .Count)
+    ]
+    for (id, title) in SUMS { columns.push(col(id, title, .Text)) }
+    for k in 4..columns.len() { columns[k].shown = false }
+    let list = Filler.new(columns)
+    let g = vamptap.data.Graph { across: vamptap.data.Axis { title: "Arrival Time", unit: .Seconds }, up: vamptap.data.Axis { title: "Value (ms)", unit: .Real { digits: 3 } }, series: [], note: "" }
+    let out: Vec<vamptap.data.Body> = [.Sheet { of: Filler.new([]).sheet }, .Sheet { of: Filler.new([]).sheet }]
+    let k = c.g_malloc0(ws.at_of.size_rtpstream_info_calc_t)?
+    for t in tabs_of(c, r.data) {
+        let stream = c.u32(t + TAB_STREAM)
+        // A stream that the filter hides, or that is not in this file, stays in the list if it was ever seen; there is nothing to say about it.
+        if stream == 0 { continue }
+        let key = c.u64(t)
+        let number = c.u32(t + TAB_NUMBER)
+        let rows = c.u32(t + TAB_ROWS)
+        c.rtpstream_info_calculate(stream, k)?
+        let from = "${text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_src_addr_str))}:${c.u16(k + ws.at_of.rtpstream_info_calc_t_src_port)}"
+        let to = "${text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_dst_addr_str))}:${c.u16(k + ws.at_of.rtpstream_info_calc_t_dst_port)}"
+        let ssrc = ssrc_text(c.u32(k + ws.at_of.rtpstream_info_calc_t_ssrc))
+        let (table, odd) = packet_rows(c, rows, true, ms, two, "$key $from → $to ($ssrc)")
+        out.push(.Sheet { of: table })
+        packet_lines(c, mut g, rows, key, number, true)
+        list.row(key, c.u32(k + ws.at_of.rtpstream_info_calc_t_first_packet_num))
+        list.num(1.0)
+        list.num(number.to_f64())
+        list.text(from)
+        list.text(to)
+        list.text("RTP")
+        list.num(odd.to_f64())
+        list.num(c.u32(rows + 4).to_f64())
+        list.text(ssrc)
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_max_delta), ms)} ms @ ${c.u32(k + ws.at_of.rtpstream_info_calc_t_last_packet_num)}")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_max_jitter), ms)} ms")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_mean_jitter), ms)} ms")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_max_skew), ms)} ms")
+        list.text(counted(c.u32(k + ws.at_of.rtpstream_info_calc_t_total_nr).to_f64()))
+        list.text("")
+        list.text(counted(c.u32(k + ws.at_of.rtpstream_info_calc_t_packet_expected).to_f64()))
+        list.text("${counted(c.i32(k + ws.at_of.rtpstream_info_calc_t_lost_num).to_f64())} (${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_lost_perc), two)}%)")
+        list.text(counted(c.u32(k + ws.at_of.rtpstream_info_calc_t_sequence_err).to_f64()))
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_start_time_ms), 6)} s @ ${c.u32(k + ws.at_of.rtpstream_info_calc_t_first_packet_num)}")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_duration_ms), two)} s")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_clock_drift_ms), 0)} ms")
+        list.text("${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_freq_drift_hz), 0)} Hz (${fixed(c.f64(k + ws.at_of.rtpstream_info_calc_t_freq_drift_perc), 2)}%)")
+        list.text(text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_all_payload_type_names)))
+        list.sheet.ink.push(.Series { n: ((number - 1) & 255).to_u8() })
+        c.rtpstream_info_calc_free(k)?
+    }
+    c.g_free(k)?
+    for x in r.others.clone() {
+        let (a, b) = call_ends(mut c, x)?
+        let (there, back) = call_keys(mut c, x)?
+        for way in 0..2u32 {
+            let sums = x + X_SUMS + way * ws.at_of.size_tap_iax2_stat_t
+            let rows = c.u32(x + X_ROWS + way * 4)
+            let key = if way == 0 { there } else { back }
+            let number = c.u32(x + X_NUMBER) + way
+            let from = if way == 0 { "${a.0}:${a.1}" } else { "${b.0}:${b.1}" }
+            let to = if way == 0 { "${b.0}:${b.1}" } else { "${a.0}:${a.1}" }
+            let (table, odd) = packet_rows(c, rows, false, 2, 2, "$key ${if way == 0 { "Forward" } else { "Reverse" }}")
+            out.push(.Sheet { of: table })
+            packet_lines(c, mut g, rows, key, number, false)
+            let long = c.f64(sums + ws.at_of._tap_iax2_stat_t_time) - c.f64(sums + ws.at_of._tap_iax2_stat_t_start_time)
+            list.row(key, if c.u32(rows + 4) == 0 { 0u32 } else { c.u32(c.u32(rows) + ROW_FRAME) })
+            list.num(1.0)
+            list.num(number.to_f64())
+            list.text(from)
+            list.text(to)
+            list.text("IAX2")
+            list.num(odd.to_f64())
+            list.num(c.u32(rows + 4).to_f64())
+            list.text("")
+            list.text("${fixed(c.f64(sums + ws.at_of._tap_iax2_stat_t_max_delta) * 1000.0, 2)} ms @ ${c.u32(sums + ws.at_of._tap_iax2_stat_t_max_nr)}")
+            list.text("${fixed(c.f64(sums + ws.at_of._tap_iax2_stat_t_max_jitter) * 1000.0, 2)} ms")
+            list.text("${fixed(c.f64(sums + ws.at_of._tap_iax2_stat_t_mean_jitter) * 1000.0, 2)} ms")
+            list.text("")
+            list.text("")
+            list.text(counted(c.u32(sums + ws.at_of._tap_iax2_stat_t_total_nr).to_f64()))
+            for _ in 0..4 { list.text("") }
+            list.text("${fixed(long, 2)} s")
+            for _ in 0..3 { list.text("") }
+            list.sheet.ink.push(.Series { n: ((number - 1) & 255).to_u8() })
+        }
+    }
+    // Why the first order could not be followed: said until there is a stream.
+    if list.sheet.keys.is_empty() { list.sheet.note = text_at(c, r.more) }
+    out[0] = .Sheet { of: list.sheet }
+    out[1] = .Graph { of: g }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What can be done
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn stream_analysis_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "order" => follow(mut c, mut r, value)?
+        "others" => {
+            let ends: std.Set<str> = std.Set.new()
+            for t in tabs_of(c, r.data) { let s = c.u32(t + TAB_STREAM); if s != 0 { let (a, b) = call_ends(mut c, s)?; let _ = ends.insert("${a.0} ${a.1} ${b.0} ${b.1}"); let _ = ends.insert("${b.0} ${b.1} ${a.0} ${a.1}") } }
+            let more: Vec<u64> = []
+            for s in rtp_list(c, r.data) { let (a, b) = call_ends(mut c, s)?; if ends.contains("${a.0} ${a.1} ${b.0} ${b.1}") { more.push(stream_key(mut c, s)?) } }
+            if add_streams(mut c, mut r, more)? { .Again } else { .Wrong { text: "All streams between these addresses are here." } }
+        }
+        "filter" => {
+            let wanted = if keys.is_empty() { keys_in(value) } else { keys.clone() }
+            let streams: Vec<u32> = []
+            for t in tabs_of(c, r.data) { if wanted.contains(c.u64(t)) && c.u32(t + TAB_STREAM) != 0 { streams.push(c.u32(t + TAB_STREAM)) } }
+            let text = filter_of_streams(mut c, streams)?
+            for x in r.others.clone() {
+                let (there, back) = call_keys(mut c, x)?
+                let (a, b) = call_ends(mut c, x)?
+                let ip = if c.u32(x + ws.at_of.rtpstream_id_t_src_addr + ws.at_of.address_type) == ws.at_of.AT_IPv6 { "ipv6" } else { "ip" }
+                for way in 0..2u32 {
+                    let key = if way == 0 { there } else { back }
+                    let from = if way == 0 { a.clone() } else { b.clone() }
+                    let to = if way == 0 { b.clone() } else { a.clone() }
+                    if !wanted.contains(key) { continue }
+                    let one = "(iax2 && $ip.src==${from.0} && udp.srcport==${from.1} && $ip.dst==${to.0} && udp.dstport==${to.1})"
+                    text = if text.is_empty() { one } else { "$text || $one" }
+                }
+            }
+            if text.is_empty() { .Nothing } else { .Text { text } }
+        }
+        "audio" => save_call(mut c, r, if keys.is_empty() { keys_in(value) } else { keys.clone() }, value)?
+        _ => .Nothing
+    }
+}
+
+/// What was said in an IAX2 call, as saveAudio() of iax2_analysis_dialog.cpp writes it, with three mistakes less: µ-law is known by
+/// its number in IAX2 and not by that in RTP, each packet is read with the codec of its time, and the direction that begins later is
+/// moved by its whole delay and not by a thousandth of it.
+@overflow(wrap)
+priv fn save_call(mut c: rt.Cx, r: Report, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let (which, path) = cut_at_comma(value)
+    for x in r.others {
+        let (there, back) = call_keys(mut c, x)?
+        if !keys.contains(there) && !keys.contains(back) { continue }
+        if c.u32(x + X_CUT) != 0 { return .Wrong { text: "Can't save in a file: Wrong length of captured packets." } }
+        let ways: Vec<u32> = if which == "both" { [0, 1] } else if keys.contains(there) { [0] } else { [1] }
+        let o = std.bytes.Bytes.with_capacity(65536)
+        if !path.ends_with(".au") {
+            if ways.len() == 2 { return .Wrong { text: "Unable to save in that format" } }
+            let said = c.u32(x + X_SAID + ways[0] * 4)
+            o.push_bytes(bytes_at(c, c.u32(said), c.u32(said + 4)))
+        } else {
+            for v in [0x2e736e64u32, 24, 0xffffffff, 3, 8000, 1] { for k in 0..4u32 { o.push_byte((v >> (24 - k * 8)).to_u8()) } }
+            let heard: Vec<Vec<i32>> = []
+            let begins: Vec<f64> = []
+            for way in ways {
+                let sums = x + X_SUMS + way * ws.at_of.size_tap_iax2_stat_t
+                let rows = c.u32(x + X_ROWS + way * 4)
+                let from = c.u32(c.u32(x + X_SAID + way * 4))
+                let v: Vec<i32> = []
+                let (law, pt) = (law_of(mut c, 0)?, 0u32)
+                for i in 0..c.u32(rows + 4) {
+                    let row = c.u32(rows) + i * ROW
+                    if c.u32(row + ROW_PT) != pt { pt = c.u32(row + ROW_PT); law = law_of(mut c, pt)? }
+                    if law.is_empty() { return .Wrong { text: "Only G.711 can be saved as Sun Audio. Save it as it came instead: .raw" } }
+                    for k in 0..c.u32(row + ROW_SEQ) { v.push(law[c.u8(from + k).to_u64()]) }
+                    from = from + c.u32(row + ROW_SEQ)
+                }
+                if !v.is_empty() { begins.push(c.f64(sums + ws.at_of._tap_iax2_stat_t_start_time)); heard.push(v) }
+            }
+            let first: f64 = 1.0e300
+            for b in begins { if b < first { first = b } }
+            let after: Vec<u64> = []
+            let long: u64 = 0
+            for i in 0..heard.len() { let a = ((begins[i] - first) * 8000.0).to_u64(); after.push(a); long = std.num.max(long, a + heard[i].len()) }
+            for t in 0..long {
+                let sum: i32 = 0
+                for i in 0..heard.len() { if t >= after[i] && t - after[i] < heard[i].len() { sum = sum + heard[i][t - after[i]] } }
+                let v = sum / ways.len().to_i32()
+                o.push_byte((v >> 8).to_u8())
+                o.push_byte(v.to_u8())
+            }
+        }
+        return if write_sound(mut c, path, o.view_of())? { .Text { text: path } } else { .Nothing }
+    }
+    .Nothing
+}
+
+/// What a byte of sound means, for each of the 256: empty if IAX2 numbers another codec so. 0 is where no packet told it.
+priv fn law_of(mut c: rt.Cx, pt: u32) -> Vec<i32> needs { rt.World } fails { rt.Thrown } {
+    let of: Vec<i32> = []
+    if pt == 0 || pt == 4 { for b in 0..256u32 { of.push(c.ulaw2linear(b.to_u8())?) } } else if pt == 8 { for b in 0..256u32 { of.push(c.alaw2linear(b.to_u8())?) } }
+    of
+}
+
+/// Writes a file; what goes wrong is told as the library tells it.
+@overflow(wrap)
+fn write_sound(mut c: rt.Cx, path: str, from: [u8]) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    let how = give_text(mut c, "wb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    if f == 0 { c.report_open_failure(p, c.errno(), true)?; return false }
+    let fd = c.fileno(f)
+    let at: u64 = 0
+    while at < from.len() {
+        let n = rt.Os.write(fd, from[at..from.len()])
+        if n <= 0 { break }
+        at = at + n.to_u64()
+    }
+    let why = c.errno()
+    if c.fclose(f) != 0 || at < from.len() { c.report_write_failure(p, why)?; return false }
+    true
+}

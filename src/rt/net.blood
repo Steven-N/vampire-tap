@@ -1,0 +1,387 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// inet_ntop and inet_pton follow BIND's: Copyright (c) 1996-1999 by Internet Software Consortium.
+// Permission to use, copy, modify, and distribute this software for any purpose with or without fee
+// is hereby granted, provided that the above copyright notice and this permission notice appear in
+// all copies.
+
+namespace rt
+
+// ============================================================================
+// arpa/inet.h, netdb.h, sys/socket.h, ifaddrs.h
+// ============================================================================
+
+priv const AF_INET: i32 = 2
+priv const AF_INET6: i32 = 30
+
+@inline pub fn Cx.htons(mut c: Cx, v: u16) -> u16 { v.swap_bytes() }
+@inline pub fn Cx.ntohs(mut c: Cx, v: u16) -> u16 { v.swap_bytes() }
+@inline pub fn Cx.htonl(mut c: Cx, v: u32) -> u32 { v.swap_bytes() }
+@inline pub fn Cx.ntohl(mut c: Cx, v: u32) -> u32 { v.swap_bytes() }
+
+/// The text of an address of 4 or 16 bytes.
+priv fn ip4_text(a: [u8]) -> str { "${a[0]}.${a[1]}.${a[2]}.${a[3]}" }
+@overflow(wrap) priv fn ip6_text(a: [u8]) -> str {
+    // The first of the longest runs of zeros, if it has two or more, becomes "::".
+    let w: [u32; 8] = [0; 8]
+    for i in 0u64..8 { w[i] = (a[i * 2].to_u32() << 8) | a[i * 2 + 1].to_u32() }
+    let from: u64 = 8
+    let len: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        let j = i
+        while j < 8 && w[j] == 0 { j = j + 1 }
+        if j - i > len { from = i; len = j - i }
+        i = j + 1
+    }
+    let s = ""
+    i = 0
+    while i < 8 {
+        if i >= from && i < from + len { if i == from { s.push(":") }; i = i + 1; continue }
+        if i != 0 { s.push(":") }
+        // An IPv4 address inside.
+        if i == 6 && from == 0 && (len == 6 || (len == 7 && w[7] != 1) || (len == 5 && w[5] == 0xffff)) {
+            s.push(ip4_text(a[12..16]))
+            return s
+        }
+        for k in 0u32..4 {
+            let shift = 12 - k * 4
+            let d = ((w[i] >> shift) & 15).to_u64()
+            if k == 3 || w[i] >> shift != 0 { s.push("0123456789abcdef"[d..d + 1]) }
+        }
+        i = i + 1
+    }
+    if from + len == 8 { s.push(":") }
+    s
+}
+
+@overflow(wrap) pub fn Cx.inet_ntop(mut c: Cx, family: i32, from: u32, to: u32, room: u32) -> u32 {
+    if family != AF_INET && family != AF_INET6 { c.set_errno(EAFNOSUPPORT); return 0 }
+    let n: u64 = if family == AF_INET { 4 } else { 16 }
+    let a: [u8; 16] = [0; 16]
+    for i in 0u64..n { a[i] = c.u8(from + i.to_u32()) }
+    let s = if family == AF_INET { ip4_text(a) } else { ip6_text(a) }
+    if s.len() + 1 > room.to_u64() { c.set_errno(ENOSPC); return 0 }
+    put_bytes(mut c, to, std.bytes.of_str(s))
+    c.set_u8(to + s.len().to_u32(), 0)
+    to
+}
+pub fn Cx.inet_ntoa(mut c: Cx, a: u32) -> u32 {
+    let b: [u8; 4] = [a.to_u8(), (a >> 8).to_u8(), (a >> 16).to_u8(), (a >> 24).to_u8()]
+    let s = ip4_text(b)
+    put_bytes(mut c, INET_TEXT, std.bytes.of_str("$s\0"))
+    INET_TEXT
+}
+priv const INET_TEXT: u32 = 0x5900
+
+/// Reads four numbers up to 255 with dots between them, and nothing after. Zeros in front are fine.
+@overflow(wrap) priv fn read_ip4(s: [u8], mut out: [u8]) -> bool {
+    let part: u64 = 0
+    let digits: u32 = 0
+    let v: u32 = 0
+    for b in s {
+        if b >= '0' && b <= '9' {
+            v = v * 10 + (b - '0').to_u32()
+            if v > 255 { return false }
+            digits = digits + 1
+        } else if b == '.' && digits != 0 {
+            if part == 3 { return false }
+            out[part] = v.to_u8()
+            part = part + 1
+            v = 0
+            digits = 0
+        } else { return false }
+    }
+    if part != 3 || digits == 0 { return false }
+    out[3] = v.to_u8()
+    true
+}
+@inline priv fn hex_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 16 }
+}
+@overflow(wrap) priv fn read_ip6(all: [u8], mut out: [u8]) -> bool {
+    // The name of an interface after a "%" does not count.
+    let end = std.bytes.find_byte(all, 0, all.len(), 37)
+    if end < all.len() && std.bytes.find_byte(all, end + 1, all.len(), 37) != all.len() { return false }
+    let s = all[0..end]
+    let t: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let gap: u64 = 99
+    let i: u64 = 0
+    if s.len() > 0 && s[0] == ':' {
+        if s.len() < 2 || s[1] != ':' { return false }
+        i = 1
+    }
+    let start = i
+    let digits: u32 = 0
+    let v: u32 = 0
+    while i < s.len() {
+        let b = s[i]
+        i = i + 1
+        let h = hex_value(b)
+        if h < 16 {
+            v = (v << 4) | h
+            digits = digits + 1
+            if v > 0xffff { return false }
+        } else if b == ':' {
+            start = i
+            if digits == 0 {
+                if gap != 99 { return false }
+                gap = n
+                continue
+            }
+            if i == s.len() || n + 2 > 16 { return false }
+            t[n] = (v >> 8).to_u8()
+            t[n + 1] = v.to_u8()
+            n = n + 2
+            digits = 0
+            v = 0
+        } else if b == '.' && n + 4 <= 16 {
+            let four: [u8; 4] = [0; 4]
+            if !read_ip4(s[start..s.len()], mut four) { return false }
+            for k in 0u64..4 { t[n + k] = four[k] }
+            n = n + 4
+            digits = 0
+            i = s.len()
+        } else { return false }
+    }
+    if digits != 0 {
+        if n + 2 > 16 { return false }
+        t[n] = (v >> 8).to_u8()
+        t[n + 1] = v.to_u8()
+        n = n + 2
+    }
+    if gap != 99 {
+        if n == 16 { return false }
+        let after = n - gap
+        for k in 1u64..after + 1 { t[16 - k] = t[n - k]; if 16 - k != n - k { t[n - k] = 0 } }
+        n = 16
+    }
+    if n != 16 { return false }
+    for k in 0u64..16 { out[k] = t[k] }
+    true
+}
+@overflow(wrap) pub fn Cx.inet_pton(mut c: Cx, family: i32, from: u32, to: u32) -> i32 {
+    if family != AF_INET && family != AF_INET6 { c.set_errno(EAFNOSUPPORT); return -1 }
+    let a: [u8; 16] = [0; 16]
+    let s: Vec<u8> = []
+    s.push_bytes(text(c, from))
+    if !(if family == AF_INET { read_ip4(s, mut a) } else { read_ip6(s, mut a) }) { return 0 }
+    let n: u64 = if family == AF_INET { 4 } else { 16 }
+    put_bytes(mut c, to, a[0..n])
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Sockets
+// ---------------------------------------------------------------------------
+
+priv const EPROTONOSUPPORT: i32 = 43
+/// How long a read from each of the first files may wait, in milliseconds: `SO_RCVTIMEO`. 0 is for ever.
+priv const SOCKET_WAITS: u32 = 0x5e88
+priv const WAITS_ROOM: i32 = 1024
+
+@overflow(wrap) priv fn set_wait(mut c: Cx, fd: i32, ms: u32) {
+    if c.u32(SOCKET_WAITS) == 0 {
+        if ms == 0 { return }
+        c.set_u32(SOCKET_WAITS, c.calloc(WAITS_ROOM.to_u32(), 4))
+    }
+    let list = c.u32(SOCKET_WAITS)
+    if fd >= 0 && fd < WAITS_ROOM && list != 0 { c.set_u32(list + fd.to_u32() * 4, ms) }
+}
+/// The same for the call that is about to be made: -1 is for ever.
+@overflow(wrap) priv fn wait_of(c: Cx, fd: i32) -> i32 {
+    let list = c.u32(SOCKET_WAITS)
+    let ms = if list == 0 || fd < 0 || fd >= WAITS_ROOM { 0i32 } else { c.i32(list + fd.to_u32() * 4) }
+    if ms == 0 { -1 } else { ms }
+}
+
+pub fn Cx.socket(mut c: Cx, family: i32, kind: i32, proto: i32) -> i32 needs { Os } {
+    let fd = answer(mut c, Os.socket(family, kind, proto))
+    set_wait(mut c, fd, 0)
+    fd
+}
+/// The address at `a`. That of a UNIX socket is a path, which starts where the machine is.
+@overflow(wrap) priv fn address_at(mut c: Cx, a: u32, len: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if len < 2 || len > 128 || !readable(mut c, a, len) { return v }
+    v.push_bytes(c.m[a.to_u64()..a.to_u64() + len.to_u64()])
+    if v[1] == 1 && len > 2 && v[2] != '/' && v[2] != 0 && c.u32(CWD) != 0 {
+        let end = std.bytes.find_byte(v, 2, v.len(), 0)
+        let full: Vec<u8> = [0, 1]
+        full.push_bytes(text(c, c.u32(CWD)))
+        full.push('/')
+        full.push_bytes(v[2..end])
+        // What does not fit is left as it is, and the system says what it thinks of it.
+        if full.len() < 104 { while full.len() < 106 { full.push(0) }; full[0] = 106; v = full }
+    }
+    v
+}
+/// Writes an address that came from the system, and its length: C gets as much as there is room for.
+@overflow(wrap) priv fn put_address(mut c: Cx, v: [u8], to: u32, len: u32) {
+    if to == 0 || len == 0 { return }
+    let n = std.num.min(c.u32(len).to_u64(), v.len())
+    put_bytes(mut c, to, v[0..n])
+    c.set_u32(len, v.len().to_u32())
+}
+pub fn Cx.bind(mut c: Cx, fd: i32, a: u32, len: u32) -> i32 needs { Os } {
+    let v = address_at(mut c, a, len)
+    if v.len() == 0 { c.set_errno(EINVAL); return -1 }
+    answer(mut c, Os.bind(fd, v))
+}
+pub fn Cx.connect(mut c: Cx, fd: i32, a: u32, len: u32) -> i32 needs { Os } {
+    let v = address_at(mut c, a, len)
+    if v.len() == 0 { c.set_errno(EINVAL); return -1 }
+    answer(mut c, Os.connect(fd, v))
+}
+pub fn Cx.listen(mut c: Cx, fd: i32, n: i32) -> i32 needs { Os } { answer(mut c, Os.listen(fd, n)) }
+pub fn Cx.accept(mut c: Cx, fd: i32, to: u32, len: u32) -> i32 needs { World } fails { Thrown } {
+    let v: Vec<u8> = []
+    let r = wait_for_one(mut c, fd, 0, GUEST, false, mut v, wait_of(c, fd))?
+    if r >= 0 { put_address(mut c, v, to, len); set_wait(mut c, r, 0) }
+    r
+}
+pub fn Cx.shutdown(mut c: Cx, fd: i32, how: i32) -> i32 needs { Os } { answer(mut c, Os.shutdown(fd, how)) }
+pub fn Cx.getsockname(mut c: Cx, fd: i32, to: u32, len: u32) -> i32 needs { Os } { name_of(mut c, fd, false, to, len) }
+pub fn Cx.getpeername(mut c: Cx, fd: i32, to: u32, len: u32) -> i32 needs { Os } { name_of(mut c, fd, true, to, len) }
+priv fn name_of(mut c: Cx, fd: i32, other: bool, to: u32, len: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    let r = answer(mut c, Os.socket_name(fd, other, mut v))
+    if r >= 0 { put_address(mut c, v, to, len) }
+    r
+}
+pub fn Cx.getsockopt(mut c: Cx, fd: i32, level: i32, name: i32, to: u32, len: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    let r = answer(mut c, Os.option(fd, level, name, mut v))
+    if r >= 0 { let n = std.num.min(c.u32(len).to_u64(), v.len()); put_bytes(mut c, to, v[0..n]); c.set_u32(len, n.to_u32()) }
+    r
+}
+@overflow(wrap) pub fn Cx.setsockopt(mut c: Cx, fd: i32, level: i32, name: i32, from: u32, len: u32) -> i32 needs { Os } {
+    if level == 0xffff && (name == 0x1005 || name == 0x1006) {
+        // How long to wait: for a read it is kept here, and a write does not wait long anyway.
+        if len < 16 { c.set_errno(EINVAL); return -1 }
+        if Os.flags(fd) < 0 { c.set_errno(EBADF); return -1 }
+        let ms = std.num.min(std.num.max(c.i64(from), 0i64), 2000000i64) * 1000 + (c.i32(from + 8).to_i64() + 999) / 1000
+        if name == 0x1006 { set_wait(mut c, fd, ms.to_u32()) }
+        return 0
+    }
+    if len < 4 { c.set_errno(EINVAL); return -1 }
+    answer(mut c, Os.set_option(fd, level, name, c.i32(from)))
+}
+
+// What `recv` and `send` can be asked for.
+priv const MSG_PEEK: i32 = 2
+priv const MSG_WAITALL: i32 = 0x40
+priv const MSG_DONTWAIT: i32 = 0x80
+
+/// Makes a file one that nobody waits for, for a moment. Returns the flags it had, or -1 if it was one
+/// already.
+priv fn hurry(fd: i32) -> i32 needs { Os } {
+    let f = Os.flags(fd)
+    if f < 0 || (f & 4) != 0 { return -1 }
+    let _ = Os.set_flags(fd, f | 4)
+    f
+}
+/// One piece from a socket, or with `n` = GUEST the next one who connects. `from` gets who sent it, if
+/// that is asked for.
+priv const GUEST: u32 = 0xffffffff
+@overflow(wrap) priv fn take_one(mut c: Cx, fd: i32, to: u32, n: u32, named: bool, mut from: Vec<u8>) -> i32 needs { Os } {
+    if n == GUEST { return answer(mut c, Os.accept(fd, mut from)) }
+    if !named { return read_into(mut c, fd, to, n).to_i32() }
+    if n != 0 && !writable(mut c, to, n) { c.set_errno(EFAULT); return -1 }
+    let at = if n == 0 { 0u64 } else { to.to_u64() }
+    answer_long(mut c, Os.receive_from(fd, mut c.m[at..at + n.to_u64()], mut from)).to_i32()
+}
+/// The same, for `wait` milliseconds or for ever, and until a signal comes.
+@overflow(wrap) priv fn wait_for_one(mut c: Cx, fd: i32, to: u32, n: u32, named: bool, mut from: Vec<u8>, wait: i32) -> i32 needs { World } fails { Thrown } {
+    if wait < 0 && alone(c) { return take_one(mut c, fd, to, n, named, mut from) }
+    while true {
+        if take_signals(mut c)? == 2 && wait != 0 { return interrupted(mut c) }
+        // It is tried first: a socket that is not connected would never be ready.
+        let flags = hurry(fd)
+        let r = take_one(mut c, fd, to, n, named, mut from)
+        if flags >= 0 { let _ = Os.set_flags(fd, flags) }
+        if r != -1 || c.errno() != EAGAIN || flags < 0 || wait == 0 { return r }
+        if !wait_for_input(mut c, fd, wait)? { return -1 }
+    }
+    -1
+}
+@overflow(wrap) pub fn Cx.recv(mut c: Cx, fd: i32, to: u32, n: u32, flags: i32) -> i32 needs { World } fails { Thrown } {
+    if (flags & MSG_PEEK) != 0 { c.set_errno(ENOTSUP); return -1 }
+    let none: Vec<u8> = []
+    let got: u32 = 0
+    while true {
+        let r = wait_for_one(mut c, fd, to + got, std.num.min(n - got, 0x7fffffff), false, mut none, if (flags & MSG_DONTWAIT) != 0 { 0 } else { wait_of(c, fd) })?
+        if r <= 0 { return if got != 0 { got.to_i32() } else { r } }
+        got = got + r.to_u32()
+        if (flags & MSG_WAITALL) == 0 || got >= n { return got.to_i32() }
+    }
+    0
+}
+@overflow(wrap) pub fn Cx.recvfrom(mut c: Cx, fd: i32, to: u32, n: u32, flags: i32, a: u32, len: u32) -> i32 needs { World } fails { Thrown } {
+    if a == 0 || (flags & MSG_PEEK) != 0 { return c.recv(fd, to, n, flags)? }
+    let v: Vec<u8> = []
+    let r = wait_for_one(mut c, fd, to, std.num.min(n, 0x7fffffff), true, mut v, if (flags & MSG_DONTWAIT) != 0 { 0 } else { wait_of(c, fd) })?
+    if r >= 0 { put_address(mut c, v, a, len) }
+    r
+}
+pub fn Cx.send(mut c: Cx, fd: i32, from: u32, n: u32, flags: i32) -> i32 needs { Os } {
+    let old = if (flags & MSG_DONTWAIT) != 0 { hurry(fd) } else { -1 }
+    let r = c.write(fd, from, n)
+    if old >= 0 { let _ = Os.set_flags(fd, old) }
+    r
+}
+pub fn Cx.sendto(mut c: Cx, fd: i32, from: u32, n: u32, flags: i32, a: u32, len: u32) -> i32 needs { Os } {
+    if a == 0 { return c.write(fd, from, n) }
+    let v = address_at(mut c, a, len)
+    if v.len() < 16 || (v[1] != 2 && v[1] != 30) { c.set_errno(EINVAL); return -1 }
+    if !readable(mut c, from, n) { c.set_errno(EFAULT); return -1 }
+    let at = from.to_u64()
+    answer_long(mut c, Os.send_to(fd, c.m[at..at + n.to_u64()], v)).to_i32()
+}
+/// Creates a connected stream socket pair: uses POSIX `AF_UNIX` `socketpair(2)` when available,
+/// falling back to a local loopback TCP pair where `AF_UNIX` `socketpair` is unsupported (e.g. Windows).
+@overflow(wrap) pub fn Cx.socketpair(mut c: Cx, family: i32, kind: i32, proto: i32, to: u32) -> i32 needs { Os } {
+    if kind != 1 { c.set_errno(EPROTONOSUPPORT); return -1 }
+    if !writable(mut c, to, 8) { c.set_errno(EFAULT); return -1 }
+    let ends = (-1i32, -1i32)
+    let code = Os.socket_pair(mut ends)
+    let (a, b) = ends
+    if code == 0i32 - ENOSYS {
+        let (lc, la, lb) = joined_pair()
+        code = lc
+        a = la
+        b = lb
+    }
+    if code != 0 { return answer(mut c, code) }
+    c.set_i32(to, a)
+    c.set_i32(to + 4, b)
+    set_wait(mut c, a, 0)
+    set_wait(mut c, b, 0)
+    0
+}
+priv fn joined_pair() -> (i32, i32, i32) needs { Os } {
+    let door = Os.socket(AF_INET, 1, 0)
+    if door < 0 { return (door, -1, -1) }
+    let at: Vec<u8> = [16, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let own: Vec<u8> = []
+    let guest: Vec<u8> = []
+    let a: i32 = -1
+    let b: i32 = -1
+    let code = Os.bind(door, at)
+    if code == 0 { code = Os.listen(door, 1) }
+    if code == 0 { code = Os.socket_name(door, false, mut at) }
+    if code == 0 { a = Os.socket(AF_INET, 1, 0); code = std.num.min(a, 0i32) }
+    if code == 0 { code = Os.connect(a, at) }
+    if code == 0 { b = Os.accept(door, mut guest); code = std.num.min(b, 0i32) }
+    if code == 0 { code = Os.socket_name(a, false, mut own) }
+    // Somebody else on this computer may have been quicker.
+    if code == 0 && own != guest { code = 0i32 - EPERM }
+    if code == 0 { for fd in [a, b] { let _ = Os.set_option(fd, 6, 1, 1) } }
+    let _ = Os.close(door)
+    if code != 0 { for fd in [a, b] { if fd >= 0 { let _ = Os.close(fd) } } }
+    (code, a, b)
+}
+/// Who is at the other end of a UNIX socket: the system has no call for that here.
+pub fn Cx.getpeereid(mut c: Cx, fd: i32, uid: u32, gid: u32) -> i32 { c.set_errno(ENOTSUP); -1 }

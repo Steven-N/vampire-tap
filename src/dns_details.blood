@@ -1,0 +1,868 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's epan/dissectors/packet-dns.c:
+//   Copyright 2004 Nicolas DICHTEL, 2002 Tim Potter, 1999 Andrew Tridgell, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Packet details: DNS, multicast DNS and LLMNR
+// ============================================================================
+
+/// A DNS message inside a packet. `at` is where it starts, so offsets in `m` can point at the bytes.
+priv struct Msg { m: [u8], at: u64, mdns: bool }
+
+/// Adds the DNS section of packet `x.i`. `s` is the message.
+fn dns_rows(mut t: Tree, cap: Capture, b: [u8], s: Span, x: Ctx, app: u8) fails { Cut } {
+    let what = if app == APP_MDNS { "mDNS" } else if app == APP_LLMNR { "LLMNR" } else { "DNS" }
+    t.now = what
+    let g = Msg { m: b[s.at..s.cap], at: s.at, mdns: app == APP_MDNS }
+    try { message(mut t, cap, g, s.end - s.at, x, app)? } catch { Short { bad } => fail Cut { bad: bad || s.cap >= s.end } }
+}
+
+priv fn message(mut t: Tree, cap: Capture, g: Msg, size: u64, x: Ctx, app: u8) fails { Short } {
+    let m = g.m
+    let a = g.at
+    let key = if app == APP_MDNS { "mdns" } else if app == APP_LLMNR { "llmnr" } else { "dns" }
+    t.layer(key)
+    let id = c16(m, 0u64)?
+    let flags = c16(m, 2u64)?
+    let op = (flags >> 11u64) & 15u64
+    let answer = (flags & 0x8000u64) != 0u64
+    let alone = op == 6u64 && id == 0u64
+    let update = op == 5u64
+    let kind = if alone { "unidirectional" } else if answer { "response" } else { "query" }
+    let title: str = if app == APP_MDNS { "Multicast Domain Name System" } else if app == APP_LLMNR { "Link-local Multicast Name Resolution" } else { "Domain Name System" }
+    t.line(key, a, m.len(), "$title ($kind)")
+    t.down()
+    t.hexed("dns.id", a, 2u64, "Transaction ID", id, 4u64)
+    let place = t.nodes.len()
+    head_rows(mut t, a + 2u64, flags, app == APP_LLMNR)
+    let quest = c16(m, 4u64)?
+    t.num(if update { "dns.count.zones" } else { "dns.count.queries" }, a + 4u64, 2u64, if update { "Zones" } else { "Questions" }, quest)
+    let ans = c16(m, 6u64)?
+    t.num(if update { "dns.count.prerequisites" } else { "dns.count.answers" }, a + 6u64, 2u64, if update { "Prerequisites" } else { "Answer RRs" }, ans)
+    let auth = c16(m, 8u64)?
+    t.num(if update { "dns.count.updates" } else { "dns.count.auth_rr" }, a + 8u64, 2u64, if update { "Updates" } else { "Authority RRs" }, auth)
+    let add = c16(m, 10u64)?
+    t.num("dns.count.add_rr", a + 10u64, 2u64, "Additional RRs", add)
+    let at: u64 = 12u64
+    if op == 6u64 && quest + ans + auth + add == 0u64 && size > at { at = session_rows(mut t, g, at, size)? }
+    if quest > 0u64 {
+        let k = section(mut t, a + at, "", if update { "Zone" } else { "Queries" })
+        for _ in 0u64..quest { at += question(mut t, g, at)? }
+        t.close(k, a + at)
+    }
+    for part in 0u64..3u64 {
+        let n = if part == 0u64 { ans } else if part == 1u64 { auth } else { add }
+        if n == 0u64 { continue }
+        let title = match part {
+            0u64 => if update { "Prerequisites" } else { "Answers" },
+            1u64 => if update { "Updates" } else { "Authoritative nameservers" },
+            _ => "Additional records"
+        }
+        let k = section(mut t, a + at, "", title)
+        for _ in 0u64..n { at += record(mut t, g, at)? }
+        t.close(k, a + at)
+    }
+    if !alone { talk_rows(mut t, cap, x, answer, place) }
+    if size > at {
+        let n = size - at
+        t.line("dns.extraneous", a + at, n, "Extraneous Data ($n bytes)")
+        t.down()
+        if m.len() > at { t.bytes("dns.extraneous.data", m, at, m.len() - at, "Extraneous Data Bytes"); t.shift(a) }
+        t.num("dns.extraneous.length", 0u64, 0u64, "Extraneous Data Length", n)
+        t.gen()
+        t.up()
+    }
+    t.up()
+}
+
+/// DNS Stateful Operations (RFC 8490): a list of typed values in place of questions and answers.
+priv fn session_rows(mut t: Tree, g: Msg, from: u64, size: u64) -> u64 fails { Short } {
+    let m = g.m
+    let at = from
+    let k = section(mut t, g.at + at, "dns.dso", "DNS Stateful Operation")
+    while size >= at + 4u64 {
+        let kind = c16(m, at)?
+        let n = c16(m, at + 2u64)?
+        let a = g.at + at
+        let name: str = match kind {
+            0u64 => "Reserved", 1u64 => "Keep Alive", 2u64 => "Retry Delay", 3u64 => "Encryption Padding"
+            0x40u64 => "Subscribe", 0x41u64 => "Push", 0x42u64 => "Unsubscribe", 0x43u64 => "Reconfirm"
+            _ => if kind < 0x40u64 { "Unassigned, reserved for DSO session-management TLVs" } else if kind < 0xf800u64 { "Unassigned" }
+                else if kind < 0xfc00u64 { "Reserved for Experimental/Local Use" } else { "Reserved for future expansion" }
+        }
+        t.line("dns.dso.tlv", a, n + 4u64, "DSO TLV: $name")
+        t.down()
+        t.say("dns.dso.tlv.type", a, 2u64, "Type", "$name ($kind)")
+        t.num("dns.dso.tlv.length", a + 2u64, 2u64, "Length", n)
+        let v = at + 4u64
+        let end = v + n
+        let i = v
+        if kind == 1u64 {
+            t.num("dns.dso.tlv.keepalive.inactivity", g.at + v, 4u64, "Inactivity Timeout", c32(m, v)?)
+            t.num("dns.dso.tlv.keepalive.interval", g.at + v + 4u64, 4u64, "Keepalive Interval", c32(m, v + 4u64)?)
+            i += 8u64
+        } else if kind == 2u64 {
+            t.num("dns.dso.tlv.retrydelay.retrydelay", g.at + v, 4u64, "Retry Delay", c32(m, v)?)
+            i += 4u64
+        } else if kind == 0x40u64 { i += question(mut t, g, v)? } else if kind == 0x42u64 {
+            t.hexed("dns.dso.tlv.unsubscribe.id", g.at + v, 2u64, "Subscribe Message ID", c16(m, v)?, 4u64)
+            i += 2u64
+        } else if kind == 0x41u64 {
+            while i < end { i += record(mut t, g, i)? }
+        } else if n > 0u64 {
+            want(m, v, n)?
+            let pad = kind == 3u64
+            t.bytes(if pad { "dns.dso.tlv.encpad.padding" } else { "dns.dso.tlv.data" }, m, v, n, if pad { "Padding" } else { "Data" })
+            t.shift(g.at)
+            i = end
+        }
+        if i != end { t.expert("dns.dso.tlv.length_mismatch", SEV_ERROR, "Malformed", "DSO TLV length does not match its content") }
+        t.up()
+        at = end
+    }
+    t.close(k, g.at + at)
+    at
+}
+
+/// Opens a group of records. Returns its line, whose length is known when it is closed.
+priv fn section(mut t: Tree, at: u64, field: str, title: str) -> u64 {
+    t.line(field, at, 0u64, title)
+    t.down()
+    t.nodes.len() - 1u64
+}
+
+priv fn Tree.close(mut t: Tree, k: u64, end: u64) {
+    t.up()
+    t.nodes[k].len = end.to_u32() - t.nodes[k].at
+}
+
+priv fn head_rows(mut t: Tree, a: u64, v: u64, local: bool) {
+    let answer = (v & 0x8000u64) != 0u64
+    let opname = dns_opcode_name((v >> 11u64) & 15u64)
+    let rcname = dns_rcode_name(v & 15u64)
+    t.hexed("dns.flags", a, 2u64, "Flags", v, 4u64)
+    t.o.push_byte(32u8)
+    t.o.push_str(if opname.len() > 0u64 { opname } else { "Unknown operation" })
+    if answer {
+        t.o.push_str(" response, ")
+        t.o.push_str(if rcname.len() > 0u64 { rcname } else { "Unknown error" })
+    }
+    t.down()
+    t.flag("dns.flags.response", a, 2u64, v, 0x8000u64, 16u64, "Response", "Message is a response", "Message is a query")
+    t.bits("dns.flags.opcode", a, 2u64, v, 0x7800u64, 16u64, "Opcode")
+    put_known(mut t.o, opname, (v >> 11u64) & 15u64)
+    if local {
+        if answer { t.flag("dns.flags.conflict", a, 2u64, v, 0x0400u64, 16u64, "Conflict", "The name is not considered unique", "The name is considered unique") }
+        else { t.flag("dns.flags.conflict", a, 2u64, v, 0x0400u64, 16u64, "Conflict", "The sender received multiple responses", "None") }
+    } else if answer {
+        t.flag("dns.flags.authoritative", a, 2u64, v, 0x0400u64, 16u64, "Authoritative", "Server is an authority for domain", "Server is not an authority for domain")
+    }
+    t.flag("dns.flags.truncated", a, 2u64, v, 0x0200u64, 16u64, "Truncated", "Message is truncated", "Message is not truncated")
+    if local {
+        t.flag("dns.flags.tentative", a, 2u64, v, 0x0100u64, 16u64, "Tentative", "Tentative", "Not tentative")
+    } else {
+        t.flag("dns.flags.recdesired", a, 2u64, v, 0x0100u64, 16u64, "Recursion desired", "Do query recursively", "Don't do query recursively")
+        if answer { t.flag("dns.flags.recavail", a, 2u64, v, 0x0080u64, 16u64, "Recursion available", "Server can do recursive queries", "Server can't do recursive queries") }
+        t.flag("dns.flags.z", a, 2u64, v, 0x0040u64, 16u64, "Z", "reserved - incorrect!", "reserved (0)")
+        if answer {
+            t.flag("dns.flags.authenticated", a, 2u64, v, 0x0020u64, 16u64, "Answer authenticated", "Answer/authority portion was authenticated by the server", "Answer/authority portion was not authenticated by the server")
+        } else if (v & 0x0020u64) != 0u64 { t.bit("dns.flags.ad", a, 2u64, v, 0x0020u64, 16u64, "AD bit") }
+        t.flag("dns.flags.checkdisable", a, 2u64, v, 0x0010u64, 16u64, "Non-authenticated data", "Acceptable", "Unacceptable")
+    }
+    if answer {
+        t.bits("dns.flags.rcode", a, 2u64, v, 0x000fu64, 16u64, "Reply code")
+        put_known(mut t.o, rcname, v & 15u64)
+    }
+    t.up()
+}
+
+/// `name (4)`, or `Unknown (4)`.
+priv fn put_known(mut o: std.bytes.Bytes, name: str, v: u64) {
+    o.push_str(if name.len() > 0u64 { name } else { "Unknown" })
+    o.push_str(" (")
+    o.push_u64(v)
+    o.push_byte(41u8)
+}
+
+/// The lines that lead from a query to its response and back. The remark goes at `place`.
+priv fn talk_rows(mut t: Tree, cap: Capture, x: Ctx, answer: bool, place: u64) {
+    let talk: Option<Talk> = if x.err { .None } else { cap.talk_of(x.i) }
+    let k: Talk = talk ?? Talk { pkt: 0u32, req: 0u32, rep: 0u32, again: false, ts: 0u64 }
+    let remark = ""
+    let name = "dns.response_missing"
+    if !answer {
+        if k.again { remark = "DNS query retransmission. Original request in frame ${k.req}"; name = "dns.retransmit_request" }
+        else if k.rep == 0u32 { remark = "DNS response missing" }
+    } else if k.again { remark = "DNS response retransmission. Original response in frame ${k.rep}"; name = "dns.retransmit_response" }
+    if remark.len() > 0u64 {
+        let after = t.nodes.len()
+        let n: Node = t.nodes[place - 1u64]
+        t.seal()
+        t.expert_on(name, SEV_WARN, "Protocol", remark, n.at.to_u64(), n.len.to_u64())
+        t.seal()
+        t.rotate(place, after)
+    }
+    if k.again {
+        if answer { t.num("dns.retransmit_response_in", 0u64, 0u64, "Retransmitted response. Original response in", k.rep.to_u64()) }
+        else { t.num("dns.retransmit_request_in", 0u64, 0u64, "Retransmitted request. Original request in", k.req.to_u64()) }
+        t.gen()
+        t.yes("dns.retransmission", "Retransmission")
+    } else if !answer {
+        if k.rep != 0u32 { t.num("dns.response_in", 0u64, 0u64, "Response In", k.rep.to_u64()); t.gen() }
+    } else if k.req != 0u32 {
+        t.num("dns.response_to", 0u64, 0u64, "Request In", k.req.to_u64())
+        t.gen()
+        t.ago("dns.time", 0u64, 0u64, "Time", x.ts.to_i64() - k.ts.to_i64())
+        t.gen()
+    } else {
+        t.yes("dns.unsolicited", "Unsolicited")
+    }
+}
+
+/// `A`, or `Unknown (4711)`.
+priv fn kind_text(kind: u64) -> str {
+    let s = dns_type_name(kind)
+    if s.len() > 0u64 { s } else { "Unknown ($kind)" }
+}
+
+priv fn class_text(class: u64) -> str {
+    let s = dns_class_name(class)
+    if s.len() > 0u64 { s } else { "Unknown" }
+}
+
+/// `Type: A (1) (Host Address)`
+priv fn kind_row(mut t: Tree, field: str, at: u64, label: str, kind: u64) {
+    t.item(field, at, 2u64, label)
+    put_known(mut t.o, dns_type_name(kind), kind)
+    let words = dns_type_words(kind)
+    t.o.push_byte(32u8)
+    if dns_type_name(kind).len() > 0u64 { t.o.push_str(words) } else { t.o.push_str("Unknown ($kind)") }
+}
+
+/// The name at `at`, escaped for display, its raw bytes, and the bytes it takes up.
+priv fn name_at(g: Msg, at: u64) -> (str, std.bytes.Bytes, u64) fails { Short } {
+    let raw = std.bytes.Bytes.with_capacity(64u64)
+    let used = read_dns_name(mut raw, g.m, at)?
+    let o = std.bytes.Bytes.with_capacity(raw.len())
+    put_safe(mut o, raw.view_of())
+    (done(move o), move raw, used)
+}
+
+priv fn question(mut t: Tree, g: Msg, start: u64) -> u64 fails { Short } {
+    let (name, raw, used) = name_at(g, start)?
+    let at = start + used
+    let kind = c16(g.m, at)?
+    let word = c16(g.m, at + 2u64)?
+    let class = if g.mdns { word & 0x7fffu64 } else { word }
+    let a = g.at + start
+    t.line("", a, used + 4u64, "$name: type ${kind_text(kind)}, class ${class_text(class)}")
+    let quick = (word & 0x8000u64) != 0u64
+    if g.mdns { t.o.push_str(if quick { ", \"QU\" question" } else { ", \"QM\" question" }) }
+    t.down()
+    let root = used <= 2u64 && name == "<Root>"
+    let labels: u64 = if root { 0u64 } else { 1u64 }
+    if !root { for c in raw.view_of() { if c == 46u8 { labels += 1u64 } } }
+    t.say("dns.qry.name", a, used, "Name", name)
+    t.num("dns.qry.name.len", a, used, "Name Length", if root { 0u64 } else { raw.len() })
+    t.gen()
+    t.num("dns.count.labels", a, used, "Label Count", labels)
+    t.gen()
+    kind_row(mut t, "dns.qry.type", g.at + at, "Type", kind)
+    class_rows(mut t, "dns.qry.class", g, at + 2u64, word)
+    if g.mdns {
+        t.begin("dns.qry.qu", g.at + at + 2u64, 2u64)
+        t.val(if quick { 1u64 } else { 0u64 })
+        put_bits(mut t.o, word, 0x8000u64, 16u64)
+        t.o.push_str(if quick { " = \"QU\" question: True" } else { " = \"QU\" question: False" })
+    }
+    t.up()
+    used + 4u64
+}
+
+priv fn class_rows(mut t: Tree, field: str, g: Msg, at: u64, word: u64) {
+    let class = if g.mdns { word & 0x7fffu64 } else { word }
+    if g.mdns { t.bits(field, g.at + at, 2u64, word, 0x7fffu64, 16u64, "Class") } else { t.item(field, g.at + at, 2u64, "Class") }
+    t.o.push_str(class_text(class))
+    t.o.push_str(" (0x")
+    hex(mut t.o, class, 4u64)
+    t.o.push_byte(41u8)
+}
+
+priv fn secs_row(mut t: Tree, field: str, at: u64, label: str, v: u64) {
+    t.num(field, at, 4u64, label, v)
+    t.o.push_str(" (${secs_words(v)})")
+}
+
+/// Service records are named after the service, the protocol and the domain.
+priv fn service_rows(mut t: Tree, a: u64, used: u64, name: str) {
+    let p: Vec<str> = Vec.new()
+    let from: u64 = 0u64
+    for i in 0u64..name.len() {
+        if p.len() < 3u64 && name.byte(i) == 46u8 { p.push(name[from..i].clone()); from = i + 1u64 }
+    }
+    p.push(name[from..name.len()].clone())
+    let labels = ["Service", "Protocol"]
+    let fields = ["dns.srv.service", "dns.srv.proto"]
+    let i: u64 = 0u64
+    if p.len() >= 3u64 && p[2].len() > 0u64 && p[2].byte(0u64) == 95u8 {
+        t.say("dns.srv.instance", a, used, "Instance", p[0])
+        i = 1u64
+    }
+    for k in 0u64..2u64 {
+        if i >= p.len() { return }
+        t.say(fields[k], a, used, labels[k], p[i])
+        i += 1u64
+    }
+    if i >= p.len() { return }
+    t.say("dns.srv.name", a, used, "Name", p[i])
+    if i + 1u64 < p.len() { t.o.push_byte(46u8); t.o.push_str(p[i + 1u64]) }
+}
+
+priv fn record(mut t: Tree, g: Msg, start: u64) -> u64 fails { Short } {
+    let m = g.m
+    let (name, _, used) = name_at(g, start)?
+    let at = start + used
+    let kind = c16(m, at)?
+    let word = c16(m, at + 2u64)?
+    let class = if g.mdns { word & 0x7fffu64 } else { word }
+    want(m, at + 8u64, 2u64)?
+    let size = r16(m, at + 8u64)
+    let a = g.at + start
+    let fresh = (word & 0x8000u64) != 0u64
+    t.line("", a, used + 10u64 + size, "$name: type ${kind_text(kind)}")
+    let top = t.nodes.len() - 1u64
+    if kind != 41u64 { t.o.push_str(", class ${class_text(class)}") }
+    t.down()
+    if kind == 33u64 && name.len() > 0u64 { service_rows(mut t, a, used, name) } else { t.say("dns.resp.name", a, used, "Name", name) }
+    kind_row(mut t, "dns.resp.type", g.at + at, "Type", kind)
+    let v = g.at + at + 2u64
+    if kind == 41u64 {
+        if g.mdns {
+            t.bits("dns.rr.udp_payload_size", v, 2u64, word, 0x7fffu64, 16u64, "UDP payload size")
+            t.o.push_str("0x")
+            hex(mut t.o, class, 4u64)
+        } else { t.num("dns.rr.udp_payload_size", v, 2u64, "UDP payload size", word) }
+    } else { class_rows(mut t, "dns.resp.class", g, at + 2u64, word) }
+    if g.mdns { t.flag("dns.resp.cache_flush", v, 2u64, word, 0x8000u64, 16u64, "Cache flush", "True", "False") }
+    if kind == 41u64 {
+        t.hexed("dns.resp.ext_rcode", v + 2u64, 1u64, "Higher bits in extended RCODE", r8(m, at + 4u64), 2u64)
+        t.num("dns.resp.edns0_version", v + 3u64, 1u64, "EDNS0 version", r8(m, at + 5u64))
+        let z = r16(m, at + 6u64)
+        t.hexed("dns.resp.z", v + 4u64, 2u64, "Z", z, 4u64)
+        t.down()
+        t.flag("dns.resp.z.do", v + 4u64, 2u64, z, 0x8000u64, 16u64, "DO bit", "Accepts DNSSEC security RRs", "Cannot handle DNSSEC security RRs")
+        t.bits("dns.resp.z.reserved", v + 4u64, 2u64, z, 0x7fffu64, 16u64, "Reserved")
+        t.o.push_str("0x")
+        hex(mut t.o, z & 0x7fffu64, 4u64)
+        t.up()
+    } else {
+        let ttl = r32(m, at + 4u64)
+        secs_row(mut t, "dns.resp.ttl", v + 2u64, "Time to live", ttl)
+        if (ttl >> 31u64) != 0u64 { t.expert("dns.ttl.high_bit_set", SEV_WARN, "Protocol", "The uppermost bit of the TTL is set (RFC 2181, section 8)") }
+    }
+    t.num("dns.resp.len", v + 6u64, 2u64, "Data length", size)
+    if g.mdns && fresh { t.append(top, ", cache flush") }
+    if size > 0u64 { value(mut t, g, top, at + 10u64, size, kind, class)? }
+    t.up()
+    used + 10u64 + size
+}
+
+/// A name inside a record. Its text also goes on the record's own line, after `intro`.
+priv fn name_row(mut t: Tree, g: Msg, top: u64, at: u64, field: str, label: str, intro: str) -> u64 fails { Short } {
+    let (name, _, used) = name_at(g, at)?
+    if intro.len() > 0u64 { t.append(top, "$intro$name") }
+    t.say(field, g.at + at, used, label, name)
+    used
+}
+
+/// A run of text with a length byte before it.
+priv fn text_row(mut t: Tree, g: Msg, at: u64, field: str, label: str) -> u64 fails { Short } {
+    let n = c8(g.m, at)?
+    t.num("$field.length", g.at + at, 1u64, "$label Length", n)
+    want(g.m, at + 1u64, n)?
+    t.item(field, g.at + at + 1u64, n, label)
+    put_field_text(mut t.o, g.m[(at + 1u64)..(at + 1u64 + n)])
+    n + 1u64
+}
+
+priv fn named_row(mut t: Tree, field: str, at: u64, label: str, name: str, v: u64) {
+    t.item(field, at, 1u64, label)
+    put_known(mut t.o, name, v)
+}
+
+priv fn rest_row(mut t: Tree, g: Msg, at: u64, n: u64, field: str, label: str) fails { Short } {
+    want(g.m, at, n)?
+    t.bytes(field, g.m, at, n, label)
+    if n > 0u64 { let k = t.nodes.len() - 1u64; t.nodes[k].at = (g.at + at).to_u32() }
+}
+
+/// The data of one record.
+priv fn value(mut t: Tree, g: Msg, top: u64, from: u64, size: u64, kind: u64, class: u64) fails { Short } {
+    let m = g.m
+    let at = from
+    let a = g.at + at
+    let end = from + size
+    match kind {
+        1u64 => {
+            if class == 1u64 {
+                let v = c32(m, at)?
+                t.append(top, ", addr ${ip4_str(v)}")
+                t.ip4("dns.a", a, "Address", v)
+            } else if class == 3u64 {
+                let used = name_row(mut t, g, top, at, "dns.a.ch.domain", "Chaos Domain", ", domain/addr ")?
+                let v = c16(m, at + used)?
+                let o = std.bytes.Bytes.with_capacity(8u64)
+                o.push_str("0")
+                if v > 0u64 { put_octal(mut o, v) }
+                t.say("dns.a.ch.addr", a + used, 2u64, "Chaos Address", done(move o))
+                let p = std.bytes.Bytes.with_capacity(8u64)
+                p.push_str("/0")
+                put_octal(mut p, v)
+                t.append(top, done(move p))
+            } else {
+                t.expert_top(top, "dns.a.class.undecoded", "A record dissection for class ($class) code not implemented, Contact Wireshark developers if you want this supported")
+                rest_row(mut t, g, at, size, "dns.data", "Data")?
+            }
+        }
+        2u64 => { let _ = name_row(mut t, g, top, at, "dns.ns", "Name Server", ", ns ")? }
+        5u64 => { let _ = name_row(mut t, g, top, at, "dns.cname", "CNAME", ", cname ")? }
+        12u64 => { let _ = name_row(mut t, g, top, at, "dns.ptr.domain_name", "Domain Name", ", ")? }
+        39u64 => { let _ = name_row(mut t, g, top, at, "dns.dname", "Dname", ", dname ")? }
+        6u64 => {
+            at += name_row(mut t, g, top, at, "dns.soa.mname", "Primary name server", ", mname ")?
+            let (name, _, used) = name_at(g, at)?
+            t.say("dns.soa.rname", g.at + at, used, "Responsible authority's mailbox", name)
+            t.say("dns.soa.rname.name", g.at + at, used, "Responsible authority's mailbox name", mailbox(name))
+            t.gen()
+            at += used
+            t.num("dns.soa.serial_number", g.at + at, 4u64, "Serial Number", c32(m, at)?)
+            secs_row(mut t, "dns.soa.refresh_interval", g.at + at + 4u64, "Refresh Interval", c32(m, at + 4u64)?)
+            secs_row(mut t, "dns.soa.retry_interval", g.at + at + 8u64, "Retry Interval", c32(m, at + 8u64)?)
+            secs_row(mut t, "dns.soa.expire_limit", g.at + at + 12u64, "Expire limit", c32(m, at + 12u64)?)
+            secs_row(mut t, "dns.soa.minimum_ttl", g.at + at + 16u64, "Minimum TTL", c32(m, at + 16u64)?)
+        }
+        13u64 => {
+            let n = c8(m, at)?
+            want(m, at + 1u64, n)?
+            let k = c8(m, at + 1u64 + n)?
+            want(m, at + 2u64 + n, k)?
+            t.append(top, ", CPU ${ascii_text(m, at + 1u64, at + 1u64 + n)}, OS ${ascii_text(m, at + 2u64 + n, at + 2u64 + n + k)}")
+            t.num("dns.hinfo.cpu_length", a, 1u64, "CPU Length", n)
+            t.say("dns.hinfo.cpu", a + 1u64, n, "CPU", ascii_text(m, at + 1u64, at + 1u64 + n))
+            t.num("dns.hinfo.os_length", a + 1u64 + n, 1u64, "OS Length", k)
+            t.say("dns.hinfo.os", a + 2u64 + n, k, "OS", ascii_text(m, at + 2u64 + n, at + 2u64 + n + k))
+        }
+        15u64 => {
+            let v = c16(m, at)?
+            let (name, _, used) = name_at(g, at + 2u64)?
+            t.append(top, ", preference $v, mx $name")
+            t.num("dns.mx.preference", a, 2u64, "Preference", v)
+            t.say("dns.mx.mail_exchange", a + 2u64, used, "Mail Exchange", name)
+        }
+        16u64 | 99u64 => { while at < end { at += if kind == 16u64 { text_row(mut t, g, at, "dns.txt", "TXT")? } else { text_row(mut t, g, at, "dns.spf", "SPF")? } } }
+        28u64 => {
+            want(m, at, 16u64)?
+            let s = ip6_str(m, at)
+            t.append(top, ", addr $s")
+            t.say("dns.aaaa", a, 16u64, "AAAA Address", s)
+        }
+        33u64 => {
+            let pri = c16(m, at)?
+            t.num("dns.srv.priority", a, 2u64, "Priority", pri)
+            let weight = c16(m, at + 2u64)?
+            t.num("dns.srv.weight", a + 2u64, 2u64, "Weight", weight)
+            let port = c16(m, at + 4u64)?
+            t.num("dns.srv.port", a + 4u64, 2u64, "Port", port)
+            let _ = name_row(mut t, g, top, at + 6u64, "dns.srv.target", "Target", ", priority $pri, weight $weight, port $port, target ")?
+        }
+        35u64 => { pointer_rows(mut t, g, top, at)? }
+        41u64 => { edns_rows(mut t, g, at, end)? }
+        43u64 | 59u64 | 32769u64 => {
+            t.num("dns.ds.key_tag", a, 2u64, "Key Tag", c16(m, at)?)
+            let algo = c8(m, at + 2u64)?
+            named_row(mut t, "dns.ds.algorithm", a + 2u64, "Algorithm", dnssec_algo_name(algo), algo)
+            let v = c8(m, at + 3u64)?
+            named_row(mut t, "dns.ds.digest_type", a + 3u64, "Digest Type", digest_name(v), v)
+            rest_row(mut t, g, at + 4u64, sat_sub(size, 4u64), "dns.ds.digest", "Digest")?
+        }
+        44u64 => {
+            let v = c8(m, at)?
+            named_row(mut t, "dns.sshfp.algorithm", a, "Algorithm", match v { 0u64 => "Reserved", 1u64 => "RSA", 2u64 => "DSA", 3u64 => "ECDSA", 4u64 => "Ed25519", 5u64 => "XMSS", _ => "" }, v)
+            let w = c8(m, at + 1u64)?
+            named_row(mut t, "dns.sshfp.fingerprint.type", a + 1u64, "Fingerprint type", match w { 0u64 => "Reserved", 1u64 => "SHA1", 2u64 => "SHA256", _ => "" }, w)
+            if size > 2u64 { rest_row(mut t, g, at + 2u64, size - 2u64, "dns.sshfp.fingerprint", "Fingerprint")? }
+        }
+        24u64 | 46u64 => {
+            kind_row(mut t, "dns.rrsig.type_covered", a, "Type Covered", c16(m, at)?)
+            let algo = c8(m, at + 2u64)?
+            named_row(mut t, "dns.rrsig.algorithm", a + 2u64, "Algorithm", dnssec_algo_name(algo), algo)
+            t.num("dns.rrsig.labels", a + 3u64, 1u64, "Labels", c8(m, at + 3u64)?)
+            secs_row(mut t, "dns.rrsig.original_ttl", a + 4u64, "Original TTL", c32(m, at + 4u64)?)
+            let till = c32(m, at + 8u64)?
+            t.item("dns.rrsig.signature_expiration", a + 8u64, 4u64, "Signature Expiration")
+            t.val(till * 1000000000u64)
+            put_date(mut t.o, till * 1000000000u64)
+            let since = c32(m, at + 12u64)?
+            t.item("dns.rrsig.signature_inception", a + 12u64, 4u64, "Signature Inception")
+            t.val(since * 1000000000u64)
+            put_date(mut t.o, since * 1000000000u64)
+            t.num("dns.rrsig.key_tag", a + 16u64, 2u64, "Key Tag", c16(m, at + 16u64)?)
+            let used = name_row(mut t, g, top, at + 18u64, "dns.rrsig.signers_name", "Signer's name", "")?
+            if size > 18u64 + used { rest_row(mut t, g, at + 18u64 + used, size - 18u64 - used, "dns.rrsig.signature", "Signature")? }
+        }
+        47u64 => {
+            at += name_row(mut t, g, top, at, "dns.nsec.next_domain_name", "Next Domain Name", ", next domain name ")?
+            bitmap_rows(mut t, g, at, end)?
+        }
+        48u64 | 60u64 => { key_rows(mut t, g, at, size)? }
+        50u64 | 51u64 => { hash_rows(mut t, g, at, end, kind == 50u64)? }
+        52u64 => {
+            let v = c8(m, at)?
+            named_row(mut t, "dns.tlsa.certificate_usage", a, "Certificate Usage", match v {
+                0u64 => "CA constraint (PKIX-TA)", 1u64 => "Service certificate constraint (PKIX-EE)"
+                2u64 => "Trust anchor assertion (DANE-TA)", 3u64 => "Domain-issued certificate (DANE-EE)", _ => ""
+            }, v)
+            let w = c8(m, at + 1u64)?
+            named_row(mut t, "dns.tlsa.selector", a + 1u64, "Selector", match w { 0u64 => "Full certificate (Cert)", 1u64 => "SubjectPublicKeyInfo (SPKI)", _ => "" }, w)
+            let z = c8(m, at + 2u64)?
+            named_row(mut t, "dns.tlsa.matching_type", a + 2u64, "Matching Type", match z {
+                0u64 => "No Hash Used (Full)", 1u64 => "256 bit hash by SHA2 (SHA2-256)", 2u64 => "512 bit hash by SHA2 (SHA2-512)", _ => ""
+            }, z)
+            rest_row(mut t, g, at + 3u64, sat_sub(size, 3u64), "dns.tlsa.certificate_association_data", "Certificate Association Data")?
+        }
+        64u64 | 65u64 => {
+            t.num("dns.svcb.svcpriority", a, 2u64, "SvcPriority", c16(m, at)?)
+            let used = name_row(mut t, g, top, at + 2u64, "dns.svcb.targetname", "TargetName", "")?
+            service_params(mut t, g, at + 2u64 + used, end)?
+        }
+        257u64 => { caa_rows(mut t, g, at, size)? }
+        _ => {
+            if !ported_elsewhere(kind) {
+                t.expert_top(top, "dns.undecoded.type", "Dissector for DNS Type ($kind) code not implemented, Contact Wireshark developers if you want this supported")
+            }
+            rest_row(mut t, g, at, size, "dns.data", "Data")?
+        }
+    }
+}
+
+/// Types that Wireshark takes apart and this program shows as plain bytes.
+priv fn ported_elsewhere(kind: u64) -> bool {
+    match kind {
+        3u64 | 4u64 | 7u64 | 8u64 | 9u64 | 10u64 | 11u64 | 14u64 | 17u64 | 18u64 | 19u64 | 20u64 | 21u64 | 22u64 | 23u64 | 25u64 | 26u64 | 27u64 | 29u64 | 30u64 => true,
+        36u64 | 37u64 | 38u64 | 42u64 | 45u64 | 49u64 | 55u64 | 61u64 | 62u64 | 63u64 | 66u64 | 104u64 | 105u64 | 106u64 | 107u64 | 108u64 | 109u64 => true,
+        249u64 | 250u64 | 256u64 | 260u64 | 65281u64 | 65282u64 | 65422u64 => true,
+        _ => false
+    }
+}
+
+/// Attaches a remark to the record's own line.
+priv fn Tree.expert_top(mut t: Tree, top: u64, field: str, text: str) {
+    t.seal()
+    let n: Node = t.nodes[top]
+    t.up()
+    t.expert_on(field, SEV_NOTE, "Undecoded", text, n.at.to_u64(), n.len.to_u64())
+    t.down()
+}
+
+/// The mailbox name with its first dot turned into the `@` it stands for.
+priv fn mailbox(name: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(name.len())
+    let found = false
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if !found && c == 46u8 { o.push_byte(64u8); found = true; i += 1u64; continue }
+        o.push_byte(c)
+        i += 1u64
+        if !found && c == 92u8 && i < name.len() && name.byte(i) == 46u8 { o.push_byte(46u8); i += 1u64 }
+    }
+    done(move o)
+}
+
+priv fn digest_name(v: u64) -> str {
+    match v { 0u64 => "Reserved digest", 1u64 => "SHA-1", 2u64 => "SHA-256", 3u64 => "GOST R 34.11-94", 4u64 => "SHA-384", _ => "" }
+}
+
+priv fn pointer_rows(mut t: Tree, g: Msg, top: u64, from: u64) fails { Short } {
+    let m = g.m
+    let at = from
+    let order = c16(m, at)?
+    t.num("dns.naptr.order", g.at + at, 2u64, "Order", order)
+    let pref = c16(m, at + 2u64)?
+    t.num("dns.naptr.preference", g.at + at + 2u64, 2u64, "Preference", pref)
+    at += 4u64
+    let flags = ""
+    for k in 0u64..3u64 {
+        let label = match k { 0u64 => "Flags", 1u64 => "Service", _ => "Regex" }
+        let field = match k { 0u64 => "flags", 1u64 => "service", _ => "regex" }
+        let n = c8(m, at)?
+        t.num("dns.naptr.${field}_length", g.at + at, 1u64, "$label Length", n)
+        want(m, at + 1u64, n)?
+        let text = ascii_text(m, at + 1u64, at + 1u64 + n)
+        t.say("dns.naptr.$field", g.at + at + 1u64, n, label, text)
+        if k == 0u64 { flags = move text }
+        at += 1u64 + n
+    }
+    let (name, raw, used) = name_at(g, at)?
+    t.num("dns.naptr.replacement_length", g.at + at, 0u64, "Replacement Length", raw.len())
+    t.gen()
+    t.say("dns.naptr.replacement", g.at + at, used, "Replacement", name)
+    t.append(top, ", order $order, preference $pref, flags $flags")
+}
+
+priv fn bitmap_rows(mut t: Tree, g: Msg, from: u64, end: u64) fails { Short } {
+    let at = from
+    while at < end {
+        let kind = c8(g.m, at)? * 256u64
+        let n = c8(g.m, at + 1u64)?
+        at += 2u64
+        for _ in 0u64..n {
+            let bits = c8(g.m, at)?
+            for i in 0u64..8u64 {
+                if (bits & (128u64 >> i)) != 0u64 {
+                    let name = dns_type_name(kind)
+                    t.line("dns.resp.type", g.at + at, 1u64, "RR type in bit map: ")
+                    t.val(kind)
+                    if name.len() > 0u64 { t.o.push_str("$name ${dns_type_words(kind)}") } else { t.o.push_str("  Unknown ($kind)") }
+                }
+                kind += 1u64
+            }
+            at += 1u64
+        }
+    }
+}
+
+priv fn key_rows(mut t: Tree, g: Msg, at: u64, size: u64) fails { Short } {
+    let m = g.m
+    let a = g.at + at
+    let v = c16(m, at)?
+    t.hexed("dns.dnskey.flags", a, 2u64, "Flags", v, 4u64)
+    t.down()
+    t.flag("dns.dnskey.flags.zone_key", a, 2u64, v, 0x0100u64, 16u64, "Zone Key", "This is the zone key for specified zone", "This it not a zone key")
+    t.flag("dns.dnskey.flags.key_revoked", a, 2u64, v, 0x0080u64, 16u64, "Key Revoked", "Yes", "No")
+    t.flag("dns.dnskey.flags.secure_entry_point", a, 2u64, v, 0x0001u64, 16u64, "Secure Entry Point", "Yes", "No")
+    t.bits("dns.dnskey.flags.reserved", a, 2u64, v, 0xfe7eu64, 16u64, "Reserved")
+    t.o.push_str("0x")
+    hex(mut t.o, (v & 0xfe7eu64) >> 1u64, 4u64)
+    t.up()
+    t.num("dns.dnskey.protocol", a + 2u64, 1u64, "Protocol", c8(m, at + 2u64)?)
+    let algo = c8(m, at + 3u64)?
+    named_row(mut t, "dns.dnskey.algorithm", a + 3u64, "Algorithm", dnssec_algo_name(algo), algo)
+    want(m, at, size)?
+    let tag: u64 = 0u64
+    if algo == 1u64 {
+        tag = r16(m, at + size - 3u64)
+    } else {
+        for i in 0u64..size { tag += if i % 2u64 == 0u64 { r8(m, at + i) << 8u64 } else { r8(m, at + i) } }
+        tag = (tag + ((tag >> 16u64) & 0xffffu64)) & 0xffffu64
+    }
+    t.num("dns.dnskey.key_tag", 0u64, 0u64, "Key Tag", tag)
+    t.gen()
+    rest_row(mut t, g, at + 4u64, sat_sub(size, 4u64), "dns.dnskey.public_key", "Public Key")?
+}
+
+priv fn hash_rows(mut t: Tree, g: Msg, at: u64, end: u64, full: bool) fails { Short } {
+    let m = g.m
+    let a = g.at + at
+    let v = c8(m, at)?
+    named_row(mut t, "dns.nsec3.algo", a, "Hash algorithm", match v { 0u64 => "Reserved", 1u64 => "SHA-1", _ => "" }, v)
+    let flags = c8(m, at + 1u64)?
+    t.num("dns.nsec3.flags", a + 1u64, 1u64, "NSEC3 flags", flags)
+    if full {
+        t.down()
+        t.flag("dns.nsec3.flags.opt_out", a + 1u64, 1u64, flags, 1u64, 8u64, "NSEC3 Opt-out flag", "Additional insecure delegations allowed", "Additional insecure delegations forbidden")
+        t.up()
+    }
+    t.num("dns.nsec3.iterations", a + 2u64, 2u64, "NSEC3 iterations", c16(m, at + 2u64)?)
+    let n = c8(m, at + 4u64)?
+    t.num("dns.nsec3.salt_length", a + 4u64, 1u64, "Salt length", n)
+    rest_row(mut t, g, at + 5u64, n, "dns.nsec3.salt_value", "Salt value")?
+    if !full { return }
+    let h = at + 5u64 + n
+    let k = c8(m, h)?
+    t.num("dns.nsec3.hash_length", g.at + h, 1u64, "Hash length", k)
+    if k > 0u64 {
+        t.say("dns.nsec3.hash_value", g.at + h + 1u64, k, "Next hashed owner", hash_owner(m, h + 1u64, k)?)
+        t.gen()
+    }
+    bitmap_rows(mut t, g, h + 1u64 + k, end)?
+}
+
+priv fn caa_rows(mut t: Tree, g: Msg, at: u64, size: u64) fails { Short } {
+    let m = g.m
+    let a = g.at + at
+    let v = c8(m, at)?
+    t.hexed("dns.caa.flags", a, 1u64, "CAA Flags", v, 2u64)
+    t.down()
+    t.flag("dns.caa.flags.issuer_critical", a, 1u64, v, 0x80u64, 8u64, "Issuer Critical", "Critical", "Not critical")
+    t.up()
+    let n = c8(m, at + 1u64)?
+    want(m, at + 2u64, n)?
+    let tag = ascii_text(m, at + 2u64, at + 2u64 + n)
+    let from = at + 2u64 + n
+    let to = max64(from, at + size)
+    want(m, from, to - from)?
+    let text = ascii_text(m, from, to)
+    let label = if tag == "issue" { "Issue" } else if tag == "issuewild" { "Issue Wildcard" } else if tag == "iodef" { "Report URL" } else { "Unknown tag" }
+    let field = if label == "Unknown tag" { "unknown" } else { tag.clone() }
+    t.say("dns.caa.$field", a + 1u64, size - 1u64, label, text)
+    t.down()
+    t.num("dns.caa.tag_length", a + 1u64, 1u64, "Tag length", n)
+    t.say("dns.caa.tag", a + 2u64, n, "Tag", tag)
+    t.say("dns.caa.value", g.at + from, to - from, "Value", text)
+    t.up()
+}
+
+/// The options that extend a DNS message.
+priv fn edns_rows(mut t: Tree, g: Msg, from: u64, end: u64) fails { Short } {
+    let m = g.m
+    let at = from
+    while at < end {
+        let code = c16(m, at)?
+        let n = c16(m, at + 2u64)?
+        let a = g.at + at
+        let name = edns_option_name(code)
+        t.say("dns.opt", a, 4u64 + n, "Option", if name.len() > 0u64 { name.clone() } else { "Unknown ($code)" })
+        t.down()
+        t.item("dns.opt.code", a, 2u64, "Option Code")
+        put_known(mut t.o, name, code)
+        t.num("dns.opt.len", a + 2u64, 2u64, "Option Length", n)
+        rest_row(mut t, g, at + 4u64, n, "dns.opt.data", "Option Data")?
+        edns_value(mut t, g, at + 4u64, n, code)?
+        t.up()
+        at += 4u64 + n
+    }
+}
+
+priv fn edns_value(mut t: Tree, g: Msg, at: u64, n: u64, code: u64) fails { Short } {
+    let m = g.m
+    let a = g.at + at
+    match code {
+        2u64 => {
+            if n != 4u64 && n != 8u64 { return }
+            t.num("dns.opt.ul.lease", a, 4u64, "Lease", r32(m, at))
+            t.o.push_byte(115u8)
+            if n == 8u64 { t.num("dns.opt.ul.key_lease", a + 4u64, 4u64, "Key Lease", r32(m, at + 4u64)); t.o.push_byte(115u8) }
+        }
+        5u64 | 6u64 | 7u64 => {
+            for i in 0u64..n {
+                let v = r8(m, at + i)
+                if code == 5u64 { named_row(mut t, "dns.opt.dau", a + i, "DAU", dnssec_algo_name(v), v) }
+                else if code == 6u64 { named_row(mut t, "dns.opt.dhu", a + i, "DHU", digest_name(v), v) }
+                else { named_row(mut t, "dns.opt.n3u", a + i, "N3U", match v { 0u64 => "Reserved", 1u64 => "SHA-1", _ => "" }, v) }
+            }
+        }
+        8u64 => {
+            if n < 4u64 { fail Short {} }
+            let family = r16(m, at)
+            t.item("dns.opt.client.family", a, 2u64, "Family")
+            put_known(mut t.o, address_family_name(family), family)
+            t.num("dns.opt.client.netmask", a + 2u64, 1u64, "Source Netmask", r8(m, at + 2u64))
+            t.num("dns.opt.client.scope", a + 3u64, 1u64, "Scope Netmask", r8(m, at + 3u64))
+            if family == 1u64 || family == 2u64 {
+                let full: Vec<u8> = Vec.zeroed_u8(16u64)
+                for i in 0u64..min64(n - 4u64, 16u64) { full[i] = m[at + 4u64 + i] }
+                if family == 1u64 { t.say("dns.opt.client.addr4", a + 4u64, n - 4u64, "Client Subnet", ip4_str(r32(full.view_of(), 0u64))) }
+                else { t.say("dns.opt.client.addr6", a + 4u64, n - 4u64, "Client Subnet", ip6_str(full.view_of(), 0u64)) }
+            } else { rest_row(mut t, g, at + 4u64, n - 4u64, "dns.opt.client.addr", "Client Subnet")? }
+        }
+        9u64 => { if n == 4u64 { t.num("dns.opt.edns_expire", a, 4u64, "Expire", r32(m, at)); t.o.push_byte(115u8) } }
+        10u64 => {
+            rest_row(mut t, g, at, 8u64, "dns.opt.cookie.client", "Client Cookie")?
+            rest_row(mut t, g, at + 8u64, sat_sub(n, 8u64), "dns.opt.cookie.server", "Server Cookie")?
+        }
+        11u64 => { if n == 2u64 { t.num("dns.opt.edns_tcp_keepalive.timeout", a, 2u64, "Timeout", r16(m, at)) } }
+        12u64 => { rest_row(mut t, g, at, n, "dns.opt.padding", "Padding")? }
+        14u64 => { for i in 0u64..(n / 2u64) { t.num("dns.opt.key_tag", a + i * 2u64, 2u64, "Key Tag", r16(m, at + i * 2u64)) } }
+        15u64 => {
+            if n < 2u64 { return }
+            let v = r16(m, at)
+            t.item("dns.opt.ext_error.info_code", a, 2u64, "Info Code")
+            put_known(mut t.o, edns_error_name(v), v)
+            if n > 2u64 { t.item("dns.opt.ext_error.extra_text", a + 2u64, n - 2u64, "Extra Text"); put_field_text(mut t.o, m[(at + 2u64)..(at + n)]) }
+        }
+        _ => {}
+    }
+}
+
+priv fn safe_text(s: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    put_safe(mut o, s)
+    done(move o)
+}
+
+/// `alpn`, or `key12`.
+priv fn param_name(key: u64) -> str {
+    let s = svcb_key_name(key)
+    if s.len() > 0u64 { s } else { "key$key" }
+}
+
+/// The parameters of an SVCB or HTTPS record.
+priv fn service_params(mut t: Tree, g: Msg, from: u64, stop: u64) fails { Short } {
+    let m = g.m
+    let at = from
+    let end = min64(stop, m.len())
+    while at < end {
+        let a = g.at + at
+        t.line("", a, min64(end, m.len()) - at, "SVC params")
+        let top = t.nodes.len() - 1u64
+        if at + 4u64 > end {
+            t.expert_on("dns.svcb.param.truncated", SEV_ERROR, "Malformed", "Truncated SvcParam header: only ${end - at} byte(s) remain", a, end - at)
+            return
+        }
+        t.down()
+        let key = c16(m, at)?
+        t.item("svc_params.key", a, 2u64, "SvcParamKey")
+        put_known(mut t.o, svcb_key_name(key), key)
+        let n = c16(m, at + 2u64)?
+        t.num("svc_params.value.length", a + 2u64, 2u64, "SvcParamValue length", n)
+        t.append(top, ": ${param_name(key)}")
+        let v = at + 4u64
+        if v + n > end {
+            t.up()
+            t.expert_on("dns.svcb.param.truncated", SEV_ERROR, "Malformed", "SvcParamValue length $n exceeds remaining bytes (${end - v})", a, end - at)
+            return
+        }
+        want(m, v, n)?
+        let to = v + n
+        let step: u64 = match key { 0u64 => 2u64, 4u64 => 4u64, 6u64 => 16u64, _ => 0u64 }
+        if step > 0u64 && n % step == 0u64 {
+            for i in 0u64..(n / step) {
+                let k = v + i * step
+                let text = if key == 0u64 { param_name(r16(m, k)) } else if key == 4u64 { ip4_str(r32(m, k)) } else { ip6_str(m, k) }
+                if key == 0u64 {
+                    t.item("svc_params.mandatory.key", g.at + k, 2u64, "Mandatory key")
+                    put_known(mut t.o, svcb_key_name(r16(m, k)), r16(m, k))
+                } else { t.say(if key == 4u64 { "svc_params.ipv4hint.ip" } else { "svc_params.ipv6hint.ip" }, g.at + k, step, "IP", text) }
+                t.append(top, if i == 0u64 { "=$text" } else { ",$text" })
+            }
+        } else if key == 1u64 {
+            let k = v
+            while k < to {
+                let len = r8(m, k)
+                t.num("svc_params.alpn.length", g.at + k, 1u64, "ALPN length", len)
+                if len == 0u64 || k + 1u64 + len > to { break }
+                let text = ascii_text(m, k + 1u64, k + 1u64 + len)
+                t.say("svc_params.alpn", g.at + k + 1u64, len, "ALPN", text)
+                t.append(top, if k == v { "=$text" } else { ",$text" })
+                k += 1u64 + len
+            }
+        } else if key == 3u64 && n == 2u64 {
+            t.num("svc_params.port", g.at + v, 2u64, "Port", r16(m, v))
+            t.append(top, "=${r16(m, v)}")
+        } else if key == 7u64 {
+            t.item("svc_params.dohpath", g.at + v, n, "DoH path")
+            put_field_text(mut t.o, m[v..to])
+            t.append(top, "=${safe_text(m[v..to])}")
+        } else if n > 0u64 {
+            rest_row(mut t, g, v, n, "svc_params.value", "SvcParamValue")?
+            if key != 5u64 { t.append(top, "=${safe_text(m[v..to])}") }
+        }
+        t.up()
+        at = to
+    }
+}

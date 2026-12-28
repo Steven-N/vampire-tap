@@ -1,0 +1,118 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// How a colouring rule looks in the list: as an edge, as a hint, or as Wireshark's whole row.
+
+namespace vamptap
+
+/// A colouring rule: text and ground, as 0xRRGGBB.
+@derive(Copy, Eq)
+pub struct Rule { fg: u32, bg: u32 }
+
+/// What we make of a rule on our own page.
+@derive(Copy)
+pub struct Sign {
+    /// For text, and for the edge of the row.
+    ink: ui.Color
+    /// A hint of it, to put behind the row.
+    ground: ui.Color
+    /// The rule wants to be seen: its ground is dark or strong. Wireshark's are for what went wrong.
+    loud: bool
+}
+
+/// How one row is painted.
+@derive(Copy)
+pub struct Dress { ground: ui.Color, text: ui.Color, dim: ui.Color, proto: ui.Color, whole: bool }
+
+// Wireshark's own rules (coloring_rules.jsonc), for the packets that v0.1's code knows.
+priv const RULE_BAD: Rule = Rule { fg: 0xf78787u32, bg: 0x12272eu32 }
+priv const RULE_ERROR: Rule = Rule { fg: 0xb7f774u32, bg: 0x12272eu32 }
+priv const RULE_ARP: Rule = Rule { fg: 0x12272eu32, bg: 0xfaf0d7u32 }
+priv const RULE_ICMP: Rule = Rule { fg: 0x12272eu32, bg: 0xfce0ffu32 }
+priv const RULE_RESET: Rule = Rule { fg: 0xfffc9cu32, bg: 0xa40000u32 }
+priv const RULE_HTTP: Rule = Rule { fg: 0x12272eu32, bg: 0xe4ffc7u32 }
+priv const RULE_ENDS: Rule = Rule { fg: 0x12272eu32, bg: 0xa0a0a0u32 }
+priv const RULE_TCP: Rule = Rule { fg: 0x12272eu32, bg: 0xe7e6ffu32 }
+priv const RULE_UDP: Rule = Rule { fg: 0x12272eu32, bg: 0xdaeeffu32 }
+priv const RULE_ALL: Rule = Rule { fg: 0xbabdb6u32, bg: 0xffffffu32 }
+
+priv const OWN_RULES: [Rule; 10] = [RULE_BAD, RULE_ERROR, RULE_ARP, RULE_ICMP, RULE_RESET, RULE_HTTP, RULE_ENDS, RULE_TCP, RULE_UDP, RULE_ALL]
+
+/// The first of Wireshark's rules that matches a packet. `b` is its bytes.
+pub fn own_rule(b: [u8], p: Pkt) -> Option<Rule> {
+    match p.tp {
+        1u8 => {
+            if (p.ana & (A_RETRANS | A_LOST | A_ACK_LOST | A_DUPACK | A_ZEROWIN | A_OOO | A_FAST | A_WINFULL | A_SPURIOUS)) != 0u16 { return .Some(RULE_BAD) }
+            let at = p.l4.to_u64()
+            let flags = b[at + 13u64]
+            if (flags & 4u8) != 0u8 { return .Some(RULE_RESET) }
+            if (b[at] == 0u8 && b[at + 1u64] == 80u8) || (b[at + 2u64] == 0u8 && b[at + 3u64] == 80u8) { return .Some(RULE_HTTP) }
+            .Some(if (flags & 3u8) != 0u8 { RULE_ENDS } else { RULE_TCP })
+        }
+        2u8 => .Some(RULE_UDP)
+        3u8 | 4u8 => .Some(if (p.dir & D_ERR) != 0u8 { RULE_ERROR } else { RULE_ICMP })
+        _ => if p.net == NET_ARP { .Some(RULE_ARP) } else if b.len() > 0u64 && (b[0u64] & 1u8) == 1u8 { .Some(RULE_ALL) } else { .None }
+    }
+}
+
+/// The rule that stands for a kind of packet in the scroll bar.
+pub fn kind_rule(kind: u8) -> Rule {
+    match kind { 1u8 => RULE_TCP, 2u8 | 3u8 => RULE_UDP, 4u8 => RULE_ICMP, 5u8 => RULE_ARP, 6u8 => RULE_BAD, 7u8 => RULE_ERROR, _ => RULE_ALL }
+}
+
+/// 0 grey, 255 as strong as it gets.
+priv fn strength(c: u32) -> u32 {
+    let r = c >> 16u32 & 255u32
+    let g = c >> 8u32 & 255u32
+    let b = c & 255u32
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+/// The hue of a colour, in the lightness that suits the page. Pure red is for what is selected, so reds move towards orange.
+priv fn hue_ink(c: u32, dark: bool, share: f64) -> u32 {
+    let span = strength(c)
+    let hi = std.num.max(c >> 16u32 & 255u32, std.num.max(c >> 8u32 & 255u32, c & 255u32))
+    let part: [f64; 3] = [0.5; 3]
+    if span > 0u32 { for k in 0u32..3u32 { part[k.to_u64()] = 1.0 - (hi - (c >> (k * 8u32) & 255u32)).to_f64() / span.to_f64() } }
+    if part[2u64] >= 1.0 && part[0u64] < 0.5 && part[1u64] < 0.3 { part[1u64] = 0.3; part[0u64] = 0.0 }
+    let light = if dark { 0.74 } else { 0.5 }
+    let wide = share * (if dark { 0.195 } else { 0.25 })
+    let out: u32 = 0u32
+    for k in 0u32..3u32 { out |= (255.0 * (light + (part[k.to_u64()] - 0.5) * 2.0 * wide)).to_u32() << (k * 8u32) }
+    out
+}
+
+pub fn Look.sign(l: Look, r: Rule) -> Sign {
+    let page = vamptap.theme.code_of(l.page)
+    let light = vamptap.theme.brightness(r.bg) > 0.35
+    // A pale ground only says which hue is meant. For a dark one the stronger of the two colours counts.
+    let main = if light || strength(r.bg) >= strength(r.fg) { r.bg } else { r.fg }
+    let much = strength(main)
+    let hue = hue_ink(main, l.dark, if much < 6u32 { 0.0 } else if much < 12u32 { 0.5 } else { 1.0 })
+    let ink = vamptap.theme.stand_out(0xFF000000u32 | hue, page, 4.8)
+    Sign { ink: ui.Color.from_rgb(ink & 0xFFFFFFu32, 1.0), ground: ui.Color.from_rgb(vamptap.theme.blend(page, ink, if l.dark { 0.13 } else { 0.10 }) & 0xFFFFFFu32, 1.0), loud: !light }
+}
+
+/// Signs are made once for each rule; a list has a few dozen at the most.
+pub fn App.sign(s: App, r: Rule) -> Sign {
+    for x in s.signs { if x.0 == r { return x.1 } }
+    s.look.sign(r)
+}
+pub fn App.keep_sign(mut s: App, r: Rule) {
+    for x in s.signs { if x.0 == r { return } }
+    if s.signs.len() < 256u64 { let l = s.look.sign(r); s.signs.push((r, l)) }
+}
+
+test "a rule keeps its hue on both pages, and can be read" {
+    for dark in [true, false] {
+        let l = look_of(dark)
+        for r in [RULE_BAD, RULE_ERROR, RULE_ARP, RULE_ICMP, RULE_RESET, RULE_HTTP, RULE_ENDS, RULE_TCP, RULE_UDP, RULE_ALL, Rule { fg: 0u32, bg: 0xffffffu32 }] {
+            let x = l.sign(r)
+            assert vamptap.theme.legible(x.ink, l.page) >= 4.7
+            assert vamptap.theme.legible(x.ink, x.ground) >= 3.6 && vamptap.theme.legible(l.text, x.ground) >= 7.0
+        }
+        let udp = l.sign(RULE_UDP).ink
+        assert udp.b > udp.r && l.sign(RULE_HTTP).ink.g > l.sign(RULE_HTTP).ink.b && l.sign(RULE_BAD).ink.r > l.sign(RULE_BAD).ink.g
+        assert l.sign(RULE_BAD).loud && l.sign(RULE_RESET).loud && !l.sign(RULE_TCP).loud && !l.sign(RULE_ENDS).loud
+    }
+}

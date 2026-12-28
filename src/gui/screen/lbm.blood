@@ -1,0 +1,476 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 29West: LBT-RM, LBT-RU and UIM streams. Ledger: D-STAT-194 to 228. Made of: Table.
+// The desk's side is src/gui/desk/lbm.blood. What can be done is from Wireshark's ui/qt/lbm_lbtrm_transport_dialog.cpp,
+// lbm_lbtru_transport_dialog.cpp and lbm_stream_dialog.cpp,
+//   Copyright (c) 2005-2014 Informatica Corporation. All Rights Reserved.
+
+namespace vamptap.screen.lbm
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "LBMStreamDialog"
+
+/// LBT-RM sends to a group, LBT-RU to one receiver; UIM are messages between two ends.
+@derive(Copy, Eq) pub enum What { Rm, Ru, Uim }
+
+pub struct State {
+    what: What
+    report: str
+    sieve: vamptap.pane.Sieve
+    /// Sources and receivers with their transports; or the streams alone.
+    lists: Vec<vamptap.pane.Pane>
+    /// Which of the two is seen.
+    side: u64
+    /// Of both: the row whose numbers were asked for, the kind of packet, and whether the list still waits for its first choice.
+    of: [Option<u64>; 2]
+    kind: [u32; 2]
+    fresh: [bool; 2]
+    /// The numbers of one transport, and whose they are.
+    detail: vamptap.pane.Pane
+    /// As the desk names it: the kind and the transport.
+    note: str
+    copy: vamptap.menu.State
+    pick: vamptap.menu.State
+    trouble: str
+}
+
+pub enum Act {
+    List { act: vamptap.table.Act }
+    Detail { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Foot { id: str, at: ui.Rect }
+    Copy { act: vamptap.menu.Act }
+    Pick { act: vamptap.menu.Act }
+}
+
+priv const KEYS: [str; 2] = ["sources", "receivers"]
+priv fn one_list(key: str, title: str) -> vamptap.pane.Pane {
+    let p = vamptap.pane.Pane.new(key, vamptap.window.inside())
+    p.table.copies = .Report
+    p.table.offers = vamptap.table.Offers { filter: true, find: true }
+    p.table.title = title.clone()
+    p
+}
+priv fn detail_pane() -> vamptap.pane.Pane {
+    let p = vamptap.pane.Pane.new("detail", vamptap.window.inside())
+    p.table.copies = .Report
+    p.table.title = "Sequence numbers"
+    p
+}
+
+/// `about`: `uim`, `lbtrm` or `lbtru`.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let (what, title, report): (What, str, str) = match about {
+        "lbtrm" => (.Rm, "LBT-RM Transport Statistics", "lbm,lbtrm")
+        "lbtru" => (.Ru, "LBT-RU Transport Statistics", "lbm,lbtru")
+        _ => (.Uim, "29West UIM Streams", "lbm,streams")
+    }
+    let lists: Vec<vamptap.pane.Pane> = if what == .Uim { [one_list("streams", title)] } else { [one_list(KEYS[0], "$title: Sources"), one_list(KEYS[1], "$title: Receivers")] }
+    if what == .Uim { lists[0].table.bars = ["messages", "bytes"] } else { lists[0].table.bars = ["data_frames"]; lists[1].table.bars = ["nak_frames"] }
+    vamptap.windows.Opened {
+        state: State {
+            what, report: report.clone(), sieve: vamptap.pane.Sieve.new(here.filter), lists: move lists, side: 0u64
+            of: [Option<u64>.None, Option<u64>.None], kind: [vamptap.desk.LBM_DATA, vamptap.desk.LBM_NAK], fresh: [true, true]
+            detail: detail_pane(), note: "", copy: vamptap.menu.State.new(), pick: vamptap.menu.State.new(), trouble: ""
+        }
+        title, about: here.file.clone(), w: if what == .Uim { 980.0 } else { 1240.0 }, h: if what == .Uim { 520.0 } else { 680.0 }, report, filter: here.filter.clone()
+    }
+}
+
+/// The kinds of packets whose numbers can be listed.
+priv fn State.kinds(s: State) -> Vec<(u32, str)> {
+    match (s.what, s.side) {
+        (.Rm, 0u64) => [(vamptap.desk.LBM_DATA, "Data"), (vamptap.desk.LBM_AGAIN, "RX Data"), (vamptap.desk.LBM_NCF, "NCF"), (vamptap.desk.LBM_SM, "SM")]
+        (.Ru, 0u64) => [(vamptap.desk.LBM_DATA, "Data SQN"), (vamptap.desk.LBM_AGAIN, "RX Data SQN"), (vamptap.desk.LBM_NCF, "NCF SQN"), (vamptap.desk.LBM_SM, "SM SQN"), (vamptap.desk.LBM_RST, "RST reason")]
+        (.Ru, _) => [(vamptap.desk.LBM_NAK, "NAK SQN"), (vamptap.desk.LBM_ACK, "ACK SQN"), (vamptap.desk.LBM_CREQ, "CREQ request")]
+        _ => [(vamptap.desk.LBM_NAK, "NAK")]
+    }
+}
+
+/// Where the list stands, and below it the numbers of one transport.
+priv fn rooms(s: State, here: vamptap.windows.Here) -> (ui.Rect, ui.Rect) {
+    if s.what == .Uim { return (vamptap.window.room(here, 1u32), ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) }
+    let box = vamptap.window.room(here, 2u32)
+    let high = (box.h * 0.5).floor()
+    let below = high + vamptap.window.LINE_H
+    (ui.Rect { x: box.x, y: box.y, w: box.w, h: high }, ui.Rect { x: box.x, y: box.y + below, w: box.w, h: vamptap.fmax(box.h - below, 40.0) })
+}
+
+/// How many addresses or streams there are, and what is below them.
+priv fn State.heads(s: State, k: u64) -> (u64, u64) {
+    let (above, below) = (0u64, 0u64)
+    for d in s.lists[k].sheet.depth { if d == 0u8 { above += 1u64 } else { below += 1u64 } }
+    (above, below)
+}
+
+priv fn State.words(s: State) -> (str, str, str) {
+    match (s.what, s.side) {
+        (.Uim, _) => ("stream", "streams", "messages of a UIM stream")
+        (.Rm, 0u64) => ("source", "sources", "LBT-RM sources")
+        (.Rm, _) => ("receiver", "receivers", "LBT-RM receivers")
+        (.Ru, 0u64) => ("source", "sources", "LBT-RU sources")
+        _ => ("receiver", "receivers", "LBT-RU receivers")
+    }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.lists[s.side].table.rows > 0u64
+    let (one, more, what) = s.words()
+    let facts: Vec<str> = []
+    if any {
+        let (above, below) = s.heads(s.side)
+        facts.push(vamptap.pane.counted(above, one, more))
+        facts.push(if s.what == .Uim { vamptap.pane.counted(below, "connection", "connections") } else { vamptap.pane.counted(below, "transport", "transports") })
+    }
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.press("expand", "Expand All", any), vamptap.window.press("collapse", "Collapse All", any), vamptap.window.menu("copy", "Copy", any)]
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        s.sieve.draw(mut v, here, |move act| -> Act { .Filter { act } })
+        if s.what != .Uim {
+            let list: Vec<vamptap.window.Pill> = []
+            for k in 0u64..2u64 { list.push(vamptap.window.Pill { id: KEYS[k].clone(), words: if k == 0u64 { "Sources" } else { "Receivers" }, count: if s.lists[k].filled { "${s.heads(k).0}" } else { "" } }) }
+            vamptap.window.pills(mut v, "sides", l, here.w, list, KEYS[s.side], 0.0, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut _v: ui.View<Act>| -> () {})
+        }
+        if !any {
+            vamptap.window.empty(mut v, "none", l, if s.lists[s.side].filled || here.file.is_empty() { vamptap.pane.none(here, what, s.sieve.used) } else { "Counting …" })
+            return
+        }
+        let (list, detail) = rooms(s, here)
+        s.lists[s.side].draw(mut v, l, list.w, list.h, |move act| -> Act { .List { act } })
+        if s.what == .Uim { return }
+        draw_show(mut v, s, here)
+        if s.detail.table.rows == 0u64 { vamptap.window.empty(mut v, "no-numbers", l, if s.note.is_empty() { "Choose a transport to see its sequence numbers." } else { "This transport has no such packets." }); return }
+        s.detail.draw(mut v, l, detail.w, detail.h, |move act| -> Act { .Detail { act } })
+    }, |mut v: ui.View<Act>| -> () {
+        s.lists[s.side].draw_menu(mut v, l, |move act| -> Act { .List { act } })
+        s.detail.draw_menu(mut v, l, |move act| -> Act { .Detail { act } })
+        v.scope("copy-menu", |move act: vamptap.menu.Act| -> Act { .Copy { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", s.lists[s.side].copy_menu(), s.copy, l) })
+        v.scope("pick-menu", |move act: vamptap.menu.Act| -> Act { .Pick { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", pick_menu(s), s.pick, l) })
+    })
+}
+
+/// The transport whose numbers are listed.
+priv fn whose(s: State) -> str {
+    let k = s.note.find(" ") ?? return ""
+    s.note[k + 1u64..s.note.len()].clone()
+}
+
+/// Between the two tables: which numbers, and of which transport.
+priv fn draw_show(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    let kinds = s.kinds()
+    let name: str = ""
+    for (k, words) in kinds { if k == s.kind[s.side] { name = words.clone() } }
+    vamptap.window.filter_line(mut v, "show", l, here.w, "Show", |mut v: ui.View<Act>, w: f32| -> () {
+        vamptap.window.action(mut v, vamptap.window.menu("kind", name, kinds.len() > 1u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        let font = vamptap.face(12.5, ui.FACE_REGULAR)
+        v.text("whose", vamptap.menu.fit(mut v, whose(s), font, w - 160.0), v.style(ui.Style { color: .Some(l.soft), font }))
+    })
+}
+
+priv fn pick_menu(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    for (k, words) in s.kinds() { out.push(vamptap.menu.Entry { words: words.clone(), what: k, mark: .Dot, on: s.kind[s.side] == k }) }
+    out
+}
+
+/// Asks for the numbers of the chosen row.
+priv fn State.wanted(mut s: State, here: vamptap.windows.Here) -> vamptap.windows.Effect {
+    let now = s.lists[s.side].table.current
+    s.of[s.side] = now
+    let keys: Vec<u64> = if now is .Some(key) { [key] } else { [] }
+    .Ask { ask: .Do { win: here.win, verb: "detail", keys, value: "${s.kind[s.side]}" } }
+}
+
+/// The first transport is chosen when a list is new: then there is something to see.
+priv fn State.begin(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let k = s.side
+    if !s.fresh[k] || s.lists[k].table.rows == 0u64 { return [] }
+    s.fresh[k] = false
+    let (list, _) = rooms(s, here)
+    let out = s.lists[k].hear(here, list, .Do { verb: "expand" })
+    if s.what == .Uim { return out }
+    let first: Option<u64> = .None
+    let t = s.lists[k].sheet
+    for r in 0u64..t.len() { if t.depth[r] == 1u8 { first = .Some(t.keys[r]); break } }
+    if first is .Some(key) { s.lists[k].choose(key); out.push(s.wanted(here)) }
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let (list, detail) = rooms(s, here)
+    let k = s.side
+    match move act {
+        .List { act } => {
+            let out = s.lists[k].hear(here, list, move act)
+            if s.what != .Uim && s.lists[k].table.current != s.of[k] { out.push(s.wanted(here)) }
+            out
+        }
+        .Detail { act } => s.detail.hear(here, detail, move act)
+        .Filter { act } => {
+            s.trouble = ""
+            let out = s.sieve.hear(here, s.report, move act)
+            // A new count: its rows are others.
+            for e in out { if e is .Ask { ask } && ask is .Watch { .. } { s.fresh = [true, true]; s.of = [Option<u64>.None, Option<u64>.None] } }
+            out
+        }
+        .Foot { id, at } => match id {
+            "copy" => { s.copy.open_under(at); [] }
+            "kind" => { s.pick.open_under(at); [] }
+            "sources" | "receivers" => {
+                let to: u64 = if id == KEYS[0] { 0u64 } else { 1u64 }
+                if to == s.side { return [] }
+                s.side = to
+                if s.fresh[to] { return s.begin(here) }
+                [s.wanted(here)]
+            }
+            _ => s.lists[k].hear(here, list, .Do { verb: id })
+        }
+        .Pick { act } => {
+            let .Some(kind) = s.pick.hear(pick_menu(s), act) else { return [] }
+            s.kind[k] = kind
+            [s.wanted(here)]
+        }
+        .Copy { act } => {
+            let name: str = match (s.what, k) { (.Uim, _) => "uim-streams", (.Rm, 0u64) => "lbt-rm-sources", (.Rm, _) => "lbt-rm-receivers", (.Ru, 0u64) => "lbt-ru-sources", _ => "lbt-ru-receivers" }
+            s.lists[k].copied(here, list, mut s.copy, act, name)
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    if s.sieve.told(here, s.report, t) is .Some(out) {
+        for e in out { if e is .Ask { ask } && ask is .Watch { .. } { s.fresh = [true, true]; s.of = [Option<u64>.None, Option<u64>.None] } }
+        return out
+    }
+    let (list, detail) = rooms(s, here)
+    match move t {
+        .Body { part, body, .. } => {
+            let .Sheet { of } = move body else { return [] }
+            let n = part.to_u64()
+            if n < s.lists.len() {
+                let first = !s.lists[n].filled
+                s.trouble = ""
+                s.lists[n].take(here, list, move of)
+                if n != s.side { return [] }
+                let out = s.begin(here)
+                if first { out.push(s.lists[n].wants_focus()) }
+                return out
+            }
+            // The numbers of another transport, or of another kind, have nothing to do with the ones before.
+            if of.note != s.note {
+                let sort = s.detail.table.sort.clone()
+                s.detail = detail_pane()
+                s.detail.table.sort = move sort
+            }
+            s.note = of.note.clone()
+            s.detail.take(here, detail, move of)
+        }
+        .Text { verb, text, .. } => { return vamptap.pane.filtered(here, verb, text) }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+/// Two hosts with three transports, as the desk gives them.
+fn made_up(source: bool, ru: bool) -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = [vamptap.data.Column { id: "name", title: if source && ru { "Address/Transport/Client" } else { "Address/Transport" } }]
+    let kinds: Vec<(str, str, bool)> = if source { [("data", "Data", false), ("again", "RX data", false), ("ncf", "NCF", true), ("sm", "SM", false)] } else { [("nak", "NAK", true)] }
+    for (id, words, named) in kinds {
+        columns.push(vamptap.data.Column { id: "${id}_frames", title: "$words frames", unit: .Count })
+        if named { columns.push(vamptap.data.Column { id: "${id}_count", title: "$words count", unit: .Count }) }
+        columns.push(vamptap.data.Column { id: "${id}_bytes", title: "$words bytes", unit: .Bytes })
+        columns.push(vamptap.data.Column { id: "${id}_rate", title: "$words rate", unit: .BitsPerSecond })
+    }
+    let s = vamptap.data.Sheet.new(move columns)
+    let names: [(u64, u8, str); 5] = if ru { [
+        (3u64, 0u8, "10.0.0.3"), (4u64, 1u8, "LBT-RU:10.0.0.3:14380"), (5u64, 1u8, "LBT-RU:10.0.0.3:14382"), (8u64, 0u8, "10.0.0.4"), (9u64, 1u8, "LBT-RU:10.0.0.4:14381")
+    ] } else { [
+        (1u64, 0u8, "10.0.0.1"), (2u64, 1u8, "LBTRM:10.0.0.1:14390:abcd1234:224.10.10.10:14400"), (3u64, 1u8, "LBTRM:10.0.0.1:14392:00000077:224.10.10.12:14400"), (6u64, 0u8, "10.0.0.2"), (7u64, 1u8, "LBTRM:10.0.0.2:14393:00005150:224.10.10.10:14400")
+    ] }
+    let sent: [f64; 5] = [37500.0, 30000.0, 7500.0, 300.0, 300.0]
+    for r in 0u64..5u64 {
+        let (key, depth, name) = names[r]
+        s.add_at(key + if source { 0u64 } else { 20u64 }, depth)
+        s.push_text(0u64, name)
+        let c: u64 = 1u64
+        for k in 0u64..(s.columns.len() - 1u64) / 3u64 + 1u64 {
+            let id = if c < s.columns.len() { s.columns[c].id.clone() } else { break }
+            let n = (sent[r] / [1.0f64, 12.0, 25.0, 100.0][k % 4u64]).floor()
+            s.push_num(c, n)
+            c += 1u64
+            if id == "ncf_frames" || id == "nak_frames" { s.push_num(c, n * 2.0); c += 1u64 }
+            s.push_num(c, n * 412.0)
+            s.push_num(c + 1u64, n * 1097.0)
+            c += 2u64
+        }
+    }
+    s
+}
+fn numbers(note: str, title: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "sqn", title: title.clone(), width: 240.0 }, vamptap.data.Column { id: "count", title: "Count", unit: .Count }, vamptap.data.Column { id: "frame", title: "Frame", unit: .Real { digits: 0u8 } }])
+    s.note = note.clone()
+    let x = std.f64.from_bits(0x7ff8000000000000u64)
+    for r in 0u64..40u64 {
+        let twice = r == 2u64
+        s.add_at(r * 3u64 + 1u64, 0u8)
+        s.frame.push(if twice { 0u32 } else { 100u32 + r.to_u32() })
+        s.push_text(0u64, "${r + 41000u64}")
+        s.push_num(1u64, if twice { 2.0 } else { 1.0 })
+        s.push_num(2u64, if twice { x } else { 100.0 + r.to_f64() })
+        if !twice { continue }
+        for k in 0u64..2u64 {
+            s.add_at(r * 3u64 + 2u64 + k, 1u8)
+            s.frame.push(102u32 + k.to_u32() * 50u32)
+            s.push_text(0u64, "")
+            s.push_num(1u64, x)
+            s.push_num(2u64, 102.0 + k.to_f64() * 50.0)
+        }
+    }
+    s
+}
+fn streams() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "stream", title: "Stream" }, vamptap.data.Column { id: "a", title: "Endpoint A" }, vamptap.data.Column { id: "b", title: "Endpoint B" }, vamptap.data.Column { id: "messages", title: "Messages", unit: .Count }
+        vamptap.data.Column { id: "bytes", title: "Bytes", unit: .Bytes }, vamptap.data.Column { id: "first", title: "First Frame", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "last", title: "Last Frame", unit: .Real { digits: 0u8 } }
+    ])
+    let rows: [(u8, str, str, str, [f64; 4]); 5] = [
+        (0u8, "24592", "0102030405060708", "a1a2a3a4a5a6a7a8", [66.0, 5559.0, 319.0, 1039.0]), (1u8, "24592.1", "10.0.2.1:14391", "10.0.2.2:14392", [30.0, 2955.0, 319.0, 1038.0])
+        (1u8, "24592.2", "10.0.2.2:14392", "10.0.2.1:14391", [36.0, 2604.0, 320.0, 1039.0]), (0u8, "32784", "5:10.9.9.9:14391", "6:10.8.8.8:14392", [9.0, 837.0, 323.0, 1037.0])
+        (1u8, "32784.1", "10.0.2.5:14391", "10.0.2.6:14392", [9.0, 837.0, 323.0, 1037.0])
+    ]
+    for r in 0u64..5u64 {
+        let (depth, name, a, b, n) = rows[r]
+        s.add_at(r + 1u64, depth)
+        s.frame.push(n[2].to_u32())
+        s.push_text(0u64, name)
+        s.push_text(1u64, a)
+        s.push_text(2u64, b)
+        for k in 0u64..4u64 { s.push_num(k + 3u64, n[k]) }
+    }
+    s
+}
+
+/// A window with numbers in it, for tests and pictures.
+fn ready(about: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Lbm, about)
+    if about == "uim" { b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: streams() } }); return b }
+    let ru = about == "lbtru"
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up(true, ru) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: made_up(false, ru) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 2u16, body: .Sheet { of: numbers("0 ${if ru { "LBT-RU:10.0.0.3:14380" } else { "LBTRM:10.0.0.1:14390:abcd1234:224.10.10.10:14400" }}", "SQN") } })
+    b
+}
+
+/// `VALUE@KEY` of the last question of this kind.
+priv fn asked_do(b: vamptap.windows.Bench, verb: str) -> str {
+    let got: str = "nothing"
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb: v, value, keys, .. } && v == verb { got = if keys.is_empty() { value.clone() } else { "$value@${keys[0]}" } } }
+    got
+}
+
+test "LBT-RM: sources, receivers, and the numbers of a transport" {
+    let b = ready("lbtrm")
+    assert b.asked("lbm,lbtrm") && b.shows("2 sources") && b.shows("3 transports")
+    // The first transport is chosen, and its data listed.
+    assert asked_do(b, "detail") == "0@2" && b.shows("LBTRM:10.0.0.1:14390:abcd1234:224.10.10.10:14400") && b.shows("41000")
+    let inside = vamptap.window.inside()
+    // Another kind.
+    assert b.hit(inside.child("show").child("act-kind"))
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert asked_do(b, "detail") == "2@2"
+    b.told(.Body { win: b.id, rev: 2u64, part: 2u16, body: .Sheet { of: numbers("2 LBTRM:x", "SQN/Reason") } })
+    assert b.shows("SQN/Reason") && b.shows("LBTRM:x")
+    // The receivers have a choice of their own.
+    assert b.pill("sides", "receivers")
+    assert asked_do(b, "detail") == "5@22" && b.shows("2 receivers") && b.shows("NAK count") && !b.shows("SM frames")
+    assert b.pill("sides", "sources")
+    assert asked_do(b, "detail") == "2@2"
+}
+
+test "LBT-RU: another transport, an address, a packet, copies and filters" {
+    let b = ready("lbtru")
+    assert b.asked("lbm,lbtru") && b.shows("Address/Transport/Client")
+    // The table begins below the title, the filter and the two pills.
+    let top = vamptap.window.room(vamptap.windows.Here { look: vamptap.look_of(true), w: 1240.0, h: 680.0 }, 2u32).y
+    b.click(100.0, top + 26.0 + 11.0)
+    assert asked_do(b, "detail") == "0@3"
+    b.press(.Down)
+    b.press(.Down)
+    assert asked_do(b, "detail") == "0@5"
+    assert b.act("copy")
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert (b.copied() ?? "").contains("LBT-RU:10.0.0.4:14381")
+    // As Wireshark does with the same key: all of it as YAML.
+    b.press(.Char { ch: 'y' }, ui.Mods { cmd: true })
+    assert (b.copied() ?? "").contains("---") && (b.copied() ?? "").contains("LBT-RU:10.0.0.4:14381")
+    // A packet of the numbers below.
+    let low = top + ((680.0f32 - top - 34.0) * 0.5).floor() + 44.0
+    b.click(100.0, low + 26.0 + 11.0)
+    b.press(.Enter)
+    assert b.went_to() == .Some(100u32)
+    b.told(.Text { win: b.id, verb: "apply.is", text: "(ip.src==10.0.0.3)" })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "(ip.src==10.0.0.3)"
+}
+
+test "UIM streams, and a filter of their own" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 100u32, filter: "tcp" }, .Lbm, "uim")
+    // The first count already uses the filter of the main window.
+    let first = false
+    for e in b.did { if e is .Ask { ask } && ask is .Watch { report, filter, .. } && report == "lbm,streams" && filter == "tcp" { first = true } }
+    assert first && b.shows("tcp")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: streams() } })
+    assert b.shows("2 streams") && b.shows("3 connections") && b.shows("24592.2") && b.shows("5:10.9.9.9:14391")
+    let none = vamptap.windows.Bench.open(.Lbm, "uim")
+    none.told(.Body { win: none.id, rev: 1u64, part: 0u16, body: .Sheet { of: vamptap.data.Sheet.new([]) } })
+    assert none.shows("No messages of a UIM stream")
+}
+
+test "a filter counts again, and a transport is chosen again" {
+    let b = ready("lbtrm")
+    b.click(400.0, vamptap.window.TITLE_H + 22.0)
+    b.did = []
+    b.type("lbtrm")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "lbtrm", is: .Good } })
+    b.press(.Enter)
+    let again = false
+    for e in b.did { if e is .Ask { ask } && ask is .Watch { report, filter, .. } && report == "lbm,lbtrm" && filter == "lbtrm" { again = true } }
+    assert again && asked_do(b, "detail") == "nothing"
+    // The rows are others now, so the first transport is chosen as at the beginning.
+    b.told(.Body { win: b.id, rev: 2u64, part: 0u16, body: .Sheet { of: made_up(true, false) } })
+    assert asked_do(b, "detail") == "0@2"
+    // The other side was not seen since.
+    b.told(.Body { win: b.id, rev: 2u64, part: 1u16, body: .Sheet { of: made_up(false, false) } })
+    assert b.pill("sides", "receivers") && asked_do(b, "detail") == "5@22"
+    // Nothing gets through.
+    b.told(.Body { win: b.id, rev: 3u64, part: 1u16, body: .Sheet { of: vamptap.data.Sheet.new([]) } })
+    assert b.shows("No LBT-RM receivers in what this filter lets through.")
+}
+
+test "columns that Wireshark hides at first can be shown" {
+    let p = one_list("sources", "x")
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "Address/Transport" }, vamptap.data.Column { id: "data_frames", title: "Data frames", unit: .Count }, vamptap.data.Column { id: "data_fb", title: "Data frames/bytes", shown: false }])
+    s.add(1u64)
+    s.push_text(0u64, "10.0.0.1")
+    s.push_num(1u64, 375.0)
+    s.push_text(2u64, "375/154500")
+    let here = vamptap.windows.Here { look: vamptap.look_of(true) }
+    let box = ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }
+    p.take(here, box, move s)
+    assert p.table.slots.len() == 2u64
+    let _ = p.hear(here, box, .Do { verb: "show:data_fb" })
+    assert p.table.slots.len() == 3u64
+    let _ = p.hear(here, box, .Do { verb: "show:data_frames" })
+    assert p.table.slots.len() == 2u64
+}

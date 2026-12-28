@@ -1,0 +1,146 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/search_frame.cpp, ui/qt/in_packet_search.cpp
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.desk
+
+// ============================================================================
+// What the find bar shows: whether a text can be looked for, how often it is there, and where in one packet
+// ============================================================================
+//
+//     find.check   key: how (0 display filter, 1 hex value, 2 string, 3 regular expression). value: the text
+//                  Answered with Text: `HOW 1` or `HOW 0`, a line end, the text
+//     find.count   keys: the packet to begin with, how, where, width, case. value: the text
+//                  Answered with Text, several times: `more` or `all` and the numbers of packets, a line end, what was looked for
+//     find.inside  keys: the packet, whether it is a regular expression, case. value: the text
+//                  Answered with Text: the packet and the lines of its details that match, a line end, the text
+
+/// False: it was none of these.
+@overflow(wrap)
+fn find_act(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "find.check" => {
+            if keys.is_empty() { return true }
+            let ok = can_be_sought(mut c, s, keys[0], value)?
+            tell(mut c, out, .Text { win: 0, verb: "find.check", text: "${keys[0]} ${if ok { "1" } else { "0" }}\n$value" })
+        }
+        "find.count" => { if keys.len() >= 5 && state_of(c) != ws.at_of.FILE_CLOSED { count_found(mut c, mut s, out, keys, value)? } }
+        "find.inside" => { if keys.len() >= 3 { lines_found(mut c, s, out, keys[0], keys[1] == 1, keys[2] == 1, value)? } }
+        _ => return false
+    }
+    true
+}
+
+priv fn can_be_sought(mut c: rt.Cx, s: Lib, how: u64, text: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    if text.is_empty() { return false }
+    let p = give_text(mut c, text)
+    defer c.free(p)
+    match how {
+        0 => {
+            c.set_u32(s.room, 0)
+            let ok = c.dfilter_compile_full(p, s.room, 0, 6, CF)?
+            let code = c.u32(s.room)
+            if code != 0 { c.dfilter_free(code)? }
+            ok
+        }
+        1 => {
+            let b = c.convert_string_to_hex(p, s.room)?
+            if b != 0 { c.g_free(b)? }
+            b != 0
+        }
+        3 => {
+            let re = regex_of(mut c, s, p, false)?
+            if re != 0 { c.ws_regex_free(re)? }
+            re != 0
+        }
+        _ => true
+    }
+}
+
+/// 0 when it is not one.
+priv fn regex_of(mut c: rt.Cx, s: Lib, words: u32, case: bool) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(s.room, 0)
+    let re = c.ws_regex_compile_ex(words, -1, s.room, if case { 0 } else { 1 })?
+    if re == 0 { c.g_free(c.u32(s.room))? }
+    re
+}
+
+/// Looks at packets for a fiftieth of a second. What is left waits behind everything else that is asked.
+@overflow(wrap)
+priv fn count_found(mut c: rt.Cx, mut s: Lib, out: Post, keys: Vec<u64>, text: str) needs { rt.World } fails { rt.Thrown } {
+    let how = keys[1]
+    let place = keys[2]
+    let case = keys[4] == 1
+    let words = give_text(mut c, text)
+    defer c.free(words)
+    for (at, on) in [
+        (ws.at_of.capture_file_hex, how == 1), (ws.at_of.capture_file_string, how > 1), (ws.at_of.capture_file_case_type, how > 1 && !case)
+        (ws.at_of.capture_file_summary_data, place == 0), (ws.at_of.capture_file_decode_data, place == 1), (ws.at_of.capture_file_packet_data, place == 2)
+    ] { c.set_bool(CF + at, on) }
+    c.set_u32(CF + ws.at_of.capture_file_scs_type, if how > 1 { keys[3].to_u32() } else { 0 })
+    let code = 0u32
+    let re = 0u32
+    let what = 0u32
+    let size = 0u32
+    if how == 0 {
+        c.set_u32(s.room, 0)
+        if !c.dfilter_compile_full(words, s.room, 0, 6, CF)? { return }
+        code = c.u32(s.room)
+    } else if how == 1 {
+        what = c.convert_string_to_hex(words, s.room)?
+        size = c.u32(s.room)
+    } else {
+        if how == 3 { re = regex_of(mut c, s, words, case)?; if re == 0 { return } }
+        what = c.convert_string_case(words, !case)?
+        size = c.strlen(what)
+    }
+    c.set_u32(CF + ws.at_of.capture_file_regex, re)
+    let o = std.bytes.Bytes.with_capacity(1024)
+    let begun = now()
+    let at = keys[0].to_u32()
+    let n = count_of(c)
+    while at <= n && now() - begun < 20000000 {
+        let fd = frame_at(mut c, at)?
+        if fd != 0 && vamptap.over.is_shown(c, fd) && c.cf_packet_matches_search(CF, fd, code, what, size)? { o.push_byte(32); o.push_u64(at.to_u64()) }
+        at = at + 1
+    }
+    c.set_u32(CF + ws.at_of.capture_file_regex, 0)
+    if re != 0 { c.ws_regex_free(re)? }
+    if what != 0 { c.g_free(what)? }
+    if code != 0 { c.dfilter_free(code)? }
+    let done = at > n
+    let key = "$how $place ${keys[3]} $case $text"
+    if done || o.len() > 0 { tell(mut c, out, .Text { win: 0, verb: "find.count", text: "${if done { "all" } else { "more" }}${std.text.from_utf8_lossy(o.view_of())}\n$key" }) }
+    if !done { s.queue.put_rest(Order { no: 0, ask: .Do { win: 0, verb: "find.count", keys: [at.to_u64(), how, place, keys[3], keys[4]], value: text.clone() } }) }
+}
+
+/// The lines of the details that match, whether they are open or not.
+@overflow(wrap)
+priv fn lines_found(mut c: rt.Cx, s: Lib, out: Post, frame: u64, by_regex: bool, case: bool, text: str) needs { rt.World } fails { rt.Thrown } {
+    let now = c.u32(CF + ws.at_of.capture_file_current_frame)
+    if now == 0 || c.u32(now).to_u64() != frame || text.is_empty() { return }
+    let words = give_text(mut c, text)
+    defer c.free(words)
+    let re = if by_regex { regex_of(mut c, s, words, case)? } else { 0 }
+    let want = if case { text.clone() } else { text.lower() }
+    let o = std.bytes.Bytes.with_capacity(256)
+    if !by_regex || re != 0 {
+        let label = c.enter(LABEL_ROOM)?
+        for i in 0..s.fields.len() {
+            let fi = s.fields[i]
+            if (c.u32(fi + ws.at_of.field_info_flags) & 1) != 0 { continue }
+            let p = c.u32(fi + ws.at_of.field_info_rep)
+            if p == 0 { c.set_u8(label, 0); c.proto_item_fill_label(fi, label, 0)?; p = label }
+            let here = if re != 0 { c.ws_regex_matches(re, p)? } else { let t = text_at(c, p); if case { t.contains(want) } else { t.lower().contains(want) } }
+            if here { o.push_byte(32); o.push_u64(i) }
+        }
+        c.leave(label)
+    }
+    if re != 0 { c.ws_regex_free(re)? }
+    tell(mut c, out, .Text { win: 0, verb: "find.inside", text: "$frame${std.text.from_utf8_lossy(o.view_of())}\n$text" })
+}
+/// C's ITEM_LABEL_LENGTH.
+priv const LABEL_ROOM: u32 = 240

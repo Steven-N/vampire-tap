@@ -1,0 +1,594 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The five TCP stream graphs. Ledger: D-STAT-146 to 189. Made of: Graph.
+// What it does is that of Wireshark's ui/qt/tcp_stream_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// The desk makes the lines (src/gui/desk/tcp_graphs.blood).
+//
+// `about` is KIND, or KIND,FRAME with a packet of the stream, or KIND,stream:N. KIND is stevens, tcptrace, throughput, rtt or window.
+
+namespace vamptap.screen.tcp_graphs
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "TCPStreamDialog"
+
+pub struct State {
+    graph: vamptap.graph.State
+    menu: vamptap.menu.State
+    /// Whose menu it is.
+    board: Board
+    /// The place in `KINDS`.
+    kind: u64
+    back: bool
+    /// The place in `SAMPLINGS`.
+    sampling: u32
+    by_seq: bool
+    absolute: bool
+    capture: bool
+    sacks: bool
+    /// The stream that is drawn, and how many there are.
+    now: u32
+    streams: u32
+    stream: ui.TextField
+    average: ui.TextField
+    seconds: f64
+    /// Lines that are switched off, by their keys.
+    off: Vec<u64>
+    from: str
+    to: str
+    there: (u64, u64)
+    away: (u64, u64)
+    /// The packets of the stream, by their numbers.
+    packets: vamptap.data.Sheet
+    /// Opened for a packet that is not TCP.
+    other: bool
+    drawn: bool
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Board { Kinds, Sampling, View, Save, Point }
+
+pub enum Act {
+    Graph { act: vamptap.graph.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Kind { id: str, at: ui.Rect }
+    Stream { change: ui.FieldChange }
+    Average { change: ui.FieldChange }
+    /// Return in one of the two fields.
+    Take { stream: bool }
+    /// The next stream, or the one before.
+    Step { by: i64 }
+    Key { id: str }
+}
+
+/// In the order of their keys, 1 to 5.
+const KINDS: [(str, str, str); 5] = [
+    ("rtt", "Round Trip Time", "Round Trip Time"), ("throughput", "Throughput", "Throughput"), ("stevens", "Stevens", "Time / Sequence (Stevens)")
+    ("tcptrace", "tcptrace", "Time / Sequence (tcptrace)"), ("window", "Window Scaling", "Window Scaling")
+]
+const RTT: u64 = 0u64
+const THROUGHPUT: u64 = 1u64
+const TCPTRACE: u64 = 3u64
+const WINDOW: u64 = 4u64
+const SAMPLINGS: [str; 4] = ["All Data Packets", "All Data Packets w/ SACK", "Data Packets matching RTT", "Data Packets matching Karn RTT"]
+/// The lines of the desk that have a switch: key, words, kind.
+const LINES: [(u64, str, u64); 5] = [
+    (9u64, "Segment Length", THROUGHPUT), (10u64, "Throughput", THROUGHPUT), (11u64, "Goodput", THROUGHPUT), (14u64, "Rcv Win", WINDOW), (13u64, "Bytes Out", WINDOW)
+]
+const KEY_THROUGHPUT: u64 = 10u64
+const KEY_GOODPUT: u64 = 11u64
+
+const STRIP_H: f32 = 40.0
+/// The numbers of the menu entries.
+const M_SAVE: u32 = 10u32
+const M_KIND: u32 = 20u32
+const M_SAMPLING: u32 = 30u32
+const M_OWN: u32 = 40u32
+const M_GRAPH: u32 = 100u32
+const FORMS: [(str, str); 4] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg")]
+/// What a menu, a button or a key does here: the words, Wireshark's key, and what it is called.
+const OWN: [(str, str, str); 4] = [("Relative / Absolute Sequence Numbers", "S", "numbers"), ("Switch Direction", "D", "turn"), ("Next Stream", "PgUp", "next"), ("Previous Stream", "PgDown", "before")]
+
+/// Whether such a graph has several lines, so that a legend says something.
+fn many(kind: u64) -> bool { kind == THROUGHPUT || kind == TCPTRACE || kind == WINDOW }
+fn kind_of(name: str) -> u64 { for k in 0u64..KINDS.len() { if KINDS[k].0 == name { return k } }; 2u64 }
+
+pub fn open(about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let comma = about.find(",") ?? about.len()
+    let kind = kind_of(about[0u64..comma])
+    let which = if comma < about.len() { about[comma + 1u64..about.len()].trim() } else { "" }
+    let stream = if which.starts_with("stream:") { which[7u64..which.len()].clone() } else if which.is_empty() { "0" } else { "frame:$which" }
+    let g = vamptap.graph.State.new(.Tcp)
+    g.same_scales = kind == WINDOW
+    g.legend = many(kind)
+    vamptap.windows.Opened {
+        state: State {
+            graph: move g, menu: vamptap.menu.State.new(), board: .Kinds, kind, back: false, sampling: 0u32, by_seq: false, absolute: false, capture: false, sacks: false, now: 0u32, streams: 0u32
+            stream: ui.TextField {}, average: ui.TextField { value: "1" }, seconds: 1.0, off: [KEY_GOODPUT], from: "", to: "", there: (0u64, 0u64), away: (0u64, 0u64)
+            packets: vamptap.data.Sheet.new([]), other: false, drawn: false, trouble: ""
+        }
+        title: KINDS[kind].2.clone(), w: 1000.0, h: 680.0, report: "tcp,graph,${KINDS[kind].0},$stream"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+fn high(here: vamptap.windows.Here) -> f32 { vamptap.fmax(vamptap.window.room(here, 1u32).h - STRIP_H, 0.0) }
+
+/// Where the graph takes its keys.
+fn plot() -> ui.Id { vamptap.graph.focus_id(vamptap.window.inside().child("top").child("graph"), "graph") }
+
+/// Whether any line that is on has a point.
+fn any(s: State) -> bool {
+    for p in s.graph.panes { for c in p.curves { if c.shown && c.line.x.len() > 0u64 { return true } } }
+    false
+}
+
+/// Why there is no line, if there is none: a sentence, and what can be done.
+fn nothing(s: State, here: vamptap.windows.Here) -> (str, str) {
+    if here.file.is_empty() || here.count == 0u32 { return (vamptap.window.none(here, "packets", false), "") }
+    if !s.drawn { return ("Reading the stream …", "") }
+    if s.streams == 0u32 { return (vamptap.window.none(here, "TCP", false), "") }
+    if s.other { return ("This packet is not TCP.", "Type the number of a stream above to see it.") }
+    if any(s) { return ("", "") }
+    if s.there.0 + s.away.0 == 0u64 { return ("Stream ${s.now} has no packets.", "") }
+    for p in s.graph.panes { for c in p.curves { if !c.shown && c.line.x.len() > 0u64 { return ("All lines are switched off.", "The switches below bring them back.") } } }
+    let more = if s.away.1 > 0u64 { "“Switch Direction” shows the other way." } else { "" }
+    if s.there.1 == 0u64 { return ("${s.from} sent no data in this stream.", more) }
+    if s.kind == RTT { return ("Nothing that ${s.from} sent was acknowledged.", more) }
+    ("There is nothing to draw in this direction.", more)
+}
+
+/// What the packet at the pointer is, as Wireshark says it.
+fn whole(s: State, row: u64, column: u64) -> str { vamptap.commas(s.packets.num(row, column).to_u64()) }
+fn packet_at(s: State, frame: u32) -> str {
+    let keys = s.packets.keys
+    let (lo, hi) = (0u64, keys.len())
+    while lo < hi { let m = (lo + hi) / 2u64; if keys[m] < frame.to_u64() { lo = m + 1u64 } else { hi = m } }
+    if lo >= keys.len() || keys[lo] != frame.to_u64() { return s.graph.hint() }
+    "Click to select packet ${vamptap.commas(frame.to_u64())} (${vamptap.graph.trimmed(s.packets.num(lo, 1u64), 6)} s, len ${whole(s, lo, 2u64)}, seq ${whole(s, lo, 3u64)}, ack ${whole(s, lo, 4u64)}, win ${whole(s, lo, 5u64)})"
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let some = s.drawn && s.there.0 + s.away.0 > 0u64 && !here.file.is_empty()
+    if some {
+        let word = if s.graph.grab is .Box { .. } { s.graph.hint() } else if s.graph.found() is .Some(f) && f.frame != 0u32 { packet_at(s, f.frame) } else { "" }
+        if !word.is_empty() { facts.push(word) }
+        else {
+            facts.push("→ ${vamptap.pane.counted(s.there.0, "packet", "packets")}, ${vamptap.files.size(s.there.1)}")
+            facts.push("← ${vamptap.pane.counted(s.away.0, "packet", "packets")}, ${vamptap.files.size(s.away.1)}")
+            facts.push(if s.graph.zooms { "Drag to zoom in" } else { "Point at the graph for its packets" })
+        }
+    }
+    let drawn = any(s) && some
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: [vamptap.window.press("reset", "Reset", drawn), vamptap.window.menu("save", "Save As", drawn)] }
+}
+
+fn pills_of() -> Vec<vamptap.window.Pill> { [vamptap.window.Pill { id: KINDS[k].0.clone(), words: KINDS[k].1.clone() } for k in 0u64..KINDS.len()] }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let h = high(here)
+    if !s.menu.is_open() && !here.file.is_empty() && s.streams > 0u32 {
+        for k in 0u64..KINDS.len() { v.key(.Char { ch: '1' + k.to_u32() }, ui.Mods {}, .Kind { id: KINDS[k].0.clone(), at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }) }
+        v.key(.Char { ch: 's' }, ui.Mods {}, .Key { id: "numbers" })
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Key { id: "turn" })
+        v.key(.PageUp, ui.Mods {}, .Step { by: 1i64 })
+        v.key(.PageDown, ui.Mods {}, .Step { by: -1i64 })
+    }
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        vamptap.window.pills(mut v, "kinds", l, here.w, pills_of(), KINDS[s.kind].0, 232.0, |id, at| -> Act { .Kind { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () { streams(s, here, mut v) })
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+            let (why, more) = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why, more) }
+            else { v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, here.w, h) }) }
+        }
+        strip(s, here, mut v)
+    }, |mut v: ui.View<Act>| -> () {
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+/// At the right of the kinds: which stream.
+fn streams(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = s.streams > 0u32 && s.drawn
+    let quiet = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })
+    v.text("of", "Stream", quiet)
+    vamptap.window.action(mut v, vamptap.window.press("before", "‹", some && s.now > 0u32), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+    v.col("which", ui.Box { w: .Fixed(66.0) }) { mut v =>
+        vamptap.window.field(mut v, "stream", "", s.stream, 66.0, l, |move change| -> Act { .Stream { change } }, wrong_stream(s))
+        v.on_key(.Enter, ui.Mods {}, .Take { stream: true })
+        v.on_key(.Up, ui.Mods {}, .Step { by: 1i64 })
+        v.on_key(.Down, ui.Mods {}, .Step { by: -1i64 })
+    }
+    vamptap.window.action(mut v, vamptap.window.press("next", "›", some && s.now + 1u32 < s.streams), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+    v.text("all", if some { "of ${vamptap.commas(s.streams.to_u64())}" } else { "" }, quiet)
+}
+
+fn typed(s: State) -> Option<u32> {
+    let n = std.num.parse_u32(s.stream.value.replace(",", "").trim()) ?? 0xFFFFFFFFu32
+    if n < s.streams { .Some(n) } else { .None }
+}
+fn wrong_stream(s: State) -> bool { s.drawn && !s.stream.value.is_empty() && typed(s) is .None }
+fn typed_seconds(s: State) -> Option<f64> { let x = std.num.parse_f64(s.average.value.trim()) ?? 0.0; if x > 0.0 && x < 1.0e9 { .Some(x) } else { .None } }
+
+/// Under the graph: the direction, and what this kind of graph can be told.
+fn strip(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = s.drawn && s.there.0 + s.away.0 > 0u64
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed(STRIP_H), align: .Center, gap: 4.0, pad: ui.Insets { left: vamptap.window.SIDE - 8.0, right: vamptap.window.SIDE - 8.0 }, style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        vamptap.window.action(mut v, vamptap.window.press("turn", "Switch Direction", some), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        v.space()
+        for (key, words, kind) in LINES { if kind == s.kind { vamptap.window.action(mut v, vamptap.window.switch("line-$key", words, !s.off.contains(key), some), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) } }
+        if s.kind == RTT {
+            vamptap.window.action(mut v, vamptap.window.menu("sampling", SAMPLINGS[s.sampling.to_u64()], some), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            vamptap.window.action(mut v, vamptap.window.switch("by-seq", "By Sequence Number", s.by_seq, some), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        }
+        if s.kind == TCPTRACE { vamptap.window.action(mut v, vamptap.window.switch("sacks", "Select SACKs", s.sacks, some), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+        if s.kind == THROUGHPUT {
+            let quiet = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR), pad: ui.Insets { left: 6.0, right: 4.0 } })
+            v.text("ma", "MA Window (s)", quiet)
+            v.col("seconds", ui.Box { w: .Fixed(64.0) }) { mut v =>
+                vamptap.window.field(mut v, "average", "", s.average, 64.0, l, |move change| -> Act { .Average { change } }, typed_seconds(s) is .None)
+                v.on_key(.Enter, ui.Mods {}, .Take { stream: false })
+            }
+        }
+        vamptap.window.action(mut v, vamptap.window.menu("view", "View", some), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+    }
+}
+
+fn entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let o: Vec<vamptap.menu.Entry> = []
+    match s.board {
+        .Kinds => { o = kinds(s) }
+        .Sampling => { o = samplings(s) }
+        .Save => { for k in 0u64..FORMS.len() { o.push(vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32())) } }
+        .View | .Point => {
+            for k in 0u64..OWN.len() {
+                let e = vamptap.menu.Entry { words: OWN[k].0.clone(), what: M_OWN + k.to_u32(), key: OWN[k].1.clone() }
+                if k == 0u64 { o.push(move e); o.push(vamptap.menu.line()); continue }
+                if k == 2u64 { e.enabled = s.now + 1u32 < s.streams }
+                if k == 3u64 { e.enabled = s.now > 0u32 }
+                o.push(move e)
+            }
+            o.push(vamptap.menu.line())
+            o.push(vamptap.menu.inside("Graph", kinds(s)))
+            if s.kind == RTT { o.push(vamptap.menu.inside("Sampling", samplings(s))) }
+            o.push(vamptap.menu.line())
+            for e in move s.graph.menu(M_GRAPH) { o.push(move e) }
+        }
+    }
+    o
+}
+fn kinds(s: State) -> Vec<vamptap.menu.Entry> { [vamptap.menu.Entry { words: KINDS[k].2.clone(), what: M_KIND + k.to_u32(), key: "${k + 1u64}", mark: .Dot, on: k == s.kind } for k in 0u64..KINDS.len()] }
+fn samplings(s: State) -> Vec<vamptap.menu.Entry> { [vamptap.menu.Entry { words: SAMPLINGS[k].clone(), what: M_SAMPLING + k.to_u32(), mark: .Dot, on: k == s.sampling.to_u64() } for k in 0u64..SAMPLINGS.len()] }
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+fn tell(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// Switches a line, and keeps that where Wireshark does.
+fn line(mut s: State, key: u64, on: bool) -> Vec<vamptap.windows.Effect> {
+    s.off.retain(|k| k != key)
+    if !on { s.off.push(key) }
+    s.graph.show(key, on)
+    let name = if key == KEY_THROUGHPUT { "gui.tsd_throughput_show" } else if key == KEY_GOODPUT { "gui.tsd_goodput_show" } else { return [] }
+    [.Ask { ask: .Set { name: name.clone(), value: if on { "TRUE" } else { "FALSE" } } }]
+}
+
+fn wants(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, .. } | .Double { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Menu { x, y, .. } => { s.board = .Point; s.menu.open_at(x, y) }
+            .Origin => { s.capture = !s.capture; s.graph.run(.Reset); out.push(tell(here, "capture", flag(s.capture))) }
+            .Numbers => { for e in move own(mut s, here, "numbers") { out.push(move e) } }
+            .Shown { key, on } => { for e in move line(mut s, key, on) { out.push(move e) } }
+        }
+    }
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Graph { act } => { s.graph.hear(move act); wants(mut s, here) }
+        .Foot { id, at } => pressed(mut s, here, id, at)
+        .Kind { id, at } => if id == "more" { s.board = .Kinds; s.menu.open_under(at); [] } else { turn_to(mut s, here, kind_of(id)) }
+        .Stream { change } => { let _ = s.stream.apply_change(change); [] }
+        .Average { change } => {
+            // As in Wireshark, the line follows while the number is typed.
+            let _ = s.average.apply_change(change)
+            average(mut s, here)
+        }
+        .Take { stream } => {
+            let out: Vec<vamptap.windows.Effect> = []
+            if stream { if typed(s) is .Some(n) { out = go_to(mut s, here, n) } else { s.stream = field_of("${s.now}") } }
+            else if typed_seconds(s) is .None { s.average = field_of(vamptap.graph.trimmed(s.seconds, 6)) }
+            out.push(.Focus { id: plot() })
+            out
+        }
+        .Step { by } => step(mut s, here, by)
+        .Key { id } => own(mut s, here, id)
+        .Menu { act } => { let all = entries(s); if s.menu.hear(all, act) is .Some(what) { chosen(mut s, here, what) } else { [] } }
+    }
+}
+
+fn field_of(text: str) -> ui.TextField { ui.TextField { value: text.clone() } }
+
+fn average(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let .Some(x) = typed_seconds(s) else { return [] }
+    if x == s.seconds { return [] }
+    s.seconds = x
+    [tell(here, "average", "$x"), .Ask { ask: .Set { name: "gui.tsd_ma_window_size", value: "$x" } }]
+}
+
+fn turn_to(mut s: State, here: vamptap.windows.Here, kind: u64) -> Vec<vamptap.windows.Effect> {
+    if kind == s.kind { return [] }
+    s.kind = kind
+    s.graph.same_scales = kind == WINDOW
+    s.graph.legend = many(kind)
+    s.graph.run(.Reset)
+    [tell(here, "kind", KINDS[kind].0), title(s), .Focus { id: plot() }]
+}
+
+fn go_to(mut s: State, here: vamptap.windows.Here, n: u32) -> Vec<vamptap.windows.Effect> {
+    s.stream = field_of("$n")
+    if n == s.now && !s.other { return [] }
+    s.now = n
+    s.back = false
+    s.other = false
+    s.graph.run(.Reset)
+    [tell(here, "stream", "$n")]
+}
+
+fn step(mut s: State, here: vamptap.windows.Here, by: i64) -> Vec<vamptap.windows.Effect> {
+    let to = s.now.to_i64() + by
+    if s.streams == 0u32 || to < 0i64 || to >= s.streams.to_i64() { [] } else { go_to(mut s, here, to.to_u32()) }
+}
+
+fn own(mut s: State, here: vamptap.windows.Here, id: str) -> Vec<vamptap.windows.Effect> {
+    match id {
+        "numbers" => { s.absolute = !s.absolute; s.graph.run(.Reset); [tell(here, "numbers", flag(s.absolute))] }
+        "turn" => { s.back = !s.back; s.graph.run(.Reset); [tell(here, "back", flag(s.back))] }
+        "next" => step(mut s, here, 1i64)
+        "before" => step(mut s, here, -1i64)
+        _ => []
+    }
+}
+
+fn pressed(mut s: State, here: vamptap.windows.Here, id: str, at: ui.Rect) -> Vec<vamptap.windows.Effect> {
+    let board: Option<Board> = match id { "sampling" => .Some(.Sampling), "view" => .Some(.View), "save" => .Some(.Save), _ => .None }
+    if board is .Some(b) { s.board = b; s.menu.open_under(at); return [] }
+    if id.starts_with("line-") { let key = std.num.parse_u64(id[5u64..id.len()]) ?? 0u64; let on = s.off.contains(key); return line(mut s, key, on) }
+    match id {
+        "reset" => { s.graph.run(.Reset); [] }
+        "by-seq" => { s.by_seq = !s.by_seq; s.graph.run(.Reset); [tell(here, "by-seq", flag(s.by_seq))] }
+        "sacks" => { s.sacks = !s.sacks; [tell(here, "sacks", flag(s.sacks))] }
+        _ => own(mut s, here, id)
+    }
+}
+
+fn title(s: State) -> vamptap.windows.Effect { .Title { title: KINDS[s.kind].2.clone(), about: if s.from.is_empty() { "" } else { "${s.from} → ${s.to}" } } }
+
+fn chosen(mut s: State, here: vamptap.windows.Here, what: u32) -> Vec<vamptap.windows.Effect> {
+    if what >= M_GRAPH { return if s.graph.chosen(what, M_GRAPH) is .Some(d) { s.graph.run(d); wants(mut s, here) } else { [] } }
+    if what >= M_OWN { return own(mut s, here, OWN[(what - M_OWN).to_u64()].2) }
+    if what >= M_SAMPLING { s.sampling = what - M_SAMPLING; s.graph.run(.Reset); return [tell(here, "sampling", "${s.sampling}")] }
+    if what >= M_KIND { return turn_to(mut s, here, (what - M_KIND).to_u64()) }
+    let form = FORMS[(what - M_SAVE).to_u64()].1
+    let name = "tcp-stream-${s.now}-${KINDS[s.kind].0}.$form"
+    if form == "pdf" { return [.Save { verb: "saved", name, bytes: s.graph.pdf("${KINDS[s.kind].2}: ${s.from} → ${s.to}", here.w, high(here)) }] }
+    [.Picture { verb: "saved", name, of: .Graph { s: s.graph.clone() }, w: here.w, h: high(here) }]
+}
+
+// ----------------------------------------------------------------------------
+// What the desk says
+// ----------------------------------------------------------------------------
+
+fn pair(text: str) -> (u64, u64) {
+    let sp = text.find(" ") ?? text.len()
+    (std.num.parse_u64(text[0u64..sp]) ?? 0u64, if sp < text.len() { std.num.parse_u64(text[sp + 1u64..text.len()]) ?? 0u64 } else { 0u64 })
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => match move body {
+            .Graph { of } => {
+                let keys: Vec<u64> = [x.key for x in of.series]
+                s.graph.put(0u64, move of)
+                for key in keys { s.graph.show(key, !s.off.contains(key)) }
+                s.trouble = ""
+            }
+            .Form { of } => {
+                let first = !s.drawn
+                s.drawn = true
+                let stream = std.num.parse_u32(vamptap.desk.fact_of(of, "stream")) ?? 0u32
+                s.streams = std.num.parse_u32(vamptap.desk.fact_of(of, "streams")) ?? 0u32
+                s.other = stream == 0xFFFFFFFFu32
+                if s.other { stream = 0u32 }
+                if first || stream != s.now { s.stream = field_of(if s.other || s.streams == 0u32 { "" } else { "$stream" }) }
+                s.now = stream
+                s.from = vamptap.desk.fact_of(of, "from")
+                s.to = vamptap.desk.fact_of(of, "to")
+                s.there = pair(vamptap.desk.fact_of(of, "there"))
+                s.away = pair(vamptap.desk.fact_of(of, "back"))
+                s.graph.origin_ns = std.num.parse_i64(vamptap.desk.fact_of(of, "origin")) ?? 0i64
+                s.graph.zone_s = std.num.parse_i32(vamptap.desk.fact_of(of, "zone")) ?? 0i32
+                return if first { [title(s), .Focus { id: plot() }] } else { [title(s)] }
+            }
+            .Sheet { of } => { s.packets = move of }
+            _ => {}
+        }
+        .Settings { of } => {
+            let out: Vec<vamptap.windows.Effect> = []
+            for one in of {
+                let on = one.value.starts_with("T") || one.value.starts_with("t") || one.value == "1"
+                let key = if one.name == "gui.tsd_throughput_show" { KEY_THROUGHPUT } else if one.name == "gui.tsd_goodput_show" { KEY_GOODPUT } else { 0u64 }
+                if key != 0u64 && s.off.contains(key) == on { s.off.retain(|k| k != key); if !on { s.off.push(key) }; s.graph.show(key, on) }
+                let x = if one.name == "gui.tsd_ma_window_size" { std.num.parse_f64(one.value) ?? 0.0 } else { 0.0 }
+                if x > 0.0 && x != s.seconds {
+                    s.seconds = x
+                    s.average = field_of(vamptap.graph.trimmed(x, 6))
+                    out.push(tell(here, "average", "$x"))
+                }
+            }
+            return out
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+/// A client that sends 40 pieces of 100 bytes, each acknowledged after 20 ms; packets 11, 12, 13 and so on.
+fn made_up(b: vamptap.windows.Bench, kind: vamptap.desk.TcpKind, back: bool = false, stream: str = "3") -> Vec<vamptap.desk.Told> {
+    let segs: Vec<vamptap.desk.TcpSeg> = []
+    let sheet = vamptap.data.Sheet.new([vamptap.data.Column { id: id.clone(), title: id.clone() } for id in ["num", "time", "len", "seq", "ack", "win"]])
+    for k in 0u32..80u32 {
+        let sends = k % 2u32 == 0u32
+        let s = vamptap.desk.TcpSeg {
+            ts: 5.0 + (k / 2u32).to_f64() * 0.1 + if sends { 0.0 } else { 0.02 }, num: 11u32 + k, seq: if sends { 1u32 + k * 50u32 } else { 1u32 }, ack: if sends { 1u32 } else { 51u32 + k * 50u32 }, raw: 0u32, raw_ack: 0u32
+            win: 8000u32, len: if sends { 100u32 } else { 0u32 }, flags: 16u32, on: sends != back, karn: false, sacks: 0u64, left: [0u32, 0u32, 0u32, 0u32], right: [0u32, 0u32, 0u32, 0u32]
+        }
+        sheet.add(s.num.to_u64())
+        let c = 0u64
+        for x in [s.num.to_f64(), s.ts, s.len.to_f64(), s.seq.to_f64(), s.ack.to_f64(), s.win.to_f64()] { sheet.push_num(c, x); c += 1u64 }
+        segs.push(move s)
+    }
+    let facts: Vec<vamptap.data.Item> = []
+    let (one, two) = ("10.0.0.1:4000", "10.0.0.2:80")
+    for (id, value) in [
+        ("stream", stream.clone()), ("streams", "12"), ("from", if back { two.clone() } else { one.clone() }), ("to", if back { one.clone() } else { two.clone() })
+        ("there", if back { "40 0" } else { "40 4000" }), ("back", if back { "40 4000" } else { "40 0" }), ("origin", "0"), ("zone", "0")
+    ] { facts.push(vamptap.desk.fact_item(id, value)) }
+    [
+        .Body { win: b.id, rev: 1u64, part: 0u16, body: .Graph { of: vamptap.desk.tcp_lines(segs, vamptap.desk.TcpLook { kind }) } }
+        .Body { win: b.id, rev: 1u64, part: 1u16, body: .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } } }, .Body { win: b.id, rev: 1u64, part: 2u16, body: .Sheet { of: move sheet } }
+    ]
+}
+
+fn ready(about: str, kind: vamptap.desk.TcpKind) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.TcpGraphs, about)
+    for t in move made_up(b, kind) { b.told(move t) }
+    b
+}
+/// What the desk was asked to do last.
+fn last(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { out = "$verb $value" } }
+    out
+}
+fn kept(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Set { name, value } { out = "$name $value" } }
+    out
+}
+fn at_strip(name: str) -> ui.Id { vamptap.window.inside().child("strip").child("act-$name") }
+
+test "it opens for a packet, and says who talks to whom" {
+    let b = ready("tcptrace,14", .Tcptrace)
+    assert b.asked("tcp,graph,tcptrace,frame:14")
+    assert b.shows("Time / Sequence (tcptrace)") && b.shows("10.0.0.1:4000 → 10.0.0.2:80")
+    assert b.shows("→ 40 packets, 4 kB") && b.shows("of 12") && b.shows("Select SACKs")
+    b.click(500.0, 300.0)
+    assert b.went_to() is .Some(frame) && frame > 30u32 && frame < 70u32
+    assert b.shows("Click to select packet") && b.shows("win 8,000")
+}
+
+test "the keys are those of Wireshark" {
+    let b = ready("stevens", .Stevens)
+    let keys: [(u32, str); 9] = [('1', "kind rtt"), ('2', "kind throughput"), ('4', "kind tcptrace"), ('5', "kind window"), ('3', "kind stevens"), ('d', "back 1"), ('d', "back 0"), ('s', "numbers 1"), ('t', "capture 1")]
+    for (ch, said) in keys {
+        b.press(.Char { ch })
+        assert last(b) == said
+    }
+    b.press(.PageUp)
+    assert last(b) == "stream 4"
+    b.press(.PageDown)
+    assert last(b) == "stream 3"
+}
+
+test "a stream is typed" {
+    let b = ready("stevens", .Stevens)
+    let field = vamptap.window.inside().child("kinds").child("which").child("stream")
+    assert b.hit(field)
+    let before = last(b)
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    // Figures in the field are not the keys of the graphs.
+    b.press(.Char { ch: '1' })
+    b.press(.Char { ch: '1' })
+    assert last(b) == before
+    for w in b.wins.list { if w.screen is .TcpGraphs { s } { assert s.stream.value == "11" } }
+    b.press(.Enter)
+    assert last(b) == "stream 11"
+    b.press(.Char { ch: '1' })
+    assert last(b) == "kind rtt"
+}
+
+test "the lines of the throughput have switches that are kept" {
+    let b = ready("throughput", .Throughput)
+    assert b.shows("Goodput") && b.shows("MA Window (s)")
+    assert b.hit(at_strip("line-11"))
+    assert kept(b) == "gui.tsd_goodput_show TRUE"
+    assert b.hit(at_strip("line-10"))
+    assert kept(b) == "gui.tsd_throughput_show FALSE"
+    assert b.hit(vamptap.window.inside().child("strip").child("seconds").child("average"))
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    b.type("0.5")
+    assert last(b) == "average 0.5" && kept(b) == "gui.tsd_ma_window_size 0.5"
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.tsd_ma_window_size", value: "2.000000" }] })
+    assert last(b) == "average 2.0"
+}
+
+test "round trip times are taken in four ways" {
+    let b = ready("rtt", .Rtt)
+    assert b.hit(at_strip("by-seq"))
+    assert last(b) == "by-seq 1"
+    assert b.hit(at_strip("sampling"))
+    assert b.shows("Data Packets matching Karn RTT")
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert last(b).starts_with("sampling ")
+}
+
+test "why there is nothing is said in a sentence" {
+    let b = vamptap.windows.Bench.open(.TcpGraphs, "stevens")
+    for t in move made_up(b, .Rtt, true) { b.told(move t) }
+    assert b.shows("10.0.0.2:80 sent no data in this stream.") && b.shows("shows the other way")
+    let c = vamptap.windows.Bench.open(.TcpGraphs, "rtt,5")
+    for t in move made_up(c, .Rtt, true, "4294967295") { c.told(move t) }
+    assert c.shows("This packet is not TCP.")
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .TcpGraphs, "")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+}
+
+test "it is saved as a page, with the stream in its name" {
+    let b = ready("window", .Window)
+    assert b.act("save")
+    b.press(.Down)
+    b.press(.Enter)
+    let name = ""
+    for e in b.did { if e is .Save { name: n, bytes, .. } { name = n.clone(); assert bytes.len() > 1000u64 } }
+    assert name == "tcp-stream-3-window.pdf"
+}

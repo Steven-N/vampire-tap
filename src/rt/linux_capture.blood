@@ -1,0 +1,402 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Linux AF_PACKET live capture PAL, struct encoders, and capability probing
+// ============================================================================
+//
+// All host kernel ABI constants below match Linux UAPI headers on 64-bit little-endian
+// targets (x86_64 and aarch64): <linux/if_packet.h>, <linux/if_ether.h>, <linux/if_arp.h>,
+// <linux/filter.h>, <linux/sockios.h>, <asm-generic/socket.h>.
+//
+// Pure struct/header encoders and /proc/self/status parsers compile and run on every OS
+// for deterministic cross-platform unit testing. Live syscalls are guarded by `std.os.linux()`
+// so macOS paths never issue Linux-only socket/ioctl requests.
+
+pub const LINUX_AF_PACKET: i32 = 17i32
+pub const LINUX_SOCK_DGRAM: i32 = 2i32
+pub const LINUX_SOCK_RAW: i32 = 3i32
+/// `ETH_P_ALL` in host byte order (`0x0003`) and network byte order (`htons(0x0003)`).
+pub const LINUX_ETH_P_ALL: u16 = 0x0003u16
+pub const LINUX_ETH_P_ALL_NET: i32 = 0x0300i32
+
+pub const LINUX_SOL_SOCKET: i32 = 1i32
+pub const LINUX_SO_RCVBUF: i32 = 8i32
+pub const LINUX_SO_ATTACH_FILTER: i32 = 26i32
+pub const LINUX_SO_DETACH_FILTER: i32 = 27i32
+
+pub const LINUX_SOL_PACKET: i32 = 263i32
+pub const LINUX_PACKET_ADD_MEMBERSHIP: i32 = 1i32
+pub const LINUX_PACKET_DROP_MEMBERSHIP: i32 = 2i32
+pub const LINUX_PACKET_STATISTICS: i32 = 6i32
+pub const LINUX_PACKET_MR_PROMISC: u16 = 1u16
+
+pub const LINUX_MSG_TRUNC: i32 = 0x20i32
+pub const LINUX_MSG_DONTWAIT: i32 = 0x40i32
+
+pub const LINUX_SIOCGSTAMP: u32 = 0x8906u32
+pub const LINUX_SIOCGSTAMPNS: u32 = 0x8907u32
+pub const LINUX_SIOCGIFFLAGS: u32 = 0x8913u32
+pub const LINUX_SIOCGIFADDR: u32 = 0x8915u32
+pub const LINUX_SIOCGIFNETMASK: u32 = 0x891bu32
+pub const LINUX_SIOCGIFMTU: u32 = 0x8921u32
+pub const LINUX_SIOCGIFHWADDR: u32 = 0x8927u32
+pub const LINUX_SIOCGIFINDEX: u32 = 0x8933u32
+
+pub const LINUX_IFF_UP: u16 = 0x0001u16
+pub const LINUX_IFF_LOOPBACK: u16 = 0x0008u16
+pub const LINUX_IFF_RUNNING: u16 = 0x0040u16
+
+pub const LINUX_ARPHRD_ETHER: u16 = 1u16
+pub const LINUX_ARPHRD_PPP: u16 = 512u16
+pub const LINUX_ARPHRD_RAWIP: u16 = 519u16
+pub const LINUX_ARPHRD_LOOPBACK: u16 = 772u16
+pub const LINUX_ARPHRD_IEEE80211: u16 = 801u16
+pub const LINUX_ARPHRD_IEEE80211_RADIOTAP: u16 = 803u16
+pub const LINUX_ARPHRD_NONE: u16 = 0xfffeu16
+pub const LINUX_ARPHRD_VOID: u16 = 0xffffu16
+
+pub const LINUX_DLT_EN10MB: i32 = 1i32
+pub const LINUX_DLT_RAW: i32 = 12i32
+pub const LINUX_DLT_IEEE802_11: i32 = 105i32
+pub const LINUX_DLT_LINUX_SLL: i32 = 113i32
+pub const LINUX_DLT_IEEE802_11_RADIO: i32 = 127i32
+
+pub const LINUX_PACKET_HOST: u8 = 0u8
+pub const LINUX_PACKET_BROADCAST: u8 = 1u8
+pub const LINUX_PACKET_MULTICAST: u8 = 2u8
+pub const LINUX_PACKET_OTHERHOST: u8 = 3u8
+pub const LINUX_PACKET_OUTGOING: u8 = 4u8
+
+pub const LINUX_CAP_NET_ADMIN_BIT: u32 = 12u32
+pub const LINUX_CAP_NET_RAW_BIT: u32 = 13u32
+
+pub const LINUX_SOCKADDR_LL_LEN: u64 = 20u64
+pub const LINUX_PACKET_MREQ_LEN: u64 = 16u64
+pub const LINUX_SOCK_FPROG_LEN: u64 = 16u64
+pub const LINUX_IFREQ_LEN: u64 = 40u64
+pub const LINUX_SLL_HDR_LEN: u32 = 16u32
+pub const LINUX_BPF_MAXINSNS: u32 = 4096u32
+
+/// Decoded Linux `struct sockaddr_ll`. `protocol` is stored in host byte order (e.g. `0x0800` for IPv4).
+@derive(Copy, Eq)
+pub struct LinuxSockAddrLL {
+    pub family: u16 = 0u16
+    pub protocol: u16 = 0u16
+    pub ifindex: i32 = 0i32
+    pub hatype: u16 = 0u16
+    pub pkttype: u8 = 0u8
+    pub halen: u8 = 0u8
+    pub addr: [u8; 8] = [0u8; 8]
+}
+
+// ---------------------------------------------------------------------------
+// Pure struct encoders and decoders
+// ---------------------------------------------------------------------------
+
+/// Encodes a raw 20-byte Linux `struct sockaddr_ll` (host layout).
+pub fn encode_sockaddr_ll_host(protocol_host: u16, ifindex: i32) -> [u8; 20] {
+    let b = [0u8; 20]
+    std.bytes.store_u16_le_slice(mut b[0..20], 0u64, LINUX_AF_PACKET.to_u16())
+    b[2] = (protocol_host >> 8u16).to_u8()
+    b[3] = (protocol_host & 0xffu16).to_u8()
+    std.bytes.store_u32_le_slice(mut b[0..20], 4u64, ifindex.to_u32())
+    b
+}
+
+/// Encodes a 20-byte `sockaddr_ll` in `rt.Os.bind`'s macOS-envelope convention:
+/// byte 0 = length (20), byte 1 = family (`AF_PACKET = 17`), bytes 2..4 = big-endian protocol,
+/// bytes 4..8 = little-endian `sll_ifindex`, bytes 8..20 = zero.
+/// On Linux, `host_address()` rewrites bytes 0..2 to `[17, 0]` (`sll_family = AF_PACKET`) while
+/// preserving bytes 2..20 verbatim.
+pub fn encode_sockaddr_ll_for_bind(protocol_host: u16, ifindex: i32) -> [u8; 20] {
+    let b = [0u8; 20]
+    b[0] = 20u8
+    b[1] = LINUX_AF_PACKET.to_u8()
+    b[2] = (protocol_host >> 8u16).to_u8()
+    b[3] = (protocol_host & 0xffu16).to_u8()
+    std.bytes.store_u32_le_slice(mut b[0..20], 4u64, ifindex.to_u32())
+    b
+}
+
+/// Decodes raw host `struct sockaddr_ll` bytes returned by Linux `recvfrom(2)`.
+/// Accepts lengths `>= 12` because Linux kernels may set `msg_namelen = 12 + sll_halen` (e.g. 18 for Ethernet).
+pub fn decode_sockaddr_ll(raw: [u8]) -> Option<LinuxSockAddrLL> {
+    if raw.len() < 12u64 { return .None }
+    let family = raw[0..12].load_u16_le(0u64)
+    let protocol = (raw[2].to_u16() << 8u16) | raw[3].to_u16()
+    let ifindex = raw[0..12].load_i32_le(4u64)
+    let hatype = raw[0..12].load_u16_le(8u64)
+    let pkttype = raw[10]
+    let halen = std.num.min(raw[11], 8u8)
+    let addr = [0u8; 8]
+    let avail = std.num.min(halen.to_u64(), raw.len() - 12u64)
+    for i in 0u64..avail { addr[i] = raw[12u64 + i] }
+    .Some(LinuxSockAddrLL { family, protocol, ifindex, hatype, pkttype, halen, addr })
+}
+
+/// Encodes a 16-byte Linux `struct packet_mreq` for `PACKET_ADD_MEMBERSHIP` / `PACKET_DROP_MEMBERSHIP`.
+pub fn encode_packet_mreq(ifindex: i32, mr_type: u16) -> [u8; 16] {
+    let b = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut b[0..16], 0u64, ifindex.to_u32())
+    std.bytes.store_u16_le_slice(mut b[0..16], 4u64, mr_type)
+    b
+}
+
+/// Encodes a 16-byte 64-bit Linux `struct sock_fprog { u16 len; u8 pad[6]; u64 filter_ptr; }`.
+pub fn encode_sock_fprog(insn_count: u16, filter_ptr: u64) -> [u8; 16] {
+    let b = [0u8; 16]
+    std.bytes.store_u16_le_slice(mut b[0..16], 0u64, insn_count)
+    std.bytes.store_u64_le_slice(mut b[0..16], 8u64, filter_ptr)
+    b
+}
+
+/// Encodes an interface name (`1..=15` bytes, no embedded NUL) into a 40-byte Linux `struct ifreq`.
+pub fn encode_ifreq_name(name: [u8]) -> Option<[u8; 40]> {
+    if name.len() == 0u64 || name.len() >= 16u64 { return .None }
+    let req = [0u8; 40]
+    for i in 0u64..name.len() {
+        if name[i] == 0u8 { return .None }
+        req[i] = name[i]
+    }
+    .Some(req)
+}
+
+/// Translates a libpcap `struct bpf_program` (`bf_len` instructions of 8 bytes at `bf_insns` in `Cx`
+/// memory) into a contiguous Linux `struct sock_filter[]` byte buffer.
+/// Returns `.None` if empty, null, out-of-bounds, or exceeding `LINUX_BPF_MAXINSNS` (4096).
+@overflow(wrap)
+pub fn translate_bpf_program_insns(c: Cx, bf_len: u32, bf_insns: u32) -> Option<Vec<u8>> {
+    if bf_len == 0u32 || bf_len > LINUX_BPF_MAXINSNS || bf_insns < RT_LO { return .None }
+    let bytes = bf_len.to_u64() * 8u64
+    let start = bf_insns.to_u64()
+    if start + bytes > c.brk { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(c.m[start..start + bytes])
+    .Some(out)
+}
+
+/// Maps a Linux `ARPHRD_*` hardware type to `(dlt, cooked_dgram)`.
+/// Interfaces whose native framing is Ethernet, loopback, raw IP, or 802.11 use `SOCK_RAW` directly;
+/// unknown or non-standard link types use `SOCK_DGRAM` with `DLT_LINUX_SLL` cooked headers.
+pub fn map_arphrd_to_dlt(arphrd: u16) -> (i32, bool) {
+    match arphrd {
+        LINUX_ARPHRD_ETHER | LINUX_ARPHRD_LOOPBACK => (LINUX_DLT_EN10MB, false)
+        LINUX_ARPHRD_NONE | LINUX_ARPHRD_RAWIP | LINUX_ARPHRD_PPP => (LINUX_DLT_RAW, false)
+        LINUX_ARPHRD_IEEE80211 => (LINUX_DLT_IEEE802_11, false)
+        LINUX_ARPHRD_IEEE80211_RADIOTAP => (LINUX_DLT_IEEE802_11_RADIO, false)
+        _ => (LINUX_DLT_LINUX_SLL, true)
+    }
+}
+
+/// Encodes the 16-byte `DLT_LINUX_SLL` (LINKTYPE_LINUX_SLL = 113) pseudo-header from `sockaddr_ll`.
+/// Layout (all multi-byte fields big-endian):
+///   0..2   packet type (0..4)
+///   2..4   ARPHRD_* link-layer address type
+///   4..6   link-layer address length (0..8)
+///   6..14  link-layer address (zero-padded to 8 bytes)
+///   14..16 protocol (Ethernet type)
+pub fn encode_linux_sll_header(sll: LinuxSockAddrLL) -> [u8; 16] {
+    let h = [0u8; 16]
+    h[0] = 0u8
+    h[1] = sll.pkttype
+    h[2] = (sll.hatype >> 8u16).to_u8()
+    h[3] = (sll.hatype & 0xffu16).to_u8()
+    let halen = std.num.min(sll.halen, 8u8)
+    h[4] = 0u8
+    h[5] = halen
+    for i in 0u64..halen.to_u64() { h[6u64 + i] = sll.addr[i] }
+    h[14] = (sll.protocol >> 8u16).to_u8()
+    h[15] = (sll.protocol & 0xffu16).to_u8()
+    h
+}
+
+/// Decodes Linux `struct tpacket_stats { u32 tp_packets, u32 tp_drops }` (8 bytes, LE).
+pub fn decode_tpacket_stats(raw: [u8]) -> Option<(u32, u32)> {
+    if raw.len() < 8u64 { return .None }
+    .Some((raw[0..8].load_u32_le(0u64), raw[0..8].load_u32_le(4u64)))
+}
+
+/// Parses the hexadecimal `CapEff:` bitmask from Linux `/proc/self/status`.
+pub fn parse_proc_status_cap_eff(data: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < data.len() {
+        let end = std.bytes.find_byte(data, i, data.len(), '\n')
+        if end - i >= 7u64 && data[i..i + 7u64].eq(b"CapEff:") {
+            let p = i + 7u64
+            while p < end && (data[p] == ' ' || data[p] == '\t') { p += 1u64 }
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while p < end {
+                let b = data[p]
+                let d: u64 = if b >= '0' && b <= '9' {
+                    (b - '0').to_u64()
+                } else if b >= 'a' && b <= 'f' {
+                    (b - 'a').to_u64() + 10u64
+                } else if b >= 'A' && b <= 'F' {
+                    (b - 'A').to_u64() + 10u64
+                } else {
+                    break
+                }
+                if digits >= 16u64 { return .None }
+                val = (val << 4u64) | d
+                digits += 1u64
+                p += 1u64
+            }
+            while p < end && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r') { p += 1u64 }
+            if digits > 0u64 && p == end { return .Some(val) }
+            return .None
+        }
+        i = if end < data.len() { end + 1u64 } else { data.len() }
+    }
+    .None
+}
+
+/// True if a Linux `CapEff` bitmask includes `CAP_NET_RAW` (bit 13).
+pub fn cap_eff_has_net_raw(cap_eff: u64) -> bool { (cap_eff & (1u64 << LINUX_CAP_NET_RAW_BIT.to_u64())) != 0u64 }
+/// True if a Linux `CapEff` bitmask includes `CAP_NET_ADMIN` (bit 12).
+pub fn cap_eff_has_net_admin(cap_eff: u64) -> bool { (cap_eff & (1u64 << LINUX_CAP_NET_ADMIN_BIT.to_u64())) != 0u64 }
+
+// ---------------------------------------------------------------------------
+// Live Linux AF_PACKET / ioctl / setsockopt PAL (target-guarded)
+// ---------------------------------------------------------------------------
+
+/// Probes whether this process can open a Linux `AF_PACKET` `SOCK_RAW` socket right now.
+/// Returns `0` when permitted, or a negative macOS-normalized errno (`-EPERM`, `-EACCES`, `-ENOSYS`).
+pub fn linux_probe_packet_capture() -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let fd = Os.socket(LINUX_AF_PACKET, LINUX_SOCK_RAW, LINUX_ETH_P_ALL_NET)
+    if fd >= 0i32 {
+        let _ = Os.close(fd)
+        return 0i32
+    }
+    fd
+}
+
+/// Reads and parses `CapEff` from `/proc/self/status` on Linux; `.None` on non-Linux hosts.
+pub fn linux_read_cap_eff() -> Option<u64> needs { Os } {
+    if !std.os.linux() { return .None }
+    let data = read_all(b"/proc/self/status", 65536u64)
+    parse_proc_status_cap_eff(data.view_of())
+}
+
+/// Opens a Linux `AF_PACKET` socket (`SOCK_RAW` or `SOCK_DGRAM` when `cooked` is true).
+pub fn linux_open_packet_socket(cooked: bool) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    Os.socket(LINUX_AF_PACKET, if cooked { LINUX_SOCK_DGRAM } else { LINUX_SOCK_RAW }, LINUX_ETH_P_ALL_NET)
+}
+
+/// Resolves an interface name to its Linux `ifindex` via `SIOCGIFINDEX`.
+pub fn linux_if_index(fd: i32, name: [u8]) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let req = encode_ifreq_name(name) ?? return 0i32 - EINVAL
+    let none = [0u8]
+    let r = Os.ioctl(fd, LINUX_SIOCGIFINDEX, mut req[0..40], 0u64, mut none[0..0])
+    if r < 0i32 { return r }
+    req[0..40].load_i32_le(16u64)
+}
+
+/// Queries the Linux `ARPHRD_*` hardware type for `name` via `SIOCGIFHWADDR`.
+/// Returns `0..=65535` on success, or negative errno on error.
+pub fn linux_if_hwaddr_type(fd: i32, name: [u8]) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let req = encode_ifreq_name(name) ?? return 0i32 - EINVAL
+    let none = [0u8]
+    let r = Os.ioctl(fd, LINUX_SIOCGIFHWADDR, mut req[0..40], 0u64, mut none[0..0])
+    if r < 0i32 { return r }
+    req[0..40].load_u16_le(16u64).to_i32()
+}
+
+/// Queries Linux `IFF_*` flags for `name` via `SIOCGIFFLAGS`.
+/// Returns `0..=65535` on success, or negative errno on error.
+pub fn linux_if_flags(fd: i32, name: [u8]) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let req = encode_ifreq_name(name) ?? return 0i32 - EINVAL
+    let none = [0u8]
+    let r = Os.ioctl(fd, LINUX_SIOCGIFFLAGS, mut req[0..40], 0u64, mut none[0..0])
+    if r < 0i32 { return r }
+    req[0..40].load_u16_le(16u64).to_i32()
+}
+
+/// Binds an `AF_PACKET` socket to `ifindex` (`0` = `"any"` pseudo-device) for `protocol_host`.
+pub fn linux_bind_packet(fd: i32, protocol_host: u16, ifindex: i32) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let addr = encode_sockaddr_ll_for_bind(protocol_host, ifindex)
+    Os.bind(fd, addr[0..20])
+}
+
+/// Enables or disables promiscuous mode on `ifindex` via `SOL_PACKET` `PACKET_{ADD,DROP}_MEMBERSHIP`.
+pub fn linux_set_promisc(fd: i32, ifindex: i32, enable: bool) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    if ifindex <= 0i32 { return 0i32 - EINVAL }
+    let mreq = encode_packet_mreq(ifindex, LINUX_PACKET_MR_PROMISC)
+    Os.set_option_bytes(fd, LINUX_SOL_PACKET, if enable { LINUX_PACKET_ADD_MEMBERSHIP } else { LINUX_PACKET_DROP_MEMBERSHIP }, mreq[0..16], 0u64, b"")
+}
+
+/// Sets `SO_RCVBUF` on a Linux socket.
+pub fn linux_set_rcvbuf(fd: i32, size: i32) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    if size <= 0i32 { return 0i32 - EINVAL }
+    let b = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b[0..4], 0u64, size.to_u32())
+    Os.set_option_bytes(fd, LINUX_SOL_SOCKET, LINUX_SO_RCVBUF, b[0..4], 0u64, b"")
+}
+
+/// Attaches a classic BPF filter (`struct sock_filter[]` bytes) to a Linux socket via `SO_ATTACH_FILTER`.
+pub fn linux_attach_bpf(fd: i32, insns: [u8]) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    if insns.len() < 8u64 || (insns.len() % 8u64) != 0u64 { return 0i32 - EINVAL }
+    let count = insns.len() / 8u64
+    if count > LINUX_BPF_MAXINSNS.to_u64() { return 0i32 - EINVAL }
+    let fprog = encode_sock_fprog(count.to_u16(), 0u64)
+    Os.set_option_bytes(fd, LINUX_SOL_SOCKET, LINUX_SO_ATTACH_FILTER, fprog[0..16], 8u64, insns)
+}
+
+/// Detaches any kernel BPF filter from a Linux socket via `SO_DETACH_FILTER`.
+pub fn linux_detach_bpf(fd: i32) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let dummy = [0u8; 4]
+    Os.set_option_bytes(fd, LINUX_SOL_SOCKET, LINUX_SO_DETACH_FILTER, dummy[0..4], 0u64, b"")
+}
+
+/// Queries and resets kernel `AF_PACKET` statistics (`PACKET_STATISTICS`).
+/// Returns `0` on success (writing delta counts into `packets` and `drops`), or negative errno.
+pub fn linux_packet_stats(fd: i32, mut packets: u32, mut drops: u32) -> i32 needs { Os } {
+    if !std.os.linux() { return 0i32 - ENOSYS }
+    let raw: Vec<u8> = []
+    let r = Os.option(fd, LINUX_SOL_PACKET, LINUX_PACKET_STATISTICS, mut raw)
+    if r < 0i32 { return r }
+    match decode_tpacket_stats(raw.view_of()) {
+        .Some(pair) => { packets = pair.0; drops = pair.1; 0i32 }
+        .None => 0i32 - EIO
+    }
+}
+
+/// Reads the arrival timestamp of the last packet from `fd` via `SIOCGSTAMP` / `SIOCGSTAMPNS`,
+/// falling back to wall-clock time (`Os.now()`) when unavailable.
+@overflow(wrap)
+pub fn linux_socket_timestamp(fd: i32, nano: bool) -> (i64, i32) needs { Os } {
+    if std.os.linux() {
+        let tv = [0u8; 16]
+        let none = [0u8]
+        let req = if nano { LINUX_SIOCGSTAMPNS } else { LINUX_SIOCGSTAMP }
+        let r = Os.ioctl(fd, req, mut tv[0..16], 0u64, mut none[0..0])
+        if r >= 0i32 {
+            let sec = tv[0..16].load_i64_le(0u64)
+            let sub = tv[0..16].load_i64_le(8u64)
+            if sec > 0i64 { return (sec, sub.to_i32()) }
+        }
+    }
+    let ns = Os.now()
+    let sec = floor_div(ns, 1000000000i64)
+    let rem = ns - sec * 1000000000i64
+    (sec, if nano { rem.to_i32() } else { (rem / 1000i64).to_i32() })
+}
+
+/// Receives a single packet on a Linux `AF_PACKET` socket with host flags and raw `sockaddr_ll`.
+pub fn linux_recv_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64 needs { Os } {
+    if !std.os.linux() { return 0i64 - ENOSYS.to_i64() }
+    Os.recv_packet(fd, mut into, flags, mut from)
+}

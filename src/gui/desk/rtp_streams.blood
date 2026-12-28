@@ -1,0 +1,310 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// RTP streams, counted by Wireshark's ui/tap-rtp-common.c and ui/rtp_stream.c; the columns of ui/qt/rtp_stream_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Copyright 2003, Alcatel Business Systems; by Lars Ruoff
+//
+// Screen: src/gui/screen/rtp_streams.blood. Ledger: D-TEL-68 to 86.
+
+namespace vamptap.desk
+
+// ============================================================================
+// Voice and video streams: `rtp,streams[,FILTER]`
+// ============================================================================
+//
+// One row for each stream, in the order they begin. The key of a row is made of the stream's addresses, ports and SSRC
+// ([[stream_key]]), so it is the same in every report and with every filter; `rtp,analysis`, `rtp,player` and `voip` use it too.
+//
+// The note says which streams run between the same two ends: for each row two numbers `a:b`. The stream of row x goes the
+// other way than that of row y if the `a` of x is the `b` of y.
+//
+//     shown      value: 1 to count only the packets shown
+//     absolute   value: 1 for the time of day instead of the time since the first packet
+//     filter     answers with a filter for the streams
+//     mark       answers with the numbers of all their packets, a space between: the window asks `Ask.Mark` for them
+//     setup      answers with the number of the packet that set up the first of them
+//     export     value: a path. Writes the first of them as rtpdump, and answers with the path
+
+const RTP_SHOWN: u32 = 2
+const RTP_ABSOLUTE: u32 = 4
+/// C's TL_LIMIT_TO_DISPLAY_FILTER.
+const TAP_LIMIT: u32 = 0x40
+
+fn rtp_streams_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if r.filter.is_empty() { r.filter = cut_at_comma(args).1 }
+    r.data = c.g_malloc0(ws.at_of.size_rtpstream_tapinfo_t)?
+    c.set_u32(r.data + ws.at_of.rtpstream_tapinfo_t_tap_mark_packet, ws.f.cb_rtp_mark)
+    // As in Wireshark's window: with a display filter only what it shows is counted at first.
+    if c.u32(CF + ws.at_of.capture_file_dfilter) != 0 { r.flags = RTP_SHOWN }
+    streams_listen(mut c, mut r)?
+}
+priv fn streams_listen(mut c: rt.Cx, mut r: Report) -> str needs { rt.World } fails { rt.Thrown } {
+    let e = listen_rtp(mut c, mut r, if (r.flags & RTP_SHOWN) != 0 { TAP_LIMIT } else { 0u32 })?
+    c.set_bool(r.data + ws.at_of.rtpstream_tapinfo_t_apply_display_filter, (r.flags & RTP_SHOWN) != 0)
+    // C's own functions look here before they save and mark.
+    c.set_bool(r.data + ws.at_of.rtpstream_tapinfo_t_is_registered, e.is_empty())
+    e
+}
+/// Lets C count the streams in `r.data`.
+fn listen_rtp(mut c: rt.Cx, mut r: Report, flags: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let tap = give_text(mut c, "rtp")
+    let e = listen(mut c, mut r, tap, flags, ws.f.rtpstream_reset_cb, ws.f.rtpstream_packet_cb)?
+    c.free(tap)
+    e
+}
+
+fn rtp_streams_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    c.rtpstream_reset(r.data)?
+    c.g_free(r.data)?
+}
+
+/// The numbers of packets of the streams that C was asked to mark, in `tap_data`: a GArray.
+pub fn rt.Cx.cb_rtp_mark(mut c: rt.Cx, tapinfo: u32, fd: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.g_array_append_vals(c.u32(tapinfo + ws.at_of.rtpstream_tapinfo_t_tap_data), fd + ws.at_of.frame_data_num, 1)?
+}
+
+// ---------------------------------------------------------------------------
+// Which stream
+// ---------------------------------------------------------------------------
+
+/// The streams that were counted, in the order they begin; each is a `rtpstream_info_t`. C puts a new one before the others.
+@overflow(wrap)
+fn rtp_list(c: rt.Cx, tapinfo: u32) -> Vec<u32> {
+    let v = list_at(c, c.u32(tapinfo + ws.at_of.rtpstream_tapinfo_t_strinfo_list))
+    v.reverse()
+    v
+}
+
+/// An address, numbers and not names. The text of C is freed.
+fn address_text(mut c: rt.Cx, addr: u32) -> str needs { rt.World } fails { rt.Thrown } { wmem_text(mut c, c.address_to_str(0, addr)?)? }
+fn wmem_text(mut c: rt.Cx, p: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let s = text_at(c, p)
+    c.wmem_free(0, p)?
+    s
+}
+
+/// What a stream is called: a hash of `10.0.0.1 4000 10.0.0.2 5000 0x1f2e3d4c`. `id` is a `rtpstream_id_t`.
+@overflow(wrap)
+fn stream_key(mut c: rt.Cx, id: u32) -> u64 needs { rt.World } fails { rt.Thrown } {
+    let from = address_text(mut c, id + ws.at_of.rtpstream_id_t_src_addr)?
+    let to = address_text(mut c, id + ws.at_of.rtpstream_id_t_dst_addr)?
+    key_of_text("$from ${c.u16(id + ws.at_of.rtpstream_id_t_src_port)} $to ${c.u16(id + ws.at_of.rtpstream_id_t_dst_port)} 0x${hex_of(c.u32(id + ws.at_of.rtpstream_id_t_ssrc))}")
+}
+/// FNV-1a.
+@overflow(wrap)
+fn key_of_text(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+/// As C's `%x`.
+fn hex_of(v: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(8)
+    let seen = false
+    for i in 0..8 {
+        let d = (v >> (28 - i * 4).to_u32()) & 15
+        if d == 0 && !seen && i < 7 { continue }
+        seen = true
+        o.push_byte(b"0123456789abcdef"[d.to_u64()])
+    }
+    o.into_str_lossy()
+}
+/// Keys in a text: numbers with spaces between, or streams spelled out with `;` between, as somebody at a terminal writes them.
+fn keys_in(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in text.split(";") {
+        let words: Vec<str> = []
+        for w in part.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() == 5 && words[4].starts_with("0x") { out.push(key_of_text("${words[0]} ${words[1]} ${words[2]} ${words[3]} ${words[4]}")); continue }
+        for w in words { let k = std.num.parse_u64(w) ?? 0u64; if k != 0 { out.push(k) } }
+    }
+    out
+}
+
+/// The streams with these keys, in that order.
+fn streams_named(mut c: rt.Cx, tapinfo: u32, keys: Vec<u64>) -> Vec<u32> needs { rt.World } fails { rt.Thrown } {
+    let at: std.Map<u64, u32> = std.Map.new()
+    for p in rtp_list(c, tapinfo) { let _ = at.insert(stream_key(mut c, p)?, p) }
+    let out: Vec<u32> = []
+    for k in keys { let p = at.get(k) ?? 0u32; if p != 0 { out.push(p) } }
+    out
+}
+
+/// A filter for streams, as make_filter_based_on_rtpstream_id() of ui/qt/utils/qt_ui_utils.cpp makes it.
+@overflow(wrap)
+fn filter_of_streams(mut c: rt.Cx, streams: Vec<u32>) -> str needs { rt.World } fails { rt.Thrown } {
+    let o = std.bytes.Bytes.with_capacity(128)
+    for id in streams {
+        let ip = if c.u32(id + ws.at_of.rtpstream_id_t_src_addr + ws.at_of.address_type) == ws.at_of.AT_IPv6 { "ipv6" } else { "ip" }
+        let from = address_text(mut c, id + ws.at_of.rtpstream_id_t_src_addr)?
+        let to = address_text(mut c, id + ws.at_of.rtpstream_id_t_dst_addr)?
+        if o.len() > 0 { o.push_str(" || ") }
+        o.push_str("($ip.src==$from && udp.srcport==${c.u16(id + ws.at_of.rtpstream_id_t_src_port)} && $ip.dst==$to && udp.dstport==${c.u16(id + ws.at_of.rtpstream_id_t_dst_port)} && rtp.ssrc==0x${hex_of(c.u32(id + ws.at_of.rtpstream_id_t_ssrc))})")
+    }
+    o.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+/// Places after the point, from the settings: `n` is 1 to 3.
+fn places(c: rt.Cx, n: u32) -> u8 { c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_decimal_places1 + (n - 1) * 4).to_u8() }
+
+/// A number with zeros before it.
+fn put_wide(mut o: std.bytes.Bytes, v: i32, wide: u64) {
+    let t = "$v"
+    for _ in t.len()..std.num.max(wide, t.len()) { o.push_byte('0') }
+    o.push_str(t)
+}
+/// `2026-12-27 09:30:05` where this machine is, with so many digits of the second after it. `at` is a `nstime_t`.
+fn day_text(mut c: rt.Cx, at: u32, digits: u32) -> str needs { rt.World } {
+    let tm = c.localtime(at)
+    if tm == 0 { return "" }
+    let o = std.bytes.Bytes.with_capacity(32)
+    put_wide(mut o, c.i32(tm + 20) + 1900, 4)
+    o.push_str("-")
+    put_wide(mut o, c.i32(tm + 16) + 1, 2)
+    o.push_str("-")
+    put_wide(mut o, c.i32(tm + 12), 2)
+    o.push_str(" ")
+    put_wide(mut o, c.i32(tm + 8), 2)
+    o.push_str(":")
+    put_wide(mut o, c.i32(tm + 4), 2)
+    o.push_str(":")
+    put_wide(mut o, c.i32(tm), 2)
+    if digits > 0 {
+        let part = c.i32(at + 8)
+        for _ in digits..9u32 { part = part / 10 }
+        o.push_str(".")
+        put_wide(mut o, part, digits.to_u64())
+    }
+    o.into_str_lossy()
+}
+
+/// `10.0.0.1:4000` and so on are the ends of a stream; which rows have the same ends, and which the opposite.
+fn pairs_note(mut c: rt.Cx, streams: Vec<u32>) -> str needs { rt.World } fails { rt.Thrown } {
+    let ends: std.Map<str, u32> = std.Map.new()
+    let ways: Vec<(str, str)> = []
+    for id in streams {
+        let from = "${address_text(mut c, id + ws.at_of.rtpstream_id_t_src_addr)?} ${c.u16(id + ws.at_of.rtpstream_id_t_src_port)}"
+        let to = "${address_text(mut c, id + ws.at_of.rtpstream_id_t_dst_addr)?} ${c.u16(id + ws.at_of.rtpstream_id_t_dst_port)}"
+        let there = "$from $to"
+        let back = "$to $from"
+        for w in [there.clone(), back.clone()] { if !ends.contains(w) { let n = ends.len().to_u32(); let _ = ends.insert(w.clone(), n) } }
+        ways.push((there, back))
+    }
+    let o = std.bytes.Bytes.with_capacity(ways.len() * 8)
+    for w in ways {
+        if o.len() > 0 { o.push_str(" ") }
+        o.push_str("${ends.get(w.0) ?? 0u32}:${ends.get(w.1) ?? 0u32}")
+    }
+    o.into_str_lossy()
+}
+
+@overflow(wrap)
+fn rtp_streams_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let absolute = (r.flags & RTP_ABSOLUTE) != 0
+    let ms = places(c, 3)
+    let f = Filler.new([
+        col("src", "Source Address", .Text), col("sport", "Source Port", .Real { digits: 0 }), col("dst", "Destination Address", .Text)
+        col("dport", "Destination Port", .Real { digits: 0 }), col("ssrc", "SSRC", .Real { digits: 0 }), col("start", "Start Time", .Seconds)
+        col("duration", "Duration", .Real { digits: places(c, 1) }), col("payload", "Payload", .Text), col("packets", "Packets", .Count), col("lost", "Lost", .Count)
+        col("min_delta", "Min Delta (ms)", .Real { digits: ms }), col("mean_delta", "Mean Delta (ms)", .Real { digits: ms }), col("max_delta", "Max Delta (ms)", .Real { digits: ms })
+        col("min_jitter", "Min Jitter", .Real { digits: ms }), col("mean_jitter", "Mean Jitter", .Real { digits: ms }), col("max_jitter", "Max Jitter", .Real { digits: ms })
+        col("status", "Status", .Text), col("ssrc_text", "SSRC formatted", .Text), col("lost_share", "Lost percentage", .Text)
+    ])
+    // Copies have them; Wireshark's window does not show them.
+    f.sheet.columns[17].shown = false
+    f.sheet.columns[18].shown = false
+    let streams = rtp_list(c, r.data)
+    let k = c.g_malloc0(ws.at_of.size_rtpstream_info_calc_t)?
+    for p in streams {
+        c.rtpstream_info_calculate(p, k)?
+        let first = c.u32(p + ws.at_of.rtpstream_info_t_start_fd)
+        f.row(stream_key(mut c, p)?, if first == 0 { 0u32 } else { c.u32(first + ws.at_of.frame_data_num) })
+        f.text(text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_src_addr_str)))
+        f.num(c.u16(k + ws.at_of.rtpstream_info_calc_t_src_port).to_f64())
+        f.text(text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_dst_addr_str)))
+        f.num(c.u16(k + ws.at_of.rtpstream_info_calc_t_dst_port).to_f64())
+        let ssrc = c.u32(k + ws.at_of.rtpstream_info_calc_t_ssrc)
+        f.both("0x${hex_of(ssrc)}", ssrc.to_f64())
+        let start = c.f64(k + ws.at_of.rtpstream_info_calc_t_start_time_ms)
+        if absolute { f.both(if first == 0 { "" } else { day_text(mut c, first + ws.at_of.frame_data_abs_ts, 3) }, start) } else { f.num(start) }
+        f.num(c.f64(k + ws.at_of.rtpstream_info_calc_t_duration_ms))
+        f.text(text_at(c, c.u32(k + ws.at_of.rtpstream_info_calc_t_all_payload_type_names)))
+        f.num(c.u32(k + ws.at_of.rtpstream_info_calc_t_packet_count).to_f64())
+        let lost = c.i32(k + ws.at_of.rtpstream_info_calc_t_lost_num)
+        let share = c.f64(k + ws.at_of.rtpstream_info_calc_t_lost_perc)
+        f.both("$lost (${std.text.fmt_f64_fixed_ties_even(share, 1)}%)", lost.to_f64())
+        for at in [ws.at_of.rtpstream_info_calc_t_min_delta, ws.at_of.rtpstream_info_calc_t_mean_delta, ws.at_of.rtpstream_info_calc_t_max_delta
+                   ws.at_of.rtpstream_info_calc_t_min_jitter, ws.at_of.rtpstream_info_calc_t_mean_jitter, ws.at_of.rtpstream_info_calc_t_max_jitter] { f.num(c.f64(k + at)) }
+        let problem = c.bool(k + ws.at_of.rtpstream_info_calc_t_problem)
+        f.text(if problem { "Problem" } else { "" })
+        f.text("0x${hex_of(ssrc)}")
+        f.text(std.text.fmt_f64_fixed_ties_even(share, places(c, 1).to_u64()))
+        f.sheet.ink.push(if problem { .Level { severity: 3 } } else { .Plain })
+        c.rtpstream_info_calc_free(k)?
+    }
+    c.g_free(k)?
+    f.sheet.note = pairs_note(mut c, streams)?
+    [.Sheet { of: f.sheet }]
+}
+
+// ---------------------------------------------------------------------------
+// What can be done with streams
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn rtp_streams_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let on = value == "1"
+    match verb {
+        "absolute" => { r.flags = if on { r.flags | RTP_ABSOLUTE } else { r.flags & ~RTP_ABSOLUTE }; return .Draw }
+        "shown" => {
+            r.flags = if on { r.flags | RTP_SHOWN } else { r.flags & ~RTP_SHOWN }
+            c.rtpstream_set_apply_display_filter(r.data, on)?
+            return .Again
+        }
+        _ => {}
+    }
+    // Who asks from a terminal spells the streams out.
+    let streams = streams_named(mut c, r.data, if keys.is_empty() { keys_in(value) } else { keys.clone() })?
+    if streams.is_empty() { return .Nothing }
+    match verb {
+        "filter" => .Text { text: filter_of_streams(mut c, streams)? }
+        "setup" => {
+            let n = c.u32(streams[0] + ws.at_of.rtpstream_info_t_setup_frame_number)
+            if n == 0xFFFFFFFF || n == 0 { return .Wrong { text: "No packet that sets up this stream is in the capture." } }
+            .Text { text: "$n" }
+        }
+        "mark" => {
+            if still_reading(c) { return .Wrong { text: READING } }
+            let found = c.g_array_new(0, 0, 4)?
+            c.set_u32(r.data + ws.at_of.rtpstream_tapinfo_t_tap_data, found)
+            // C takes them by two.
+            let i: u64 = 0
+            while i < streams.len() {
+                c.rtpstream_mark(r.data, CF, streams[i], if i + 1 < streams.len() { streams[i + 1] } else { streams[i] })?
+                i = i + 2
+            }
+            let o = std.bytes.Bytes.with_capacity(4096)
+            for n in array_at(c, found) { if o.len() > 0 { o.push_str(" ") }; o.push_str("$n") }
+            let _ = c.g_array_free(found, 1)?
+            c.set_u32(r.data + ws.at_of.rtpstream_tapinfo_t_tap_data, 0)
+            .Text { text: o.into_str_lossy() }
+        }
+        "export" => {
+            if still_reading(c) { return .Wrong { text: READING } }
+            let path = give_text(mut c, value)
+            let good = c.rtpstream_save(r.data, CF, streams[0], path)?
+            c.free(path)
+            // What went wrong the library has said.
+            if good { .Text { text: value.clone() } } else { .Nothing }
+        }
+        _ => .Nothing
+    }
+}
+
+const READING: str = "The file is still being read. Try again when it is there."
+fn still_reading(c: rt.Cx) -> bool { state_of(c) == ws.at_of.FILE_READ_IN_PROGRESS }

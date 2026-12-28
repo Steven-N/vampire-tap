@@ -1,0 +1,290 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 802.11 wireless timeline strip above the packet list (M-FIND-11), following
+// Wireshark's ui/qt/widgets/wireless_timeline.cpp, Copyright 2012-2017 Parc/Samsung/Cisco, Gerald Combs.
+
+namespace vamptap
+
+/// Height of the 802.11 timeline strip when active.
+pub const RADIO_H: f32 = 40.0
+priv const RADIO_MAX_ZOOM: f64 = 10.0
+
+@derive(Copy)
+pub struct RadioFrame {
+    frame: u32
+    start_tsf: u64
+    end_tsf: u64
+    ifs: i64
+    nav: u16
+    rssi: i32
+}
+
+pub struct RadioView {
+    frames: Vec<RadioFrame> = []
+    /// Visible TSF window in microseconds.
+    start: u64 = 0u64
+    end: u64 = 0u64
+    zoom: f64 = 0.0
+    /// Drag state for panning.
+    dragging: bool = false
+    moved: bool = false
+    start_x: f32 = 0.0
+    last_x: f32 = 0.0
+}
+
+pub enum RadioAct {
+    Press { x: f32 }
+    Move { x: f32, w: f32 }
+    Up { x: f32, w: f32 }
+    Zoom { dy: f32, x: f32, w: f32 }
+    Leave
+}
+
+pub fn App.radio_h(s: App) -> f32 { if s.radio.frames.len() > 0u64 { RADIO_H } else { 0.0 } }
+
+priv fn signed_num(t: str) -> i64 {
+    if t.starts_with("-") { 0 - (number(t[1u64..t.len()]) ?? 0u64).to_i64() } else { (number(t) ?? 0u64).to_i64() }
+}
+
+/// Parses `radio.timeline` sent by desk/radio_timeline.blood.
+pub fn App.know_radio(mut s: App, text: str) {
+    if text.len() == 0u64 { s.radio = RadioView {}; s.settle(); return }
+    if text.starts_with("err\t") {
+        s.radio = RadioView {}
+        s.say(text[4u64..text.len()].clone())
+        s.settle()
+        return
+    }
+    let out: Vec<RadioFrame> = []
+    for line in text.split("\n") {
+        let p = [x.clone() for x in line.split("\t")]
+        if p.len() < 6u64 { continue }
+        let frame = (number(p[0u64]) ?? 0u64).to_u32()
+        let start_tsf = number(p[1u64]) ?? 0u64
+        let end_tsf = number(p[2u64]) ?? 0u64
+        let ifs = signed_num(p[3u64])
+        let nav = (number(p[4u64]) ?? 0u64).to_u16()
+        let rssi = signed_num(p[5u64]).to_i32()
+        if frame > 0u32 && end_tsf >= start_tsf { out.push(RadioFrame { frame, start_tsf, end_tsf, ifs, nav, rssi }) }
+    }
+    if out.len() == 0u64 { s.radio = RadioView {}; s.settle(); return }
+    let lo = out[0u64].start_tsf
+    let hi = out[out.len() - 1u64].end_tsf
+    for f in out { if f.start_tsf < lo { lo = f.start_tsf }; if f.end_tsf > hi { hi = f.end_tsf } }
+    if hi <= lo { hi = lo + 1u64 }
+    s.radio = RadioView { frames: move out, start: lo, end: hi, zoom: 0.0 }
+    s.settle()
+}
+
+priv fn RadioView.bounds(r: RadioView) -> (u64, u64) {
+    if r.frames.len() == 0u64 { return (0u64, 1u64) }
+    let lo = r.frames[0u64].start_tsf
+    let hi = r.frames[r.frames.len() - 1u64].end_tsf
+    for f in r.frames { if f.start_tsf < lo { lo = f.start_tsf }; if f.end_tsf > hi { hi = f.end_tsf } }
+    (lo, if hi > lo { hi } else { lo + 1u64 })
+}
+
+priv fn RadioView.clip(mut r: RadioView) {
+    let (lo, hi) = r.bounds()
+    let span = if r.end > r.start { r.end - r.start } else { 1u64 }
+    let full = hi - lo
+    if span >= full { r.start = lo; r.end = hi; return }
+    if r.start < lo { r.start = lo; r.end = lo + span }
+    if r.end > hi { r.end = hi; r.start = hi - span }
+}
+
+priv fn RadioView.pos(r: RadioView, tsf: u64, w: f32) -> f32 {
+    if r.end <= r.start { return 0.0 }
+    ((tsf.to_f64() - r.start.to_f64()) * w.to_f64() / (r.end - r.start).to_f64()).to_f32()
+}
+
+priv fn RadioView.tsf_at(r: RadioView, x: f32, w: f32) -> u64 {
+    let share = dclamp((x / fmax(w, 1.0)).to_f64(), 0.0, 1.0)
+    r.start + ((r.end - r.start).to_f64() * share).to_u64()
+}
+
+/// Finds the frame covering or nearest after `x` in the timeline strip.
+pub fn RadioView.find_at(r: RadioView, x: f32, w: f32) -> Option<RadioFrame> {
+    if r.frames.len() == 0u64 { return .None }
+    let tsf = r.tsf_at(x, w)
+    let a: u64 = 0u64
+    let b = r.frames.len()
+    while a < b {
+        let mid = (a + b) / 2u64
+        if r.frames[mid].end_tsf < tsf { a = mid + 1u64 } else { b = mid }
+    }
+    if a < r.frames.len() { .Some(r.frames[a]) } else { .Some(r.frames[r.frames.len() - 1u64]) }
+}
+
+priv fn RadioView.by_frame(r: RadioView, frame: u32) -> Option<RadioFrame> {
+    let a: u64 = 0u64
+    let b = r.frames.len()
+    while a < b {
+        let mid = (a + b) / 2u64
+        if r.frames[mid].frame < frame { a = mid + 1u64 } else { b = mid }
+    }
+    if a < r.frames.len() && r.frames[a].frame == frame { .Some(r.frames[a]) } else { .None }
+}
+
+pub fn App.hear_radio(mut s: App, d: [u8], move act: RadioAct) {
+    if s.radio.frames.len() == 0u64 { return }
+    match act {
+        .Press { x } => { s.radio.dragging = true; s.radio.moved = false; s.radio.start_x = x; s.radio.last_x = x }
+        .Move { x, w } => {
+            if s.radio.dragging {
+                let dx = x - s.radio.last_x
+                s.radio.last_x = x
+                if (x - s.radio.start_x).abs() > 3.0 { s.radio.moved = true }
+                let span = (s.radio.end - s.radio.start).to_f64()
+                let shift = (span / fmax(w, 1.0).to_f64() * dx.to_f64()).to_i64()
+                if shift > 0 {
+                    let u = shift.to_u64()
+                    s.radio.start = sat_sub(s.radio.start, u)
+                    s.radio.end = sat_sub(s.radio.end, u)
+                } else if shift < 0 {
+                    let u = (0 - shift).to_u64()
+                    s.radio.start += u
+                    s.radio.end += u
+                }
+                s.radio.clip()
+            } else if s.radio.find_at(x, w) is .Some(rf) {
+                if x < s.radio.pos(rf.start_tsf, w) { s.say("Inter frame space ${rf.ifs} µs") }
+                else { s.say("Packet ${rf.frame} · Total duration ${rf.end_tsf - rf.start_tsf} µs · NAV ${rf.nav} µs") }
+            }
+        }
+        .Up { x, w } => {
+            let was_drag = s.radio.moved
+            s.radio.dragging = false
+            s.radio.moved = false
+            if !was_drag {
+                if s.radio.find_at(x, w) is .Some(rf) { let _ = s.go_frame(d, rf.frame, "") }
+            }
+        }
+        .Zoom { dy, x, w } => {
+            let step: f64 = if dy < 0.0 { 1.0 } else if dy > 0.0 { -1.0 } else { 0.0 }
+            if step == 0.0 { return }
+            s.radio.zoom = dclamp(s.radio.zoom + step, 0.0, RADIO_MAX_ZOOM)
+            let (lo, hi) = s.radio.bounds()
+            let full = (hi - lo).to_f64()
+            let frac = dclamp((x / fmax(w, 1.0)).to_f64(), 0.0, 1.0)
+            let center = s.radio.start.to_f64() + frac * (s.radio.end - s.radio.start).to_f64()
+            let span = full.pow(1.0 - s.radio.zoom / RADIO_MAX_ZOOM)
+            let span_u = max64(span.to_u64(), 10u64)
+            let left = (span_u.to_f64() * frac).to_u64()
+            let c_u = if center > 0.0 { center.to_u64() } else { lo }
+            s.radio.start = sat_sub(c_u, left)
+            s.radio.end = s.radio.start + span_u
+            s.radio.clip()
+        }
+        .Leave => { s.radio.dragging = false; s.radio.moved = false }
+    }
+}
+
+priv fn draw_radio(s: App, l: Look, d: [u8], mut v: ui.View<Act>) {
+    if s.radio.frames.len() == 0u64 { return }
+    let w = fmax(s.w, 1.0)
+    let r = s.radio
+    let px_per_us = w.to_f64() / (if r.end > r.start { (r.end - r.start).to_f64() } else { 1.0 })
+    let mid = RADIO_H / 2.0
+    v.col("radio", ui.Box { h: .Fixed(RADIO_H), style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        // Visible packet-list range highlight.
+        let (first_row, end_row) = s.rows_seen()
+        if end_row > first_row && end_row <= s.picks.len() {
+            let f1 = s.picks[first_row] + 1u32
+            let f2 = s.picks[end_row - 1u64] + 1u32
+            if r.by_frame(f1) is .Some(a) && r.by_frame(f2) is .Some(b) {
+                let x1 = fclamp(r.pos(a.start_tsf, w), 0.0, w)
+                let x2 = fclamp(r.pos(b.end_tsf, w), 0.0, w)
+                if x2 > x1 { fill(mut v, x1, 0.0, fmax(x2 - x1, 1.0), RADIO_H - 1.0, l.page, 0.0) }
+            }
+        }
+        // Selected packet highlight band.
+        if s.pick_at(s.row) is .Some(i) && r.by_frame(i.to_u32() + 1u32) is .Some(cur) {
+            let x1 = r.pos(cur.start_tsf, w)
+            let x2 = r.pos(cur.end_tsf, w)
+            if x2 >= 0.0 && x1 <= w { fill(mut v, x1, 0.0, fmax(x2 - x1, 2.0), RADIO_H - 1.0, l.red_soft, 0.0) }
+        }
+        // Midline.
+        fill(mut v, 0.0, mid, w, 1.0, l.line, 0.0)
+        // Frame blocks + NAV lines (draw up to visible range).
+        for rf in r.frames {
+            let x1 = r.pos(rf.start_tsf, w)
+            if x1 > w { break }
+            let x2 = r.pos(rf.end_tsf, w)
+            let nav_w = if px_per_us >= 0.01 && rf.nav > 0u16 { (rf.nav.to_f64() * px_per_us).to_f32() } else { 0.0 }
+            if x2 + nav_w < 0.0 { continue }
+            let raw_h = (rf.rssi + 100) / 2
+            let h = fclamp(raw_h.to_f64().to_f32(), 2.0, mid - 4.0)
+            let shown = s.shows_frame(rf.frame)
+            let rules = if s.view.colourize { s.rules(d, rf.frame.to_u64() - 1u64) } else { [] }
+            let ink = if rules.len() > 0u64 { s.sign(rules[0u64]).ink } else { l.accent }
+            let bw = fmax(x2 - x1, 1.5)
+            fill(mut v, x1, mid - h, bw, if shown { h * 2.0 } else { h }, ink, 0.0)
+            if nav_w > 0.5 {
+                let ny = 2.0 * pt((rf.frame.to_u64()) % ((RADIO_H / 2.0).to_u64()))
+                fill(mut v, x2, ny, nav_w, 1.5, ink, 0.0)
+            }
+        }
+        fill(mut v, 0.0, RADIO_H - 1.0, w, 1.0, l.line, 0.0)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.Radio { act: .Press { x: e.x } }) } else { .Pass }
+            .Move => .Send(.Radio { act: .Move { x: e.x, w } })
+            .Up { .. } => .Send(.Radio { act: .Up { x: e.x, w } })
+            .Wheel { dy, .. } => .Send(.Radio { act: .Zoom { dy, x: e.x, w } })
+            .Leave | .Cancel => .Send(.Radio { act: .Leave })
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, "802.11 Wireless Timeline")
+}
+
+priv fn App.shows_frame(s: App, frame: u32) -> bool {
+    if frame == 0u32 { return false }
+    let want = frame - 1u32
+    if !(s.order is .None) { for x in s.picks { if x == want { return true } }; return false }
+    let a: u64 = 0u64
+    let b = s.picks.len()
+    while a < b { let mid = (a + b) / 2u64; if s.picks[mid] < want { a = mid + 1u64 } else { b = mid } }
+    a < s.picks.len() && s.picks[a] == want
+}
+
+test "802.11 wireless timeline parses frames, pans, zooms, selects packets, and reports TSF errors" { provide { std.sys.Host, ui.WindowHost } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.w = 1000.0
+    f.app.h = 800.0
+    f.look_at("tests/data/odd.pcap")
+    f.settle()
+    let data = "1\t1000000\t1002000\t0\t300\t-55\n2\t1010000\t1011500\t8000\t500\t-60\n3\t1050000\t1053000\t38500\t200\t-70"
+    f.app.know_radio(data)
+    assert f.app.radio.frames.len() == 3u64 && f.app.radio_h() == RADIO_H
+    assert f.app.radio.start == 1000000u64 && f.app.radio.end == 1053000u64
+    // Zoom in reduces visible TSF span.
+    let before_span = f.app.radio.end - f.app.radio.start
+    f.app.hear_radio(bytes_in(f.book), .Zoom { dy: -120.0, x: 500.0, w: 1000.0 })
+    assert f.app.radio.end - f.app.radio.start < before_span && f.app.radio.zoom > 0.0
+    // Dragging pans the window without selecting a packet.
+    let s0 = f.app.radio.start
+    f.app.hear_radio(bytes_in(f.book), .Press { x: 500.0 })
+    f.app.hear_radio(bytes_in(f.book), .Move { x: 400.0, w: 1000.0 })
+    f.app.hear_radio(bytes_in(f.book), .Up { x: 400.0, w: 1000.0 })
+    assert f.app.radio.start > s0
+    // Clicking near the end selects packet 3.
+    f.app.know_radio(data)
+    f.app.hear_radio(bytes_in(f.book), .Press { x: 980.0 })
+    f.app.hear_radio(bytes_in(f.book), .Up { x: 980.0, w: 1000.0 })
+    assert f.here().frame == 3u32
+    // Headless draw renders the strip with NAV lines when zoomed in.
+    let sc = ui.Scene.open<Act>(1024u64, 1000.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.invalidate()
+    let _ = sc.step_outline_with(f.app, mut sh, ui.OutlineText {}, |s: App, mut v: ui.View<Act>| -> () { draw(s, bytes_in(f.book), mut v) })
+    sc.close()
+    sh.close()
+    // Error message clears timeline and informs status bar.
+    f.app.know_radio("err\tPacket number 1 does not include TSF timestamp, not showing timeline.")
+    assert f.app.radio.frames.len() == 0u64 && f.app.radio_h() == 0.0 && f.app.word.contains("TSF timestamp")
+    f.finish()
+} } }

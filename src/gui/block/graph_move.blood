@@ -1,0 +1,476 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Moving and zooming a graph. The keys and steps are those of Wireshark's I/O Graphs, Plots, TCP Stream Graphs, RLC Graph
+// and RTP Player (ui/qt/io_graph_dialog.cpp, plot_dialog.cpp, tcp_stream_dialog.cpp, lte_rlc_graph_dialog.cpp, rtp_player_dialog.cpp),
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.graph
+
+// ============================================================================
+// What is seen
+// ============================================================================
+
+/// Room at both ends when all is seen, in points.
+priv const PAD: f64 = 10.0
+
+/// More of the axis at both ends, `pad` points each, if it is `room` long.
+priv fn wider(r: vamptap.mesh.Range, pad: f64, room: f64) -> vamptap.mesh.Range {
+    let k = r.size() * pad / std.num.max(room - 2.0 * pad, 1.0)
+    vamptap.mesh.Range { lo: r.lo - k, hi: r.hi + k }
+}
+
+priv fn solid(mark: vamptap.data.Mark) -> bool { match mark { .Bar | .StackedBar | .Impulse => true, _ => false } }
+
+/// The whole of the axis at the bottom.
+pub fn State.fit(s: State, w: f64) -> vamptap.mesh.Range {
+    let r = vamptap.mesh.Range.none()
+    let all = vamptap.mesh.Range.none()
+    let pad: f64 = 0.0
+    for p in s.panes {
+        for c in p.curves {
+            if c.line.len() == 0u64 { continue }
+            let own = c.line.across
+            if s.follow > 0u64 && c.line.len() > s.follow { own.lo = c.line.x[c.line.len() - s.follow] }
+            if solid(c.mark) { let half = c.line.step / 2.0; own = vamptap.mesh.Range { lo: own.lo - half, hi: own.hi + half } }
+            all = all.and(own)
+            if !c.shown { continue }
+            r = r.and(own)
+            match c.mark { .Line | .Steps => {}, _ => { pad = if s.kind == .Player { 0.0 } else { PAD } } }
+        }
+    }
+    if r.empty() { r = all }
+    // A capture that begins a moment after zero begins at zero.
+    if r.lo > 0.0 && r.lo < r.hi * 0.02 && s.follow == 0u64 { r.lo = 0.0 }
+    if r.empty() { return vamptap.mesh.Range { lo: 0.0, hi: 1.0 } }
+    if r.size() <= 0.0 { let d = std.num.max(r.lo.abs() * 1.0e-6, 0.5); return vamptap.mesh.Range { lo: r.lo - d, hi: r.hi + d } }
+    if pad > 0.0 { wider(r, pad, w) } else { r }
+}
+
+/// The whole of a value axis.
+pub fn State.fit_up(s: State, p: Pane, at_right: bool, h: f64) -> vamptap.mesh.Range {
+    let r = vamptap.mesh.Range.none()
+    let least: f64 = 1.0e300
+    for c in p.curves {
+        if !c.shown || c.line.len() == 0u64 || (c.right != at_right && !s.same_scales) { continue }
+        r = r.and(c.line.up)
+        if solid(c.mark) { r = r.with(0.0) }
+        if c.line.least > 0.0 { least = std.num.min(least, c.line.least) }
+    }
+    if s.log {
+        if r.empty() || r.hi <= 0.0 || least > r.hi { return vamptap.mesh.Range { lo: 1.0, hi: 10.0 } }
+        let lo = std.f64.pow(10.0, std.f64.floor(std.f64.log10(least) + 1.0e-9))
+        let top = std.f64.pow(10.0, std.f64.log10(r.hi / lo) * PAD / std.num.max(h - PAD, 1.0))
+        return vamptap.mesh.Range { lo: if lo >= r.hi { lo / 10.0 } else { lo }, hi: r.hi * std.num.max(top, 1.2) }
+    }
+    if r.empty() { return vamptap.mesh.Range { lo: 0.0, hi: 1.0 } }
+    if r.lo == r.hi {
+        if r.hi == 0.0 { return vamptap.mesh.Range { lo: 0.0, hi: 1.0 } }
+        return if r.hi > 0.0 { vamptap.mesh.Range { lo: 0.0, hi: r.hi * 1.25 } } else { vamptap.mesh.Range { lo: r.lo * 1.25, hi: 0.0 } }
+    }
+    let k = r.size() * PAD / std.num.max(h - 2.0 * PAD, 1.0)
+    // An axis that nearly reaches zero begins there.
+    if r.lo >= 0.0 && r.lo < r.hi * 0.4 { return vamptap.mesh.Range { lo: 0.0, hi: r.hi * (1.0 + PAD * 1.4 / std.num.max(h - PAD, 1.0)) } }
+    if r.hi <= 0.0 && r.hi > r.lo * 0.4 { return vamptap.mesh.Range { lo: r.lo - k, hi: 0.0 } }
+    vamptap.mesh.Range { lo: r.lo - k, hi: r.hi + k }
+}
+
+pub fn State.across(s: State, w: f64) -> vamptap.mesh.Range { if s.free { s.view } else { s.fit(w) } }
+pub fn State.up(s: State, p: Pane, h: f64) -> vamptap.mesh.Range { if p.free { p.view } else { s.fit_up(p, false, h) } }
+pub fn State.up_right(s: State, p: Pane, h: f64) -> vamptap.mesh.Range { if s.same_scales { s.up(p, h) } else if p.free { p.view_right } else { s.fit_up(p, true, h) } }
+
+// ============================================================================
+// Changes of a range
+// ============================================================================
+
+/// One step of zoom, as in Wireshark.
+priv const ZOOM: f64 = 0.85
+
+/// Makes a range `factor` as long, and keeps what is `at` (0 to 1) where it is.
+priv fn scaled(r: vamptap.mesh.Range, factor: f64, at: f64, log: bool) -> vamptap.mesh.Range {
+    if log && r.lo > 0.0 {
+        let a = scaled(vamptap.mesh.Range { lo: std.f64.log10(r.lo), hi: std.f64.log10(r.hi) }, factor, at, false)
+        return sane(vamptap.mesh.Range { lo: std.f64.pow(10.0, a.lo), hi: std.f64.pow(10.0, a.hi) }, r)
+    }
+    let c = r.lo + r.size() * at
+    sane(vamptap.mesh.Range { lo: c - (c - r.lo) * factor, hi: c + (r.hi - c) * factor }, r)
+}
+
+priv fn moved(r: vamptap.mesh.Range, share: f64, log: bool) -> vamptap.mesh.Range {
+    if log && r.lo > 0.0 {
+        let k = std.f64.pow(r.hi / r.lo, share)
+        return sane(vamptap.mesh.Range { lo: r.lo * k, hi: r.hi * k }, r)
+    }
+    let d = r.size() * share
+    sane(vamptap.mesh.Range { lo: r.lo + d, hi: r.hi + d }, r)
+}
+
+/// From `a` to `b` of a range, both 0 to 1.
+priv fn part_of(r: vamptap.mesh.Range, a: f64, b: f64, log: bool) -> vamptap.mesh.Range {
+    if log && r.lo > 0.0 {
+        let k = r.hi / r.lo
+        return sane(vamptap.mesh.Range { lo: r.lo * std.f64.pow(k, a), hi: r.lo * std.f64.pow(k, b) }, r)
+    }
+    sane(vamptap.mesh.Range { lo: r.lo + r.size() * a, hi: r.lo + r.size() * b }, r)
+}
+
+/// Neither so small that numbers run out, nor so large that nothing is seen.
+priv fn sane(r: vamptap.mesh.Range, old: vamptap.mesh.Range) -> vamptap.mesh.Range {
+    let size = r.size()
+    let most = std.num.max(r.lo.abs(), r.hi.abs())
+    if !std.f64.is_finite(size) || !(size > most * 1.0e-12) || size < 1.0e-10 || most > 1.0e17 { old } else { r }
+}
+
+/// The RLC graph stays within its sequence numbers.
+priv const LAST_SN: f64 = 65546.0
+
+fn State.fence(s: State, r: vamptap.mesh.Range, old: vamptap.mesh.Range) -> vamptap.mesh.Range {
+    if s.kind != .Rlc { return r }
+    let size = r.size()
+    if size < 10.0 && size < old.size() { return old }
+    if size >= LAST_SN { return vamptap.mesh.Range { lo: 0.0, hi: LAST_SN } }
+    if r.lo < 0.0 { vamptap.mesh.Range { lo: 0.0, hi: size } } else if r.hi > LAST_SN { vamptap.mesh.Range { lo: LAST_SN - size, hi: LAST_SN } } else { r }
+}
+
+fn State.set_across(mut s: State, r: vamptap.mesh.Range) { s.view = r; s.free = true }
+
+/// Changes both value axes of a part at once.
+fn State.change_up(mut s: State, pane: u64, change: |vamptap.mesh.Range| -> vamptap.mesh.Range) {
+    if pane >= s.panes.len() || s.kind == .Player { return }
+    let a = s.up(s.panes[pane], s.h)
+    let b = s.up_right(s.panes[pane], s.h)
+    s.panes[pane].view = s.fence(change(a), a)
+    s.panes[pane].view_right = change(b)
+    s.panes[pane].free = true
+}
+
+/// Zooms around a place of the plot, both 0 to 1, `up` measured from below.
+fn State.zoom(mut s: State, pane: Option<u64>, factor: f64, across: bool, up: bool, at_x: f64, at_y: f64) {
+    if across { s.set_across(scaled(s.across(s.w), factor, at_x, false)) }
+    if !up { return }
+    let log = s.log
+    for p in 0u64..s.panes.len() {
+        if pane is .Some(one) && one != p { continue }
+        s.change_up(p, |r: vamptap.mesh.Range| -> vamptap.mesh.Range { scaled(r, factor, at_y, log) })
+    }
+}
+
+/// All in view again, and new data keeps it so.
+pub fn State.reset(mut s: State) {
+    s.free = false
+    for p in 0u64..s.panes.len() { s.panes[p].free = false }
+}
+
+/// Shows this part of the axis at the bottom.
+pub fn State.look_at(mut s: State, r: vamptap.mesh.Range) { if r.size() > 0.0 { s.set_across(r) } }
+
+// ============================================================================
+// Keys
+// ============================================================================
+
+/// What a named key does.
+pub fn key_does(kind: Kind, key: ui.KeyIn, m: ui.Mods) -> Option<Do> {
+    if m.cmd || m.ctrl { return .None }
+    let d: i32 = if m.shift { 1 } else if m.opt && (kind == .Io || kind == .Plots || kind == .Rtp) { 100 } else { 10 }
+    let still = kind == .Player
+    match key {
+        .Left => .Some(.Pan { x: 0 - d, y: 0 })
+        .Right => .Some(.Pan { x: d, y: 0 })
+        .Up => if still { .None } else { .Some(.Pan { x: 0, y: d }) }
+        .Down => if still { .None } else { .Some(.Pan { x: 0, y: 0 - d }) }
+        .PageUp => if kind == .Rlc { .Some(.Pan { x: 0, y: d * 20 }) } else { .None }
+        .PageDown => if kind == .Rlc { .Some(.Pan { x: 0, y: d * -20 }) } else { .None }
+        .Home => .Some(.Reset)
+        .Space => if still { .None } else { .Some(.Crosshairs) }
+        .Char { ch } => letter_does(kind, letter(ch), m)
+        _ => .None
+    }
+}
+
+/// What a letter or a sign does.
+pub fn letter_does(kind: Kind, text: str, m: ui.Mods) -> Option<Do> {
+    if m.cmd || m.ctrl { return .None }
+    let still = kind == .Player
+    let resets = kind == .Tcp || kind == .Rlc
+    match text {
+        "0" | ")" => .Some(.Reset)
+        "+" | "=" => .Some(.ZoomIn)
+        "-" | "_" => .Some(.ZoomOut)
+        "g" => .Some(.Go)
+        // The player has other plans for its letters.
+        _ if still => .None
+        "G" => .Some(.Go)
+        "i" | "I" => .Some(.ZoomIn)
+        "o" | "O" => .Some(.ZoomOut)
+        "r" | "R" => .Some(if resets { .Reset } else { .ZoomOut })
+        "x" => .Some(.ZoomInX)
+        "X" => .Some(.ZoomOutX)
+        "y" => .Some(.ZoomInY)
+        "Y" => .Some(.ZoomOutY)
+        "h" => .Some(.Pan { x: -10, y: 0 })
+        "H" => .Some(.Pan { x: -1, y: 0 })
+        "l" => .Some(.Pan { x: 10, y: 0 })
+        "L" => .Some(.Pan { x: 1, y: 0 })
+        "k" => .Some(.Pan { x: 0, y: 10 })
+        "K" => .Some(.Pan { x: 0, y: 1 })
+        "j" => .Some(.Pan { x: 0, y: -10 })
+        "J" => .Some(.Pan { x: 0, y: -1 })
+        "t" | "T" => if kind == .Rlc { .None } else { .Some(.Origin) }
+        "z" | "Z" => .Some(.DragZoom)
+        "u" | "U" => if kind == .Tcp { .Some(.Units) } else { .None }
+        "a" | "A" => if kind == .Plots { .Some(.TopAxis) } else { .None }
+        _ => .None
+    }
+}
+
+/// One line of a menu. `on`: it is a switch, and this is how it stands.
+pub struct Command { what: Do, name: str, key: str, on: Option<bool> = .None }
+
+/// What a menu of this graph offers, in Wireshark's words, in groups.
+pub fn State.commands(s: State) -> Vec<Vec<Command>> {
+    let what = if s.kind == .Plots { "Reset Plot" } else { "Reset Graph" }
+    let zoom: Vec<Command> = [Command { what: .Reset, name: what.clone(), key: "0" }, Command { what: .ZoomIn, name: "Zoom In", key: "+" }, Command { what: .ZoomOut, name: "Zoom Out", key: "-" }]
+    let still = s.kind == .Player
+    if !still {
+        zoom.push(Command { what: .ZoomInX, name: "Zoom In X Axis", key: "X" })
+        zoom.push(Command { what: .ZoomOutX, name: "Zoom Out X Axis", key: "Shift+X" })
+        zoom.push(Command { what: .ZoomInY, name: "Zoom In Y Axis", key: "Y" })
+        zoom.push(Command { what: .ZoomOutY, name: "Zoom Out Y Axis", key: "Shift+Y" })
+    }
+    let move_: Vec<Command> = []
+    let steps: [(i32, str, str); 3] = [(10, "10 Pixels", ""), (1, "1 Pixel", "Shift+"), (100, "100 Pixels", "Alt+")]
+    for (d, by, with) in steps {
+        if d == 100 && s.kind != .Io && s.kind != .Plots && s.kind != .Rtp { continue }
+        if !still { move_.push(Command { what: .Pan { x: 0, y: d }, name: "Move Up $by", key: "${with}Up" }) }
+        move_.push(Command { what: .Pan { x: 0 - d, y: 0 }, name: "Move Left $by", key: "${with}Left" })
+        move_.push(Command { what: .Pan { x: d, y: 0 }, name: "Move Right $by", key: "${with}Right" })
+        if !still { move_.push(Command { what: .Pan { x: 0, y: 0 - d }, name: "Move Down $by", key: "${with}Down" }) }
+    }
+    let rest: Vec<Command> = [Command { what: .Go, name: "Go To Packet Under Cursor", key: "G" }]
+    if still { return [move zoom, move move_, move rest] }
+    rest.push(Command { what: .DragZoom, name: "Drag / Zoom", key: "Z", on: .Some(s.zooms) })
+    if s.kind != .Rlc { rest.push(Command { what: .Origin, name: if s.kind == .Plots { "Time origin" } else { "Capture / Session Time Origin" }, key: "T" }) }
+    if s.kind == .Tcp { rest.push(Command { what: .Units, name: "Axis SI Units", key: "U", on: .Some(s.short) }) }
+    rest.push(Command { what: .Crosshairs, name: "Crosshairs", key: "Space", on: .Some(s.crosshairs) })
+    if s.kind == .Io || s.kind == .Plots { rest.push(Command { what: .Log, name: "Log scale", key: "", on: .Some(s.log) }) }
+    if s.kind == .Io { rest.push(Command { what: .Clock, name: "Time of day", key: "", on: .Some(s.clock) }) }
+    if s.kind == .Plots { rest.push(Command { what: .TopAxis, name: "Top axis", key: "A", on: .Some(s.top_axis) }) }
+    rest.push(Command { what: .Legend, name: "Legend", key: "", on: .Some(s.legend) })
+    let all = [move zoom, move move_, move rest]
+    if s.kind == .Plots {
+        all.push([
+            Command { what: .AddMarker, name: "Add Marker", key: "" }, Command { what: .DeleteMarker, name: "Delete Marker", key: "" }, Command { what: .DeleteMarkers, name: "Delete All", key: "" }
+            Command { what: .MarkerDifferences, name: "Show Markers Difference", key: "", on: .Some(s.flag_differences) }
+            Command { what: .MarkerValues, name: "Show Markers DataPoints", key: "", on: .Some(s.flag_values) }
+        ])
+    }
+    all
+}
+
+/// Does what a key, a menu or a button asks for.
+pub fn State.run(mut s: State, what: Do) {
+    match what {
+        .Reset => s.reset()
+        .ZoomIn => s.zoom(.None, ZOOM, true, true, 0.5, 0.5)
+        .ZoomOut => s.zoom(.None, 1.0 / ZOOM, true, true, 0.5, 0.5)
+        .ZoomInX => s.zoom(.None, ZOOM, true, false, 0.5, 0.5)
+        .ZoomOutX => s.zoom(.None, 1.0 / ZOOM, true, false, 0.5, 0.5)
+        .ZoomInY => s.zoom(.None, ZOOM, false, true, 0.5, 0.5)
+        .ZoomOutY => s.zoom(.None, 1.0 / ZOOM, false, true, 0.5, 0.5)
+        .Pan { x, y } => {
+            if x != 0 { s.set_across(moved(s.across(s.w), x.to_f64() / s.w, false)) }
+            let share = y.to_f64() / s.h
+            let log = s.log
+            if y != 0 { for p in 0u64..s.panes.len() { s.change_up(p, |r: vamptap.mesh.Range| -> vamptap.mesh.Range { moved(r, share, log) }) } }
+        }
+        .Go => { if s.found() is .Some(f) && f.frame != 0u32 { s.wants.push(.Go { frame: f.frame, key: s.panes[f.pane].curves[f.curve].key }) } }
+        .Origin => s.wants.push(.Origin)
+        .DragZoom => { s.zooms = !s.zooms }
+        .Crosshairs => { s.crosshairs = !s.crosshairs }
+        .Units => { s.short = !s.short }
+        .Clock => { s.clock = !s.clock }
+        .Log => { s.log = !s.log; for p in 0u64..s.panes.len() { s.panes[p].free = false } }
+        .TopAxis => { s.top_axis = !s.top_axis }
+        .Legend => { s.legend = !s.legend }
+        .LegendAt { at } => { s.legend = true; s.legend_at = at }
+        .AddMarker => s.add_flag()
+        .DeleteMarker => { if s.near_flag(1.0e9) is .Some(k) { let _ = try std.Vec.remove(mut s.flags, k) } }
+        .DeleteMarkers => s.flags.clear()
+        .MarkerDifferences => { s.flag_differences = !s.flag_differences }
+        .MarkerValues => { s.flag_values = !s.flag_values }
+    }
+}
+
+// ============================================================================
+// Markers
+// ============================================================================
+
+/// The next name that is free: A to Z, then A1 …
+fn State.flag_name(s: State) -> str {
+    for n in 0u64..2600u64 {
+        let letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % 26u64..n % 26u64 + 1u64].clone()
+        let name = if n < 26u64 { letter } else { "$letter${n / 26u64}" }
+        let free = true
+        for f in s.flags { if f.name == name { free = false } }
+        if free { return name }
+    }
+    "?"
+}
+
+fn State.add_flag(mut s: State) {
+    let r = s.across(s.w)
+    let at = if s.pointer is .Some(p) { r.lo + r.size() * p.x / s.w } else { r.lo + r.size() / 2.0 }
+    // A marker near a point stands on it.
+    if s.found() is .Some(f) { if (f.x - at).abs() / r.size() * s.w < 8.0 { at = f.x } }
+    let name = s.flag_name()
+    s.flags.push(Flag { at, name })
+}
+
+/// The marker nearest to the pointer, not farther than `far` points.
+fn State.near_flag(s: State, far: f64) -> Option<u64> {
+    let .Some(p) = s.pointer else { return .None }
+    let r = s.across(s.w)
+    let best = far
+    let out: Option<u64> = .None
+    for k in 0u64..s.flags.len() {
+        let d = ((s.flags[k].at - r.lo) / r.size() * s.w - p.x).abs()
+        if d <= best { best = d; out = .Some(k) }
+    }
+    out
+}
+
+/// `A → B 1.23 s` for each marker and the next one to its right.
+pub fn State.differences(s: State) -> Vec<str> {
+    let order = [k for k in 0u64..s.flags.len()]
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if s.flags[a].at < s.flags[b].at { .Less } else if s.flags[a].at > s.flags[b].at { .Greater } else { a.cmp(b) } })
+    let o: Vec<str> = []
+    for k in 1u64..order.len() {
+        let a = s.flags[order[k - 1u64]]
+        let b = s.flags[order[k]]
+        let unit = if s.panes.len() > 0u64 { s.panes[0u64].across.unit.clone() } else { vamptap.data.Unit.Seconds }
+        o.push("${a.name} → ${b.name}  ${place_text(b.at - a.at, Script { unit }, 0.0)}")
+    }
+    o
+}
+
+// ============================================================================
+// The pointer
+// ============================================================================
+
+/// A press that goes no farther than this is a click.
+priv const STILL: f64 = 3.0
+/// A box has to be this large on one side, as in Wireshark.
+priv const LEAST_BOX: f64 = 20.0
+
+pub fn State.hear(mut s: State, move act: Act) {
+    match move act {
+        .Down { pane, area, x, y, w, h, right, clicks } => {
+            s.sized(w, h)
+            if area == .Plot { s.pointer = .Some(Pointer { pane, x, y }) }
+            s.grab = .Press { pane, area, x, y, right, clicks }
+            if area == .Plot && !right { if s.near_flag(4.0) is .Some(which) { s.grab = .Flag { which } } }
+        }
+        .Move { pane, area, x, y, w, h } => {
+            s.sized(w, h)
+            if area == .Plot { s.pointer = .Some(Pointer { pane, x, y }) } else if s.grab is .None { s.pointer = .None }
+            s.drag(x, y)
+        }
+        .Up { pane, area, x, y, w, h, win_x, win_y } => {
+            s.sized(w, h)
+            s.drag(x, y)
+            match std.mem.replace(mut s.grab, Grab.None) {
+                .Press { right, clicks, .. } => s.click(pane, area, x, right, clicks, win_x, win_y)
+                .Box { pane, x, y, to_x, to_y } => s.zoom_to(pane, x, y, to_x, to_y)
+                _ => {}
+            }
+        }
+        .Cancel => { s.grab = .None }
+        .Leave => { if s.grab is .None { s.pointer = .None } }
+        .Wheel { pane, area, x, y, w, h, dx, dy, only_x, only_y } => {
+            s.sized(w, h)
+            if dx != 0.0 && dx.abs() > dy.abs() {
+                if area == .Plot || area == .Across { s.set_across(moved(s.across(w), dx / w, false)) }
+            } else if dy != 0.0 {
+                let factor = std.f64.pow(ZOOM, std.num.clamp(0.0 - dy, -6.0, 6.0))
+                let time = (area == .Plot && !only_y) || area == .Across
+                let up = (area == .Plot && !only_x && s.kind != .Sctp && s.kind != .Player) || area == .Up || area == .Right
+                s.zoom(.Some(pane), factor, time, up, std.num.clamp(x / w, 0.0, 1.0), std.num.clamp(1.0 - y / h, 0.0, 1.0))
+            }
+        }
+        .Run { what, w, h } => { s.sized(w, h); s.run(what) }
+        .Toggle { key } => {
+            let on = true
+            for p in s.panes { for c in p.curves { if c.key == key { on = !c.shown } } }
+            s.show(key, on)
+            s.wants.push(.Shown { key, on })
+        }
+        .Light { key } => { s.lit = key }
+        .Focus { on } => { s.focused = on; if !on { s.grab = .None } }
+    }
+}
+
+fn State.sized(mut s: State, w: f64, h: f64) { if w > 1.0 && h > 1.0 { s.w = w; s.h = h } }
+
+fn State.drag(mut s: State, x: f64, y: f64) {
+    if s.grab is .Press { pane, area, x: x0, y: y0, right, .. } {
+        if (x - x0).abs() <= STILL && (y - y0).abs() <= STILL { return }
+        if pane >= s.panes.len() { return }
+        if area == .Plot && (right || s.zooms) && s.kind != .Player {
+            s.grab = .Box { pane, x: x0, y: y0, to_x: x, to_y: y }
+        } else {
+            let grab: Grab = .Pan { pane, area, x: x0, y: y0, across: s.across(s.w), up: s.up(s.panes[pane], s.h), other: s.up_right(s.panes[pane], s.h) }
+            s.grab = move grab
+        }
+    }
+    if s.grab is .Box { pane, x: x0, y: y0, .. } {
+        s.grab = .Box { pane, x: x0, y: y0, to_x: std.num.clamp(x, 0.0, s.w), to_y: std.num.clamp(y, 0.0, s.h) }
+        return
+    }
+    if s.grab is .Flag { which } {
+        let r = s.across(s.w)
+        if which < s.flags.len() { s.flags[which].at = r.lo + r.size() * std.num.clamp(x / s.w, 0.0, 1.0) }
+        return
+    }
+    if s.grab is .Pan { pane, area, x: x0, y: y0, across, up, other } {
+        if area == .Plot || area == .Across { s.set_across(moved(across, (x0 - x) / s.w, false)) }
+        if (area == .Plot || area == .Up || area == .Right) && s.kind != .Player && pane < s.panes.len() {
+            let share = (y - y0) / s.h
+            // A hand is never quite still. The values stay in view until they are really pulled.
+            if area == .Plot && !s.panes[pane].free && (y - y0).abs() < 8.0 { return }
+            s.panes[pane].view = s.fence(moved(up, share, s.log), up)
+            s.panes[pane].view_right = moved(other, share, s.log)
+            s.panes[pane].free = true
+        }
+    }
+}
+
+fn State.click(mut s: State, pane: u64, area: Area, x: f64, right: bool, clicks: u32, win_x: f32, win_y: f32) {
+    let r = s.across(s.w)
+    let at = r.lo + r.size() * x / s.w
+    if right { s.wants.push(.Menu { x: win_x, y: win_y, area, at }); return }
+    match area {
+        .Plot => {
+            let frame = if s.found() is .Some(f) { f.frame } else { 0u32 }
+            if clicks == 2u32 { s.wants.push(.Double { at, frame }) } else if s.kind != .Player { s.run(.Go) }
+        }
+        .Across => { if s.kind == .Tcp { s.wants.push(.Origin) } else if clicks == 2u32 { s.free = false } }
+        .Up | .Right => { if s.kind == .Tcp { s.wants.push(.Numbers) } else if clicks == 2u32 && pane < s.panes.len() { s.panes[pane].free = false } }
+    }
+}
+
+/// Which sides of a box count: a flat one zooms only the axis at the bottom, a narrow one only the values.
+pub fn box_sides(x: f64, y: f64, to_x: f64, to_y: f64) -> (bool, bool) { ((to_x - x).abs() >= LEAST_BOX, (to_y - y).abs() >= LEAST_BOX) }
+
+fn State.zoom_to(mut s: State, pane: u64, x: f64, y: f64, to_x: f64, to_y: f64) {
+    let (across, up) = box_sides(x, y, to_x, to_y)
+    if across { s.set_across(part_of(s.across(s.w), std.num.min(x, to_x) / s.w, std.num.max(x, to_x) / s.w, false)) }
+    let (a, b, log) = (1.0 - std.num.max(y, to_y) / s.h, 1.0 - std.num.min(y, to_y) / s.h, s.log)
+    if up { s.change_up(pane, |r: vamptap.mesh.Range| -> vamptap.mesh.Range { part_of(r, a, b, log) }) }
+}
+
+priv fn letter(ch: u32) -> str {
+    if ch < 32u32 || ch > 126u32 { return "" }
+    let o = std.bytes.Bytes.with_capacity(1u64)
+    o.push_byte(ch.to_u8())
+    vamptap.done(move o)
+}

@@ -1,0 +1,1093 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/netlog.c by port/. Do not edit.
+//   netlog.c
+//
+//   Wiretap Library
+//   Copyright (c) 1998 by Gilbert Ramirez <gram@alumni.rice.edu>
+//
+//   NetLog file support
+//   Copyright (c) 2025 by Moshe Kaplan
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+//
+//   About NetLog:
+//   NetLog files are JSON files representing each event occurring in the browser.
+//   If configured to capture raw bytes, NetLog files will also contain the packet data.
+//   For more information about NetLog, see https://www.chromium.org/developers/design-documents/network-stack/netlog/
+
+namespace ws.wiretap_netlog
+
+const S: u32 = ws.at.wiretap_netlog_ro
+const D: u32 = ws.at.wiretap_netlog_rw
+const F: u32 = ws.at.wiretap_netlog_fn
+
+const WTAP_OPEN_ERROR: i32 = -1
+const WTAP_OPEN_MINE: i32 = 1
+const SEEK_SET: i32 = 0
+const WTAP_ENCAP_RAW_IP: i32 = 7
+const WTAP_TSPREC_MSEC: i32 = 3
+const TransportProtocol_TCP: u32 = 0
+const TrafficDirection_STC: u32 = 1
+const TrafficDirection_CTS: u32 = 0
+const IP_VERSION_4: u32 = 0
+const IP_VERSION_6: u32 = 1
+const CLIENT_SEQ_START: u32 = 10000
+const SERVER_SEQ_START: u32 = 20000
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const JSMN_ERROR_NOMEM: i32 = -1
+const NETLOG_HEADER_BAD: u32 = 1
+const NETLOG_HEADER_OK: u32 = 0
+const JSMN_ERROR_INVAL: i32 = -2
+const NETLOG_HEADER_INCOMPLETE: u32 = 2
+const NETLOG_MAX_HEADER_SIZE: u32 = 1048576
+const MAX_FILE_SIZE: i64 = 1073741824
+const JSMN_OBJECT: u32 = 1
+const JSMN_ARRAY: u32 = 2
+const DECRYPTED_TRAFFIC_PORT: u16 = 44380
+const TransportProtocol_UDP: u32 = 1
+const JSMN_STRING: u32 = 3
+const WTAP_BLOCK_PACKET: u32 = 5
+const WTAP_HAS_TS: u32 = 1
+const IP_PROTO_TCP: u8 = 6
+const IP_PROTO_UDP: u8 = 17
+const TCP_HEADER_LEN: u32 = 20
+const TH_ACK: u8 = 16
+const netlog_file_type_subtype: u32 = D + 0
+const netlog_blocks_supported: u32 = S + 60
+const netlog_info: u32 = S + 0
+const fn_netlog_read: u32 = F + 0
+const fn_netlog_seek_read: u32 = F + 1
+const fn_netlog_close: u32 = F + 2
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_increase_length(mut c: rt.Cx, buffer: u32, bytes: u32) needs { rt.World } {
+    c.set_u32(buffer + 12, c.u32(buffer + 12) + bytes)
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_start_ptr(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer) + c.u32(buffer + 8)
+}
+
+/// Called to determine if a file matches this handler.
+/// Returns WTAP_OPEN_MINE if the provided file is a NetLog file.
+///
+/// Note: Allocates memory for a netlog_state and stores it as wth->priv.
+@overflow(wrap)
+pub fn rt.Cx.netlog_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    // We have to read and parse the whole file before deciding whether
+    // it's ours, and the packets are read later by seeking back to their
+    // offsets. On a pipe, we can do that only if the whole file fits in
+    // what the I/O routines buffer, so netlog_parse_entirety() doesn't
+    // read more than that; a larger file is left to the JSON reader,
+    // which reads it as plain JSON.
+    //
+    // XXX - that means a larger NetLog file read from a pipe is silently
+    // shown as plain JSON, not dissected as NetLog as it would be if read
+    // from a file. Find a way to tell the user that (perhaps an expert
+    // info from the JSON dissector, or a way for an open routine to report
+    // that a file is probably its type but can't be read this way.)
+    // Parsing JSON is very slow. To avoid parsing the entire
+    // file multiple times, store the cached result.
+    let netlog_state: u32 = c.g_malloc0_n(1, 8)?
+    if netlog_state == 0 {
+        return WTAP_OPEN_ERROR
+    }
+    // Mapping of 'offset' (index) to json data
+    c.set_u32(netlog_state + 4, c.g_hash_table_new_full(ws.f.g_direct_hash, ws.f.g_direct_equal, 0, ws.f.g_free)?)
+    // Parse and store the packets for future use:
+    let ret: i32 = netlog_parse_entirety(mut c, wth, c.u32(wth), err, err_info, c.u32(netlog_state + 4))?
+    if ret != WTAP_OPEN_MINE {
+        c.g_hash_table_destroy(c.u32(netlog_state + 4))?
+        c.g_free(netlog_state)?
+        return ret
+    }
+    if c.file_seek(c.u32(wth), 0, SEEK_SET, err)? == -1 {
+        c.g_hash_table_destroy(c.u32(netlog_state + 4))?
+        c.g_free(netlog_state)?
+        return WTAP_OPEN_ERROR
+    }
+    c.set_u32(wth + 68, netlog_state)
+    c.set_i32(wth + 12, c.i32(netlog_file_type_subtype))
+    c.set_i32(wth + 92, WTAP_ENCAP_RAW_IP)
+    c.set_i32(wth + 96, WTAP_TSPREC_MSEC)
+    c.set_u32(wth + 76, fn_netlog_read)
+    c.set_u32(wth + 80, fn_netlog_seek_read)
+    c.set_u32(wth + 88, fn_netlog_close)
+    c.set_u32(wth + 16, 0)
+    return WTAP_OPEN_MINE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_netlog(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(netlog_file_type_subtype, c.wtap_register_file_type_subtype(netlog_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 47, c.i32(netlog_file_type_subtype))?  // "netlog"
+}
+
+/// Parse a string like "127.0.0.1:443" or "[2001::1]:443" into an IP_port combination
+/// Stores the result in the provided `dest`.
+/// Returns true on successful parse, false on failure.
+@overflow(wrap)
+fn parse_address_port(mut c: rt.Cx, address_port: u32, dest: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(20)?
+    let ipv4_addr = fp
+    let ipv6_addr = fp + 4
+    let dest_port_str: u32 = c.strrchr(address_port, 58)
+    if dest_port_str == 0 || c.strlen(dest_port_str) <= 1 {
+        c.leave(fp)
+        return false
+    }
+    let dest_port: i32 = c.g_ascii_strtoll(dest_port_str + 1, 0, 10)?.to_i32()
+    c.set_u16(dest + 20, dest_port.to_u16())
+    let dest_ip: u32 = c.g_strndup(address_port, (dest_port_str - address_port).to_i32().to_u32())?
+    if dest_ip == 0 {
+        c.leave(fp)
+        return false
+    }
+    if c.ws_inet_pton4(dest_ip, ipv4_addr)? {
+        c.set_u32(dest, IP_VERSION_4)
+        c.set_u32(dest + 4, c.u32(ipv4_addr))
+        c.g_free(dest_ip)?
+        c.leave(fp)
+        return true
+    }
+    // Must be IPv6. The input is in brackets (e.g., "[2001::1]:443"),
+    // so we'll need to remove the brackets and parse it afterward
+    if c.strlen(dest_ip) <= 2 {
+        c.g_free(dest_ip)?
+        c.leave(fp)
+        return false
+    }
+    // Done with dest_ip, get rid of it
+    c.g_free(dest_ip)?
+    let dest_ip2: u32 = c.g_strndup(address_port + 1, ((dest_port_str - address_port).to_i32() - 2).to_u32())?
+    if dest_ip2 == 0 {
+        c.leave(fp)
+        return false
+    }
+    if c.ws_inet_pton6(dest_ip2, ipv6_addr)? {
+        c.set_u32(dest, IP_VERSION_6)
+        c.memcpy(dest + 4, ipv6_addr, 16)
+        c.g_free(dest_ip2)?
+        c.leave(fp)
+        return true
+    }
+    // Not able to be parsed as IPv4 or IPv6
+    c.g_free(dest_ip2)?
+    c.leave(fp)
+    return false
+}
+
+/// Parses all of the significant log event constants from the JSON
+/// "constants" object and stores them in `out`
+@overflow(wrap)
+fn parse_log_event_constants(mut c: rt.Cx, filebuf: u32, json_constants: u32, out: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if filebuf == 0 || json_constants == 0 || out == 0 {
+        return false
+    }
+    let json_logevent_constants: u32 = c.json_get_object(filebuf, json_constants, S + 349)  // "logEventTypes"
+    if json_logevent_constants == 0 {
+        return false
+    }
+    let ok: bool = true
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_constants, S + 363, out)?) != 0  // "timeTickOffset"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 378, out + 8)?) != 0  // "TCP_CONNECT"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 390, out + 16)?) != 0  // "SOCKET_BYTES_RECEIVED"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 412, out + 24)?) != 0  // "SOCKET_BYTES_SENT"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 430, out + 32)?) != 0  // "SOCKET_CLOSED"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 444, out + 40)?) != 0  // "SSL_SOCKET_BYTES_RECEIVED"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 470, out + 48)?) != 0  // "SSL_SOCKET_BYTES_SENT"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 492, out + 56)?) != 0  // "UDP_BYTES_RECEIVED"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 511, out + 64)?) != 0  // "UDP_BYTES_SENT"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 526, out + 72)?) != 0  // "UDP_CONNECT"
+    ok = rt.int(ok) & rt.int(c.json_get_int(filebuf, json_logevent_constants, S + 538, out + 80)?) != 0  // "UDP_LOCAL_ADDRESS"
+    let _ = ok
+    return ok
+}
+
+/// Given a provided session and traffic payload, generates the complete Wireshark 'packet'
+/// with the IPv4/IPv6 header, TCP/UDP header, and payload, and stores them in the supplied wtap rec.
+@overflow(wrap)
+fn generate_packet(mut c: rt.Cx, wth: u32, rec: u32, session: u32, payload: u32, payload_len: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let ver_tc_fl = fp
+    if payload == 0 {
+        c.leave(fp)
+        return false
+    }
+    let packet_size: u32 = 0
+    // First calculate total bytes needed:
+    if c.u32(session) == IP_VERSION_4 {
+        if c.u32(session + 4) == TransportProtocol_TCP {
+            packet_size = 40 + payload_len
+        } else {
+            if c.u32(session + 4) == TransportProtocol_UDP {
+                packet_size = 28 + payload_len
+            } else {
+                c.leave(fp)
+                return false
+            }
+        }
+    } else {
+        if c.u32(session) == IP_VERSION_6 {
+            if c.u32(session + 4) == TransportProtocol_TCP {
+                packet_size = 60 + payload_len
+            } else {
+                if c.u32(session + 4) == TransportProtocol_UDP {
+                    packet_size = 48 + payload_len
+                } else {
+                    c.leave(fp)
+                    return false
+                }
+            }
+        } else {
+            c.leave(fp)
+            return false
+        }
+    }
+    // Set the wtap record data
+    c.ws_buffer_assure_space(rec + 232, packet_size)?
+    ws_buffer_increase_length(mut c, rec + 232, packet_size)
+    c.wtap_setup_packet_rec(rec, c.i32(wth + 92))
+    c.set_u32(rec + 208, c.wtap_block_create(WTAP_BLOCK_PACKET)?)
+    c.set_u32(rec + 40, packet_size)
+    c.set_u32(rec + 44, packet_size)
+    c.set_u32(rec + 4, WTAP_HAS_TS)
+    c.set_i64(rec + 16, c.i64(session + 56) / 1000)
+    c.set_i32(rec + 24, (c.i64(session + 56) % 1000 * 1000 * 1000).to_i32())
+    // Fill in the packet data, starting with the IP header
+    let p: u32 = ws_buffer_start_ptr(mut c, rec + 232)
+    if c.u32(session) == IP_VERSION_4 {
+        // --- IPv4 Header ---
+        c.set_u8({ let _1 = p; p += 1; _1 }, 69)
+        // Version 4, IHL 5
+        c.set_u8({ let _2 = p; p += 1; _2 }, 0)
+        // DSCP/ECN
+        let total_len: u16 = packet_size.to_u16()
+        c.set_u16(p, ((total_len.to_i32() >> 8).to_u16().to_i32() | (total_len.to_i32() << 8).to_u16().to_i32()).to_u16())
+        p += 2
+        c.set_u16(p, 13330)
+        p += 2
+        c.set_u16(p, 64)
+        p += 2
+        // Flags + Fragment offset
+        c.set_u8({ let _3 = p; p += 1; _3 }, 64)
+        // TTL
+        if c.u32(session + 4) == TransportProtocol_TCP {
+            c.set_u8({ let _4 = p; p += 1; _4 }, IP_PROTO_TCP)
+        } else {
+            if c.u32(session + 4) == TransportProtocol_UDP {
+                c.set_u8({ let _5 = p; p += 1; _5 }, IP_PROTO_UDP)
+            }
+        }
+        c.set_u16(p, 0)
+        p += 2
+        // Header checksum (optional)
+        if c.u32(session + 52) == TrafficDirection_CTS {
+            c.memcpy(p, session + 8, 4)
+            p += 4
+            c.memcpy(p, session + 24, 4)
+            p += 4
+        } else {
+            c.memcpy(p, session + 24, 4)
+            p += 4
+            c.memcpy(p, session + 8, 4)
+            p += 4
+        }
+    } else {
+        // --- IPv6 Header ---
+        c.set_u32(ver_tc_fl, 96)
+        // Version 6, TC=0, Flow=0
+        c.memcpy(p, ver_tc_fl, 4)
+        p += 4
+        let ipv6_payload_len: u16 = (TCP_HEADER_LEN + payload_len).to_u16()
+        c.set_u16(p, ((ipv6_payload_len.to_i32() >> 8).to_u16().to_i32() | (ipv6_payload_len.to_i32() << 8).to_u16().to_i32()).to_u16())
+        p += 2
+        if c.u32(session + 4) == TransportProtocol_TCP {
+            c.set_u8({ let _6 = p; p += 1; _6 }, IP_PROTO_TCP)
+        } else {
+            if c.u32(session + 4) == TransportProtocol_UDP {
+                c.set_u8({ let _7 = p; p += 1; _7 }, IP_PROTO_UDP)
+            }
+        }
+        c.set_u8({ let _8 = p; p += 1; _8 }, 64)
+        // Hop limit
+        if c.u32(session + 52) == TrafficDirection_CTS {
+            c.memcpy(p, session + 8, 16)
+            p += 16
+            c.memcpy(p, session + 24, 16)
+            p += 16
+        } else {
+            c.memcpy(p, session + 24, 16)
+            p += 16
+            c.memcpy(p, session + 8, 16)
+            p += 16
+        }
+    }
+    // Fill in the packet data, continuing with the TCP/UDP header
+    if c.u32(session + 4) == TransportProtocol_TCP {
+        // --- TCP Header ---
+        if c.u32(session + 52) == TrafficDirection_CTS {
+            c.set_u16(p, ((c.u16(session + 40).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 40).to_i32() << 8).to_u16().to_i32()).to_u16())
+            p += 2
+            c.set_u16(p, ((c.u16(session + 42).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 42).to_i32() << 8).to_u16().to_i32()).to_u16())
+            p += 2
+            c.set_u32(p, ((c.u32(session + 44) & 255) << 24) | ((c.u32(session + 44) & 65280) << 8) | ((c.u32(session + 44) & 16711680) >> 8) | ((c.u32(session + 44) & 4278190080) >> 24))
+            p += 4
+            c.set_u32(p, ((c.u32(session + 48) & 255) << 24) | ((c.u32(session + 48) & 65280) << 8) | ((c.u32(session + 48) & 16711680) >> 8) | ((c.u32(session + 48) & 4278190080) >> 24))
+            p += 4
+        } else {
+            c.set_u16(p, ((c.u16(session + 42).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 42).to_i32() << 8).to_u16().to_i32()).to_u16())
+            p += 2
+            c.set_u16(p, ((c.u16(session + 40).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 40).to_i32() << 8).to_u16().to_i32()).to_u16())
+            p += 2
+            c.set_u32(p, ((c.u32(session + 48) & 255) << 24) | ((c.u32(session + 48) & 65280) << 8) | ((c.u32(session + 48) & 16711680) >> 8) | ((c.u32(session + 48) & 4278190080) >> 24))
+            p += 4
+            c.set_u32(p, ((c.u32(session + 44) & 255) << 24) | ((c.u32(session + 44) & 65280) << 8) | ((c.u32(session + 44) & 16711680) >> 8) | ((c.u32(session + 44) & 4278190080) >> 24))
+            p += 4
+        }
+        c.set_u8({ let _9 = p; p += 1; _9 }, 80)
+        // Data offset = 5 (20 bytes), reserved
+        c.set_u8({ let _10 = p; p += 1; _10 }, TH_ACK)
+        // TCP flags
+        c.set_u16(p, 32)
+        p += 2
+        // Window size
+        c.set_u16(p, 0)
+        p += 2
+        // Checksum (optional)
+        c.set_u16(p, 0)
+        p += 2
+    } else {
+        // Urgent pointer
+        if c.u32(session + 4) == TransportProtocol_UDP {
+            // --- UDP Header ---
+            if c.u32(session + 52) == TrafficDirection_CTS {
+                c.set_u16(p, ((c.u16(session + 40).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 40).to_i32() << 8).to_u16().to_i32()).to_u16())
+                p += 2
+                c.set_u16(p, ((c.u16(session + 42).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 42).to_i32() << 8).to_u16().to_i32()).to_u16())
+                p += 2
+            } else {
+                c.set_u16(p, ((c.u16(session + 42).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 42).to_i32() << 8).to_u16().to_i32()).to_u16())
+                p += 2
+                c.set_u16(p, ((c.u16(session + 40).to_i32() >> 8).to_u16().to_i32() | (c.u16(session + 40).to_i32() << 8).to_u16().to_i32()).to_u16())
+                p += 2
+            }
+            c.set_u16(p, (((8 + payload_len).to_u16().to_i32() >> 8).to_u16().to_i32() | ((8 + payload_len).to_u16().to_i32() << 8).to_u16().to_i32()).to_u16())
+            p += 2
+            c.set_u16(p, 0)
+            p += 2
+        }
+    }
+    // Checksum (optional)
+    // Fill in the packet data, continuing with the TCP/UDP payload
+    c.memcpy(p, payload, payload_len)
+    c.leave(fp)
+    return true
+}
+
+/// Given a hash table of indexes to JSONPacket*, and an index, read the data from the fh and store it in the provided wtap rec
+@overflow(wrap)
+fn netlog_read_packet(mut c: rt.Cx, wth: u32, rec: u32, json_packets_ht: u32, idx: i32, err: u32, err_info: u32, fh: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(4)?
+    let payload_len = fp
+    let json_packet: u32 = c.g_hash_table_lookup(json_packets_ht, idx.to_u32())?
+    if json_packet == 0 {
+        c.leave(fp)
+        return false
+    }
+    // Now we have the offset, length, and context. Let's read the data!
+    if c.file_seek(fh, c.u32(json_packet).to_i64(), SEEK_SET, err)? == -1 {
+        c.leave(fp)
+        return false
+    }
+    let filebuf: u32 = c.g_malloc(c.u32(json_packet + 4))?
+    if filebuf == 0 {
+        c.leave(fp)
+        return false
+    }
+    let bytes_read: i32 = c.file_read(filebuf, c.u32(json_packet + 4), fh)?
+    if bytes_read < 0 {
+        // Read error.
+        c.set_i32(err, c.file_error(fh, err_info)?)
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    if bytes_read == 0 {
+        // empty file, not *anybody's*
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    let num_tokens: i32 = c.json_parse_len(filebuf, c.u32(json_packet + 4), 0, 0)?
+    if num_tokens < 0 {
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    let json_tokens: u32 = c.g_malloc0_n(num_tokens.to_u32(), 20)?
+    if json_tokens == 0 {
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    let json_parse_result: i32 = c.json_parse_len(filebuf, c.u32(json_packet + 4), json_tokens, num_tokens.to_u32())?
+    if json_parse_result < 0 {
+        c.g_free(json_tokens)?
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    let params_entry: u32 = json_tokens
+    let base64_bytes: u32 = c.json_get_string(filebuf, params_entry, S + 343)  // "bytes"
+    if base64_bytes == 0 {
+        c.g_free(json_tokens)?
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return false
+    }
+    let payload: u32 = c.g_base64_decode(base64_bytes, payload_len)?
+    // Now that we have the TCP/UDP packet's payload, let's build the packet
+    let result: bool = generate_packet(mut c, wth, rec, json_packet + 8, payload, c.u32(payload_len))?
+    c.g_free(payload)?
+    c.g_free(json_tokens)?
+    c.g_free(filebuf)?
+    c.leave(fp)
+    return result
+}
+
+/// Generates a JSONPacket* for a provided event with bytes transferred, given the context of the existing session table and the traffic direction.
+@overflow(wrap)
+pub fn rt.Cx.handle_traffic_event(mut c: rt.Cx, filebuf: u32, event_entry: u32, sessions_table: u32, event_id: i64, direction: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let payload_len = fp
+    let params_entry: u32 = c.json_get_object(filebuf, event_entry, S + 76)  // "params"
+    if params_entry == 0 {
+        c.leave(fp)
+        return 0
+    }
+    let session: u32 = c.g_hash_table_lookup(sessions_table, event_id.to_i32().to_u32())?
+    if session == 0 {
+        c.leave(fp)
+        return 0
+    }
+    // Now we need to save the packet metadata
+    let json_packet: u32 = c.g_malloc0_n(1, 72)?
+    if json_packet == 0 {
+        c.leave(fp)
+        return 0
+    }
+    c.copy_to(json_packet + 8, session, 64)
+    c.set_u32(json_packet + 4, (c.i32(params_entry + 8) - c.i32(params_entry + 4)).to_u32())
+    c.set_u32(json_packet, c.i32(params_entry + 4).to_u32())
+    c.set_u32(json_packet + 60, direction)
+    // After copying the session object, increase the sequence numbers for the next packet
+    if c.u32(session + 4) == TransportProtocol_TCP {
+        // We need the payload's size to increment the sequence numbers
+        c.set_i64(payload_len, 0)
+        if !c.json_get_int(filebuf, params_entry, S + 83, payload_len)? {
+            c.g_free(json_packet)?  // "byte_count"
+            c.leave(fp)
+            return 0
+        }
+        if direction == TrafficDirection_STC {
+            c.set_u32(session + 48, c.u32(session + 48) + c.i64(payload_len).to_u32())
+        } else {
+            if direction == TrafficDirection_CTS {
+                c.set_u32(session + 44, c.u32(session + 44) + c.i64(payload_len).to_u32())
+            }
+        }
+    }
+    c.leave(fp)
+    return json_packet
+}
+
+/// Generates a TransportSession* from the provided local_address, remote_address, and TransportProtocol.
+@overflow(wrap)
+pub fn rt.Cx.create_transport_session(mut c: rt.Cx, local_address: u32, remote_address: u32, transport: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    // As a quick sanity check, confirm that both source and destination are the same IP version
+    if c.u32(local_address) != c.u32(remote_address) {
+        c.ws_log_full(S + 40, 5, S + 94, 486, S + 111, S + 136, c.va([c.u32(local_address).to_u64(), c.u32(remote_address).to_u64()]))?  // "NetLog", "wiretap/netlog.c", "IP versions are different! local_address->ip_version: %..."
+        return 0
+    }
+    let session: u32 = c.g_malloc0_n(1, 64)?
+    if session == 0 {
+        return 0
+    }
+    c.set_u32(session + 4, transport)
+    c.set_u32(session, c.u32(remote_address))
+    if c.u32(session) == IP_VERSION_4 {
+        c.set_u32(session + 8, c.u32(local_address + 4))
+        c.set_u32(session + 24, c.u32(remote_address + 4))
+    } else {
+        if c.u32(session) == IP_VERSION_6 {
+            c.memcpy(session + 8, local_address + 4, 16)
+            let _ = c.memcpy(session + 24, remote_address + 4, 16)
+        }
+    }
+    c.set_u16(session + 40, c.u16(local_address + 20))
+    c.set_u16(session + 42, c.u16(remote_address + 20))
+    if transport == TransportProtocol_TCP {
+        c.set_u32(session + 44, CLIENT_SEQ_START)
+        c.set_u32(session + 48, SERVER_SEQ_START)
+    }
+    return session
+}
+
+/// Iterate through the Netlog file's events and store them in the provided GHashTable*, so that they can
+/// be efficiently accessed via index.
+@overflow(wrap)
+fn parse_json_events(mut c: rt.Cx, filebuf: u32, netlog_event_constants: u32, json_events: u32, json_packets_ht: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(176)?
+    let netlog_event_constants_own = fp
+    let type_val = fp + 88
+    let event_id = fp + 96
+    let local_address = fp + 104
+    let remote_address = fp + 128
+    let local_address_2 = fp + 152
+    c.copy_to(netlog_event_constants_own, netlog_event_constants, 88)
+    // We'll need to store the session information independently of individual events, so let's do that:
+    let TCP_sessions: u32 = c.g_hash_table_new_full(ws.f.g_direct_hash, ws.f.g_direct_equal, 0, ws.f.g_free)?
+    let decrypted_sessions: u32 = c.g_hash_table_new_full(ws.f.g_direct_hash, ws.f.g_direct_equal, 0, ws.f.g_free)?
+    let UDP_sessions: u32 = c.g_hash_table_new_full(ws.f.g_direct_hash, ws.f.g_direct_equal, 0, ws.f.g_free)?
+    // For UDP, we don't have a single connection with both the local and remote address, so we'll need a mapping of IDs to local address
+    // So we can build the connection objects.
+    let UDP_connection_ids_to_remote_address: u32 = c.g_hash_table_new_full(ws.f.g_direct_hash, ws.f.g_direct_equal, 0, ws.f.g_free)?
+    let json_packets_ht_index: i32 = 0
+    let json_array_len: i32 = c.json_get_array_len(json_events)
+    let event_entry: u32 = c.json_get_array_index(json_events, 0)
+    let i: i32 = 0
+    while i < json_array_len && event_entry != 0 {
+        if c.u32(event_entry) != JSMN_OBJECT {
+            i += 1; event_entry = c.json_get_next_object(event_entry)
+            continue
+        }
+        c.set_i64(type_val, 0)
+        if !c.json_get_int(filebuf, event_entry, S + 234, type_val)? {
+            c.ws_log_full(S + 40, 5, S + 94, 542, S + 239, S + 257, c.va(rt.NO_ARGS))?  // "type", "NetLog", "wiretap/netlog.c", "Failed to read the event's 'type'"
+            i += 1; event_entry = c.json_get_next_object(event_entry)
+            continue
+        }
+        // Now that we've confirmed that this is an event with a type,
+        // let's confirm it's of interest and then we can parse that event type
+        // Events of interest must have a source ID:
+        let source_entry: u32 = c.json_get_object(filebuf, event_entry, S + 291)  // "source"
+        if source_entry == 0 {
+            i += 1; event_entry = c.json_get_next_object(event_entry)
+            continue
+        }
+        c.set_i64(event_id, 0)
+        if !c.json_get_int(filebuf, source_entry, S + 298, event_id)? {
+            i += 1; event_entry = c.json_get_next_object(event_entry)  // "id"
+            continue
+        }
+        let timestamp_str: u32 = c.json_get_string(filebuf, event_entry, S + 301)  // "time"
+        if timestamp_str == 0 {
+            i += 1; event_entry = c.json_get_next_object(event_entry)
+            continue
+        }
+        let timestamp: u64 = c.g_ascii_strtoll(timestamp_str, 0, 10)?.to_u64()
+        if c.i64(type_val) == c.i64(netlog_event_constants_own + 8) {
+            // There can be multiple TCP_CONNECT lines - we cheat by
+            // only storing the final one which includes both the local and remote addresses
+            let params_entry: u32 = c.json_get_object(filebuf, event_entry, S + 76)  // "params"
+            if params_entry == 0 {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            let local_address_str: u32 = c.json_get_string(filebuf, params_entry, S + 306)  // "local_address"
+            let remote_address_str: u32 = c.json_get_string(filebuf, params_entry, S + 320)  // "remote_address"
+            if remote_address_str == 0 || local_address_str == 0 {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            if !parse_address_port(mut c, local_address_str, local_address)? {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            if !parse_address_port(mut c, remote_address_str, remote_address)? {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            // Now we have both the local and remote IPs and ports. Store them in a session!
+            let session: u32 = c.create_transport_session(local_address, remote_address, TransportProtocol_TCP)?
+            if session == 0 {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            c.g_hash_table_insert(TCP_sessions, c.i64(event_id).to_i32().to_u32(), session)?
+            // Create a second session for the TLS traffic
+            let decrypted_session: u32 = c.create_transport_session(local_address, remote_address, TransportProtocol_TCP)?
+            if decrypted_session == 0 {
+                i += 1; event_entry = c.json_get_next_object(event_entry)
+                continue
+            }
+            // Override the dest port to avoid messing up reassembly
+            c.set_u16(decrypted_session + 42, DECRYPTED_TRAFFIC_PORT)
+            let _ = c.g_hash_table_insert(decrypted_sessions, c.i64(event_id).to_i32().to_u32(), decrypted_session)?
+        } else {
+            if c.i64(type_val) == c.i64(netlog_event_constants_own + 16) {
+                // Now we need to save the packet metadata
+                let json_packet: u32 = c.handle_traffic_event(filebuf, event_entry, TCP_sessions, c.i64(event_id), TrafficDirection_STC)?
+                if json_packet == 0 {
+                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                    continue
+                }
+                c.set_i64(json_packet + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet)?
+                json_packets_ht_index += 1
+            } else {
+                if c.i64(type_val) == c.i64(netlog_event_constants_own + 24) {
+                    let json_packet_2: u32 = c.handle_traffic_event(filebuf, event_entry, TCP_sessions, c.i64(event_id), TrafficDirection_CTS)?
+                    if json_packet_2 == 0 {
+                        i += 1; event_entry = c.json_get_next_object(event_entry)
+                        continue
+                    }
+                    c.set_i64(json_packet_2 + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                    c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet_2)?
+                    json_packets_ht_index += 1
+                } else {
+                    if !(c.i64(type_val) == c.i64(netlog_event_constants_own + 32)) {
+                        // We could, but don't bother creating the FINs, similar to how we skip SYNs
+                        if c.i64(type_val) == c.i64(netlog_event_constants_own + 40) {
+                            let json_packet_3: u32 = c.handle_traffic_event(filebuf, event_entry, decrypted_sessions, c.i64(event_id), TrafficDirection_STC)?
+                            if json_packet_3 == 0 {
+                                i += 1; event_entry = c.json_get_next_object(event_entry)
+                                continue
+                            }
+                            c.set_i64(json_packet_3 + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                            c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet_3)?
+                            json_packets_ht_index += 1
+                        } else {
+                            if c.i64(type_val) == c.i64(netlog_event_constants_own + 48) {
+                                let json_packet_4: u32 = c.handle_traffic_event(filebuf, event_entry, decrypted_sessions, c.i64(event_id), TrafficDirection_CTS)?
+                                if json_packet_4 == 0 {
+                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                    continue
+                                }
+                                c.set_i64(json_packet_4 + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                                c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet_4)?
+                                json_packets_ht_index += 1
+                            } else {
+                                if c.i64(type_val) == c.i64(netlog_event_constants_own + 56) {
+                                    let json_packet_5: u32 = c.handle_traffic_event(filebuf, event_entry, UDP_sessions, c.i64(event_id), TrafficDirection_STC)?
+                                    if json_packet_5 == 0 {
+                                        i += 1; event_entry = c.json_get_next_object(event_entry)
+                                        continue
+                                    }
+                                    c.set_i64(json_packet_5 + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                                    c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet_5)?
+                                    json_packets_ht_index += 1
+                                } else {
+                                    if c.i64(type_val) == c.i64(netlog_event_constants_own + 64) {
+                                        let json_packet_6: u32 = c.handle_traffic_event(filebuf, event_entry, UDP_sessions, c.i64(event_id), TrafficDirection_CTS)?
+                                        if json_packet_6 == 0 {
+                                            i += 1; event_entry = c.json_get_next_object(event_entry)
+                                            continue
+                                        }
+                                        c.set_i64(json_packet_6 + 64, (c.i64(netlog_event_constants_own).to_u64() + timestamp).to_i64())
+                                        c.g_hash_table_insert(json_packets_ht, json_packets_ht_index.to_u32(), json_packet_6)?
+                                        json_packets_ht_index += 1
+                                    } else {
+                                        if c.i64(type_val) == c.i64(netlog_event_constants_own + 72) {
+                                            // Unlike TCP which has both sides in a single event, UDP does not, so we need
+                                            // to store the first half of the connection as a separate entity here.
+                                            let params_entry_2: u32 = c.json_get_object(filebuf, event_entry, S + 76)  // "params"
+                                            if params_entry_2 == 0 {
+                                                i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                continue
+                                            }
+                                            let remote_address_2: u32 = c.json_get_string(filebuf, params_entry_2, S + 335)  // "address"
+                                            if remote_address_2 == 0 {
+                                                i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                continue
+                                            }
+                                            let server_ip: u32 = c.g_malloc0_n(1, 24)?
+                                            if server_ip == 0 {
+                                                i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                continue
+                                            }
+                                            if !parse_address_port(mut c, remote_address_2, server_ip)? {
+                                                c.g_free(server_ip)?
+                                                i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                continue
+                                            }
+                                            let _ = c.g_hash_table_insert(UDP_connection_ids_to_remote_address, c.i64(event_id).to_i32().to_u32(), server_ip)?
+                                        } else {
+                                            if c.i64(type_val) == c.i64(netlog_event_constants_own + 80) {
+                                                // Builds a UDP session with the data from UDP_CONNECT
+                                                let remote_address_ptr: u32 = c.g_hash_table_lookup(UDP_connection_ids_to_remote_address, c.i64(event_id).to_i32().to_u32())?
+                                                if remote_address_ptr == 0 {
+                                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                    continue
+                                                }
+                                                // Read the local_address from JSON
+                                                let params_entry_3: u32 = c.json_get_object(filebuf, event_entry, S + 76)  // "params"
+                                                if params_entry_3 == 0 {
+                                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                    continue
+                                                }
+                                                let local_address_str_2: u32 = c.json_get_string(filebuf, params_entry_3, S + 335)  // "address"
+                                                if local_address_str_2 == 0 {
+                                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                    continue
+                                                }
+                                                // Parse the address into an IP and port
+                                                if !parse_address_port(mut c, local_address_str_2, local_address_2)? {
+                                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                    continue
+                                                }
+                                                // Now we have both the local and remote IPs and ports. Store them in a session!
+                                                let session_2: u32 = c.create_transport_session(local_address_2, remote_address_ptr, TransportProtocol_UDP)?
+                                                if session_2 == 0 {
+                                                    i += 1; event_entry = c.json_get_next_object(event_entry)
+                                                    continue
+                                                }
+                                                let _ = c.g_hash_table_insert(UDP_sessions, c.i64(event_id).to_i32().to_u32(), session_2)?
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1; event_entry = c.json_get_next_object(event_entry)
+    }
+    // This is expected and we can ignore these
+    // Clean up after ourselves
+    c.g_hash_table_destroy(TCP_sessions)?
+    c.g_hash_table_destroy(decrypted_sessions)?
+    c.g_hash_table_destroy(UDP_sessions)?
+    c.g_hash_table_destroy(UDP_connection_ids_to_remote_address)?
+    c.leave(fp)
+    return true
+}
+
+/// Is tok the string str?
+@inline(always) @overflow(wrap)
+fn netlog_token_is(mut c: rt.Cx, buf: u32, tok: u32, str_: u32) -> bool needs { rt.World } {
+    let str_len: u32 = c.strlen(str_)
+    return c.u32(tok) == JSMN_STRING && (c.i32(tok + 8) - c.i32(tok + 4)).to_u32() == str_len && c.memcmp(buf + c.i32(tok + 4).to_u32(), str_, str_len) == 0
+}
+
+/// Check the tokens the parser has produced so far from the start of a
+/// NetLog file, in buf: a JSON object whose first member is the
+/// "constants" object, from which we get the constants we need, followed
+/// by the "events" array, with at least one member (an object). That is,
+/// {"constants": {...}, "events": [{
+///
+/// num_tokens is the number of tokens produced; the last object or array
+/// among them may not be closed yet (its end is -1), but strings and
+/// primitives are only produced once complete.
+@overflow(wrap)
+fn netlog_check_header_tokens(mut c: rt.Cx, buf: u32, tokens: u32, num_tokens: u32, out: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if num_tokens < 1 {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if c.u32(tokens) != JSMN_OBJECT {
+        return NETLOG_HEADER_BAD
+    }
+    if num_tokens < 2 {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if !netlog_token_is(mut c, buf, tokens + 20, S + 224) {
+        return NETLOG_HEADER_BAD  // "constants"
+    }
+    if num_tokens < 3 {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if c.u32(tokens + 40) != JSMN_OBJECT {
+        return NETLOG_HEADER_BAD
+    }
+    if c.i32(tokens + 48) == -1 {
+        // The "constants" object isn't closed yet.
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    // The "constants" object is complete, so we can skip over it.
+    let events: u32 = ((c.json_get_next_object(tokens + 40) - tokens).to_i32() / 20).to_u32()
+    if num_tokens <= events {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if c.i32(tokens + events * 20 + 16) != 0 || !netlog_token_is(mut c, buf, tokens + events * 20, S + 217) {
+        return NETLOG_HEADER_BAD  // "events"
+    }
+    if num_tokens <= events + 1 {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if c.u32(tokens + (events + 1) * 20) != JSMN_ARRAY {
+        return NETLOG_HEADER_BAD
+    }
+    if num_tokens <= events + 2 {
+        return NETLOG_HEADER_INCOMPLETE
+    }
+    if c.u32(tokens + (events + 2) * 20) != JSMN_OBJECT || c.i32(tokens + (events + 2) * 20 + 16) != (events + 1).to_i32() {
+        // The array is empty, or its first member isn't an object.
+        return NETLOG_HEADER_BAD
+    }
+    // This modifies buf (it NUL-terminates primitives), so do it last.
+    if !parse_log_event_constants(mut c, buf, tokens + 40, out)? {
+        return NETLOG_HEADER_BAD
+    }
+    return NETLOG_HEADER_OK
+}
+
+/// Parses the entire NetLog JSON file from `fh` and stores the packets in json_packets_ht.
+/// Returns WTAP_OPEN_MINE on success, WTAP_OPEN_NOT_MINE if it isn't a NetLog
+/// file, and WTAP_OPEN_ERROR on a read error.
+///
+/// First check the start of the file, without reading all of a perhaps large
+/// file that isn't ours. Chrome writes the "constants" object first, then
+/// the "events" array, and then perhaps "polledData", so we depend on that
+/// order; something that reads and rewrites the file could change it, but we
+/// don't support that.
+///
+/// Parse the file incrementally as we read it, with one parser: the parser
+/// can be continued after it runs out of tokens (JSMN_ERROR_NOMEM) once we
+/// give it more, and after it runs out of data (JSMN_ERROR_PART, or a count
+/// if the objects and arrays produced so far happen to be closed) once we
+/// read more. Start with only enough tokens to check the beginning of the
+/// file, so that JSON that doesn't start with the "constants" object is
+/// rejected right away, and stop reading as soon as what we've read isn't
+/// valid JSON.
+@overflow(wrap)
+fn netlog_parse_entirety(mut c: rt.Cx, wth: u32, fh: u32, err: u32, err_info: u32, json_packets_ht: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(100)?
+    let netlog_event_constants = fp
+    let parser = fp + 88
+    let max_size: u32 = 0
+    let buf_size: u32 = 0
+    let filebuf: u32 = 0
+    let buf_len: u32 = 0
+    let max_tokens: u32 = 0
+    let json_tokens: u32 = 0
+    let result: u32 = 0
+    let header_ok: bool = false
+    let size_checked: bool = false
+    let r: i32 = 0
+    let ret: i32 = 0
+    let root_json_token: u32 = 0
+    let json_events: u32 = 0
+    let _1: u32 = 0
+    let _2: u32 = 0
+    while true {
+        if _1 <= 0 {
+            c.zero(netlog_event_constants, 88)
+            // The most we read: one byte more than the largest file we accept,
+            // so that a full read means the file is too large. On a pipe, we can
+            // seek back (as we and the open routines tried after us must) only
+            // within what the I/O routines have buffered, so read no more than
+            // that, and give up on a file that fills it.
+            max_size = 1073741825
+            if c.bool(wth + 8) {
+                max_size = if max_size < c.file_bufsize(fh) { max_size } else { c.file_bufsize(fh) }
+            }
+            buf_size = if 65536 < max_size { 65536u32 } else { max_size }
+            filebuf = c.g_malloc(buf_size)?
+            buf_len = 0
+            max_tokens = 3
+            json_tokens = c.g_malloc_n(max_tokens, 20)?
+            header_ok = false
+            size_checked = false
+            ret = WTAP_OPEN_NOT_MINE
+            c.jsmn_init(parser)
+            while true {
+                let nread: i32 = c.file_read(filebuf + buf_len, buf_size - buf_len, fh)?
+                if nread < 0 {
+                    c.set_i32(err, c.file_error(fh, err_info)?)
+                    ret = WTAP_OPEN_ERROR
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                // JSON text can't contain a NUL byte (not even in a string,
+                // where control characters must be escaped), and the parser
+                // stops at one as if it were the end of the data, so that we'd
+                // keep reading more in vain.
+                if c.memchr(filebuf + buf_len, 0, nread.to_u32()) != 0 {
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                buf_len += nread.to_u32()
+                let at_eof: bool = buf_len < buf_size
+                // Parse what we've read, giving the parser more tokens as needed.
+                while true {
+                    r = c.jsmn_parse(parser, filebuf, buf_len, json_tokens, max_tokens)
+                    if r != JSMN_ERROR_NOMEM {
+                        break
+                    }
+                    if !header_ok {
+                        // Check what we have before parsing any further.
+                        result = netlog_check_header_tokens(mut c, filebuf, json_tokens, c.u32(parser + 4), netlog_event_constants)?
+                        if result == NETLOG_HEADER_BAD {
+                            _1 = 1
+                            _2 = 2
+                            break
+                        }
+                        header_ok = result == NETLOG_HEADER_OK
+                    }
+                    // Each token starts at a different byte, so there can't be
+                    // more tokens than bytes.
+                    let new_max: u32 = if max_tokens * 2 < buf_len + 1 { max_tokens * 2 } else { buf_len + 1 }
+                    if new_max <= max_tokens {
+                        // Shouldn't happen.
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    max_tokens = new_max
+                    json_tokens = c.g_realloc_n(json_tokens, max_tokens, 20)?
+                }
+                if _2 != 0 { break }
+                if r == JSMN_ERROR_INVAL {
+                    // Not valid JSON.
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                if !header_ok {
+                    result = netlog_check_header_tokens(mut c, filebuf, json_tokens, c.u32(parser + 4), netlog_event_constants)?
+                    if result == NETLOG_HEADER_BAD {
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    if result == NETLOG_HEADER_INCOMPLETE && (at_eof || buf_size >= NETLOG_MAX_HEADER_SIZE) {
+                        // The end of the file, or too long to be ours.
+                        _1 = 1
+                        _2 = 2
+                        break
+                    }
+                    header_ok = result == NETLOG_HEADER_OK
+                }
+                if at_eof {
+                    break
+                }
+                // Make room to read more.
+                if buf_size >= max_size {
+                    // Too large to be ours or, on a pipe, for us to read.
+                    _1 = 1
+                    _2 = 2
+                    break
+                }
+                let new_size: u32 = 0
+                if header_ok && !size_checked {
+                    // If the file isn't compressed or a pipe, its size is that
+                    // of its contents, so reject a file that's too large without
+                    // reading it, and read the rest of it with one read.
+                    size_checked = true
+                    if !c.bool(wth + 8) && !c.file_iscompressed(fh) {
+                        let file_size: i64 = c.wtap_file_size(wth, err)?
+                        if file_size == -1 {
+                            ret = WTAP_OPEN_ERROR
+                            _1 = 1
+                            _2 = 2
+                            break
+                        }
+                        if file_size > MAX_FILE_SIZE {
+                            _1 = 1
+                            _2 = 2
+                            break
+                        }
+                        // One more byte, so that a full read means it isn't the end.
+                        new_size = file_size.to_u32() + 1
+                    }
+                }
+                if new_size <= buf_size {
+                    new_size = if buf_size * 2 < max_size { buf_size * 2 } else { max_size }
+                    if !header_ok {
+                        new_size = if new_size < 1048576 { new_size } else { 1048576 }
+                    }
+                }
+                buf_size = new_size
+                filebuf = c.g_realloc(filebuf, buf_size)?
+            }
+            if _2 == 1 { break }
+            if _2 == 2 { _2 = 0; continue }
+            if r < 0 {
+                // The file ends with objects or arrays not closed, or in the
+                // middle of a string or primitive.
+                _1 = 1
+                continue
+            }
+            // We now have a fully parsed JSON object. Let's start extracting some data!
+            // First (root) object is an Object (dictionary), which is an unordered collection of key-value pairs, enclosed in curly braces
+            root_json_token = json_tokens
+            // We got the constants we need when checking the start of the file.
+            // We can now begin parsing the events to extract the data!
+            json_events = c.json_get_array(filebuf, root_json_token, S + 217)  // "events"
+            if json_events == 0 {
+                _1 = 1
+                continue
+            }
+            if !parse_json_events(mut c, filebuf, netlog_event_constants, json_events, json_packets_ht)? {
+                _1 = 1
+                continue
+            }
+            if c.g_hash_table_size(json_packets_ht)? == 0 {
+                // Might be a NetLog capture without any data. Skip it so it can be parsed by the JSON parser.
+                _1 = 1
+                continue
+            }
+            ret = WTAP_OPEN_MINE
+        }
+        c.g_free(json_tokens)?
+        c.g_free(filebuf)?
+        c.leave(fp)
+        return ret
+    }
+    c.leave(fp)
+    0
+}
+
+/// Read the next packet
+@overflow(wrap)
+fn netlog_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    // Release the data, one packet at a time:
+    let netlog_state: u32 = c.u32(wth + 68)
+    if !netlog_read_packet(mut c, wth, rec, c.u32(netlog_state + 4), c.u32(netlog_state).to_i32(), err, err_info, c.u32(wth))? {
+        return false
+    }
+    c.set_i64(data_offset, c.u32(netlog_state).to_i64())
+    c.set_u32(netlog_state, c.u32(netlog_state) + 1)
+    return true
+}
+
+/// Read the packet at the specified offset (effectively, the index)
+@overflow(wrap)
+fn netlog_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    // Release the requested packet
+    let netlog_state: u32 = c.u32(wth + 68)
+    if !netlog_read_packet(mut c, wth, rec, c.u32(netlog_state + 4), seek_off.to_i32(), err, err_info, c.u32(wth + 4))? {
+        return false
+    }
+    return true
+}
+
+/// close handler to free any persistent data
+@overflow(wrap)
+fn netlog_close(mut c: rt.Cx, wth: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(wth + 68) != 0 {
+        let netlog_state: u32 = c.u32(wth + 68)
+        c.g_hash_table_destroy(c.u32(netlog_state + 4))?
+    }
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => rt.int(netlog_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        1u32 => rt.int(netlog_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        2u32 => { netlog_close(mut c, rt.arg(a, 0).to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}

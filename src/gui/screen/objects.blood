@@ -1,0 +1,393 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Files that were sent over the network, to be saved. Ledger: D-FILE-61 to 66. Made of: Table.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// Follows Wireshark's ui/qt/export_object_dialog.cpp and models/export_objects_model.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.objects
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ExportObjectDialog"
+
+pub struct State {
+    /// The protocol, as `tshark --export-objects` names it.
+    proto: str
+    /// What the desk sent, and those of its rows that are shown.
+    all: vamptap.data.Sheet
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    came: bool = false
+    /// The content types found, each with its number.
+    types: Vec<vamptap.window.Pill> = []
+    type_: str = ""
+    find: ui.TextField = ui.TextField {}
+    unique: bool = false
+    /// The objects that wait for a place to be saved to.
+    going: Vec<u64> = []
+    said: str = ""
+    trouble: str = ""
+    menu: vamptap.menu.State
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Type { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Find { change: ui.FieldChange }
+    GoFind
+}
+
+// The columns of the report: desk/objects.blood.
+priv const HOST: u64 = 1u64
+priv const TYPE: u64 = 2u64
+priv const SIZE: u64 = 3u64
+priv const NAME: u64 = 4u64
+priv const SAFE: u64 = 5u64
+priv const UNIQUE: u64 = 6u64
+priv const KIND: u64 = 7u64
+
+priv const FIND_W: f32 = 200.0
+/// The pill for all types. No type is named so.
+priv const ALL: str = ""
+
+priv fn no_rows() -> vamptap.data.Sheet { vamptap.data.Sheet.new([]) }
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let proto = if about.len() > 0u64 { about.clone() } else { "http" }
+    let t = vamptap.table.Table.new()
+    t.go_on_pick = true
+    t.bars = ["size"]
+    t.wide = "name"
+    t.find_in = ["host", "name"]
+    t.shows_word = false
+    t.copies = .Report
+    t.title = "Export Objects"
+    t.file = here.file.clone()
+    t.sort = [vamptap.table.Sort { column: "packet" }]
+    t.more = [vamptap.table.Entry { verb: "save", label: "Save…" }, vamptap.table.Entry { verb: "preview", label: "Preview" }]
+    let s = State { proto: proto.clone(), all: no_rows(), sheet: no_rows(), table: move t, menu: vamptap.menu.State.new() }
+    s.fit(here.w, here.h)
+    vamptap.windows.Opened { state: move s, title: "Export Objects", about: capital(proto), w: 860.0, h: 520.0, report: "objects,$proto" }
+}
+
+priv fn capital(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for x in std.bytes.of_str(s) { o.push_byte(if x >= 97u8 && x <= 122u8 { x - 32u8 } else { x }) }
+    o.into_str_lossy()
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.table.sized(w, vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H, 60.0)) }
+
+/// Whether fewer rows are shown than there are.
+priv fn State.narrowed(s: State) -> bool { s.table.find.len() > 0u64 || s.sheet.len() < s.all.len() }
+
+/// The rows shown, in their order.
+priv fn State.shown(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in s.table.seen { out.push(s.sheet.keys[r.to_u64()]) }
+    out
+}
+
+/// The row with this key. A key is the place of an object in what the desk sent.
+priv fn State.row(s: State, key: u64) -> Option<u64> { if key < s.all.len() { .Some(key) } else { .None } }
+
+/// Whether the current object can be looked at in another program.
+priv fn State.previews(s: State) -> bool { if s.table.current is .Some(k) && s.row(k) is .Some(r) { s.all.bytes(r, KIND).len() > 0u64 } else { false } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let facts: Vec<str> = []
+    let n = s.all.len()
+    if s.said.len() > 0u64 { facts.push(s.said.clone()) } else if n > 0u64 {
+        let shown = s.table.found
+        facts.push(if shown < n { "${vamptap.commas(shown)} of ${vamptap.commas(n)} objects" } else if n == 1u64 { "1 object" } else { "${vamptap.commas(n)} objects" })
+        if s.table.chosen > 1u64 { facts.push("${vamptap.commas(s.table.chosen)} selected") }
+    }
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.switch("unique", "Unique", s.unique, n > 0u64), vamptap.window.press("preview", "Preview", s.previews()), vamptap.window.press("save", "Save…", s.table.chosen > 0u64)]
+    if s.narrowed() { actions.push(vamptap.window.press("save-shown", "Save Displayed…", s.table.found > 0u64)) }
+    actions.push(vamptap.window.press("save-all", "Save All…", n > 0u64))
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .GoFind)
+        if n > 0u64 { vamptap.window.pills(mut v, "types", l, here.w, s.types.view_of(), s.type_, FIND_W, |id, at| -> Act { .Type { id: id.clone(), at } }) { mut v =>
+            vamptap.window.field(mut v, "find", "Hostname or filename", s.find, FIND_W, l, |move change| -> Act { .Find { change } })
+        } }
+        if n == 0u64 {
+            vamptap.window.empty(mut v, "none", l, if here.file.len() == 0u64 { "No capture is open." } else if s.came { "No files were sent over ${capital(s.proto)} in this capture." } else { "Looking for files…" })
+        } else { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        if s.menu.is_open() {
+            let list = vamptap.window.behind(s.types.view_of(), s.type_)
+            v.scope("types-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// Takes the rows that are wanted out of all, and puts them into the table.
+priv fn State.sift(mut s: State) {
+    if s.type_.len() == 0u64 && !s.unique { s.sheet = s.all.clone() } else {
+        let type_ = std.bytes.of_str(s.type_)
+        let rows: Vec<u32> = []
+        for r in 0u64..s.all.len() {
+            if type_.len() > 0u64 && s.all.bytes(r, TYPE) != type_.view_of() { continue }
+            if s.unique && s.all.cells[UNIQUE].num[r] == 0.0 { continue }
+            rows.push(r.to_u32())
+        }
+        let t = s.all.clone()
+        t.arrange(rows.view_of())
+        s.sheet = move t
+    }
+    s.table.fill(s.sheet)
+}
+
+/// Counts the content types.
+priv fn State.count_types(mut s: State) {
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for r in 0u64..s.all.len() {
+        let t = std.text.from_utf8_slice(s.all.bytes(r, TYPE)) ?? ""
+        if t.len() > 0u64 { let n = seen.get(t) ?? 0u64; seen.insert(move t, n + 1u64) }
+    }
+    let names = [k.clone() for k in seen.keys_view()]
+    // The most frequent first: those behind “More” are the rare ones.
+    names.sort_by { a, b => (seen.get(b) ?? 0u64).cmp(seen.get(a) ?? 0u64).then(vamptap.lower_case(a).cmp(vamptap.lower_case(b))) }
+    s.types = []
+    if s.all.len() == 0u64 { s.type_ = ALL; return }
+    s.types.push(vamptap.window.Pill { id: ALL, words: "All types", count: vamptap.commas(s.all.len()) })
+    let there = false
+    for k in names { if k == s.type_ { there = true }; s.types.push(vamptap.window.Pill { id: k.clone(), words: k.clone(), count: vamptap.commas(seen.get(k) ?? 0u64) }) }
+    if !there { s.type_ = ALL }
+}
+
+/// Asks where these objects shall go: one gets a name, several a folder.
+priv fn State.save(mut s: State, move keys: Vec<u64>, many: bool) -> Vec<vamptap.windows.Effect> {
+    if keys.len() == 0u64 { return [] }
+    let one = keys.len() == 1u64 && !many
+    let name = if one && s.row(keys[0u64]) is .Some(r) { std.text.from_utf8_slice(s.all.bytes(r, SAFE)) ?? "object" } else { "" }
+    s.going = move keys
+    s.said = ""
+    s.trouble = ""
+    [.Choose { verb: if one { "save" } else { "save-in" }, save: one, name, folder: !one }]
+}
+
+priv fn State.preview(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if s.previews() && s.table.current is .Some(k) { [.Ask { ask: .Do { win: here.win, verb: "preview", keys: [k], value: "" } }] } else { [] }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.fit(here.w, here.h)
+    match move act {
+        .Table { act } => {
+            let out: Vec<vamptap.windows.Effect> = []
+            for w in move s.table.hear(mut s.sheet, move act) {
+                match move w {
+                    .Go { frame } => out.push(.Go { frame, field: "" })
+                    .Copy { text } => out.push(.Copy { text })
+                    .Selected => { s.said = "" }
+                    .Do { verb, keys, .. } => { if verb == "save" { out.append_move(s.save(move keys, false)) } else if verb == "preview" { out.append_move(s.preview(here)) } }
+                    _ => {}
+                }
+            }
+            if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { out.push(.Focus { id }) }
+            out
+        }
+        .Foot { id, .. } => match id {
+            "unique" => { s.unique = !s.unique; s.said = ""; s.sift(); [] }
+            "save" => { let keys = s.table.selection(s.sheet); s.save(move keys, false) }
+            "save-shown" => { let keys = s.shown(); s.save(move keys, true) }
+            "save-all" => { let keys = s.all.keys.clone(); s.save(move keys, true) }
+            "preview" => s.preview(here)
+            _ => []
+        }
+        .Type { id, at } => {
+            if id == "more" { s.menu.open_under(at) } else { s.type_ = id; s.said = ""; s.sift() }
+            []
+        }
+        .Menu { act } => {
+            let list = vamptap.window.behind(s.types.view_of(), s.type_)
+            if s.menu.hear(list.view_of(), act) is .Some(k) && k.to_u64() < s.types.len() { s.type_ = s.types[k.to_u64()].id.clone(); s.said = ""; s.sift() }
+            []
+        }
+        .Find { change } => {
+            s.find.apply_change(change)
+            s.said = ""
+            let _ = s.table.hear(mut s.sheet, .Find { text: s.find.value.trim() })
+            []
+        }
+        .GoFind => [.Focus { id: vamptap.window.inside().child("types").child("find") }]
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    s.fit(here.w, here.h)
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                let first = !s.came
+                s.came = true
+                s.trouble = ""
+                s.all = move of
+                s.table.file = here.file.clone()
+                s.count_types()
+                s.sift()
+                if first { s.table.want_focus() }
+                if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) && s.all.len() > 0u64 { return [.Focus { id }] }
+            }
+        }
+        .Text { verb, text, .. } => match verb {
+            // Where to.
+            "save" | "save-in" => {
+                if s.going.len() == 0u64 || text.len() == 0u64 { return [] }
+                // The desk answers with the same verb: by then nothing waits any more.
+                let keys = std.mem.replace(mut s.going, [])
+                s.said = "Saving…"
+                let one = verb == "save"
+                return [.Ask { ask: .Do { win: here.win, verb: if one { "write" } else { "write-in" }, keys: move keys, value: text } }]
+            }
+            "write" => { s.said = "Saved as ${vamptap.files.leaf(text)}" }
+            "write-in" => { s.said = "Saved in ${vamptap.files.leaf(text)}" }
+            "preview" => return [.Page { url: text }]
+            _ => {}
+        }
+        .Trouble { text, title, .. } => { s.said = ""; s.trouble = if text.len() > 0u64 { text } else { title } }
+        .File { name, .. } => { if name.len() == 0u64 { s.came = false; s.all = no_rows(); s.count_types(); s.sift(); s.said = "" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn col(id: str, title: str, move unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit } }
+/// A report as the desk makes it.
+priv fn made_up(rows: [(u32, str, str, f64, str, f64, str)]) -> vamptap.data.Sheet {
+    let t = vamptap.data.Sheet.new([
+        col("packet", "Packet", .Real { digits: 0 }), col("host", "Hostname", .Text), col("type", "Content Type", .Text), col("size", "Size", .Bytes)
+        col("name", "Filename", .Text), col("safe", "Saved as", .Text), col("unique", "Unique", .Count), col("kind", "Kind", .Text)
+    ])
+    for k in 5u64..8u64 { t.columns[k].shown = false }
+    for i in 0u64..rows.len() {
+        let (packet, host, type_, size, name, unique, kind) = rows[i].clone()
+        t.keys.push(i)
+        t.frame.push(packet)
+        t.cells[0u64].num.push(packet.to_f64())
+        t.cells[HOST].push_text(host)
+        t.cells[TYPE].push_text(type_)
+        t.cells[SIZE].num.push(size)
+        t.cells[NAME].push_text(name)
+        t.cells[SAFE].push_text(name)
+        t.cells[UNIQUE].num.push(unique)
+        t.cells[KIND].push_text(kind)
+    }
+    t
+}
+
+priv fn office() -> vamptap.data.Sheet {
+    made_up([
+        (12u32, "www.example.org", "text/html", 14382.0, "index.html", 1.0, ""), (19u32, "www.example.org", "text/css", 8120.0, "site.css", 1.0, "txt")
+        (27u32, "img.example.org", "image/png", 48210.0, "logo.png", 1.0, "png"), (33u32, "img.example.org", "image/jpeg", 482110.0, "team.jpg", 1.0, "jpg")
+        (41u32, "img.example.org", "image/png", 48210.0, "logo.png", 0.0, "png"), (58u32, "api.example.org", "application/json", 912.0, "news.json", 1.0, "txt")
+    ])
+}
+
+priv fn full() -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Objects, "http")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: office() } })
+    b
+}
+
+/// What the desk was told to do last: the verb, how many objects, the value.
+priv fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), keys.len(), value.clone()) } }
+    out
+}
+
+/// The middle of a row, from 0.
+priv fn row_y(n: f32) -> f32 { vamptap.window.TITLE_H + vamptap.window.LINE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (n + 0.5) }
+
+/// What the last question for a place was.
+priv fn asked_place(b: vamptap.windows.Bench) -> (str, str, bool) {
+    let out = ("", "", false)
+    for e in b.did { if e is .Choose { verb, name, folder, .. } { out = (verb.clone(), name.clone(), folder) } }
+    out
+}
+
+test "one object gets a name, several get a folder" {
+    let b = full()
+    assert b.asked("objects,http") && b.shows("6 objects") && b.shows("logo.png")
+    b.click(60.0, row_y(3.0))
+    assert b.went_to() is .Some(33u32)
+    b.did.clear()
+    assert b.act("save")
+    let (verb, name, folder) = asked_place(b)
+    assert verb == "save" && name == "team.jpg" && !folder
+    b.told(.Text { win: b.id, verb: "save", text: "/tmp/team.jpg" })
+    let (v, n, to) = last_do(b)
+    assert v == "write" && n == 1u64 && to == "/tmp/team.jpg"
+    b.told(.Text { win: b.id, verb: "write", text: "/tmp/team.jpg" })
+    assert b.shows("Saved as team.jpg")
+
+    assert b.act("save-all")
+    let (verb, _, folder) = asked_place(b)
+    assert verb == "save-in" && folder
+    b.told(.Text { win: b.id, verb: "save-in", text: "/tmp/all" })
+    let (v, n, to) = last_do(b)
+    assert v == "write-in" && n == 6u64 && to == "/tmp/all"
+}
+
+test "only the unique ones, of one type, with these words" {
+    let b = full()
+    assert b.act("unique")
+    assert b.shows("5 of 6 objects")
+    assert b.pill("types", "image/png")
+    assert b.shows("1 of 6 objects")
+    assert b.act("unique")
+    assert b.shows("2 of 6 objects")
+    // What is shown is what is saved.
+    assert b.act("save-shown")
+    b.told(.Text { win: b.id, verb: "save-in", text: "/tmp/some" })
+    let (v, n, _) = last_do(b)
+    assert v == "write-in" && n == 2u64
+    assert b.pill("types", "")
+    b.press(.Char { ch: 'f' }, ui.Mods { cmd: true })
+    b.type("api")
+    assert b.shows("1 of 6 objects")
+}
+
+test "a preview is opened by the system" {
+    let b = full()
+    b.click(60.0, row_y(0.0))
+    b.did.clear()
+    // HTML may hold a program: no preview.
+    let _ = b.act("preview")
+    assert b.did.len() == 0u64
+    b.click(60.0, row_y(2.0))
+    assert b.act("preview")
+    let (v, n, _) = last_do(b)
+    assert v == "preview" && n == 1u64
+    b.told(.Text { win: b.id, verb: "preview", text: "/tmp/x/preview.png" })
+    let went = false
+    for e in b.did { if e is .Page { url } { went = url == "/tmp/x/preview.png" } }
+    assert went
+}
+
+test "nothing to save, no file, and what went wrong" {
+    let b = vamptap.windows.Bench.open(.Objects, "smb")
+    assert b.shows("Looking for files…")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: made_up([]) } })
+    assert b.shows("No files were sent over SMB in this capture.")
+    b.told(.Trouble { win: b.id, title: "", text: "The disk is full." })
+    assert b.shows("The disk is full.")
+    // Closed: what it shows stays, and it says so.
+    b.here.file = ""
+    b.told(.File { name: "", count: 0u32, shown: 0u32, dropped: 0u32 })
+    assert b.shows("no capture file") && b.shows("The disk is full.")
+}

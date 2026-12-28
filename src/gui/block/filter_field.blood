@@ -1,0 +1,436 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The field for a display filter, and its brother for capture filters.
+//
+//     let f = vamptap.filter_field.Field.new(.Main)         the big one above the packets; .Form and .Capture for the others
+//     let b = vamptap.filter_field.Book { names: Names.few() }   names, history, saved filters: one for all display filters
+//     vamptap.filter_field.draw(mut v, "filter", f, here.look, 560.0)       in a scope; the list lies above what follows
+//     f.hear(b, act)                                        does it; then do what is in `f.wants` and empty that:
+//
+//     .Check { text }        ask the desk `Ask.Check`; the answer goes to `f.judged(b, verdict)`
+//     .Values { field }      ask the desk `Ask.Values`; the answer goes to `f.valued(b, field, values)`
+//     .Apply { text }        use this filter (empty: none), and `b.used(text)`
+//     .Save { text }, .Remove { text }, .Manage, .Buttons, .Expression, .LeftAlign, .Leave, .Copy { text }, .Paste
+//     .Focus                 give the field the keyboard: its id is that of the scope, then `key`, then FIELD
+//
+//     f.write(b, text)       puts a filter there without using it (Prepare as Filter); f.set(b, text) one that is in use
+//     f.drop(b, text, only_write, menu)                     something was dropped on it
+//     f.paste(b, text)       the answer to `.Paste`
+//
+// A keystroke never waits for the desk: v0.1's own reader judges what it can, and the desk has the last word.
+// `draw` is `draw_box` and `draw_list` together. A form draws the list itself, above everything.
+//
+// Ported from Wireshark: ui/qt/widgets/display_filter_edit.cpp, display_filter_entry.cpp,
+//   filter_expression_edit.cpp, syntax_line_edit.cpp, capture_filter_entry.cpp
+//   Copyright 1998 Gerald Combs
+
+namespace vamptap.filter_field
+
+/// Where the text field is, below the id of the block.
+pub const FIELD: [str; 3] = ["box", "mid", "text"]
+
+@derive(Copy, Eq, Show)
+pub enum Style { Main, Form, Capture }
+
+/// The list below the field.
+@derive(Copy, Eq, Show)
+pub enum List { None, Offers, History, Bookmarks, Join, Edit }
+
+/// A line of that list.
+pub struct Line {
+    show: str
+    about: str = ""
+    does: Does
+    on: bool = true
+    /// A filter, not words.
+    code: bool = false
+    /// A thin line above it.
+    apart: bool = false
+}
+
+pub enum Does { Offer { k: u64 }, Text { text: str }, Join { text: str }, Save, Remove, Manage, Buttons, Expression, LeftAlign, Undo, Redo, Cut, Copy, Paste, All }
+
+pub struct Field {
+    style: Style
+    text: ui.TextField
+    verdict: Verdict = Verdict {}
+    /// The filter that is in use. The main window sets it when it filters.
+    applied: str = ""
+    /// Shown while it is empty. Empty: Wireshark's own words.
+    hint: str = ""
+    /// It has the keyboard.
+    live: bool = false
+    /// The mouse is over the list. A press there takes the keyboard from the field, and the list has to outlive that.
+    over: bool = false
+    /// The list that closed because the keyboard went, and when. A press on its button does that first: it must not open it again.
+    lost: List = .None
+    lost_ns: u64 = 0u64
+    /// Clear, apply and history at the left instead of the right.
+    left: bool = false
+    list: List = .None
+    lines: Vec<Line> = []
+    marked: Option<u64> = .None
+    /// The first line that shows.
+    top: u64 = 0u64
+    offers: Offers = Offers {}
+    values: Vec<Value> = []
+    values_of: str = ""
+    /// Return was pressed before the desk had answered.
+    eager: bool = false
+    /// Return was pressed on a filter that is wrong: now it is time to say so.
+    told: bool = false
+    /// A dropped filter is only written, not used.
+    only_write: bool = false
+    /// Key of the filter-bar icon currently hovered for a tooltip.
+    tip_key: str = ""
+    wants: Vec<Want> = []
+}
+
+pub enum Want {
+    Check { text: str }
+    Values { field: str }
+    Apply { text: str }
+    Save { text: str }
+    Remove { text: str }
+    Manage
+    Buttons
+    Expression
+    LeftAlign
+    Copy { text: str }
+    Paste
+    Focus
+    /// Escape, with nothing left to close.
+    Leave
+}
+
+pub enum Act {
+    Edit { change: ui.FieldChange }
+    /// It has the keyboard, or lost it. `ns`: when.
+    Live { on: bool, ns: u64 = 0u64 }
+    /// The mouse came over the list, or left it.
+    Over { on: bool }
+    /// Up and down in the list, or opens it.
+    Move { by: i64 }
+    /// Tab: the marked line, or the first.
+    Tab
+    Pick { k: u64 }
+    Return
+    Escape
+    Open { list: List, ns: u64 = 0u64 }
+    Roll { by: f32 }
+    Clear
+    Apply
+    /// Pointer hovered or left a filter-bar icon button.
+    Tip { key: str, text: str, x: f32 }
+    TipGone { key: str }
+}
+
+pub fn Field.new(style: Style) -> Field { Field { style, text: ui.TextField {} } }
+
+/// The text as it stands.
+pub fn Field.value(f: Field) -> str { f.text.value.clone() }
+
+/// Whether it can be used: a window dims its button with this.
+pub fn Field.good(f: Field) -> bool { f.verdict.is != .Bad }
+
+// ----------------------------------------------------------------------------
+// Right or wrong
+// ----------------------------------------------------------------------------
+
+/// What v0.1's reader thinks. It does not know every field, so it is only believed where it can be sure.
+pub fn first_verdict(text: str) -> Verdict {
+    if text.trim().len() == 0u64 { return Verdict { text: text.clone() } }
+    match vamptap.read_filter(text) {
+        .Ok(_) => Verdict { text: text.clone(), is: .Good }
+        .Err(e) => {
+            if e.why.starts_with("Unexpected end") { return Verdict { text: text.clone(), is: .Open, at: e.at, why: e.why.clone() } }
+            if knows_all(text) { Verdict { text: text.clone(), is: .Bad, at: e.at, len: vamptap.max64(vamptap.sat_sub(e.to, e.at), 1u64), why: e.why.clone() } }
+            else { Verdict { text: text.clone(), is: .Busy } }
+        }
+    }
+}
+
+priv fn knows_all(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 36u8 || c == 64u8 || c == 35u8 { return false }
+        if c == 34u8 || c == 39u8 {
+            i += 1u64
+            while i < text.len() && text.byte(i) != c { if text.byte(i) == 92u8 { i += 1u64 }; i += 1u64 }
+        } else if literal(c) {
+            let end = i
+            while end < text.len() && literal(text.byte(end)) { end += 1u64 }
+            let w = text[i..end].clone()
+            let s = Spot { place: .Test, from: 0u64, to: 0u64, field: "" }
+            s.read_word(w)
+            if s.place == .Compare && (c < 48u8 || c > 57u8) && !is_function(w) && vamptap.field_named(vamptap.lower_case(w)) is .None { return false }
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The desk's answer. One for a text that is no longer there is dropped.
+pub fn Field.judged(mut f: Field, b: Book, move v: Verdict) {
+    if v.text != f.text.value { return }
+    f.verdict = move v
+    if f.eager && f.verdict.is != .Busy { f.eager = false; f.apply(b) }
+}
+
+/// The named values of a field have come.
+pub fn Field.valued(mut f: Field, b: Book, field: str, move values: Vec<Value>) {
+    if field != f.values_of { return }
+    f.values = move values
+    if f.list == .Offers || (f.list == .None && f.live && f.values.len() > 0u64) { f.refresh(b, f.list == .Offers) }
+}
+
+/// How it is shown. A word that is still being typed is not called wrong as long as there are names it can become.
+pub fn Field.shown(f: Field) -> Judged {
+    if f.verdict.is != .Bad || f.told { return f.verdict.is }
+    let caret = f.text.selection.caret
+    if f.live && f.list == .Offers && f.lines.len() > 0u64 && f.verdict.at >= f.offers.from && f.verdict.at <= caret && f.offers.to == caret { .Open } else { .Bad }
+}
+
+// ----------------------------------------------------------------------------
+// What the reader does
+// ----------------------------------------------------------------------------
+
+pub fn Field.hear(mut f: Field, b: Book, move act: Act) {
+    match move act {
+        .Edit { change } => {
+            let before = f.text.value.clone()
+            let _ = f.text.apply_change(change)
+            if f.text.value != before { f.changed(b) } else if f.list == .Offers { f.refresh(b, true) }
+        }
+        .Live { on, ns } => { f.live = on; if !on && !f.over { f.lost = f.list; f.lost_ns = ns; f.shut() } }
+        .Over { on } => { f.over = on; if !on && !f.live { f.shut() } }
+        .Move { by } => {
+            if f.list == .None { if by > 0i64 { if f.text.value.len() == 0u64 && b.history.len() > 0u64 { f.open(.History, b) } else { f.refresh(b, true) } } }
+            else { f.move_by(by) }
+        }
+        .Tab => { if f.list == .Offers && f.lines.len() > 0u64 { let k = f.marked ?? 0u64; f.pick(b, k) } }
+        .Pick { k } => { f.pick(b, k); f.over = false; f.back() }
+        .Return => { if f.list != .None && f.marked is .Some(k) { f.pick(b, k) } else { f.apply(b) } }
+        .Escape => { if f.list != .None { f.shut() } else if f.eager { f.eager = false } else { f.wants.push(.Leave) } }
+        .Open { list, ns } => { if f.list == list || (ns > 0u64 && f.lost == list && f.lost_ns == ns) { f.shut() } else { f.open(list, b) }; f.back() }
+        .Roll { by } => {
+            let most = vamptap.sat_sub(f.lines.len(), ROWS)
+            f.top = vamptap.min64(vamptap.fmax(f.top.to_f64().to_f32() + by / ROW, 0.0).round().to_f64().to_u64(), most)
+        }
+        .Clear => {
+            let had = f.applied.len() > 0u64
+            f.text.set("")
+            f.changed(b)
+            f.shut()
+            if f.style == .Main { if had { f.apply(b) } }
+            f.back()
+        }
+        .Apply => { f.tip_key = ""; f.shut(); f.apply(b) }
+        .Tip { key, .. } => { f.tip_key = key }
+        .TipGone { key } => { if f.tip_key == key { f.tip_key = "" } }
+    }
+}
+
+/// The keyboard goes back to the field. The toolkit does not say so when a program moves it.
+priv fn Field.back(mut f: Field) { f.live = true; f.wants.push(.Focus) }
+priv fn Field.shut(mut f: Field) { f.list = .None; f.lines = []; f.marked = .None; f.top = 0u64 }
+
+/// The text is another one now.
+priv fn Field.changed(mut f: Field, b: Book) {
+    f.eager = false
+    f.told = false
+    let text = f.text.value.clone()
+    f.verdict = if text.trim().len() == 0u64 { Verdict { text: text.clone() } } else if f.style == .Capture { Verdict { text: text.clone(), is: .Busy } } else { first_verdict(text) }
+    if f.verdict.is != .Empty { f.wants.push(.Check { text: text.clone() }) }
+    if b.complete { f.refresh(b, false) } else if f.list != .None { f.shut() }
+}
+
+/// Makes the list of offers for where the caret is.
+priv fn Field.refresh(mut f: Field, b: Book, asked: bool) {
+    let caret = f.text.selection.caret
+    let text = f.text.value.clone()
+    let o = if f.style == .Capture { complete_capture(text, caret, b, asked) } else {
+        let s = spot(text, caret)
+        if (s.place == .Against || s.place == .Member) && s.field != f.values_of {
+            f.values = []
+            f.values_of = s.field.clone()
+            f.wants.push(.Values { field: s.field.clone() })
+        }
+        complete(text, caret, b, f.values, asked)
+    }
+    f.offers = move o
+    f.lines = [Line { show: f.offers.list[k].show.clone(), about: f.offers.list[k].about.clone(), does: .Offer { k }, code: true } for k in 0u64..f.offers.list.len()]
+    f.list = if f.lines.len() > 0u64 { .Offers } else { .None }
+    f.marked = .None
+    f.top = 0u64
+}
+
+priv fn Field.open(mut f: Field, list: List, b: Book) {
+    let text = f.text.value.trim()
+    f.shut()
+    f.list = list
+    match list {
+        .History => {
+            for h in b.history { f.lines.push(Line { show: h.clone(), does: .Text { text: h.clone() }, code: true }) }
+            if f.lines.len() == 0u64 { f.lines.push(Line { show: "No filter has been used yet", does: .Copy, on: false }) }
+        }
+        .Bookmarks => {
+            let at = b.saved_as(text)
+            let own = if at is .Some(k) { !b.saved[k].inherited } else { false }
+            f.lines.push(Line { show: "Save this filter", does: .Save, on: text.len() > 0u64 && at is .None && f.verdict.is != .Bad })
+            f.lines.push(Line { show: "Remove this filter", about: if at is .Some(_) && !own { "from a parent profile" } else { "" }, does: .Remove, on: own })
+            f.lines.push(Line { show: if f.style == .Capture { "Manage Capture Filters" } else { "Manage Display Filters" }, does: .Manage })
+            if f.style != .Capture { f.lines.push(Line { show: "Filter Button Preferences…", does: .Buttons }) }
+            for k in 0u64..b.saved.len() { f.lines.push(Line { show: b.saved[k].text.clone(), about: b.saved[k].name.clone(), does: .Text { text: b.saved[k].text.clone() }, code: true, apart: k == 0u64 }) }
+        }
+        .Edit => {
+            let some = f.text.selection.anchor != f.text.selection.caret
+            f.lines.push(Line { show: "Undo", does: .Undo })
+            f.lines.push(Line { show: "Redo", does: .Redo })
+            f.lines.push(Line { show: "Cut", does: .Cut, on: some, apart: true })
+            f.lines.push(Line { show: "Copy", does: .Copy, on: some })
+            f.lines.push(Line { show: "Paste", does: .Paste })
+            f.lines.push(Line { show: "Select All", does: .All, on: text.len() > 0u64 })
+            if f.style != .Capture { f.lines.push(Line { show: "Display Filter Expression…", does: .Expression, apart: true }) }
+            if f.style == .Main { f.lines.push(Line { show: "Left align buttons", about: if f.left { "on" } else { "" }, does: .LeftAlign }) }
+        }
+        .Offers => { f.refresh(b, true) }
+        .Join | .None => {}
+    }
+}
+
+priv fn Field.move_by(mut f: Field, by: i64) {
+    let n = f.lines.len().to_i64()
+    let k = if f.marked is .Some(m) { m.to_i64() } else if by > 0i64 { -1i64 } else { n }
+    loop {
+        k += if by > 0i64 { 1i64 } else { -1i64 }
+        // Above the first line is the field itself.
+        if k < 0i64 { f.marked = .None; f.top = 0u64; return }
+        if k >= n { return }
+        if f.lines[k.to_u64()].on { break }
+    }
+    let m = k.to_u64()
+    f.marked = .Some(m)
+    if m < f.top { f.top = m }
+    if m >= f.top + ROWS { f.top = m + 1u64 - ROWS }
+}
+
+priv fn Field.pick(mut f: Field, b: Book, k: u64) {
+    if k >= f.lines.len() || !f.lines[k].on { return }
+    let list = f.list
+    let does = f.lines[k].does.clone()
+    let text = f.text.value.clone()
+    match move does {
+        .Offer { k } => {
+            let (next, caret) = f.offers.take(k, text)
+            let whole = f.offers.list[k].what == .Filter || f.offers.list[k].what == .Recent
+            // Typed over the old word, so that Undo brings it back.
+            if whole { f.text.select_all() } else { f.text.select(f.offers.from, f.offers.to) }
+            let put = if whole { next.clone() } else { next[f.offers.from..caret].clone() }
+            let _ = f.text.paste(put)
+            f.changed(b)
+            // One is enough: the list comes back with the next key, except where a value is waited for.
+            if !(f.offers.list.len() > 0u64 && f.offers.from == caret) { f.shut() }
+        }
+        .Text { text } => { f.shut(); f.replace(b, text) }
+        .Join { text } => {
+            f.shut()
+            f.replace(b, text)
+            if !f.only_write { f.apply(b) }
+        }
+        .Save => { f.shut(); f.wants.push(.Save { text: text.trim().clone() }) }
+        .Remove => { f.shut(); f.wants.push(.Remove { text: text.trim().clone() }) }
+        .Manage => { f.shut(); f.wants.push(.Manage) }
+        .Buttons => { f.shut(); f.wants.push(.Buttons) }
+        .Expression => { f.shut(); f.wants.push(.Expression) }
+        .LeftAlign => { f.shut(); f.left = !f.left; f.wants.push(.LeftAlign) }
+        .Undo => { f.shut(); f.change(b, .Undo) }
+        .Redo => { f.shut(); f.change(b, .Redo) }
+        .Cut => { f.shut(); f.wants.push(.Copy { text: f.text.selected() }); f.change(b, .Cut) }
+        .Copy => { f.shut(); f.wants.push(.Copy { text: f.text.selected() }) }
+        .Paste => { f.shut(); f.wants.push(.Paste) }
+        .All => { f.shut(); f.text.select_all() }
+    }
+    if list != .Offers { f.back() }
+}
+
+priv fn Field.change(mut f: Field, b: Book, operation: ui.FieldOperation) {
+    let _ = f.text.apply_change(ui.FieldChange { operation, selection: f.text.selection })
+    f.changed(b)
+    f.shut()
+}
+
+/// Another filter in place of this one. Undo brings the old one back.
+priv fn Field.replace(mut f: Field, b: Book, text: str) {
+    f.text.select_all()
+    if text.len() > 0u64 { let _ = f.text.paste(text) } else { let _ = f.text.cut() }
+    f.changed(b)
+    f.shut()
+}
+
+priv fn Field.apply(mut f: Field, _b: Book) {
+    let text = f.text.value.trim().clone()
+    match f.verdict.is {
+        .Bad => { f.told = true; f.shut(); return }
+        .Busy => { f.eager = true; return }
+        // Something is missing at the end. The desk says what.
+        .Open => { f.told = true; f.verdict.is = .Bad; f.shut(); return }
+        .Empty | .Old | .Good => {}
+    }
+    f.shut()
+    f.applied = text.clone()
+    f.wants.push(.Apply { text })
+}
+
+pub fn Field.write(mut f: Field, b: Book, text: str) { f.replace(b, text) }
+
+/// The filter that is in use now, from wherever it came.
+pub fn Field.set(mut f: Field, b: Book, text: str) {
+    if f.text.value != text { f.replace(b, text) }
+    f.applied = text.clone()
+}
+
+pub fn Field.paste(mut f: Field, b: Book, text: str) {
+    let _ = f.text.paste(text)
+    f.changed(b)
+}
+
+/// Something was dropped on the field: `text` is its filter, or with Alt only the name of the field. With Shift it is `only_write`.
+/// An empty field takes it. Otherwise, or with ⌘ (`menu`), the reader is asked how to join the two.
+pub fn Field.drop(mut f: Field, b: Book, text: str, only_write: bool, menu: bool) {
+    if text.len() == 0u64 { return }
+    f.only_write = only_write
+    let old = f.text.value.trim().clone()
+    if old.len() == 0u64 && !menu {
+        f.replace(b, text)
+        if !only_write { f.apply(b) }
+        return
+    }
+    f.shut()
+    f.list = .Join
+    f.lines.push(Line { show: "${if only_write { "Prepare as Filter" } else { "Apply as Filter" }}: $text", does: .Copy, on: false })
+    f.lines.push(Line { show: "Selected", does: .Join { text: text.clone() }, apart: true })
+    f.lines.push(Line { show: "Not Selected", does: .Join { text: "!($text)" } })
+    let some = old.len() > 0u64
+    f.lines.push(Line { show: "…and Selected", does: .Join { text: if some { "($old) && ($text)" } else { text.clone() } } })
+    f.lines.push(Line { show: "…or Selected", does: .Join { text: if some { "($old) || ($text)" } else { text.clone() } } })
+    f.lines.push(Line { show: "…and not Selected", does: .Join { text: if some { "($old) && !($text)" } else { "!($text)" } } })
+    f.lines.push(Line { show: "…or not Selected", does: .Join { text: if some { "($old) || !($text)" } else { "!($text)" } } })
+    f.back()
+}
+
+/// What the foot of the window says about the filter: what is wrong with it, or what the field under the caret is.
+pub fn Field.message(f: Field, b: Book) -> str {
+    match f.shown() {
+        .Bad => return if f.style == .Capture { f.verdict.why.clone() } else { "Invalid filter: ${f.verdict.why}" }
+        .Old => return f.verdict.why.clone()
+        _ => {}
+    }
+    let s = spot(f.text.value, f.text.selection.caret)
+    if f.live && f.style != .Capture && s.to > s.from && b.names.find(f.text.value[s.from..s.to]) is .Some(k) { return "${b.names.name(k)}: ${b.names.label(k)}" }
+    ""
+}

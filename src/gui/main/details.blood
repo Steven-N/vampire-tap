@@ -1,0 +1,275 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The details of one packet, as a tree.
+
+namespace vamptap
+
+/// Steps from a line to those below it.
+priv const STEP: f32 = 16.0
+
+pub fn App.tree_most(s: App) -> f32 { fmax(s.lines.len().to_f64().to_f32() * s.look.line_h + 8.0 - s.panes().tree.h, 0.0) }
+
+/// Makes the details of the selected packet, and finds the line that was selected in the last one.
+pub fn App.read_packet(mut s: App, d: [u8]) {
+    if s.picks.len() > 0u64 && !s.looks_at_one() { s.look_at_none(); return }
+    if s.pick_at(s.row) is .Some(i) { s.note_trail(i.to_u32() + 1u32) }
+    let old: str = if s.line is .Some(k) && k.to_u64() < s.tree.nodes.len() { s.tree.field(k.to_u64()) } else { "" }
+    s.line = .None
+    s.word = ""
+    s.hex_top = 0.0
+    s.held = .None
+    s.hex_over = .None
+    s.source = 0u64
+    s.hits_in = []
+    s.found_at = .None
+    s.frame_ebcdic = false
+    s.notes_change(if s.pick_at(s.row) is .Some(i) { i.to_u32() + 1u32 } else { 0u32 })
+    s.ends = [.None, .None]
+    let .Some(i) = s.pick_at(s.row) else { s.forget_parts(); s.tree.clear(); s.lines.clear(); return }
+    let own = s.owns(i)
+    // What only the library can read stays on the screen until its answer is here: that is a few milliseconds.
+    if own {
+        s.forget_parts()
+        let prev: Option<u64> = if s.row > 0u64 { s.pick_at(s.row - 1u64) } else { .None }
+        if s.cap is .Some(c) {
+            let p = c.pkt(i)
+            let one = if s.has_deep || p.conv == NO_CONV || (p.dir & D_UDP) != 0u8 { Deep.none() } else { deep_one(d, c, p.conv.to_u64()) }
+            dissect(mut s.tree, d, c, if s.has_deep { s.deep } else { one }, i, prev)
+        }
+    }
+    s.find_line(old)
+    s.relate()
+    if s.desk && s.lib { s.asks.push(.Packet { win: 0u32, frame: i.to_u32() + 1u32 }) }
+    s.fold_lines()
+    s.lay_diagram()
+    s.settle()
+}
+
+/// Selects the first line of a field, if the packet has one.
+priv fn App.find_line(mut s: App, name: str) {
+    if name.len() == 0u64 { return }
+    for k in 0u64..s.tree.nodes.len() { if !s.tree.nodes[k].hidden && s.tree.field(k) == name { s.line = .Some(k.to_u32()); return } }
+}
+
+/// The filter for the conversation of the packet, and what its stream is called.
+pub fn App.conversation(s: App) -> Option<str> { if s.conv_filter.len() > 0u64 { .Some(s.conv_filter.clone()) } else { s.follow_filter() } }
+pub fn App.stream_name(s: App) -> str {
+    if s.streams.len() > 0u64 { return s.streams[0u64].name.clone() }
+    if s.follow_filter() is .Some(f) { if f.starts_with("udp") { "UDP" } else { "TCP" } } else { "" }
+}
+
+pub fn App.forget_parts(mut s: App) {
+    s.sources = []
+    s.source_of = []
+    s.links = []
+    s.facts = []
+    s.streams = []
+    s.comments = []
+    s.conv_filter = ""
+}
+
+/// The library's details take the place of ours. The line that was selected stays, by its name.
+pub fn App.take_parts(mut s: App, move p: vamptap.desk.Parts) {
+    let old: str = if s.line is .Some(k) && k.to_u64() < s.tree.nodes.len() { s.tree.field(k.to_u64()) } else { "" }
+    s.tree = std.mem.replace(mut p.tree, Tree.new())
+    s.sources = std.mem.replace(mut p.sources, [])
+    s.source_of = std.mem.replace(mut p.source_of, [])
+    s.links = std.mem.replace(mut p.links, [])
+    s.facts = std.mem.replace(mut p.facts, [])
+    s.streams = std.mem.replace(mut p.streams, [])
+    s.comments = std.mem.replace(mut p.comments, [])
+    s.conv_filter = std.mem.replace(mut p.conv_filter, "")
+    s.source = min64(s.source, sat_sub(s.sources.len(), 1u64))
+    s.line = .None
+    s.find_line(old)
+    s.tied = []
+    for x in p.related { if x.frame > 0u32 { s.tied.push((x.frame - 1u32, x.tie.clone())) } }
+    if s.run is .None && p.conv > 0u32 { s.run = .Some(Stretch { conv: OTHER_CONV + p.conv.to_u64(), first: 0u64, last: 0xFFFFFFFFu64 }) }
+    s.fold_lines()
+    s.aim_now()
+    s.lay_diagram()
+    s.settle()
+}
+
+/// Where a line leads to: a packet, by Wireshark's number, or a page.
+pub fn App.link_of(s: App, k: u64) -> Option<(u32, str)> {
+    for x in s.links { if x.line.to_u64() == k { return .Some((x.frame, x.url.clone())) } }
+    if k < s.tree.nodes.len() && s.tree.field(k) == "frame.tag" && s.pick_at(s.row) is .Some(i) && s.line_at_pick(i) is .Some(line) {
+        let want = if k < s.facts.len() && s.facts[k].value.len() > 0u64 { s.facts[k].value.clone() } else { "" }
+        for t in line.tags { if t.url.len() > 0u64 && (want.len() == 0u64 || t.rule == want || t.text == want) { return .Some((0u32, t.url.clone())) } }
+    }
+    if s.facts.len() > 0u64 { return .None }
+    let n: Node = s.tree.nodes[k]
+    if !n.known || n.val == 0u64 || n.val > s.total { return .None }
+    match s.tree.field(k) {
+        "tcp.analysis.acks_frame" | "tcp.analysis.duplicate_ack_frame" | "tcp.analysis.rto_frame" | "tcp.analysis.spurious_retransmission_frame" | "tcp.reassembled_in" | "tcp.segment"
+        | "dns.response_in" | "dns.response_to" | "dns.retransmit_request_in" | "dns.retransmit_response_in" | "icmp.resp_in" | "icmp.resp_to" | "icmpv6.resp_in" | "icmpv6.resp_to"
+        | "ip.reassembled_in" | "ip.fragment" | "ipv6.reassembled_in" | "ipv6.fragment" => .Some((n.val.to_u32(), ""))
+        _ => .None
+    }
+}
+
+/// The worst that is said about the lines hidden below `k`.
+priv fn App.worst_below(s: App, k: u64) -> u8 {
+    let out: u8 = 0u8
+    for j in (k + 1u64)..s.below(k) { if !s.tree.nodes[j].hidden && s.tree.nodes[j].sev <= SEV_ERROR { out = std.num.max(out, s.tree.nodes[j].sev) } }
+    out
+}
+
+priv fn draw_tree(s: App, l: Look, p: Panes, mut v: ui.View<Act>) {
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, justify: .End, gap: 6.0, style: v.style(ui.Style { bg: .Some(l.head), clip_children: true, pad: ui.Insets { left: 12.0, right: 6.0 } }) }) { mut v =>
+        fill(mut v, 0.0, HEAD_H - 1.0, p.tree.w, 1.0, l.line, 0.0)
+        let title: str = if s.said.len() > 0u64 { s.said.clone() } else if s.pick_at(s.row) is .Some(i) { "Packet ${commas(i + 1u64)}" } else { "" }
+        let when: str = if s.shown_pkt() is .Some((_, x)) { let o = std.bytes.Bytes.with_capacity(40u64); put_date(mut o, x.ts); "   ·   ${done(move o)}" } else { "" }
+        // The two things people do most. In a narrow pane their words are shorter, and then they go.
+        let filter = s.conversation()
+        let alone = filter is .Some(f) && s.used == f
+        let stream = s.stream_name()
+        let font = face(11.0, ui.FACE_MEDIUM)
+        let long = if alone { "Show All Packets" } else { "Only This Conversation" }
+        let short = if alone { "All" } else { "Only This" }
+        let follow = if stream.len() > 0u64 { "Follow $stream" } else { "" }
+        let bold = face(11.0, ui.FACE_SEMIBOLD)
+        let base = v.measure_text(title, bold) + 24.0
+        let need = (if follow.len() > 0u64 { v.measure_text(follow, font) + 24.0 } else { 0.0 })
+        let wide = if filter is .Some(_) { v.measure_text(long, font) + 24.0 } else { 0.0 }
+        let few = if filter is .Some(_) { v.measure_text(short, font) + 24.0 } else { 0.0 }
+        let word = if base + need + wide <= p.tree.w { long } else { short }
+        let used = need + (if word == long { wide } else { few })
+        if base + used > p.tree.w { used = 0.0 }
+        write(mut v, "$title$when", 12.0, p.tree.w - 20.0 - used, 15.0, bold, l.soft)
+        if used > 0.0 {
+            if follow.len() > 0u64 { v.button_styled("stream", follow, small_button(l, mut v), .Run { what: .PacketWindow { kind: .Follow, about: std.text.lower(stream) } }) }
+            if filter is .Some(_) { v.button_styled("follow", word, small_button(l, mut v), .Follow) }
+        }
+    }
+    let n = s.lines.len()
+    let first = min64((s.tree_top / l.line_h).to_u64(), n)
+    let end = min64(first + (p.tree.h / l.line_h).to_u64() + 2u64, n)
+    let lit: Option<u64> = if s.view.hover && s.hex_over is .Some(at) { s.field_at(at) } else { .None }
+    v.col("lines", ui.Box { h: .Fixed(p.tree.h), style: v.style(ui.Style { bg: .Some(l.page), clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: pt(first) * l.line_h - s.tree_top + 4.0, sticky: .None, count: n }) { mut v =>
+            for k in first..end { draw_line(s, l, p, k, lit is .Some(x) && x == s.lines[k].to_u64(), mut v) }
+        }
+        thumb(l, p.tree.w, p.tree.h, pt(n) * l.line_h + 8.0, s.tree_top, mut v)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> { s.tree_input(l, p, move e) })
+}
+
+priv fn App.tree_input(s: App, l: Look, p: Panes, move e: ui.InputEvent) -> ui.Reply<Act> {
+    let y = s.tree_top + e.y - 4.0
+    let k = if y > 0.0 { (y / l.line_h).to_u64() } else { 0u64 }
+    let page = max64((p.tree.h / l.line_h).to_u64(), 2u64).to_i64() - 1
+    match e.kind {
+        .Down { button, clicks } => {
+            if k >= s.lines.len() { return .Take }
+            let j = s.lines[k].to_u64()
+            if button is .Right { return .Send(.AskMenu { of: .Details { line: j }, x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            if clicks == 2u32 && e.mods.shift && s.link_of(j) is .Some((frame, _)) && frame > 0u32 { return .Send(.Run { what: .Window { kind: .PacketWindow, about: "$frame" } }) }
+            if (clicks == 2u32 || e.mods.cmd) && s.link_of(j) is .Some(_) { return .Send(.GoLink { line: j }) }
+            let on_mark = e.x < 26.0 + pt(s.tree.nodes[j].depth.to_u64()) * STEP
+            .Send(.Line { shown: k, toggle: on_mark || clicks == 2u32, x: e.x, y: e.y })
+        }
+        .Move => {
+            if s.grab == GRAB_HAND || (s.grab == GRAB_FIELD && s.pressed is .Some((x0, y0)) && (e.x - x0).abs() + (e.y - y0).abs() > 6.0) { return .Send(.CarryField { x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+            .Pass
+        }
+        .Up { .. } => if s.grab == GRAB_HAND { .Send(.LetGo { x: e.rect.x + e.x, y: e.rect.y + e.y, mods: e.mods }) } else { .Send(.Grab { what: GRAB_NONE }) }
+        .Cancel => .Send(.Grab { what: GRAB_NONE })
+        .Wheel { dy, precise, .. } => .Send(.ScrollTree { by: if precise { dy } else { dy * 40.0 } })
+        .Key { key, .. } => match key {
+            .Down => .Send(.MoveLine { by: 1 })
+            .Up => .Send(.MoveLine { by: -1 })
+            .PageDown | .Space => .Send(.MoveLine { by: page })
+            .PageUp => .Send(.MoveLine { by: 0 - page })
+            .Home => .Send(.MoveLine { by: -1000000000 })
+            .End => .Send(.MoveLine { by: 1000000000 })
+            .Right => .Send(.Fold { open: true, reach: if e.mods.cmd { FOLD_ALL } else if e.mods.shift { FOLD_BELOW } else { FOLD_ONE } })
+            .Left => .Send(.Fold { open: false, reach: if e.mods.cmd { FOLD_ALL } else if e.mods.shift { FOLD_BELOW } else { FOLD_ONE } })
+            .Enter => .Send(.UseLine)
+            .Tab => .Send(.Run { what: .Pane { back: e.mods.shift } })
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+/// Whether a search found this line, and if so, whether it is the one it stands at.
+priv fn App.hit(s: App, k: u64) -> Option<bool> {
+    for j in 0u64..s.hits_in.len() { if s.hits_in[j].to_u64() == k { return .Some(s.found_at == .Some(j)) } }
+    .None
+}
+
+/// The ground of a line with an expert level.
+priv fn Look.expert(l: Look, sev: u8) -> ui.Color { match sev { SEV_CHAT => l.x_chat, SEV_NOTE => l.x_note, SEV_WARN => l.x_warn, SEV_ERROR => l.x_error, _ => l.x_comment } }
+
+/// `lit`: the pointer is over a byte of it, in the other pane.
+priv fn draw_line(s: App, l: Look, p: Panes, k: u64, lit: bool, mut v: ui.View<Act>) {
+    let j = s.lines[k].to_u64()
+    let n: Node = s.tree.nodes[j]
+    let on = s.line is .Some(x) && x.to_u64() == j
+    let keys = s.pane == PANE_TREE || s.pane == PANE_HEX || s.pane == HOLD_DIAGRAM
+    let top = n.depth == 0u8
+    let more = s.has_more(j)
+    let open = more && s.is_open(j)
+    let expert = n.sev > 0u8
+    let hit = s.hit(j)
+    let back = if on { if keys { l.red } else { l.red_soft } } else if hit is .Some(now) { if now { l.warn } else { l.f_old } } else if lit { l.tint } else if expert { l.expert(n.sev) } else { l.page }
+    let line = s.tree.text(j)
+    v.row_ix(k, ui.Box { h: .Fixed(l.line_h), style: v.style(ui.Style { bg: .Some(back) }) }) { mut v =>
+        let x = 10.0 + pt(n.depth.to_u64()) * STEP
+        let main = if on { if keys { l.on_red } else { l.on_soft } } else if hit is .Some(now) { if now { l.page } else { l.text } } else if expert { l.on_x } else { l.text }
+        let side = if on { ui.Color.with_alpha(main, 0.82) } else if expert { l.on_x } else { l.soft }
+        let link = !on && s.link_of(j) is .Some(_)
+        let value = if link { l.link } else { main }
+        if expert && !on { fill(mut v, 0.0, 0.0, 3.0, l.line_h, l.level(n.sev), 0.0) }
+        if more {
+            // Small triangles, drawn: those of the letters differ from font to font.
+            let cx = x + 4.0
+            let cy = l.line_h / 2.0
+            let r = 3.4 * l.zoom
+            v.tris([if open { tri(cx - r, cy - r * 0.6, cx + r, cy - r * 0.6, cx, cy + r * 0.8, side) } else { tri(cx - r * 0.6, cy - r, cx - r * 0.6, cy + r, cx + r * 0.8, cy, side) }])
+        }
+        let left = x + STEP
+        let room = p.tree.w - left - 10.0
+        let high = l.line_h - 4.0
+        let hidden: u8 = if more && !open { s.worst_below(j) } else { 0u8 }
+        if hidden > n.sev && hidden >= SEV_NOTE {
+            // Something is said about a line that is folded away.
+            fill(mut v, p.tree.w - 18.0, l.line_h / 2.0 - 3.0, 6.0, 6.0, if on { main } else { l.level(hidden) }, 3.0)
+            room -= 16.0
+        }
+        if top {
+            // The protocol stands out from what is said about it.
+            let cut = split_title(line)
+            let bold = l.body(12.0, ui.FACE_SEMIBOLD)
+            write(mut v, line[0u64..cut], left, room, high, bold, main)
+            let w = v.measure_text(line[0u64..cut], bold)
+            write(mut v, line[cut..line.len()], left + w, room - w, high, l.body(12.0, ui.FACE_REGULAR), side)
+        } else {
+            let mono = l.body(11.5, ui.FACE_MONO)
+            let cut = split_label(line)
+            if cut == 0u64 { write(mut v, line, left, room, high, mono, if link { value } else if n.gen && !expert { side } else { main }) }
+            else {
+                write(mut v, line[0u64..cut], left, room, high, mono, side)
+                let w = v.measure_text(line[0u64..cut], mono)
+                write(mut v, line[cut..line.len()], left + w, room - w, high, mono, value)
+            }
+        }
+    }
+    v.describe((if on { ui.SELECTED } else { 0u8 }) | (if open { ui.EXPANDED } else { 0u8 }), line)
+}
+
+/// Where the name of the protocol ends.
+priv fn split_title(line: str) -> u64 {
+    for i in 0u64..line.len() { if line.byte(i) == 44u8 || line.byte(i) == 58u8 { return i } }
+    line.len()
+}
+
+/// Where the value starts, after `label: `, or 0.
+priv fn split_label(line: str) -> u64 {
+    if line.len() < 3u64 { return 0u64 }
+    for i in 0u64..(line.len() - 2u64) { if line.byte(i) == 58u8 && line.byte(i + 1u64) == 32u8 { return i + 2u64 } }
+    0u64
+}

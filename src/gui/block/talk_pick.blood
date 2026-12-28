@@ -1,0 +1,326 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.talk
+
+// ============================================================================
+// Selecting text over many rows, with the mouse and with the keys, and copying it
+// ============================================================================
+
+/// Behind all rows of a part.
+priv const END: u8 = 3u8
+/// The scroll bar's room at the right.
+priv const BAR: f32 = 14.0
+
+/// Text on its way to the clipboard.
+priv struct Copying { row: Option<Row>, to: Spot, from: Spot, text: std.bytes.Bytes }
+
+/// What is selected, from first to last. .None if that is nothing.
+pub fn State.picked_from_to(s: State) -> Option<(Spot, Spot)> {
+    if !s.picked || s.fixed == s.head { return .None }
+    if s.fixed.before(s.head) { .Some((s.fixed, s.head)) } else { .Some((s.head, s.fixed)) }
+}
+
+/// Whether the text is being pulled along because the pointer is outside.
+fn State.pulls(s: State) -> bool { s.grab == .Text && s.moved && (s.y < 0.0 || s.y > s.h) }
+
+fn State.press(mut s: State, d: vamptap.data.Talk, x: f32, y: f32, clicks: u32, shift: bool) {
+    s.x = x
+    s.y = y
+    s.moved = false
+    s.aim = .None
+    if x >= s.w - BAR {
+        let (top, tall) = s.thumb()
+        s.grab = .Bar
+        if tall > 0.0 {
+            s.grip = if y >= top && y < top + tall { y - top } else { tall / 2.0 }
+            if y < top || y >= top + tall { let room = s.h - 4.0 - tall; if room > 0.0 { s.held = .None; s.top = ((y - 2.0 - s.grip) / room).to_f64() * (s.tall() - s.h.to_f64()); s.settle(d) } }
+        }
+        return
+    }
+    let .Some(p) = s.spot(d, x, y) else { return }
+    s.grab = .Text
+    if shift && s.picked { s.grain = .Letter; s.head = p; return }
+    s.picked = true
+    s.grain = if clicks == 2u32 { .Word } else if clicks >= 3u32 { .Line } else { .Letter }
+    let (a, z) = s.grain_at(d, p, x)
+    s.first = a
+    s.last = z
+    s.fixed = a
+    s.head = z
+}
+
+/// Takes the selection to where the pointer is, by whole words or lines if it began so.
+fn State.pull(mut s: State, d: vamptap.data.Talk) {
+    let .Some(p) = s.spot(d, s.x, std.num.max(std.num.min(s.y, s.h - 1.0), 0.0)) else { return }
+    let (a, z) = s.grain_at(d, p, s.x)
+    if a.before(s.first) { s.fixed = s.last; s.head = a } else { s.fixed = s.first; s.head = if z.before(s.last) { s.last } else { z } }
+}
+
+/// The letter, word or line around a place.
+fn State.grain_at(s: State, d: vamptap.data.Talk, p: Spot, x: f32) -> (Spot, Spot) {
+    if s.grain == .Letter { return (p, p) }
+    let .Some((n, r)) = s.book.find(d, p) else { return (p, p) }
+    let cells: Vec<Cell> = Vec.new()
+    if s.grain == .Line {
+        let a = r
+        let m = n
+        while !a.fresh && m > 0u64 && n - m < 4096u64 { m -= 1u64; let .Some(b) = s.book.row(d, m) else { break }; a = b }
+        let z = r
+        let k: u64 = 0u64
+        while k < 4096u64 { let .Some(b) = s.book.next(d, z) else { return (a.spot(), Spot { part: z.part, zone: END }) }; z = b; if b.fresh { break }; k += 1u64 }
+        return (a.spot(), z.spot())
+    }
+    s.book.cells(d, r, mut cells)
+    // The letter under the pointer, not the gap nearest to it.
+    let col = (x - s.left() + s.across) / s.step
+    let i: u64 = 0u64
+    while i < cells.len() && (cells[i].x + cells[i].wide).to_f64().to_f32() <= col { i += 1u64 }
+    if i >= cells.len() { return (p, p) }
+    let kind = kind_of(cells[i].ch)
+    let a = i
+    while a > 0u64 && kind_of(cells[a - 1u64].ch) == kind { a -= 1u64 }
+    let z = i
+    while z < cells.len() && kind_of(cells[z].ch) == kind { z += 1u64 }
+    let from = Spot { at: cells[a].at, col: cells[a].col, ..r.spot() }
+    let to = if z < cells.len() { Spot { at: cells[z].at, col: cells[z].col, ..r.spot() } } else { s.book.end_of(r, cells) }
+    // A word may go on in the row above and in the one below.
+    let m = n
+    let e = r
+    while a == 0u64 && !e.fresh && m > 0u64 {
+        m -= 1u64
+        let .Some(b) = s.book.row(d, m) else { break }
+        e = b
+        s.book.cells(d, b, mut cells)
+        a = cells.len()
+        while a > 0u64 && kind_of(cells[a - 1u64].ch) == kind { a -= 1u64 }
+        if a == cells.len() { break }
+        from = Spot { at: cells[a].at, col: cells[a].col, ..b.spot() }
+    }
+    s.book.cells(d, r, mut cells)
+    e = r
+    while z >= cells.len() {
+        let .Some(b) = s.book.next(d, e) else { break }
+        if b.fresh { break }
+        e = b
+        s.book.cells(d, b, mut cells)
+        z = 0u64
+        while z < cells.len() && kind_of(cells[z].ch) == kind { z += 1u64 }
+        if z == 0u64 { break }
+        to = if z < cells.len() { Spot { at: cells[z].at, col: cells[z].col, ..b.spot() } } else { s.book.end_of(b, cells) }
+    }
+    (from, to)
+}
+
+/// Letters and digits make words, so do spaces, so do signs that are the same.
+priv fn kind_of(ch: u32) -> u32 {
+    if ch == 32u32 || ch == 9u32 || ch == 160u32 { return 32u32 }
+    if ch == 95u32 || (ch >= 48u32 && ch <= 57u32) || (ch >= 65u32 && ch <= 90u32) || (ch >= 97u32 && ch <= 122u32) || ch >= 0xC0u32 { return 65u32 }
+    ch
+}
+
+// ----------------------------------------------------------------------------
+// Keys
+// ----------------------------------------------------------------------------
+
+fn State.key(mut s: State, d: vamptap.data.Talk, key: ui.KeyIn, mods: ui.Mods) {
+    let hold = mods.cmd || mods.ctrl
+    if key is .Char { ch } {
+        if hold {
+            match ch {
+                97u32 => s.hear(d, .All)
+                99u32 => s.copy_out(d)
+                102u32 => s.wants.find = true
+                103u32 => s.step_hit(d, true)
+                71u32 => s.step_hit(d, false)
+                _ => {}
+            }
+        } else if ch == '/' { s.wants.find = true }
+        return
+    }
+    if key is .Escape { s.picked = false; return }
+    let page = std.num.max(s.h - ROW * 2.0, ROW).to_f64()
+    if !mods.shift {
+        // Without Shift the keys move the text, as they do in any text that can only be read.
+        s.aim = .None
+        match key {
+            .Up => if hold { s.held = .None; s.top = 0.0 } else { s.top -= ROW.to_f64() }
+            .Down => if hold { s.top = s.tall() } else { s.top += ROW.to_f64() }
+            .PageUp => s.top -= page
+            .PageDown | .Space => s.top += page
+            .Home => { s.held = .None; s.top = 0.0; s.across = 0.0 }
+            .End => s.top = s.tall()
+            .Left => s.across = std.num.max(s.across - s.step * 8.0, 0.0)
+            .Right => s.across += s.step * 8.0
+            _ => return
+        }
+        s.settle(d)
+        if key is .Right && s.widest(d) * s.step + s.left() + 24.0 <= s.w { s.across = 0.0 }
+        return
+    }
+    if key is .Space { s.top -= page; s.settle(d); return }
+    if !s.picked {
+        let .Some(r) = s.row_at(d, 0.0) else { return }
+        s.fixed = r.spot()
+        s.head = s.fixed
+        s.picked = true
+    }
+    let to: Option<Spot> = match key {
+        .Left => if hold { s.edge(d, false) } else if mods.opt { s.word(d, false) } else { s.beside(d, s.head, false) }
+        .Right => if hold { s.edge(d, true) } else if mods.opt { s.word(d, true) } else { s.beside(d, s.head, true) }
+        .Up => if hold { s.far(d, false) } else { s.above(d, -1i64) }
+        .Down => if hold { s.far(d, true) } else { s.above(d, 1i64) }
+        .PageUp => s.above(d, -((page / ROW.to_f64()).to_i64()))
+        .PageDown => s.above(d, (page / ROW.to_f64()).to_i64())
+        .Home => if hold { s.far(d, false) } else { s.edge(d, false) }
+        .End => if hold { s.far(d, true) } else { s.edge(d, true) }
+        _ => return
+    }
+    if !(key is .Up || key is .Down || key is .PageUp || key is .PageDown) { s.aim = .None }
+    if to is .Some(p) { s.head = p; s.show(d, p, false) }
+}
+
+/// The place one letter further, or one back.
+fn State.beside(s: State, d: vamptap.data.Talk, p: Spot, on: bool) -> Option<Spot> {
+    let .Some((n, r)) = s.book.find(d, p) else { return .None }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    let i: u64 = 0u64
+    while i < cells.len() && (cells[i].at < p.at || (cells[i].at == p.at && cells[i].col < p.col)) { i += 1u64 }
+    if on {
+        if i + 1u64 < cells.len() { return .Some(Spot { at: cells[i + 1u64].at, col: cells[i + 1u64].col, ..r.spot() }) }
+        if i < cells.len() { let e = s.book.end_of(r, cells); return .Some(e) }
+        return if s.book.next(d, r) is .Some(b) { .Some(b.spot()) } else { .None }
+    }
+    if i > 0u64 { return .Some(Spot { at: cells[i - 1u64].at, col: cells[i - 1u64].col, ..r.spot() }) }
+    if n == 0u64 { return .None }
+    let .Some(b) = s.book.row(d, n - 1u64) else { return .None }
+    s.book.cells(d, b, mut cells)
+    // Where a line was only wrapped, its end and the start of the next row are the same place.
+    if !r.fresh && cells.len() > 0u64 { let c: Cell = cells[cells.len() - 1u64]; return .Some(Spot { at: c.at, col: c.col, ..b.spot() }) }
+    .Some(s.book.end_of(b, cells))
+}
+
+/// The letter behind a place, 0 at the end of a row.
+fn State.letter(s: State, d: vamptap.data.Talk, p: Spot) -> u32 {
+    let .Some((_, r)) = s.book.find(d, p) else { return 0u32 }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    for c in cells { if c.at > p.at || (c.at == p.at && c.col >= p.col) { return c.ch } }
+    0u32
+}
+
+/// The next end of a word, or the start of the one before.
+fn State.word(s: State, d: vamptap.data.Talk, on: bool) -> Option<Spot> {
+    let p: Spot = s.head
+    let inside = false
+    for _ in 0u64..1000u64 {
+        let .Some(q) = s.beside(d, p, on) else { return .Some(p) }
+        let is = kind_of(s.letter(d, if on { p } else { q })) == 65u32
+        if inside && !is { return .Some(p) }
+        inside = inside || is
+        p = q
+    }
+    .Some(p)
+}
+
+/// The start or the end of the row.
+fn State.edge(s: State, d: vamptap.data.Talk, on: bool) -> Option<Spot> {
+    let .Some((_, r)) = s.book.find(d, s.head) else { return .None }
+    if !on { return .Some(r.spot()) }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    .Some(s.book.end_of(r, cells))
+}
+
+/// The start or the end of the text.
+fn State.far(s: State, d: vamptap.data.Talk, on: bool) -> Option<Spot> {
+    if !on { return if s.book.start(d, 0u64, LEAD) is .Some(r) { .Some(r.spot()) } else { .None } }
+    if s.book.rows == 0u64 { return .None }
+    let .Some(r) = s.book.row(d, s.book.rows - 1u64) else { return .None }
+    let cells: Vec<Cell> = Vec.new()
+    s.book.cells(d, r, mut cells)
+    .Some(s.book.end_of(r, cells))
+}
+
+/// The same column, `by` rows further down.
+fn State.above(mut s: State, d: vamptap.data.Talk, by: i64) -> Option<Spot> {
+    let .Some((n, r)) = s.book.find(d, s.head) else { return .None }
+    let cells: Vec<Cell> = Vec.new()
+    let x: f32 = if s.aim is .Some(x) { x } else { s.book.cells(d, r, mut cells); column_of(cells, s.head).to_f64().to_f32() }
+    s.aim = .Some(x)
+    let to = n.to_i64() + by
+    if to < 0i64 { return s.far(d, false) }
+    if to.to_u64() >= s.book.rows { return s.far(d, true) }
+    let .Some(b) = s.book.row(d, to.to_u64()) else { return .None }
+    s.book.cells(d, b, mut cells)
+    .Some(s.book.spot_at(b, cells, x))
+}
+
+// ----------------------------------------------------------------------------
+// Copying
+// ----------------------------------------------------------------------------
+
+/// Begins to copy what is selected. A long text takes some ticks.
+fn State.copy_out(mut s: State, d: vamptap.data.Talk) {
+    let .Some((a, z)) = s.picked_from_to() else { return }
+    let .Some((_, r)) = s.book.find(d, a) else { return }
+    s.copying = .Some(Copying { row: .Some(r), from: a, to: z, text: std.bytes.Bytes.new() })
+    s.copy_on(d)
+}
+
+fn State.copy_on(mut s: State, d: vamptap.data.Talk) {
+    let .Some(c) = s.copying.take() else { return }
+    let cells: Vec<Cell> = Vec.new()
+    let n: u64 = 0u64
+    while n < 4000u64 {
+        let .Some(r) = c.row else { break }
+        n += 1u64
+        s.book.cells(d, r, mut cells)
+        for x in cells {
+            let p = Spot { at: x.at, col: x.col, ..r.spot() }
+            if p.before(c.from) { continue }
+            if !p.before(c.to) { break }
+            c.text.push_scalar(x.ch)
+        }
+        c.row = s.book.next(d, r)
+        if c.row is .Some(b) {
+            if !b.spot().before(c.to) && b.spot() != c.to { c.row = .None } else if b.fresh || b.part != r.part { c.text.push_byte('\n') }
+            if b.spot() == c.to { c.row = .None }
+        } else if c.to.zone == END && (r.next > r.to || !s.book.form.flows()) { c.text.push_byte('\n') }
+    }
+    if c.row is .Some(_) { s.copying = .Some(move c); return }
+    s.wants.copy = .Some(c.text.into_str_lossy())
+}
+
+// ----------------------------------------------------------------------------
+// Going from hit to hit
+// ----------------------------------------------------------------------------
+
+/// Shows the first hit after the place where the search began, once it is found.
+fn State.first_hit(mut s: State, d: vamptap.data.Talk) {
+    let from = s.hunt.from.unwrap_or(Spot {})
+    let k = s.hunt.after(from)
+    if k < s.hunt.hits.len() { s.to_hit(d, k) } else if s.hunt.done && s.hunt.hits.len() > 0u64 { s.to_hit(d, 0u64) }
+}
+
+fn State.to_hit(mut s: State, d: vamptap.data.Talk, k: u64) {
+    s.hunt.now = k + 1u64
+    let h: Hit = s.hunt.hits[k]
+    // It is also selected, so that it can be copied and the keys go on from there.
+    s.fixed = h.from()
+    s.head = h.to(s.book)
+    s.picked = true
+    s.show(d, h.from(), true)
+}
+
+fn State.step_hit(mut s: State, d: vamptap.data.Talk, on: bool) {
+    let n = s.hunt.hits.len()
+    if n == 0u64 { return }
+    // From what is selected, if that is no longer the hit.
+    let k = if s.picked_from_to() is .Some((a, _)) && (s.hunt.now == 0u64 || a != s.hunt.hits[s.hunt.now - 1u64].from()) {
+        let i = s.hunt.after(a)
+        if on { i } else if i == 0u64 { n - 1u64 } else { i - 1u64 }
+    } else if s.hunt.now == 0u64 { 0u64 } else if on { s.hunt.now } else if s.hunt.now == 1u64 { n - 1u64 } else { s.hunt.now - 2u64 }
+    s.to_hit(d, if k >= n { 0u64 } else { k })
+}

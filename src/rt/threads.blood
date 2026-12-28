@@ -1,0 +1,501 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// pthread.h, on one thread
+// ============================================================================
+//
+// A machine has one thread. `pthread_create` only writes down what to run. It runs when somebody
+// waits: in `pthread_join`, `pthread_cond_wait`, `sched_yield`, `poll`, `select`, `read` or `sleep`.
+// That suits GLib's thread pool, which starts a worker before it hands it any work.
+//
+// A thread runs until it ends, or until it has to wait itself: for a file or for a condition. It
+// cannot stand still there while others go on. So it is dropped where it is, and called again from
+// its beginning when what it waited for has come. The threads that wait are loops which keep what
+// they know outside: GLib's worker, dumpcap's readers, the lookup of places. For them the beginning
+// is where they were.
+//
+// A thread that has started a program must not do that again. It waits for files where it is, and those
+// that began before it wait with it. That is how extcap programs are asked what they can do.
+//
+// Nobody is ever kept waiting, so locks only count. The main thread throws when it waits for what
+// nobody can give any more.
+
+// A thread, 80 bytes: its state (0 has not run yet, 1 runs, 2 is over, 3 waits), function, argument,
+// result, next one in the list, values of its keys, room for them, detached, name; then what it waits
+// for: files as `poll` takes them, the bytes of that list, until when (0: for ever), whether it may
+// go on (1: yes, 2: because its time is up), whether it waits for a condition, whether it has started a
+// program, and the count of waiting threads that it added itself to.
+priv const MAIN_THREAD: u32 = 0x11c0
+priv const THIS_THREAD: u32 = 0x11b4
+/// The list of threads that wait or have not run yet.
+priv const FIRST_THREAD: u32 = 0x11b8
+/// Waits since the last sign of life.
+priv const IDLE_WAITS: u32 = 0x11bc
+/// How often the thread that runs has asked for something to wait for; many times when it woke somebody.
+priv const TURNS: u32 = 0x11f0
+priv const MANY_TURNS: u32 = 100
+priv const T_FUNC: u32 = 4
+priv const T_ARG: u32 = 8
+priv const T_RESULT: u32 = 12
+priv const T_NEXT: u32 = 16
+priv const T_KEYS: u32 = 20
+priv const T_KEY_ROOM: u32 = 24
+priv const T_DETACHED: u32 = 28
+priv const T_NAME: u32 = 32
+priv const T_FILES: u32 = 48
+priv const T_FILES_LEN: u32 = 52
+priv const T_UNTIL: u32 = 56
+priv const T_READY: u32 = 64
+priv const T_CONDITION: u32 = 68
+priv const T_STAYS: u32 = 72
+priv const T_COUNTED: u32 = 76
+
+/// What ends a thread early: `pthread_exit`, with the result as its data.
+priv const THREAD_GROUP: u32 = 0x74687264
+/// What takes a thread out of its functions when it has to wait.
+priv const WAIT_GROUP: u32 = 0x77616974
+priv const EDEADLK: i32 = 11
+priv const ETIMEDOUT: i32 = 60
+
+@inline priv fn this_thread(c: Cx) -> u32 { let t = c.u32(THIS_THREAD); if t == 0 { MAIN_THREAD } else { t } }
+@inline priv fn is_main(c: Cx) -> bool { this_thread(c) == MAIN_THREAD }
+/// Whether the thread that runs waits where it is.
+@inline priv fn stays(c: Cx) -> bool { let t = this_thread(c); t == MAIN_THREAD || c.u32(t + T_STAYS) != 0 }
+
+@overflow(wrap) pub fn Cx.pthread_create(mut c: Cx, to: u32, attr: u32, f: u32, arg: u32) -> i32 {
+    let t = c.calloc(1, 80)
+    if t == 0 { return EAGAIN }
+    c.set_u32(t + T_FUNC, f)
+    c.set_u32(t + T_ARG, arg)
+    if attr != 0 && c.u32(attr + 4) == 2 { c.set_u32(t + T_DETACHED, 1) }
+    if to != 0 { c.set_u32(to, t) }
+    enlist(mut c, t)
+    c.set_u32(IDLE_WAITS, 0)
+    0
+}
+/// Puts a thread at the end of the list.
+@overflow(wrap) priv fn enlist(mut c: Cx, t: u32) {
+    let at = FIRST_THREAD
+    while c.u32(at) != 0 { at = c.u32(at) + T_NEXT }
+    c.set_u32(at, t)
+    c.set_u32(t + T_NEXT, 0)
+}
+/// Takes the first thread that can go on from the list. 0 if there is none.
+@overflow(wrap) priv fn next_thread(mut c: Cx) -> u32 {
+    let at = FIRST_THREAD
+    while c.u32(at) != 0 {
+        let t = c.u32(at)
+        if c.u32(t) == 0 || c.u32(t + T_READY) != 0 { c.set_u32(at, c.u32(t + T_NEXT)); return t }
+        at = t + T_NEXT
+    }
+    0
+}
+
+/// Runs a thread to its end, or until it has to wait. It must not be in the list any more.
+@overflow(wrap) priv fn run_thread(mut c: Cx, t: u32) needs { World } fails { Thrown } {
+    let before = c.u32(THIS_THREAD)
+    let turns = c.u32(TURNS)
+    let k = c.mark()
+    c.set_u32(THIS_THREAD, t)
+    c.set_u32(TURNS, 0)
+    c.set_u32(t, 1)
+    c.set_u32(t + T_STAYS, 0)
+    // It waited, and does no more.
+    let count = c.u32(t + T_COUNTED)
+    if count != 0 { c.set_u32(count, c.u32(count) - 1); c.set_u32(t + T_COUNTED, 0) }
+    let result: u32 = 0
+    let lost = false
+    try {
+        result = c.call(c.u32(t + T_FUNC), [c.u32(t + T_ARG).to_u64()])?.to_u32()
+        drop_keys(mut c)?
+    } catch {
+        Thrown { .. } => { lost = true }
+    }
+    c.set_u32(THIS_THREAD, before)
+    c.set_u32(TURNS, turns)
+    if lost {
+        // What the thread took from the stack, and the clean-ups it had pending, go with it.
+        c.sp = k.sp
+        while c.cleanups.len() > k.clean { let _ = c.cleanups.pop() ?? (0u32, 0u32) }
+        if c.exc_group == WAIT_GROUP { enlist(mut c, t); return }
+        if c.exc_group == THREAD_GROUP { result = c.exc_data }
+    }
+    c.set_u32(t, 2)
+    c.set_u32(t + T_RESULT, result)
+    c.set_u32(IDLE_WAITS, 0)
+    c.free(c.u32(t + T_KEYS))
+    c.set_u32(t + T_KEYS, 0)
+    c.set_u32(t + T_KEY_ROOM, 0)
+    if c.u32(t + T_DETACHED) != 0 { c.free(t) }
+    // Not its own end but the program's, or an exception nobody took.
+    if lost && c.exc_group != THREAD_GROUP { fail Thrown {} }
+}
+
+/// Runs the threads that can go on, also those that they start. False if there was none.
+@overflow(wrap) priv fn run_threads(mut c: Cx) -> bool needs { World } fails { Thrown } {
+    let any = false
+    // Two that wake each other could go on for ever.
+    for _ in 0u32..1000 {
+        if c.u32(FIRST_THREAD) == 0 { return any }
+        let t = next_thread(mut c)
+        if t == 0 { return any }
+        run_thread(mut c, t)?
+        any = true
+    }
+    any
+}
+
+// ---------------------------------------------------------------------------
+// Threads that wait
+// ---------------------------------------------------------------------------
+
+/// Drops the thread that runs, until one of the files is ready, or `ms` are over, or somebody signals.
+@cold @overflow(wrap) priv fn wait_later(mut c: Cx, files: [u8], ms: i32, condition: bool) needs { World } fails { Thrown } {
+    let t = this_thread(c)
+    let n = files.len().to_u32()
+    let p = if n == 0 { 0u32 } else { c.malloc(n) }
+    if p != 0 { put_bytes(mut c, p, files) }
+    c.set_u32(t + T_FILES, p)
+    c.set_u32(t + T_FILES_LEN, if p == 0 { 0 } else { n })
+    c.set_i64(t + T_UNTIL, if ms < 0 { 0 } else { std.num.max(Os.ticks(), 1i64) + ms.to_i64() * 1000000 })
+    c.set_u32(t + T_READY, 0)
+    c.set_u32(t + T_CONDITION, if condition { 1 } else { 0 })
+    c.set_u32(t, 3)
+    throw(mut c, WAIT_GROUP, 0, 0, 0)?
+}
+/// `poll` in a thread other than the main one.
+@overflow(wrap) priv fn wait_in_thread(mut c: Cx, mut list: Vec<u8>, ms: i32) -> i32 needs { World } fails { Thrown } {
+    let t = this_thread(c)
+    let turns = c.u32(TURNS) + 1
+    c.set_u32(TURNS, turns)
+    // Somebody was woken, or it is time for the others.
+    if turns < MANY_TURNS {
+        let r = Os.poll(mut list[0..list.len()], 0)
+        if r != 0 || ms == 0 { return r }
+        if c.u32(t + T_READY) == 2 { c.set_u32(t + T_READY, 0); return 0 }
+    } else if ms == 0 { return Os.poll(mut list[0..list.len()], 0) }
+    wait_later(mut c, list, ms, false)?
+    0
+}
+/// Adds the files that threads wait for to a list for `poll`. Returns how long to wait at most, in
+/// milliseconds: `ms`, or less if a thread wants to go on before.
+@overflow(wrap) priv fn add_waits(c: Cx, mut list: Vec<u8>, ms: i32) -> i32 needs { Os } {
+    let left = ms
+    let t = c.u32(FIRST_THREAD)
+    while t != 0 {
+        let p = c.u32(t + T_FILES).to_u64()
+        if c.u32(t) == 3 && p != 0 { list.push_bytes(c.m[p..p + c.u32(t + T_FILES_LEN).to_u64()]) }
+        let until = c.i64(t + T_UNTIL)
+        if c.u32(t) == 3 && until != 0 {
+            let own = std.num.min(std.num.max((until - Os.ticks() + 999999) / 1000000, 0i64), 1000000000i64).to_i32()
+            if left < 0 || own < left { left = own }
+        }
+        t = c.u32(t + T_NEXT)
+    }
+    left
+}
+/// Looks at what `poll` said about the files after `from`, which `add_waits` added: whose thread may go on?
+/// Returns how many of them are ready.
+@overflow(wrap) priv fn end_waits(mut c: Cx, list: [u8], from: u64) -> i32 needs { Os } {
+    let ready: i32 = 0
+    let at = from
+    let t = c.u32(FIRST_THREAD)
+    while t != 0 {
+        if c.u32(t) == 3 {
+            let n = c.u32(t + T_FILES_LEN).to_u64()
+            let i: u64 = 0
+            while i < n { if list[at + i + 6] != 0 || list[at + i + 7] != 0 { ready = ready + 1; c.set_u32(t + T_READY, 1) }; i = i + 8 }
+            at = at + n
+            let until = c.i64(t + T_UNTIL)
+            if c.u32(t + T_READY) == 0 && until != 0 && Os.ticks() >= until { c.set_u32(t + T_READY, 2) }
+            if c.u32(t + T_READY) != 0 {
+                let p = c.u32(t + T_FILES)
+                c.free(p)
+                c.set_u32(t + T_FILES, 0)
+                c.set_u32(t + T_FILES_LEN, 0)
+                c.set_i64(t + T_UNTIL, 0)
+            }
+        }
+        t = c.u32(t + T_NEXT)
+    }
+    ready
+}
+/// Is there a thread that a file or the time will wake?
+@overflow(wrap) priv fn any_waits(c: Cx) -> bool {
+    let t = c.u32(FIRST_THREAD)
+    while t != 0 {
+        if c.u32(t) == 3 && (c.u32(t + T_FILES) != 0 || c.i64(t + T_UNTIL) != 0) { return true }
+        t = c.u32(t + T_NEXT)
+    }
+    false
+}
+/// Those that wait for a condition may look again. All of them: which condition does not matter.
+@overflow(wrap) priv fn wake_threads(mut c: Cx) {
+    c.set_u32(IDLE_WAITS, 0)
+    let t = c.u32(FIRST_THREAD)
+    while t != 0 {
+        if c.u32(t) == 3 && c.u32(t + T_CONDITION) != 0 { c.set_u32(t + T_READY, 1) }
+        t = c.u32(t + T_NEXT)
+    }
+    if !is_main(c) { c.set_u32(TURNS, MANY_TURNS) }
+}
+
+@overflow(wrap) pub fn Cx.pthread_join(mut c: Cx, t: u32, to: u32) -> i32 needs { World } fails { Thrown } {
+    if t == 0 { return ESRCH }
+    if t == this_thread(c) || c.u32(t) == 1 { return EDEADLK }
+    // What it waits for may have changed since.
+    if c.u32(t) == 3 { c.set_u32(t + T_READY, 1) }
+    while c.u32(t) != 2 {
+        // The others first came first; they may have what this one needs.
+        let first = next_thread(mut c)
+        if first != 0 { run_thread(mut c, first)?; continue }
+        if !stays(c) { wait_later(mut c, [], 10, false)? }
+        if !any_waits(c) { nobody_left(mut c)? }
+        let none: Vec<u8> = []
+        let _ = wait_round(mut c, mut none, -1)?
+    }
+    if to != 0 { c.set_u32(to, c.u32(t + T_RESULT)) }
+    c.free(t)
+    0
+}
+/// The main thread waits, and nobody is left who could change anything.
+@cold priv fn nobody_left(mut c: Cx) needs { World } fails { Thrown } {
+    // For finding faults: see TRAP_AT_THROW.
+    if c.u32(TRAP_AT_THROW) != 0 { let none: Vec<u32> = []; c.set_errno(none[1].to_i32()) }
+    let _ = Os.write(2, std.bytes.of_str("waits for a thread that is not there\n"))
+    put_bytes(mut c, LAST_WORDS, std.bytes.of_str("waits for a thread that is not there\0"))
+    throw(mut c, 1, 6, LAST_WORDS, 0)?
+}
+@overflow(wrap) pub fn Cx.pthread_detach(mut c: Cx, t: u32) -> i32 {
+    if t == 0 { return ESRCH }
+    if c.u32(t) == 2 { c.free(t) } else { c.set_u32(t + T_DETACHED, 1) }
+    0
+}
+@cold pub fn Cx.pthread_exit(mut c: Cx, result: u32) needs { World } fails { Thrown } {
+    drop_keys(mut c)?
+    if this_thread(c) == MAIN_THREAD {
+        // The program goes on until its other threads are done.
+        let _ = run_threads(mut c)?
+        c.exit(0)?
+    }
+    throw(mut c, THREAD_GROUP, 0, 0, result)?
+}
+pub fn Cx.pthread_self(mut c: Cx) -> u32 { this_thread(c) }
+pub fn Cx.pthread_equal(mut c: Cx, a: u32, b: u32) -> i32 { if a == b { 1 } else { 0 } }
+pub fn Cx.pthread_kill(mut c: Cx, t: u32, signal: i32) -> i32 { if t == 0 { ESRCH } else { 0 } }
+pub fn Cx.pthread_setname_np(mut c: Cx, name: u32) -> i32 { let _ = c.strlcpy(this_thread(c) + T_NAME, name, 16); 0 }
+pub fn Cx.pthread_getname_np(mut c: Cx, t: u32, to: u32, room: u32) -> i32 { let _ = c.strlcpy(to, t.wrapping_add(T_NAME), room); 0 }
+pub fn Cx.sched_yield(mut c: Cx) -> i32 needs { World } fails { Thrown } {
+    if is_main(c) && any_waits(c) { let none: Vec<u8> = []; let _ = wait_round(mut c, mut none, 0)? }
+    let _ = run_threads(mut c)?
+    0
+}
+
+// The second word of an attribute tells whether the thread is detached.
+@overflow(wrap) pub fn Cx.pthread_attr_init(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0x54485244); c.set_u32(a + 4, 1); 0 }
+pub fn Cx.pthread_attr_destroy(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0); 0 }
+@overflow(wrap) pub fn Cx.pthread_attr_setdetachstate(mut c: Cx, a: u32, state: i32) -> i32 {
+    if state != 1 && state != 2 { return EINVAL }
+    c.set_i32(a + 4, state)
+    0
+}
+/// macOS wants whole pages, and no fewer than four.
+pub fn Cx.pthread_attr_setstacksize(mut c: Cx, a: u32, size: u32) -> i32 { if size < 16384 || size % 4096 != 0 { EINVAL } else { 0 } }
+pub fn Cx.pthread_attr_setinheritsched(mut c: Cx, a: u32, how: i32) -> i32 { if how == 1 || how == 2 { 0 } else { EINVAL } }
+
+// ---------------------------------------------------------------------------
+// Locks. The first word is C's signature; then how often it is held, and what kind it is.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.pthread_mutex_init(mut c: Cx, m: u32, attr: u32) -> i32 {
+    c.set_u32(m, 0x32AAABA7)
+    c.set_u32(m + 4, 0)
+    c.set_u32(m + 8, if attr == 0 { 0 } else { c.u32(attr + 4) })
+    0
+}
+pub fn Cx.pthread_mutex_destroy(mut c: Cx, m: u32) -> i32 { if c.u32(m.wrapping_add(4)) != 0 { EBUSY } else { 0 } }
+@inline @overflow(wrap) pub fn Cx.pthread_mutex_lock(mut c: Cx, m: u32) -> i32 {
+    let n = c.u32(m + 4)
+    // Held already, and by whom does not matter: whoever holds it can not go on before we do.
+    if n != 0 && c.u32(m + 8) == 1 { return EDEADLK }
+    c.set_u32(m + 4, n + 1)
+    0
+}
+@inline @overflow(wrap) pub fn Cx.pthread_mutex_trylock(mut c: Cx, m: u32) -> i32 {
+    let n = c.u32(m + 4)
+    if n != 0 && c.u32(m + 8) != 2 { return EBUSY }
+    c.set_u32(m + 4, n + 1)
+    0
+}
+@inline @overflow(wrap) pub fn Cx.pthread_mutex_unlock(mut c: Cx, m: u32) -> i32 {
+    let n = c.u32(m + 4)
+    if n == 0 { return if c.u32(m + 8) == 0 { 0 } else { EPERM } }
+    c.set_u32(m + 4, n - 1)
+    0
+}
+@overflow(wrap) pub fn Cx.pthread_mutexattr_init(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0x4D545841); c.set_u32(a + 4, 0); 0 }
+pub fn Cx.pthread_mutexattr_destroy(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0); 0 }
+@overflow(wrap) pub fn Cx.pthread_mutexattr_settype(mut c: Cx, a: u32, kind: i32) -> i32 {
+    if kind < 0 || kind > 2 { return EINVAL }
+    c.set_i32(a + 4, kind)
+    0
+}
+
+// A lock for many readers or one writer: the second word counts the readers, or is -1.
+@overflow(wrap) pub fn Cx.pthread_rwlock_init(mut c: Cx, l: u32, attr: u32) -> i32 { c.set_u32(l, 0x2DA8B3B4); c.set_i32(l + 4, 0); 0 }
+pub fn Cx.pthread_rwlock_destroy(mut c: Cx, l: u32) -> i32 { if c.u32(l.wrapping_add(4)) != 0 { EBUSY } else { 0 } }
+@overflow(wrap) pub fn Cx.pthread_rwlock_tryrdlock(mut c: Cx, l: u32) -> i32 {
+    let n = c.i32(l + 4)
+    if n < 0 { return EBUSY }
+    c.set_i32(l + 4, n + 1)
+    0
+}
+@overflow(wrap) pub fn Cx.pthread_rwlock_trywrlock(mut c: Cx, l: u32) -> i32 {
+    if c.i32(l + 4) != 0 { return EBUSY }
+    c.set_i32(l + 4, -1)
+    0
+}
+pub fn Cx.pthread_rwlock_rdlock(mut c: Cx, l: u32) -> i32 { if c.pthread_rwlock_tryrdlock(l) == 0 { 0 } else { EDEADLK } }
+pub fn Cx.pthread_rwlock_wrlock(mut c: Cx, l: u32) -> i32 { if c.pthread_rwlock_trywrlock(l) == 0 { 0 } else { EDEADLK } }
+@overflow(wrap) pub fn Cx.pthread_rwlock_unlock(mut c: Cx, l: u32) -> i32 {
+    let n = c.i32(l + 4)
+    if n == 0 { return EPERM }
+    c.set_i32(l + 4, if n < 0 { 0 } else { n - 1 })
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Conditions and once
+// ---------------------------------------------------------------------------
+
+pub fn Cx.pthread_cond_init(mut c: Cx, v: u32, attr: u32) -> i32 { c.set_u32(v, 0x3CB0B1BB); 0 }
+pub fn Cx.pthread_cond_destroy(mut c: Cx, v: u32) -> i32 { 0 }
+pub fn Cx.pthread_condattr_init(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0x434E4441); 0 }
+pub fn Cx.pthread_condattr_destroy(mut c: Cx, a: u32) -> i32 { c.set_u32(a, 0); 0 }
+pub fn Cx.pthread_cond_signal(mut c: Cx, v: u32) -> i32 { wake_threads(mut c); 0 }
+pub fn Cx.pthread_cond_broadcast(mut c: Cx, v: u32) -> i32 { wake_threads(mut c); 0 }
+
+/// Lets the threads run that can, without the lock. If there is none, waits up to `ms` for what they
+/// wait for. False if nothing happened.
+@overflow(wrap) priv fn wait_once(mut c: Cx, m: u32, ms: i32) -> bool needs { World } fails { Thrown } {
+    if c.u32(FIRST_THREAD) == 0 { return false }
+    let held = c.u32(m + 4)
+    c.set_u32(m + 4, 0)
+    let any = run_threads(mut c)?
+    if !any && stays(c) && any_waits(c) {
+        let end = if ms < 0 { 0i64 } else { Os.ticks() + ms.to_i64() * 1000000 }
+        while !any {
+            let left = if ms < 0 { -1i32 } else { std.num.max((end - Os.ticks() + 999999) / 1000000, 0i64).to_i32() }
+            let none: Vec<u8> = []
+            let r = wait_round(mut c, mut none, left)?
+            any = run_threads(mut c)? || r.1 != 0
+            if left == 0 { break }
+        }
+    }
+    c.set_u32(m + 4, held)
+    any
+}
+@overflow(wrap) pub fn Cx.pthread_cond_wait(mut c: Cx, v: u32, m: u32) -> i32 needs { World } fails { Thrown } {
+    if wait_once(mut c, m, -1)? { return 0 }
+    if !stays(c) {
+        c.set_u32(m + 4, 0)
+        wait_later(mut c, [], -1, true)?
+    }
+    // Nobody is left who could change anything. The caller may see that it need not wait.
+    let n = c.u32(IDLE_WAITS) + 1
+    c.set_u32(IDLE_WAITS, n)
+    if n < 100 { return 0 }
+    c.set_u32(IDLE_WAITS, 0)
+    nobody_left(mut c)?
+    0
+}
+/// The time is up at once if there is nobody to wait for.
+@overflow(wrap) pub fn Cx.pthread_cond_timedwait(mut c: Cx, v: u32, m: u32, until: u32) -> i32 needs { World } fails { Thrown } {
+    let ns = if c.u32(FIRST_THREAD) == 0 { 0i64 } else { c.i64(until) * 1000000000 + c.i32(until + 8).to_i64() - Os.now() }
+    if wait_once(mut c, m, wait_ms(ns))? { 0 } else { ETIMEDOUT }
+}
+@overflow(wrap) pub fn Cx.pthread_cond_timedwait_relative_np(mut c: Cx, v: u32, m: u32, time: u32) -> i32 needs { World } fails { Thrown } {
+    let ns = if c.u32(FIRST_THREAD) == 0 { 0i64 } else { c.i64(time) * 1000000000 + c.i32(time + 8).to_i64() }
+    if wait_once(mut c, m, wait_ms(ns))? { 0 } else { ETIMEDOUT }
+}
+@overflow(wrap) priv fn wait_ms(ns: i64) -> i32 { std.num.min(std.num.max((ns + 999999) / 1000000, 0i64), 1000000000i64).to_i32() }
+pub fn Cx.pthread_once(mut c: Cx, once: u32, f: u32) -> i32 needs { World } fails { Thrown } {
+    if c.u32(once) == 0x4F4E4345 { return 0 }
+    c.set_u32(once, 0x4F4E4345)
+    let _ = c.call(f, [])?
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Keys: values of which every thread has its own
+// ---------------------------------------------------------------------------
+
+/// What to call for a key's value at the end of a thread: 0 for a key that is not in use, 1 for nothing.
+priv const KEY_ENDS: u32 = 0x5100
+priv const KEY_COUNT: u32 = 512
+/// The first key's number, as on macOS.
+priv const FIRST_KEY: u32 = 257
+
+@overflow(wrap) pub fn Cx.pthread_key_create(mut c: Cx, to: u32, end: u32) -> i32 {
+    for i in 0u32..KEY_COUNT {
+        if c.u32(KEY_ENDS + i * 4) == 0 {
+            c.set_u32(KEY_ENDS + i * 4, if end == 0 { 1 } else { end })
+            c.set_u32(to, FIRST_KEY + i)
+            return 0
+        }
+    }
+    EAGAIN
+}
+@overflow(wrap) pub fn Cx.pthread_key_delete(mut c: Cx, key: u32) -> i32 {
+    let i = key - FIRST_KEY
+    if i >= KEY_COUNT || c.u32(KEY_ENDS + i * 4) == 0 { return EINVAL }
+    c.set_u32(KEY_ENDS + i * 4, 0)
+    let t = this_thread(c)
+    if i < c.u32(t + T_KEY_ROOM) { c.set_u32(c.u32(t + T_KEYS) + i * 4, 0) }
+    0
+}
+@inline @overflow(wrap) pub fn Cx.pthread_getspecific(mut c: Cx, key: u32) -> u32 {
+    let i = key - FIRST_KEY
+    let t = this_thread(c)
+    if i < c.u32(t + T_KEY_ROOM) { c.u32(c.u32(t + T_KEYS) + i * 4) } else { 0 }
+}
+@overflow(wrap) pub fn Cx.pthread_setspecific(mut c: Cx, key: u32, value: u32) -> i32 {
+    let i = key - FIRST_KEY
+    if i >= KEY_COUNT || c.u32(KEY_ENDS + i * 4) == 0 { return EINVAL }
+    let t = this_thread(c)
+    let room = c.u32(t + T_KEY_ROOM)
+    if i >= room {
+        let more = (i | 31) + 1
+        let p = c.realloc(c.u32(t + T_KEYS), more * 4)
+        if p == 0 { return ENOMEM }
+        let _ = c.memset(p + room * 4, 0, (more - room) * 4)
+        c.set_u32(t + T_KEYS, p)
+        c.set_u32(t + T_KEY_ROOM, more)
+    }
+    c.set_u32(c.u32(t + T_KEYS) + i * 4, value)
+    0
+}
+/// Hands the values of the thread that ends to the functions that were given with their keys, until
+/// none is left, but not more than four times.
+@overflow(wrap) priv fn drop_keys(mut c: Cx) needs { World } fails { Thrown } {
+    let t = this_thread(c)
+    for _ in 0u32..4 {
+        let any = false
+        let i: u32 = 0
+        while i < c.u32(t + T_KEY_ROOM) {
+            let at = c.u32(t + T_KEYS) + i * 4
+            let v = c.u32(at)
+            let end = c.u32(KEY_ENDS + i * 4)
+            if v != 0 && end > 1 {
+                c.set_u32(at, 0)
+                let _ = c.call(end, [v.to_u64()])?
+                any = true
+            }
+            i = i + 1
+        }
+        if !any { return }
+    }
+}

@@ -1,0 +1,318 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/packetlogger.c by port/. Do not edit.
+//   packetlogger.c
+//   Routines for opening Apple's (Bluetooth) PacketLogger file format captures
+//   Copyright 2008-2009, Stephen Fisher (see AUTHORS file)
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   Based on commview.c, Linux's BlueZ-Gnome Analyzer program and hexdumps of
+//   the output files from Apple's PacketLogger tool.
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.wiretap_packetlogger
+
+const S: u32 = ws.at.wiretap_packetlogger_ro
+const D: u32 = ws.at.wiretap_packetlogger_rw
+const F: u32 = ws.at.wiretap_packetlogger_fn
+
+const WTAP_ERR_SHORT_READ: i32 = -12
+const WTAP_OPEN_ERROR: i32 = -1
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const WTAP_OPEN_MINE: i32 = 1
+const PACKETS_TO_CHECK: i32 = 5
+const SEEK_SET: i32 = 0
+const WTAP_ENCAP_PACKETLOGGER: i32 = 118
+const WTAP_TSPREC_USEC: i32 = 6
+const PKT_HCI_COMMAND: i32 = 0
+const PKT_HCI_EVENT: i32 = 1
+const PKT_SENT_ACL_DATA: i32 = 2
+const PKT_RECV_ACL_DATA: i32 = 3
+const PKT_SENT_SCO_DATA: i32 = 8
+const PKT_RECV_SCO_DATA: i32 = 9
+const PKT_LMP_SEND: i32 = 10
+const PKT_LMP_RECV: i32 = 11
+const PKT_SYSLOG: i32 = 247
+const PKT_KERNEL: i32 = 248
+const PKT_KERNEL_DEBUG: i32 = 249
+const PKT_ERROR: i32 = 250
+const PKT_POWER: i32 = 251
+const PKT_NOTE: i32 = 252
+const PKT_CONFIG: i32 = 253
+const PKT_NEW_CONTROLLER: i32 = 254
+const WTAP_ERR_BAD_FILE: i32 = -13
+const WTAP_MAX_PACKET_SIZE_STANDARD: u32 = 262144
+const WTAP_BLOCK_PACKET: u32 = 5
+const WTAP_HAS_TS: u32 = 1
+const packetlogger_file_type_subtype: u32 = D + 0
+const packetlogger_blocks_supported: u32 = S + 64
+const packetlogger_info: u32 = S + 0
+const fn_packetlogger_read: u32 = F + 0
+const fn_packetlogger_seek_read: u32 = F + 1
+
+/// Number of packets to try reading.
+@overflow(wrap)
+pub fn rt.Cx.packetlogger_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(12)?
+    let pl_hdr = fp
+    let byte_swapped: bool = false
+    let ret: i32 = 0
+    let packetlogger: u32 = 0
+    // Try to read the first record.
+    if !packetlogger_read_header(mut c, pl_hdr, c.u32(wth), byte_swapped, err, err_info)? {
+        // Either an immediate EOF or a short read indicates
+        // that the file is probably not a PacketLogger file.
+        if c.i32(err) != 0 && c.i32(err) != WTAP_ERR_SHORT_READ {
+            c.leave(fp)
+            return WTAP_OPEN_ERROR
+        }
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    // If the upper 16 bits of the length are non-zero and the lower
+    // 16 bits are zero, assume the file is byte-swapped from our
+    // byte order.
+    if (c.u32(pl_hdr) & 65535) == 0 && (c.u32(pl_hdr) & 4294901760) != 0 {
+        // Byte-swap the header.
+        packetlogger_byte_swap_header(mut c, pl_hdr)
+        byte_swapped = true
+    }
+    // Check whether the first record looks like a PacketLogger
+    // record.
+    ret = packetlogger_check_record(mut c, wth, pl_hdr, err, err_info)?
+    if ret != WTAP_OPEN_MINE {
+        // Either we got an error or it's not valid.
+        if ret == WTAP_OPEN_NOT_MINE {
+            // Not valid, so not a PacketLogger file.
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        // Error. If it failed with a short read, we don't fail,
+        // so we treat it as a valid file and can then report
+        // it as a truncated file.
+        if c.i32(err) != WTAP_ERR_SHORT_READ {
+            c.leave(fp)
+            return WTAP_OPEN_ERROR
+        }
+    } else {
+        // Now try reading a few more packets.
+        let i: i32 = 1
+        while i < PACKETS_TO_CHECK {
+            // Read and check the file header; we've already
+            // decided whether this would be a byte-swapped file
+            // or not, so we swap iff we decided it was.
+            if !packetlogger_read_header(mut c, pl_hdr, c.u32(wth), byte_swapped, err, err_info)? {
+                if c.i32(err) == 0 {
+                    // EOF; no more packets to try.
+                    break
+                }
+                // A short read indicates that the file
+                // is probably not a PacketLogger file.
+                if c.i32(err) != WTAP_ERR_SHORT_READ {
+                    c.leave(fp)
+                    return WTAP_OPEN_ERROR
+                }
+                c.leave(fp)
+                return WTAP_OPEN_NOT_MINE
+            }
+            // Check whether this record looks like a PacketLogger
+            // record.
+            ret = packetlogger_check_record(mut c, wth, pl_hdr, err, err_info)?
+            if ret != WTAP_OPEN_MINE {
+                // Either we got an error or it's not valid.
+                if ret == WTAP_OPEN_NOT_MINE {
+                    // Not valid, so not a PacketLogger
+                    // file.
+                    c.leave(fp)
+                    return WTAP_OPEN_NOT_MINE
+                }
+                // Error. If it failed with a short read,
+                // we don't fail, we just stop checking
+                // records, so we treat it as a valid file
+                // and can then report it as a truncated file.
+                if c.i32(err) != WTAP_ERR_SHORT_READ {
+                    c.leave(fp)
+                    return WTAP_OPEN_ERROR
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    // No file header. Reset the fh to 0 so we can read the first packet
+    if c.file_seek(c.u32(wth), 0, SEEK_SET, err)? == -1 {
+        c.leave(fp)
+        return WTAP_OPEN_ERROR
+    }
+    // This is a PacketLogger file
+    packetlogger = c.g_malloc_n(1, 1)?
+    c.set_bool(packetlogger, byte_swapped)
+    c.set_u32(wth + 68, packetlogger)
+    // Set up the pointers to the handlers for this file type
+    c.set_u32(wth + 76, fn_packetlogger_read)
+    c.set_u32(wth + 80, fn_packetlogger_seek_read)
+    c.set_i32(wth + 12, c.i32(packetlogger_file_type_subtype))
+    c.set_i32(wth + 92, WTAP_ENCAP_PACKETLOGGER)
+    c.set_i32(wth + 96, WTAP_TSPREC_USEC)
+    // Add an IDB; we don't know how many interfaces were
+    // involved, so we just say one interface, about which
+    // we only know the link-layer type, snapshot length,
+    // and time stamp resolution.
+    c.wtap_add_generated_idb(wth)?
+    c.leave(fp)
+    return WTAP_OPEN_MINE
+}
+
+@overflow(wrap)
+fn packetlogger_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_i64(data_offset, c.file_tell(c.u32(wth)))
+    return packetlogger_read_packet(mut c, wth, c.u32(wth), rec, err, err_info)?
+}
+
+@overflow(wrap)
+fn packetlogger_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.file_seek(c.u32(wth + 4), seek_off, SEEK_SET, err)? == -1 {
+        return false
+    }
+    if !packetlogger_read_packet(mut c, wth, c.u32(wth + 4), rec, err, err_info)? {
+        if c.i32(err) == 0 {
+            c.set_i32(err, WTAP_ERR_SHORT_READ)
+        }
+        return false
+    }
+    return true
+}
+
+@overflow(wrap)
+fn packetlogger_read_header(mut c: rt.Cx, pl_hdr: u32, fh: u32, byte_swapped: bool, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if !c.wtap_read_bytes_or_eof(fh, pl_hdr, 4, err, err_info)? {
+        return false
+    }
+    if !c.wtap_read_bytes(fh, pl_hdr + 4, 4, err, err_info)? {
+        return false
+    }
+    if !c.wtap_read_bytes(fh, pl_hdr + 8, 4, err, err_info)? {
+        return false
+    }
+    // Convert multi-byte values to host endian
+    if byte_swapped {
+        packetlogger_byte_swap_header(mut c, pl_hdr)
+    }
+    return true
+}
+
+@overflow(wrap)
+fn packetlogger_byte_swap_header(mut c: rt.Cx, pl_hdr: u32) needs { rt.World } {
+    c.set_u32(pl_hdr, ((c.u32(pl_hdr) & 255) << 24) | ((c.u32(pl_hdr) & 65280) << 8) | ((c.u32(pl_hdr) & 16711680) >> 8) | ((c.u32(pl_hdr) & 4278190080) >> 24))
+    c.set_u32(pl_hdr + 4, ((c.u32(pl_hdr + 4) & 255) << 24) | ((c.u32(pl_hdr + 4) & 65280) << 8) | ((c.u32(pl_hdr + 4) & 16711680) >> 8) | ((c.u32(pl_hdr + 4) & 4278190080) >> 24))
+    c.set_u32(pl_hdr + 8, ((c.u32(pl_hdr + 8) & 255) << 24) | ((c.u32(pl_hdr + 8) & 65280) << 8) | ((c.u32(pl_hdr + 8) & 16711680) >> 8) | ((c.u32(pl_hdr + 8) & 4278190080) >> 24))
+}
+
+@overflow(wrap)
+fn packetlogger_check_record(mut c: rt.Cx, wth: u32, pl_hdr: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(1)?
+    let type_ = fp
+    let length: u32 = 0
+    // Is the header length valid?  If not, assume it's not ours.
+    if c.u32(pl_hdr) < 8 || c.u32(pl_hdr) >= 65536 {
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    // Is the microseconds field of the time stap out of range?
+    if c.u32(pl_hdr + 8) >= 1000000 {
+        c.leave(fp)
+        return WTAP_OPEN_NOT_MINE
+    }
+    // If we have any payload, it's a type field; read and check it.
+    length = c.u32(pl_hdr) - 8
+    if length != 0 {
+        // Check the type field.
+        if !c.wtap_read_bytes(c.u32(wth), type_, 1, err, err_info)? {
+            if c.i32(err) != WTAP_ERR_SHORT_READ {
+                c.leave(fp)
+                return WTAP_OPEN_ERROR
+            }
+            c.leave(fp)
+            return WTAP_OPEN_NOT_MINE
+        }
+        // Verify this file belongs to us
+        match c.u8(type_).to_i32() {
+            PKT_HCI_COMMAND | PKT_HCI_EVENT | PKT_SENT_ACL_DATA | PKT_RECV_ACL_DATA | PKT_SENT_SCO_DATA | PKT_RECV_SCO_DATA | PKT_LMP_SEND | PKT_LMP_RECV | PKT_SYSLOG | PKT_KERNEL | PKT_KERNEL_DEBUG | PKT_ERROR | PKT_POWER | PKT_NOTE | PKT_CONFIG | PKT_NEW_CONTROLLER => {}
+            _ => {
+                c.leave(fp)
+                return WTAP_OPEN_NOT_MINE
+            }
+        }
+        length -= 1
+        if length != 0 {
+            // Now try to read past the rest of the packet bytes;
+            // if that fails with a short read, we don't fail,
+            // so that we can report the file as a truncated
+            // PacketLogger file.
+            if !c.wtap_read_bytes(c.u32(wth), 0, length, err, err_info)? {
+                c.leave(fp)
+                return WTAP_OPEN_ERROR
+            }
+        }
+    }
+    c.leave(fp)
+    return WTAP_OPEN_MINE
+}
+
+@overflow(wrap)
+fn packetlogger_read_packet(mut c: rt.Cx, wth: u32, fh: u32, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(12)?
+    let pl_hdr = fp
+    let packetlogger: u32 = c.u32(wth + 68)
+    if !packetlogger_read_header(mut c, pl_hdr, fh, c.bool(packetlogger), err, err_info)? {
+        c.leave(fp)
+        return false
+    }
+    if c.u32(pl_hdr) < 8 {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 93, c.va([c.u32(pl_hdr).to_u64()]))?)  // "packetlogger: record length %u is too small"
+        c.leave(fp)
+        return false
+    }
+    if c.u32(pl_hdr) - 8 > WTAP_MAX_PACKET_SIZE_STANDARD {
+        // Probably a corrupt capture file; don't blow up trying
+        // to allocate space for an immensely-large packet.
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 137, c.va([(c.u32(pl_hdr) - 8).to_u64(), WTAP_MAX_PACKET_SIZE_STANDARD.to_u64()]))?)  // "packetlogger: File has %u-byte packet, bigger than maxi..."
+        c.leave(fp)
+        return false
+    }
+    c.wtap_setup_packet_rec(rec, c.i32(wth + 92))
+    c.set_u32(rec + 208, c.wtap_block_create(WTAP_BLOCK_PACKET)?)
+    c.set_u32(rec + 4, WTAP_HAS_TS)
+    c.set_u32(rec + 44, c.u32(pl_hdr) - 8)
+    c.set_u32(rec + 40, c.u32(pl_hdr) - 8)
+    c.set_i64(rec + 16, c.u32(pl_hdr + 4).to_i64())
+    c.set_i32(rec + 24, (c.u32(pl_hdr + 8) * 1000).to_i32())
+    let _r: bool = c.wtap_read_bytes_buffer(fh, rec + 232, c.u32(rec + 40), err, err_info)?
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_packetlogger(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(packetlogger_file_type_subtype, c.wtap_register_file_type_subtype(packetlogger_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 80, c.i32(packetlogger_file_type_subtype))?  // "PACKETLOGGER"
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => rt.int(packetlogger_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        1u32 => rt.int(packetlogger_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        _ => c.bad_call()?
+    }
+}

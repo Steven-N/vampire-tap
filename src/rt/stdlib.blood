@@ -1,0 +1,128 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// rand follows Apple's and FreeBSD's rand.c: Copyright (c) 1990, 1993 The Regents of the University
+// of California. All rights reserved. The BSD licence's conditions and its disclaimer of any
+// warranty hold for it.
+
+namespace rt
+
+// ============================================================================
+// The rest of stdlib.h, assert.h and setjmp.h
+// ============================================================================
+
+@inline pub fn Cx.abs(mut c: Cx, v: i32) -> i32 { if v < 0 { 0i32.wrapping_sub(v) } else { v } }
+@inline pub fn Cx.labs(mut c: Cx, v: i32) -> i32 { if v < 0 { 0i32.wrapping_sub(v) } else { v } }
+@inline pub fn Cx.llabs(mut c: Cx, v: i64) -> i64 { if v < 0 { 0i64.wrapping_sub(v) } else { v } }
+pub fn Cx.strtold(mut c: Cx, p: u32, end: u32) -> f64 { c.strtod(p, end) }
+
+// ---------------------------------------------------------------------------
+// Chance
+// ---------------------------------------------------------------------------
+
+priv const RAND_STATE: u32 = 0x11a0
+priv const RANDOM_LEFT: u32 = 0x11a4
+
+@overflow(wrap) priv fn next_rand(state: u32) -> u32 {
+    let s = if state == 0 { 123459876i64 } else { state.to_i64() }
+    let x = 16807 * (s % 127773) - 2836 * (s / 127773)
+    (if x < 0 { x + 0x7fffffff } else { x }).to_u32()
+}
+pub fn Cx.srand(mut c: Cx, seed: u32) { c.set_u32(RAND_STATE, seed ^ 1) }
+pub fn Cx.rand(mut c: Cx) -> i32 {
+    let v = next_rand(c.u32(RAND_STATE) ^ 1)
+    c.set_u32(RAND_STATE, v ^ 1)
+    v.to_i32()
+}
+pub fn Cx.rand_r(mut c: Cx, state: u32) -> i32 { let v = next_rand(c.u32(state)); c.set_u32(state, v); v.to_i32() }
+pub fn Cx.getentropy(mut c: Cx, to: u32, n: u32) -> i32 needs { Os } {
+    if n > 256 { c.set_errno(EIO); return -1 }
+    c.arc4random_buf(to, n)
+    0
+}
+@overflow(wrap) pub fn Cx.arc4random_buf(mut c: Cx, to: u32, n: u32) needs { Os } {
+    if !writable(mut c, to, n) { return }
+    Os.random(mut c.m[to.to_u64()..(to + n).to_u64()])
+}
+pub fn Cx.arc4random(mut c: Cx) -> u32 needs { Os } { c.arc4random_buf(RANDOM_LEFT, 4); c.u32(RANDOM_LEFT) }
+
+// ---------------------------------------------------------------------------
+// The end of the program, and leaps
+// ---------------------------------------------------------------------------
+//
+// Nothing here stops the process. `exit` and `longjmp` throw, with a group of their own, so that
+// handlers for Wireshark's exceptions (group 1) let them pass. What a failed `assert` and `abort`
+// throw is Wireshark's "dissector bug", which its packet loop reports for the packet it happened in.
+
+/// The group that `exit` throws; the code is the exit status.
+pub const EXIT_GROUP: u32 = 0x65786974u32
+/// The group that `longjmp` throws; the code is its value and the data the address of its `jmp_buf`.
+pub const JUMP_GROUP: u32 = 0x6a756d70u32
+
+priv const AT_EXIT_LIST: u32 = 0x11a8
+priv const AT_EXIT_COUNT: u32 = 0x11ac
+priv const AT_EXIT_ROOM: u32 = 0x11b0
+/// Room for the text of a failed `assert`.
+pub const LAST_WORDS: u32 = 0x4c00
+
+priv fn throw(mut c: Cx, group: u32, code: u32, msg: u32, data: u32) fails { Thrown } {
+    c.exc_group = group
+    c.exc_code = code
+    c.exc_msg = msg
+    c.exc_data = data
+    fail Thrown {}
+}
+
+@overflow(wrap) pub fn Cx.atexit(mut c: Cx, f: u32) -> i32 {
+    let n = c.u32(AT_EXIT_COUNT)
+    let room = c.u32(AT_EXIT_ROOM)
+    if n == room {
+        let p = c.realloc(c.u32(AT_EXIT_LIST), (room + 16) * 4)
+        if p == 0 { return -1 }
+        c.set_u32(AT_EXIT_LIST, p)
+        c.set_u32(AT_EXIT_ROOM, room + 16)
+    }
+    c.set_u32(c.u32(AT_EXIT_LIST) + n * 4, f)
+    c.set_u32(AT_EXIT_COUNT, n + 1)
+    0
+}
+/// Calls what `atexit` was given, the last first, and empties the streams. A program whose `main`
+/// returns calls it too.
+@overflow(wrap) pub fn Cx.run_at_exit(mut c: Cx) needs { World } fails { Thrown } {
+    while c.u32(AT_EXIT_COUNT) > 0 {
+        let n = c.u32(AT_EXIT_COUNT) - 1
+        c.set_u32(AT_EXIT_COUNT, n)
+        let _ = c.call(c.u32(c.u32(AT_EXIT_LIST) + n * 4), [])?
+    }
+    let _ = c.fflush(0)
+}
+@cold pub fn Cx.exit(mut c: Cx, status: i32) needs { World } fails { Thrown } {
+    c.run_at_exit()?
+    throw(mut c, EXIT_GROUP, status.to_u32(), 0, 0)?
+}
+@cold pub fn Cx._exit(mut c: Cx, status: i32) fails { Thrown } { throw(mut c, EXIT_GROUP, status.to_u32(), 0, 0)? }
+@cold pub fn Cx._Exit(mut c: Cx, status: i32) fails { Thrown } { throw(mut c, EXIT_GROUP, status.to_u32(), 0, 0)? }
+
+@cold pub fn Cx.abort(mut c: Cx) fails { Thrown } {
+    put_bytes(mut c, LAST_WORDS, std.bytes.of_str("abort() was called\0"))
+    throw(mut c, 1, 6, LAST_WORDS, 0)?
+}
+@cold pub fn Cx.__assert_rtn(mut c: Cx, func: u32, file: u32, line: i32, what: u32) needs { Os } fails { Thrown } {
+    let s = "Assertion failed: (${str_at(c, what)}), function ${str_at(c, func)}, file ${str_at(c, file)}, line $line."
+    let n = std.num.min(s.len(), 1000)
+    put_bytes(mut c, LAST_WORDS, std.bytes.of_str(s)[0..n])
+    c.set_u8((LAST_WORDS.to_u64() + n).to_u32(), 0)
+    let _ = Os.write(2, std.bytes.of_str("$s\n"))
+    throw(mut c, 1, 6, LAST_WORDS, 0)?
+}
+
+/// Always 0: the way back is `longjmp`'s exception, which the function that called `setjmp` has to
+/// catch. `jumped_to` tells whether it is meant.
+pub fn Cx.setjmp(mut c: Cx, env: u32) -> i32 { 0 }
+pub fn Cx._setjmp(mut c: Cx, env: u32) -> i32 { 0 }
+pub fn Cx.sigsetjmp(mut c: Cx, env: u32, save: i32) -> i32 { 0 }
+@cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { throw(mut c, JUMP_GROUP, if value == 0 { 1 } else { value.to_u32() }, 0, env)? }
+@cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+/// Whether what was just thrown is a leap back to `env`. If so, `exc_code` is what `setjmp` returns.
+pub fn Cx.jumped_to(c: Cx, env: u32) -> bool { c.exc_group == JUMP_GROUP && c.exc_data == env }

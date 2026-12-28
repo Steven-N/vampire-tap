@@ -1,0 +1,741 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The sound of RTP streams: decoded, drawn, mixed for playing, and saved.
+//
+// The packets are decoded by Wireshark's ui/rtp_media.c, wsutil/codecs.c and the codecs' plug-ins. When each of them is heard, the
+// marks, the wave forms and the files are from its ui/qt/rtp_audio_stream.cpp, utils/rtp_audio_file.cpp and rtp_player_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Screen: src/gui/screen/player.blood. Ledger: D-TEL-101 to 140.
+
+namespace vamptap.desk
+
+// ============================================================================
+// The player: `rtp,player[,ORDER]`
+// ============================================================================
+//
+// The list of streams and its ORDERs are those of the stream analysis, see src/gui/desk/stream_analysis.blood.
+//
+// Part 0 is the table of the streams. The cells of the column `play` are empty: what is heard on which side is the screen's. The
+// note is `START ABS END LIVE ZONE`: when the first stream begins and the last one ends, in seconds of the capture; when the first one
+// begins, in seconds since 1970; 1 if packets came since the sound was decoded; and how many seconds the reader is east of Greenwich.
+// Part 1 are the wave forms, from -0.5 to 0.5 around the number of the row, the last one being 0. The keys of the lines are the
+// number of the stream * 8, + 1 for packets out of sequence, + 2 for those the jitter buffer dropped, + 3 for wrong timestamps, + 4
+// for silence that was put in.
+//
+//     order, filter        as in the stream analysis
+//     jitter MS            the simulated jitter buffer
+//     timing N             0 jitter buffer, 1 RTP timestamp, 2 uninterrupted
+//     rate HZ              the rate of all streams; 0 for that of their codec
+//     visual HZ            the rate of the wave forms
+//     clock 0 or 1         the time spans as time of day
+//     fresh                decodes what came since, while a capture is running
+//     mix FROM COUNT HZ GAP SIDES     keys: the streams that are heard. The next stretch of sound, FROM so many frames after the
+//                          start; nothing longer than GAP frames without any sound, if GAP is not 0. SIDES has L, R or B for each key.
+//                          Answers `AT N TEXT`: where it begins, its frames, and its samples, see [[samples_text]]; or `end`
+//     save HOW AT,PATH  keys: the streams, each a channel. HOW: `cursor` from AT seconds after the start, `stream` from where the
+//                          first one begins, `file` from the start of the capture. The name says whether it is .au or .wav
+//     payload PATH         one key: its bytes as they came
+
+/// `r.data` goes on with what the reader has set.
+const P_JITTER: u32 = 64
+const P_TIMING: u32 = 68
+const P_RATE: u32 = 72
+const P_VISUAL: u32 = 76
+const P_CLOCK: u32 = 80
+/// When the first stream begins, in seconds of the capture.
+const P_START: u32 = 88
+const P_SIZE: u32 = 96
+
+/// The sound of a stream.
+/// The rate of its codec, 0 if nothing could be decoded, and the rate it was brought to.
+const V_CODEC: u32 = 0
+const V_RATE: u32 = 4
+/// GArrays: its samples without the silence, the pieces they came in, [[SOUND_PIECE]], its marks, [[SOUND_MARK]], and its wave form, [[WAVE]].
+const V_SAMPLES: u32 = 8
+const V_PIECES: u32 = 12
+const V_MARKS: u32 = 16
+const V_WAVES: u32 = 20
+/// How many frames it has with the silence, and how many of them are silent before it begins.
+const V_LONG: u32 = 24
+const V_LEAD: u32 = 32
+/// Seconds of the capture, and since 1970, of its first packet.
+const V_START: u32 = 40
+const V_DAY: u32 = 48
+/// The names of its payloads, the largest sample of its wave form, and how many packets were decoded.
+const V_NAMES: u32 = 56
+const V_MOST: u32 = 60
+const V_DONE: u32 = 64
+/// The same sound at another rate, for playing it together with others; 0 or a [[VOICE]].
+const V_OTHER: u32 = 68
+const VOICE: u32 = 72
+
+/// Samples of one packet, or silence before it: where it begins and how long it is, in frames; the packet; the place of its first
+/// sample, or [[SILENT]].
+const SOUND_PIECE: u32 = 24
+const PIECE_LONG: u32 = 8
+const PIECE_FRAME: u32 = 16
+const PIECE_FROM: u32 = 20
+const SILENT: u32 = 0xFFFFFFFF
+
+/// Seconds of the capture, the packet, and what it is.
+const SOUND_MARK: u32 = 16
+const MARK_FRAME: u32 = 8
+const MARK_KIND: u32 = 12
+const OUT_OF_SEQUENCE: u32 = 1
+const DROPPED: u32 = 2
+const WRONG_TIME: u32 = 3
+const SILENCE: u32 = 4
+
+/// The lowest and the highest sample of a moment.
+const WAVE: u32 = 16
+const WAVE_FRAME: u32 = 8
+const WAVE_LOW: u32 = 12
+const WAVE_HIGH: u32 = 14
+/// So many moments are drawn of all streams together; one is longer than a sample if there are more.
+const MOMENTS: u64 = 400000
+/// More decoded sound than this does not fit into the library's memory with all the rest.
+const ROOM: u64 = 1600000000
+
+fn player_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    r.data = c.g_malloc0(P_SIZE)?
+    c.set_u32(r.data + A_TABS, c.g_array_new(0, 0, TAB)?)
+    c.set_u32(r.data + A_ROW, ws.at_of.size_rtp_packet_t)
+    c.set_u32(r.data + P_JITTER, 50)
+    c.set_u32(r.data + P_VISUAL, 1000)
+    let tap = give_text(mut c, "rtp")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_analysis_reset, ws.f.cb_player_rtp)?
+    c.free(tap)
+    if !e.is_empty() { return e }
+    let how = follow(mut c, mut r, cut_at_comma(args).1)?
+    if how is .Wrong { text } { r.more = give_text(mut c, text) }
+    ""
+}
+fn player_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { stream_analysis_stop(mut c, mut r)? }
+fn player_act(mut c: rt.Cx, mut _s: Lib, out: Post, win: u32, _verb: str, _keys: Vec<u64>, _value: str) needs { rt.World } fails { rt.Thrown } { say_unwritten(mut c, out, win) }
+
+/// Keeps a packet of a stream of the list, as RtpAudioStream::addRtpPacket() does.
+@overflow(wrap)
+pub fn rt.Cx.cb_player_rtp(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let tab = tab_at(mut c, data, pinfo, edt, info, flags)?
+    if tab == 0 { return 0 }
+    if c.u32(tab + TAB_VOICE) == 0 { c.set_u32(tab + TAB_VOICE, new_voice(mut c)?) }
+    let v = c.u32(tab + TAB_VOICE)
+    let at = seconds_at(c, pinfo + ws.at_of._packet_info_rel_ts)
+    if c.u32(c.u32(tab + TAB_ROWS) + 4) == 0 { c.set_f64(v + V_START, at); c.set_f64(v + V_DAY, seconds_at(c, pinfo + ws.at_of._packet_info_abs_ts)) }
+    let long = if c.bool(info + ws.at_of._rtp_info_info_all_data_present) { c.u32(info + ws.at_of._rtp_info_info_payload_len) } else { 0u32 }
+    let copy = c.g_malloc(ws.at_of.size__rtp_info + long)?
+    let _ = c.memcpy(copy, info, ws.at_of.size__rtp_info)
+    if long > 0 { let _ = c.memcpy(copy + ws.at_of.size__rtp_info, c.u32(info + ws.at_of._rtp_info_info_data) + c.u32(info + ws.at_of._rtp_info_info_payload_offset), long) }
+    let row = c.enter(ws.at_of.size_rtp_packet_t)?
+    c.set_u32(row + ws.at_of.rtp_packet_t_frame_num, c.u32(pinfo + ws.at_of._packet_info_num))
+    c.set_u32(row + ws.at_of.rtp_packet_t_info, copy)
+    c.set_f64(row + ws.at_of.rtp_packet_t_arrive_offset, at - c.f64(v + V_START))
+    c.set_u32(row + ws.at_of.rtp_packet_t_payload_data, if long > 0 { copy + ws.at_of.size__rtp_info } else { 0u32 })
+    let _ = c.g_array_append_vals(c.u32(tab + TAB_ROWS), row, 1)?
+    c.leave(row)
+    0
+}
+
+priv fn new_voice(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let v = c.g_malloc0(VOICE)?
+    c.set_u32(v + V_SAMPLES, c.g_array_new(0, 0, 2)?)
+    c.set_u32(v + V_PIECES, c.g_array_new(0, 0, SOUND_PIECE)?)
+    c.set_u32(v + V_MARKS, c.g_array_new(0, 0, SOUND_MARK)?)
+    c.set_u32(v + V_WAVES, c.g_array_new(0, 0, WAVE)?)
+    v
+}
+fn free_voice(mut c: rt.Cx, v: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(v + V_OTHER) != 0 { free_voice(mut c, c.u32(v + V_OTHER))? }
+    for at in [V_SAMPLES, V_PIECES, V_MARKS, V_WAVES] { let _ = c.g_array_free(c.u32(v + at), 1)? }
+    c.free(c.u32(v + V_NAMES))
+    c.g_free(v)?
+}
+/// Forgets the packets of a stream, and with them its sound. Its places in the arrays are kept.
+@overflow(wrap)
+fn empty_voice(mut c: rt.Cx, t: u32) needs { rt.World } fails { rt.Thrown } {
+    let rows = c.u32(t + TAB_ROWS)
+    for i in 0..c.u32(rows + 4) { c.g_free(c.u32(c.u32(rows) + i * ws.at_of.size_rtp_packet_t + ws.at_of.rtp_packet_t_info))? }
+    silence(mut c, c.u32(t + TAB_VOICE))?
+}
+priv fn silence(mut c: rt.Cx, v: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(v + V_OTHER) != 0 { free_voice(mut c, c.u32(v + V_OTHER))?; c.set_u32(v + V_OTHER, 0) }
+    for at in [V_SAMPLES, V_PIECES, V_MARKS, V_WAVES] { let _ = c.g_array_set_size(c.u32(v + at), 0)? }
+    c.free(c.u32(v + V_NAMES))
+    c.set_u32(v + V_NAMES, 0)
+    c.set_u32(v + V_CODEC, 0)
+    c.set_u32(v + V_RATE, 0)
+    c.set_u32(v + V_DONE, 0)
+    c.set_i64(v + V_LONG, 0)
+    c.set_i64(v + V_LEAD, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+/// Adds silence, or the samples at `from`.
+@overflow(wrap)
+priv fn add_piece(mut c: rt.Cx, v: u32, frame: u32, long: i64, from: u32) needs { rt.World } fails { rt.Thrown } {
+    if long < 1 && from == SILENT { return }
+    let p = c.enter(SOUND_PIECE)?
+    c.set_i64(p, c.i64(v + V_LONG))
+    c.set_i64(p + PIECE_LONG, long)
+    c.set_u32(p + PIECE_FRAME, frame)
+    c.set_u32(p + PIECE_FROM, if from == SILENT { SILENT } else { c.u32(c.u32(v + V_SAMPLES) + 4) })
+    let _ = c.g_array_append_vals(c.u32(v + V_PIECES), p, 1)?
+    c.leave(p)
+    if from != SILENT && long > 0 { let _ = c.g_array_append_vals(c.u32(v + V_SAMPLES), from, long.to_u32())? }
+    c.set_i64(v + V_LONG, c.i64(v + V_LONG) + long)
+}
+priv fn add_mark(mut c: rt.Cx, v: u32, at: f64, frame: u32, kind: u32) needs { rt.World } fails { rt.Thrown } {
+    let m = c.enter(SOUND_MARK)?
+    c.set_f64(m, at)
+    c.set_u32(m + MARK_FRAME, frame)
+    c.set_u32(m + MARK_KIND, kind)
+    let _ = c.g_array_append_vals(c.u32(v + V_MARKS), m, 1)?
+    c.leave(m)
+}
+
+/// Decodes the packets of a stream into `v`, as RtpAudioStream::decodeAudio() does. `asked`: the rate it shall have, 0 for that of its codec.
+@overflow(wrap)
+priv fn decode(mut c: rt.Cx, data: u32, t: u32, v: u32, asked: u32) needs { rt.World } fails { rt.Thrown } {
+    silence(mut c, v)?
+    let rows = c.u32(t + TAB_ROWS)
+    let n = c.u32(rows + 4)
+    if n == 0 { return }
+    let first = c.f64(c.u32(t + TAB_VOICE) + V_START)
+    c.set_f64(v + V_START, first)
+    let jitter = c.i32(data + P_JITTER).to_f64()
+    let timing = c.u32(data + P_TIMING)
+    let decoders = c.rtp_decoder_hash_table_new()?
+    let kinds = give_text(mut c, "rtp_payload_type_short_vals_ext")
+    let short = c.get_external_value_string_ext(kinds)?
+    c.free(kinds)
+    // What C writes to: the samples, the channels, the rate, and two lengths.
+    let fp = c.enter(24)?
+    c.set_u32(fp + 4, 0)
+    c.set_u32(fp + 8, 0)
+    let names: Vec<str> = []
+    let (named, named_type) = (1u32, 0xFFFFFFFFu32)
+    let resampler: u32 = 0
+    let resampled: u32 = 0
+    let (room, wide) = (0u32, 0u32)
+    let (out_rate, last, last_written) = (0u32, 0u32, 0u32)
+    let start_stamp: u64 = 0
+    let start_time: f64 = 0.0
+    let (rtp_before, arrive_before, period) = (0.0f64, 0.0f64, 0.0f64)
+    let samples_before: i64 = 0
+    for i in 0..n {
+        let p = c.u32(rows) + i * ws.at_of.size_rtp_packet_t
+        let info = c.u32(p + ws.at_of.rtp_packet_t_info)
+        let frame = c.u32(p + ws.at_of.rtp_packet_t_frame_num)
+        let arrived = c.f64(p + ws.at_of.rtp_packet_t_arrive_offset)
+        let at = first + arrived
+        let pt = c.u32(info + ws.at_of._rtp_info_info_payload_type)
+        let own = c.u32(info + ws.at_of._rtp_info_info_payload_type_str)
+        if own != named || pt != named_type {
+            named = own
+            named_type = pt
+            let what = text_at(c, if own != 0 { own } else { c.try_val_to_str_ext(pt, short)? })
+            if !what.is_empty() && !names.contains(what) { names.push(what) }
+        }
+        let seq = c.u32(info + ws.at_of._rtp_info_info_extended_seq_num)
+        let stamp = c.u64(info + ws.at_of._rtp_info_info_extended_timestamp)
+        if i == 0 { start_stamp = stamp; last = seq - 1 }
+        c.set_u32(fp, 0)
+        let bytes = c.decode_rtp_packet(p, fp, decoders, fp + 4, fp + 8)?
+        let rate = c.u32(fp + 8)
+        // For historic reasons the clock of G.722 has half its rate, and that of IuUP is always the same.
+        let clock = if pt == 9 { 8000u32 } else if c.bool(info + ws.at_of._rtp_info_info_is_iuup) { 16000 } else { rate }
+        // Two bytes of G.711 are probably a packet of silence.
+        if bytes == 0 || rate == 0 || ((pt == 0 || pt == 8) && bytes == 2) { last = seq; c.g_free(c.u32(fp))?; continue }
+        let long = (bytes / 2).to_i64()
+        if out_rate == 0 {
+            out_rate = if asked == 0 { rate } else { asked }
+            c.set_u32(v + V_CODEC, rate)
+            c.set_u32(v + V_RATE, out_rate)
+            let lead = ((first - c.f64(data + P_START)) * rate.to_f64()).to_i64() * out_rate.to_i64() / rate.to_i64()
+            c.set_i64(v + V_LEAD, lead)
+            add_piece(mut c, v, frame, lead, SILENT)?
+        }
+        if seq != last + 1 { add_mark(mut c, v, at, frame, OUT_OF_SEQUENCE)? }
+        last = seq
+        let rtp = (stamp - start_stamp).to_f64() / clock.to_f64()
+        let arrive = if timing == 1 { rtp } else { arrived - start_time }
+        if timing != 2 && (arrive - rtp).abs() * 1000.0 > jitter {
+            add_mark(mut c, v, at, frame, DROPPED)?
+            // After a silence of more than two packets it begins anew.
+            if rtp - rtp_before > period * 2.0 {
+                let gap = ((arrive - arrive_before) * rate.to_f64() - samples_before.to_f64()).to_i64() * out_rate.to_i64() / rate.to_i64()
+                add_mark(mut c, v, at, frame, SILENCE)?
+                add_piece(mut c, v, frame, gap, SILENT)?
+                samples_before = 0
+                start_stamp = stamp
+                start_time = arrived
+                rtp_before = 0.0
+            }
+        } else {
+            let gap = if timing == 2 { 0i64 } else { ((rtp - rtp_before) * rate.to_f64() - samples_before.to_f64()).to_i64() * out_rate.to_i64() / rate.to_i64() }
+            if gap != 0 { add_mark(mut c, v, at, frame, WRONG_TIME)? }
+            if gap > 0 { add_mark(mut c, v, at, frame, SILENCE)?; add_piece(mut c, v, frame, gap, SILENT)? }
+            rtp_before = rtp
+            period = long.to_f64() / rate.to_f64()
+            samples_before = long
+            arrive_before = arrive
+        }
+        let (from, count) = (c.u32(fp), long)
+        if out_rate != rate {
+            let to = (long.to_u64() * out_rate.to_u64() / rate.to_u64()).to_u32()
+            if to * 2 > room { c.g_free(wide)?; room = to * 4; wide = c.g_malloc(room)? }
+            if resampler != 0 && rate != resampled { c.speex_resampler_destroy(resampler)?; resampler = 0 }
+            if resampler == 0 { resampled = rate; resampler = c.speex_resampler_init(1, rate, out_rate, 10, 0)? }
+            c.set_u32(fp + 12, long.to_u32())
+            c.set_u32(fp + 16, to)
+            let _ = c.speex_resampler_process_int(resampler, 0, c.u32(fp), fp + 12, wide, fp + 16)?
+            from = wide
+            count = c.u32(fp + 16).to_i64()
+        }
+        // A packet that comes twice is heard once.
+        if last_written < last { add_piece(mut c, v, frame, count, from)?; last_written = last }
+        c.g_free(c.u32(fp))?
+    }
+    c.g_free(wide)?
+    if resampler != 0 { c.speex_resampler_destroy(resampler)? }
+    c.g_hash_table_destroy(decoders)?
+    c.leave(fp)
+    names.sort()
+    let all = ""
+    for x in names { all = if all.is_empty() { x } else { "$all, $x" } }
+    c.free(c.u32(v + V_NAMES))
+    c.set_u32(v + V_NAMES, give_text(mut c, all))
+    c.set_u32(v + V_DONE, n)
+}
+
+/// The wave form, as RtpAudioStream::decodeVisual() makes it: the samples brought to a low rate, `step` of them in one moment.
+@overflow(wrap)
+priv fn draw_wave(mut c: rt.Cx, data: u32, v: u32, step: u64) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.g_array_set_size(c.u32(v + V_WAVES), 0)?
+    c.set_u32(v + V_MOST, 1)
+    let rate = c.u32(v + V_RATE)
+    if rate == 0 { return }
+    let low = c.u32(data + P_VISUAL)
+    let start = c.f64(v + V_START)
+    let s = c.speex_resampler_init(1, rate, low, 0, 0)?
+    let fp = c.enter(8)?
+    let w = c.enter(WAVE)?
+    let (room, wide) = (0u32, 0u32)
+    let most: i32 = 1
+    let (at, moment, low_one, high_one, frame) = (0u64, 0xFFFFFFFFFFFFFFFFu64, 0i32, 0i32, 0u32)
+    let pieces = c.u32(v + V_PIECES)
+    let begin: u32 = if c.i64(v + V_LEAD) > 0 { 1 } else { 0 }
+    for i in begin..c.u32(pieces + 4) {
+        let p = c.u32(pieces) + i * SOUND_PIECE
+        let long = c.i64(p + PIECE_LONG).to_u64()
+        let to = (long * low.to_u64() / rate.to_u64()).to_u32()
+        if c.u32(p + PIECE_FROM) == SILENT { at = at + to.to_u64(); continue }
+        if to * 2 > room { c.g_free(wide)?; room = to * 4; wide = c.g_malloc(room)? }
+        c.set_u32(fp, long.to_u32())
+        c.set_u32(fp + 4, to)
+        let _ = c.speex_resampler_process_int(s, 0, c.u32(c.u32(v + V_SAMPLES)) + c.u32(p + PIECE_FROM) * 2, fp, wide, fp + 4)?
+        for k in 0..c.u32(fp + 4) {
+            let y = c.i16(wide + k * 2).to_i32()
+            let size = if y < 0 { -y } else { y }
+            if size > most { most = size }
+            if at / step == moment { if y < low_one { low_one = y }; if y > high_one { high_one = y } } else {
+                if moment != 0xFFFFFFFFFFFFFFFF { put_moment(mut c, v, w, start + (moment * step).to_f64() / low.to_f64(), frame, low_one, high_one)? }
+                moment = at / step
+                low_one = y
+                high_one = y
+                frame = c.u32(p + PIECE_FRAME)
+            }
+            at = at + 1
+        }
+    }
+    if moment != 0xFFFFFFFFFFFFFFFF { put_moment(mut c, v, w, start + (moment * step).to_f64() / low.to_f64(), frame, low_one, high_one)? }
+    c.g_free(wide)?
+    c.leave(w)
+    c.leave(fp)
+    c.speex_resampler_destroy(s)?
+    c.set_u32(v + V_MOST, if most > 32767 { 32767 } else { most.to_u32() })
+}
+priv fn put_moment(mut c: rt.Cx, v: u32, w: u32, at: f64, frame: u32, low: i32, high: i32) needs { rt.World } fails { rt.Thrown } {
+    c.set_f64(w, at)
+    c.set_u32(w + WAVE_FRAME, frame)
+    c.set_i16(w + WAVE_LOW, low.to_i16())
+    c.set_i16(w + WAVE_HIGH, high.to_i16())
+    let _ = c.g_array_append_vals(c.u32(v + V_WAVES), w, 1)?
+}
+
+/// Decodes the streams that have not been, or all of them. Says what could not be done.
+@overflow(wrap)
+priv fn decode_all(mut c: rt.Cx, data: u32, anew: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    // The first of all streams is where the player begins; another first one moves all the others.
+    let start: f64 = 1.0e300
+    let voices: Vec<u32> = []
+    for t in tabs_of(c, data) {
+        let v = c.u32(t + TAB_VOICE)
+        if v == 0 || c.u32(c.u32(t + TAB_ROWS) + 4) == 0 { continue }
+        if c.f64(v + V_START) < start { start = c.f64(v + V_START) }
+        voices.push(t)
+    }
+    if voices.is_empty() { return "" }
+    let all = anew || start != c.f64(data + P_START)
+    c.set_f64(data + P_START, start)
+    let used: u64 = 0
+    let left = ""
+    for t in voices {
+        let v = c.u32(t + TAB_VOICE)
+        if used > ROOM { silence(mut c, v)?; left = "There is more sound than fits. The last streams were not decoded; take some off the list."; continue }
+        if all || c.u32(v + V_DONE) == 0 { decode(mut c, data, t, v, c.u32(data + P_RATE))? }
+        used = used + c.u32(c.u32(v + V_SAMPLES) + 4).to_u64() * 2
+    }
+    draw_waves(mut c, data)?
+    left
+}
+@overflow(wrap)
+priv fn draw_waves(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    let low = c.u32(data + P_VISUAL).to_u64()
+    let sum: u64 = 0
+    for t in tabs_of(c, data) { let v = c.u32(t + TAB_VOICE); if v != 0 && c.u32(v + V_RATE) != 0 { sum = sum + c.u32(c.u32(v + V_SAMPLES) + 4).to_u64() * low / c.u32(v + V_RATE).to_u64() } }
+    let step = 1 + sum / MOMENTS
+    for t in tabs_of(c, data) { let v = c.u32(t + TAB_VOICE); if v != 0 { draw_wave(mut c, data, v, step)? } }
+}
+
+// ---------------------------------------------------------------------------
+// What is shown
+// ---------------------------------------------------------------------------
+
+/// Seconds since 1970 as day and time.
+priv fn day_at(mut c: rt.Cx, at: f64) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = c.enter(ws.at_of.size_nstime_t)?
+    let s = at.floor()
+    c.set_i64(p, s.to_i64())
+    c.set_i32(p + 8, ((at - s) * 1.0e9).to_i32())
+    let text = day_text(mut c, p, 3)
+    c.leave(p)
+    text
+}
+
+@overflow(wrap)
+fn player_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let more = false
+    for t in tabs_of(c, r.data) { let v = c.u32(t + TAB_VOICE); if v != 0 && c.u32(v + V_DONE) != 0 && c.u32(v + V_DONE) != c.u32(c.u32(t + TAB_ROWS) + 4) { more = true } }
+    let said = ""
+    // While a capture is running, what came is decoded when the reader asks for it. As Wireshark does, all is decoded at its end.
+    if !still_reading(c) && more { said = decode_all(mut c, r.data, true)?; more = false } else { said = decode_all(mut c, r.data, false)? }
+    let digits = places(c, 1)
+    let whole: vamptap.data.Unit = .Real { digits: 0 }
+    let f = Filler.new([
+        col("play", "Play", .Text), col("src", "Source Address", .Text), col("sport", "Source Port", whole), col("dst", "Destination Address", .Text), col("dport", "Destination Port", whole)
+        col("ssrc", "SSRC", .Text), col("setup", "Setup Frame", .Text), col("packets", "Packets", .Count), col("span", "Time Span (s)", .Text), col("sr", "SR (Hz)", whole), col("pr", "PR (Hz)", whole), col("payloads", "Payloads", .Text)
+    ])
+    let g = vamptap.data.Graph { across: vamptap.data.Axis { title: "", unit: .Seconds }, up: vamptap.data.Axis { title: "", unit: .Text }, series: [], note: "" }
+    let tabs: Vec<u32> = []
+    let most: u32 = 1
+    let (day, end) = (0.0f64, 0.0f64)
+    for t in tabs_of(c, r.data) {
+        let v = c.u32(t + TAB_VOICE)
+        if v == 0 || c.u32(c.u32(t + TAB_ROWS) + 4) == 0 { continue }
+        if c.u32(v + V_MOST) > most { most = c.u32(v + V_MOST) }
+        tabs.push(t)
+    }
+    for k in 0..tabs.len() {
+        let t = tabs[k]
+        let v = c.u32(t + TAB_VOICE)
+        let stream = c.u32(t + TAB_STREAM)
+        let rows = c.u32(t + TAB_ROWS)
+        let number = c.u64(t + TAB_NUMBER)
+        let begin = c.f64(v + V_START)
+        let long = c.f64(c.u32(rows) + (c.u32(rows + 4) - 1) * ws.at_of.size_rtp_packet_t + ws.at_of.rtp_packet_t_arrive_offset)
+        if begin + long > end { end = begin + long }
+        if day == 0.0 || c.f64(v + V_DAY) < day { day = c.f64(v + V_DAY) }
+        let packet = c.u32(stream + ws.at_of.rtpstream_info_t_rtp_stats + ws.at_of._tap_rtp_stat_t_first_packet_num)
+        let setup = c.u32(stream + ws.at_of.rtpstream_info_t_setup_frame_number)
+        let by_call = setup != 0xFFFFFFFF && setup != packet
+        f.row(c.u64(t), if by_call { setup } else { packet })
+        f.text("")
+        f.text(address_text(mut c, stream + ws.at_of.rtpstream_id_t_src_addr)?)
+        f.num(c.u16(stream + ws.at_of.rtpstream_id_t_src_port).to_f64())
+        f.text(address_text(mut c, stream + ws.at_of.rtpstream_id_t_dst_addr)?)
+        f.num(c.u16(stream + ws.at_of.rtpstream_id_t_dst_port).to_f64())
+        f.text(ssrc_text(c.u32(stream + ws.at_of.rtpstream_id_t_ssrc)))
+        f.both(if by_call { "SETUP $setup" } else { "RTP $packet" }, if by_call { setup.to_f64() } else { packet.to_f64() })
+        f.num(c.u32(stream + ws.at_of.rtpstream_info_t_packet_count).to_f64())
+        let how_long = fixed(long, digits)
+        if c.u32(r.data + P_CLOCK) != 0 {
+            let from = c.f64(v + V_DAY)
+            f.both("${day_at(mut c, from)?} - ${day_at(mut c, from + long)?} ($how_long)", begin)
+        } else { f.both("${fixed(begin, digits)} - ${fixed(begin + long, digits)} ($how_long)", begin) }
+        f.num(c.u32(v + V_CODEC).to_f64())
+        f.num(c.u32(v + V_RATE).to_f64())
+        f.text(text_at(c, c.u32(v + V_NAMES)))
+        let ink: vamptap.data.Ink = .Series { n: ((number - 1) & 255).to_u8() }
+        f.sheet.ink.push(ink.clone())
+        let middle = (tabs.len() - 1 - k).to_f64()
+        let s = vamptap.data.Series { key: number * 8, name: "Stream $number", mark: .Span, ink, x: [], y: [], to: [], frame: [] }
+        let waves = c.u32(v + V_WAVES)
+        for i in 0..c.u32(waves + 4) {
+            let w = c.u32(waves) + i * WAVE
+            s.x.push(c.f64(w))
+            s.y.push(middle + c.i16(w + WAVE_LOW).to_f64() / most.to_f64() * 0.5)
+            s.to.push(middle + c.i16(w + WAVE_HIGH).to_f64() / most.to_f64() * 0.5)
+            s.frame.push(c.u32(w + WAVE_FRAME))
+        }
+        g.series.push(s)
+        let marks = c.u32(v + V_MARKS)
+        let signs: Vec<vamptap.data.Series> = [
+            vamptap.data.Series { key: number * 8 + 1, name: "Out of Sequence", mark: .Square, ink: .Plain, x: [], y: [], to: [], frame: [] }
+            vamptap.data.Series { key: number * 8 + 2, name: "Jitter Drops", mark: .Circle, ink: .Level { severity: 3 }, x: [], y: [], to: [], frame: [] }
+            vamptap.data.Series { key: number * 8 + 3, name: "Wrong Timestamps", mark: .Diamond, ink: .Level { severity: 1 }, x: [], y: [], to: [], frame: [] }
+            vamptap.data.Series { key: number * 8 + 4, name: "Inserted Silence", mark: .Triangle, ink: .Level { severity: 2 }, x: [], y: [], to: [], frame: [] }
+        ]
+        for i in 0..c.u32(marks + 4) {
+            let m = c.u32(marks) + i * SOUND_MARK
+            let kind = (c.u32(m + MARK_KIND) - 1).to_u64()
+            signs[kind].x.push(c.f64(m))
+            signs[kind].y.push(middle)
+            signs[kind].frame.push(c.u32(m + MARK_FRAME))
+        }
+        for s in signs { if !s.x.is_empty() { g.series.push(s.clone()) } }
+    }
+    f.sheet.note = if tabs.is_empty() { text_at(c, r.more) } else { "${c.f64(r.data + P_START)} $day $end ${if more { "1" } else { "0" }} ${zone_at(mut c, day.to_i64())?}" }
+    g.note = said
+    [.Sheet { of: f.sheet }, .Graph { of: g }]
+}
+
+// ---------------------------------------------------------------------------
+// Playing
+// ---------------------------------------------------------------------------
+
+/// The sound of a stream at some rate: what is on show, or a copy that is made when it is asked for.
+priv fn voice_at(mut c: rt.Cx, data: u32, t: u32, rate: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let v = c.u32(t + TAB_VOICE)
+    if c.u32(v + V_RATE) == rate { return v }
+    if c.u32(v + V_OTHER) != 0 && c.u32(c.u32(v + V_OTHER) + V_RATE) == rate { return c.u32(v + V_OTHER) }
+    if c.u32(v + V_OTHER) != 0 { free_voice(mut c, c.u32(v + V_OTHER))? }
+    let o = new_voice(mut c)?
+    c.set_u32(v + V_OTHER, o)
+    decode(mut c, data, t, o, rate)?
+    o
+}
+
+/// The first piece that ends after a frame.
+@overflow(wrap)
+priv fn piece_at(c: rt.Cx, v: u32, at: i64) -> u32 {
+    let a = c.u32(v + V_PIECES)
+    let (low, high) = (0u32, c.u32(a + 4))
+    while low < high {
+        let m = (low + high) / 2
+        let p = c.u32(a) + m * SOUND_PIECE
+        if c.i64(p) + c.i64(p + PIECE_LONG) > at { high = m } else { low = m + 1 }
+    }
+    low
+}
+/// When there is a sound at or after a frame; none if it is over.
+@overflow(wrap)
+priv fn sound_after(c: rt.Cx, v: u32, at: i64) -> i64 {
+    let a = c.u32(v + V_PIECES)
+    for i in piece_at(c, v, at)..c.u32(a + 4) {
+        let p = c.u32(a) + i * SOUND_PIECE
+        if c.u32(p + PIECE_FROM) != SILENT { return if c.i64(p) > at { c.i64(p) } else { at } }
+    }
+    NEVER
+}
+const NEVER: i64 = 0x7FFFFFFFFFFFFFFF
+
+/// Samples as text, for only texts go back to a screen: three characters from `0` on for each, with 4, 6 and 6 bits.
+fn samples_text(samples: [i16]) -> str {
+    let o = std.bytes.Bytes.with_capacity(samples.len() * 3 + 8)
+    for s in samples { let u = (s.to_i32() + 32768).to_u32(); o.push_byte((48 + (u >> 12)).to_u8()); o.push_byte((48 + ((u >> 6) & 63)).to_u8()); o.push_byte((48 + (u & 63)).to_u8()) }
+    o.into_str_lossy()
+}
+@overflow(wrap)
+priv fn mix(mut c: rt.Cx, r: Report, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let w = value.split(" ")
+    if w.len() < 5 { return .Nothing }
+    let from = (std.num.parse_u64(w[0]) ?? 0u64).to_i64()
+    let count = std.num.parse_u64(w[1]) ?? 0u64
+    let rate = (std.num.parse_u64(w[2]) ?? 0u64).to_u32()
+    let gap = (std.num.parse_u64(w[3]) ?? 0u64).to_i64()
+    let sides = std.bytes.of_str(w[4])
+    let voices: Vec<(u32, u8)> = []
+    let end: i64 = 0
+    for t in tabs_of(c, r.data) {
+        for k in 0..keys.len() {
+            if keys[k] != c.u64(t) || c.u32(t + TAB_VOICE) == 0 || c.u32(c.u32(t + TAB_VOICE) + V_RATE) == 0 { continue }
+            let v = voice_at(mut c, r.data, t, rate)?
+            if c.i64(v + V_LONG) > end { end = c.i64(v + V_LONG) }
+            voices.push((v, if k < sides.len() { sides[k] } else { 66 }))
+        }
+    }
+    if from >= end { return .Text { text: "end" } }
+    let at = from
+    if gap > 0 {
+        let next = NEVER
+        for (v, _) in voices { let s = sound_after(c, v, from); if s < next { next = s } }
+        if next == NEVER { return .Text { text: "end" } }
+        if next - from >= gap { at = next }
+    }
+    let n = std.num.min(count, (end - at).to_u64())
+    let sum: Vec<i32> = Vec.filled(n * 2, 0)
+    let heard: Vec<bool> = Vec.filled(n, false)
+    for (v, side) in voices {
+        let a = c.u32(v + V_PIECES)
+        let from_c = c.u32(c.u32(v + V_SAMPLES))
+        for i in piece_at(c, v, at)..c.u32(a + 4) {
+            let p = c.u32(a) + i * SOUND_PIECE
+            let begin = c.i64(p)
+            if begin >= at + n.to_i64() { break }
+            if c.u32(p + PIECE_FROM) == SILENT { continue }
+            let low = if begin > at { begin } else { at }
+            let high = std.num.min(begin + c.i64(p + PIECE_LONG), at + n.to_i64())
+            let q = from_c + (c.u32(p + PIECE_FROM) + (low - begin).to_u32()) * 2
+            for k in 0..(high - low).to_u64() {
+                let s = c.i16(q + k.to_u32() * 2).to_i32()
+                let to = (low - at).to_u64() + k
+                if side != 82 { sum[to * 2] = sum[to * 2] + s }
+                if side != 76 { sum[to * 2 + 1] = sum[to * 2 + 1] + s }
+                heard[to] = true
+            }
+        }
+    }
+    // A stretch ends where nobody says anything for a while: the next one can then begin later.
+    let long = n
+    if gap > 0 {
+        let quiet: u64 = 0
+        for k in 0..n {
+            if heard[k] { quiet = 0; continue }
+            quiet = quiet + 1
+            if quiet.to_i64() >= gap || k + 1 == n { long = k + 1 - quiet; break }
+        }
+        if long == 0 { long = n }
+    }
+    let out: Vec<i16> = Vec.with_capacity(long * 2)
+    for k in 0..long * 2 { out.push(if sum[k] > 32767 { 32767 } else if sum[k] < -32768 { -32768 } else { sum[k].to_i16() }) }
+    .Text { text: "$at $long ${samples_text(out)}" }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+priv fn put_big(mut o: std.bytes.Bytes, v: u32) { for k in 0..4u32 { o.push_byte((v >> (24 - k * 8)).to_u8()) } }
+priv fn put_small(mut o: std.bytes.Bytes, v: u32, bytes: u32) { for k in 0..bytes { o.push_byte((v >> (k * 8)).to_u8()) } }
+
+/// saveAudioHeaderAU() and saveAudioHeaderWAV().
+@overflow(wrap)
+fn sound_head(au: bool, channels: u32, rate: u32, frames: i64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    if au { for v in [0x2e736e64u32, 24, 0xffffffff, 3, rate, channels] { put_big(mut o, v) }; return o }
+    let size = (frames.to_u64() * 2 * channels.to_u64()).to_u32()
+    o.push_str("RIFF")
+    put_small(mut o, 36 + size, 4)
+    o.push_str("WAVEfmt ")
+    put_small(mut o, 16, 4)
+    put_small(mut o, 1, 2)
+    put_small(mut o, channels, 2)
+    put_small(mut o, rate, 4)
+    put_small(mut o, rate * channels * 2, 4)
+    put_small(mut o, channels * 2, 2)
+    put_small(mut o, 16, 2)
+    o.push_str("data")
+    put_small(mut o, size, 4)
+    o
+}
+
+/// RtpPlayerDialog::saveAudio(). As there, one more frame of silence follows after the last one.
+@overflow(wrap)
+priv fn save_sound(mut c: rt.Cx, r: Report, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let (order, path) = cut_at_comma(value)
+    let w = order.split(" ")
+    if w.len() < 2 { return .Nothing }
+    let voices: Vec<u32> = []
+    let rate: u32 = 0
+    let (lead, long) = (NEVER, 0i64)
+    for t in tabs_of(c, r.data) {
+        if !keys.contains(c.u64(t)) || c.u32(t + TAB_VOICE) == 0 { continue }
+        let v = c.u32(t + TAB_VOICE)
+        if c.u32(v + V_RATE) == 0 { continue }
+        if rate != 0 && rate != c.u32(v + V_RATE) { return .Wrong { text: "All selected streams must use same play rate. Manual set of Output Audio Rate might help." } }
+        rate = c.u32(v + V_RATE)
+        if c.i64(v + V_LEAD) < lead { lead = c.i64(v + V_LEAD) }
+        if c.i64(v + V_LONG) > long { long = c.i64(v + V_LONG) }
+        voices.push(v)
+    }
+    if voices.is_empty() { return .Wrong { text: "No stream selected or none of selected streams provide audio" } }
+    let first = match w[0] { "cursor" => ((std.num.parse_f64(w[1]) ?? 0.0) * rate.to_f64()).to_i64(), "stream" => lead, _ => 0i64 }
+    let quiet = if w[0] == "file" { (c.f64(r.data + P_START) * rate.to_f64()).to_i64() } else { 0i64 }
+    let kept: Vec<u32> = []
+    for v in voices { if first <= c.i64(v + V_LONG) { kept.push(v) } }
+    if kept.is_empty() { return .Wrong { text: "No streams are suitable for save" } }
+    let au = path.ends_with(".au")
+    let n = kept.len()
+    let o = sound_head(au, n.to_u32(), rate, long - first + quiet)
+    let top = o.len()
+    let frames: i64 = 0
+    for v in kept { if c.i64(v + V_LONG) - first > frames { frames = c.i64(v + V_LONG) - first } }
+    let all: Vec<u8> = Vec.zeroed_u8(top + (quiet + frames + 1).to_u64() * n * 2)
+    let head = o.view_of()
+    for k in 0..top { all[k] = head[k] }
+    let body = top + quiet.to_u64() * n * 2
+    for k in 0..n {
+        let v = kept[k]
+        let a = c.u32(v + V_PIECES)
+        let base = c.u32(c.u32(v + V_SAMPLES))
+        for i in piece_at(c, v, first)..c.u32(a + 4) {
+            let p = c.u32(a) + i * SOUND_PIECE
+            if c.u32(p + PIECE_FROM) == SILENT { continue }
+            let skip = if first > c.i64(p) { first - c.i64(p) } else { 0i64 }
+            let to = body + ((c.i64(p) + skip - first).to_u64() * n + k) * 2
+            let q = base + (c.u32(p + PIECE_FROM) + skip.to_u32()) * 2
+            for j in 0..(c.i64(p + PIECE_LONG) - skip).to_u64() {
+                let (b0, b1) = (c.u8(q + j.to_u32() * 2), c.u8(q + j.to_u32() * 2 + 1))
+                all[to + j * n * 2] = if au { b1 } else { b0 }
+                all[to + j * n * 2 + 1] = if au { b0 } else { b1 }
+            }
+        }
+    }
+    if write_sound(mut c, path, all[0..all.len()])? { .Text { text: path.clone() } } else { .Nothing }
+}
+
+/// RtpAudioStream::savePayload(): the bytes of all packets but comfort noise.
+@overflow(wrap)
+priv fn save_payload(mut c: rt.Cx, r: Report, keys: Vec<u64>, path: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if keys.len() != 1 { return .Wrong { text: "Payload save works with just one audio stream." } }
+    for t in tabs_of(c, r.data) {
+        if c.u64(t) != keys[0] { continue }
+        let o = std.bytes.Bytes.with_capacity(65536)
+        let rows = c.u32(t + TAB_ROWS)
+        for i in 0..c.u32(rows + 4) {
+            let p = c.u32(rows) + i * ws.at_of.size_rtp_packet_t
+            let info = c.u32(p + ws.at_of.rtp_packet_t_info)
+            let pt = c.u32(info + ws.at_of._rtp_info_info_payload_type)
+            if pt != 13 && pt != 19 && c.u32(p + ws.at_of.rtp_packet_t_payload_data) != 0 { o.push_bytes(bytes_at(c, c.u32(p + ws.at_of.rtp_packet_t_payload_data), c.u32(info + ws.at_of._rtp_info_info_payload_len))) }
+        }
+        return if write_sound(mut c, path, o.view_of())? { .Text { text: path.clone() } } else { .Nothing }
+    }
+    .Nothing
+}
+
+@overflow(wrap)
+fn player_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let n = (std.num.parse_u64(value) ?? 0u64).to_u32()
+    let sets = match verb { "jitter" => P_JITTER, "timing" => P_TIMING, "rate" => P_RATE, "visual" => P_VISUAL, "clock" => P_CLOCK, _ => 0u32 }
+    if sets != 0 {
+        if verb == "visual" && (n < 1000 || n > 48000) { return .Nothing }
+        if c.u32(r.data + sets) == n { return .Nothing }
+        c.set_u32(r.data + sets, n)
+        if verb == "visual" { draw_waves(mut c, r.data)? } else if verb != "clock" { let _ = decode_all(mut c, r.data, true)? }
+        return .Draw
+    }
+    match verb {
+        "fresh" => { let _ = decode_all(mut c, r.data, true)?; .Draw }
+        "mix" => mix(mut c, r, keys, value)?
+        "save" => save_sound(mut c, r, keys, value)?
+        "payload" => save_payload(mut c, r, keys, value)?
+        "order" | "filter" => stream_analysis_do(mut c, mut r, verb, keys, value)?
+        _ => .Nothing
+    }
+}

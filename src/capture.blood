@@ -1,0 +1,356 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Capture files: pcap and pcapng, mapped into memory and indexed in one pass
+// ============================================================================
+
+/// One packet: where its bytes are, when it arrived, and what the first parse found.
+/// Everything else is read from the file again when it is needed.
+@derive(Copy)
+pub struct Pkt {
+    /// Offset of the captured bytes in the file.
+    off: u64
+    /// Arrival time in nanoseconds since 1970.
+    ts: u64
+    /// Captured length, and length on the wire.
+    cap: u32
+    len: u32
+    /// Index into [[Capture.tcp]] or [[Capture.udp]], or [[NO_CONV]].
+    conv: u32 = 4294967295u32
+    /// TCP analysis flags (`A_*`).
+    ana: u16 = 0u16
+    /// Offsets from `off` of the network and transport headers, or [[NO_OFF]].
+    l3: u16 = 65535u16
+    l4: u16 = 65535u16
+    /// Network layer: 4, 6, `NET_ARP` or 0.
+    net: u8 = 0u8
+    /// Transport layer (`TP_*`).
+    tp: u8 = 0u8
+    /// `D_*` bits: direction within the conversation, and whether this is an ICMP error about it.
+    dir: u8 = 0u8
+    /// Index into [[Capture.ifaces]].
+    iface: u8 = 0u8
+}
+
+pub const NO_CONV: u32 = 4294967295u32
+pub const NO_OFF: u16 = 65535u16
+
+pub const NET_ARP: u8 = 1u8
+
+pub const TP_NONE: u8 = 0u8
+pub const TP_TCP: u8 = 1u8
+pub const TP_UDP: u8 = 2u8
+pub const TP_ICMP: u8 = 3u8
+pub const TP_ICMP6: u8 = 4u8
+pub const TP_FRAG: u8 = 5u8
+pub const TP_OTHER: u8 = 6u8
+/// The transport header was cut off by the snapshot length.
+pub const TP_CUT: u8 = 7u8
+
+/// Set when the source sorts after the destination.
+pub const D_HI: u8 = 1u8
+/// Set when the conversation is the one quoted inside an ICMP error.
+pub const D_ERR: u8 = 2u8
+/// Set when `conv` counts UDP conversations rather than TCP ones.
+pub const D_UDP: u8 = 4u8
+/// Set when the headers found are those of an IP packet inside another one.
+pub const D_INNER: u8 = 8u8
+
+pub const LINK_NULL: u64 = 0u64
+pub const LINK_ETHER: u64 = 1u64
+pub const LINK_LOOP: u64 = 108u64
+pub const LINK_SLL: u64 = 113u64
+pub const LINK_SLL2: u64 = 276u64
+pub const LINK_IPV4: u64 = 228u64
+pub const LINK_IPV6: u64 = 229u64
+
+pub struct Iface {
+    link: u64
+    /// Digits after the point in this interface's timestamps.
+    digits: u64 = 6u64
+    name: str = ""
+}
+
+/// Packets are kept in pages of this many, so a capture can be parsed page by page in parallel.
+pub const PAGE: u64 = 8192u64
+
+/// A run of packets, and the flows it has met so far while loading.
+pub struct Page {
+    pkts: Vec<Pkt>
+    flows: Keys
+    counts: Vec<u32>
+    /// Pairs of Ethernet, IPv4 and IPv6 addresses.
+    pairs: Keys
+    /// Places of the ICMP echo requests and replies.
+    echoes: Vec<u32>
+    /// The ARP packets.
+    arps: Vec<u32>
+}
+
+pub struct Index {
+    pages: Vec<Page>
+    count: u64
+    ifaces: Vec<Iface>
+    /// Set when the file ends in the middle of a packet.
+    cut_short: bool
+    format: str
+}
+
+priv struct Pager { pages: Vec<Page>, page: Vec<Pkt>, count: u64 }
+
+priv fn Pager.start() -> Pager {
+    Pager { pages: Vec.new(), page: Vec.with_capacity(PAGE), count: 0u64 }
+}
+
+priv fn Pager.flush(mut p: Pager) {
+    let pkts = std.mem.replace(mut p.page, Vec.with_capacity(PAGE))
+    p.pages.push(Page { pkts, flows: Keys.empty(), counts: Vec.new(), pairs: Keys.empty(), echoes: Vec.new(), arps: Vec.new() })
+}
+
+@inline priv fn Pager.add(mut p: Pager, x: Pkt) {
+    p.page.push(x)
+    p.count += 1u64
+    if p.page.len() == PAGE { p.flush() }
+}
+
+priv fn Pager.finish(move p: Pager) -> (Vec<Page>, u64) {
+    if p.page.len() > 0u64 { p.flush() }
+    let Pager { pages, page: _, count } = move p
+    (move pages, count)
+}
+
+@inline priv fn rd32(d: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u32_le(d, at).to_u64() } else { r32(d, at) }
+}
+@inline priv fn rd16(d: [u8], at: u64, le: bool) -> u64 {
+    if le { std.bytes.load_u16_le(d, at).to_u64() } else { r16(d, at) }
+}
+
+/// Finds every packet in a capture file, reading only the record headers.
+pub fn index_file(d: [u8]) -> Result<Index, str> {
+    if d.len() < 24u64 { return .Err("The file is too short to be a capture.") }
+    let m = r32(d, 0u64)
+    if m == 0xa1b2c3d4u64 { return .Ok(index_pcap(d, false, false)) }
+    if m == 0xd4c3b2a1u64 { return .Ok(index_pcap(d, true, false)) }
+    if m == 0xa1b23c4du64 { return .Ok(index_pcap(d, false, true)) }
+    if m == 0x4d3cb2a1u64 { return .Ok(index_pcap(d, true, true)) }
+    if m == 0x0a0d0d0au64 { return index_pcapng(d) }
+    if (m >> 16u64) == 0x1f8bu64 { return .Err("This capture is compressed. Decompress it with gunzip first.") }
+    .Err("This is not a pcap or pcapng capture.")
+}
+
+priv fn index_pcap(d: [u8], le: bool, nano: bool) -> Index {
+    let p = Pager.start()
+    let end = d.len()
+    let at: u64 = 24u64
+    let cut = false
+    let scale: u64 = if nano { 1u64 } else { 1000u64 }
+    while at + 16u64 <= end {
+        let cap = rd32(d, at + 8u64, le)
+        let next = at + 16u64 + cap
+        if next > end { cut = true; break }
+        p.add(Pkt {
+            off: at + 16u64
+            ts: rd32(d, at, le) * 1000000000u64 + rd32(d, at + 4u64, le) * scale
+            cap: cap.to_u32()
+            len: rd32(d, at + 12u64, le).to_u32()
+        })
+        at = next
+    }
+    if !cut && at < end { cut = true }
+    let ifaces: Vec<Iface> = Vec.new()
+    ifaces.push(Iface { link: rd32(d, 20u64, le) & 0x0fffffffu64, digits: if nano { 9u64 } else { 6u64 } })
+    let (pages, count) = (move p).finish()
+    Index { pages, count, ifaces, cut_short: cut, format: if nano { "pcap, nanoseconds" } else { "pcap" } }
+}
+
+/// Nanoseconds in `ticks` of an interface whose `if_tsresol` option is `res`.
+priv fn ticks_ns(ticks: u64, res: u64) -> u64 {
+    if (res & 128u64) != 0u64 {
+        let shift = min64(res & 127u64, 63u64)
+        let secs = ticks >> shift
+        let rest = ticks - (secs << shift)
+        let frac: u64 = if shift <= 30u64 { (rest * 1000000000u64) >> shift } else { ((rest >> (shift - 30u64)) * 1000000000u64) >> 30u64 }
+        return secs * 1000000000u64 + frac
+    }
+    if res <= 9u64 {
+        let mul: u64 = 1u64
+        for _ in res..9u64 { mul = mul * 10u64 }
+        if ticks > 18446744073709551615u64 / mul { return 0u64 }
+        return ticks * mul
+    }
+    let div: u64 = 1u64
+    for _ in 9u64..min64(res, 19u64) { div = div * 10u64 }
+    ticks / div
+}
+
+priv struct NgIface { link: u64, res: u64, shift: u64 }
+
+priv fn index_pcapng(d: [u8]) -> Result<Index, str> {
+    let p = Pager.start()
+    let end = d.len()
+    let at: u64 = 0u64
+    let le = true
+    let cut = false
+    let ifaces: Vec<Iface> = Vec.new()
+    let ng: Vec<NgIface> = Vec.new()
+    // Interface numbers restart in every section.
+    let section: u64 = 0u64
+    while at + 12u64 <= end {
+        let is_section = r32(d, at) == 0x0a0d0d0au64
+        if is_section {
+            let bom = r32(d, at + 8u64)
+            if bom == 0x4d3c2b1au64 { le = true }
+            else if bom == 0x1a2b3c4du64 { le = false }
+            else { return .Err("The pcapng section header has no byte-order mark.") }
+            section = ng.len()
+        }
+        let kind = rd32(d, at, le)
+        let size = rd32(d, at + 4u64, le)
+        if size < 12u64 || (size & 3u64) != 0u64 { return .Err("The pcapng file has a block with a bad length.") }
+        if at + size > end { cut = true; break }
+        let body = at + 8u64
+        let stop = at + size - 4u64
+        if kind == 1u64 && body + 8u64 <= stop {
+            let link = rd16(d, body, le)
+            let res: u64 = 6u64
+            let name: str = ""
+            let o = body + 8u64
+            while o + 4u64 <= stop {
+                let code = rd16(d, o, le)
+                let n = rd16(d, o + 2u64, le)
+                if code == 0u64 || o + 4u64 + n > stop { break }
+                if code == 9u64 && n >= 1u64 { res = r8(d, o + 4u64) }
+                if code == 2u64 { name = std.text.from_utf8_lossy(d[(o + 4u64)..(o + 4u64 + n)]) }
+                o = o + 4u64 + ((n + 3u64) & (0xfffffffcu64))
+            }
+            ng.push(NgIface { link, res, shift: 0u64 })
+            let digits: u64 = if (res & 128u64) != 0u64 { 9u64 } else { min64(res, 9u64) }
+            ifaces.push(Iface { link, digits, name: move name })
+        } else if kind == 6u64 && body + 20u64 <= stop {
+            let id = section + rd32(d, body, le)
+            let cap = rd32(d, body + 12u64, le)
+            if id < ng.len() && body + 20u64 + cap <= stop {
+                let ticks = (rd32(d, body + 4u64, le) << 32u64) | rd32(d, body + 8u64, le)
+                p.add(Pkt {
+                    off: body + 20u64
+                    ts: ticks_ns(ticks, ng[id].res)
+                    cap: cap.to_u32()
+                    len: rd32(d, body + 16u64, le).to_u32()
+                    iface: min64(id, 255u64).to_u8()
+                })
+            }
+        } else if kind == 3u64 && body + 4u64 <= stop && section < ng.len() {
+            let len = rd32(d, body, le)
+            p.add(Pkt {
+                off: body + 4u64
+                ts: 0u64
+                cap: min64(len, stop - body - 4u64).to_u32()
+                len: len.to_u32()
+                iface: min64(section, 255u64).to_u8()
+            })
+        }
+        at = at + size
+    }
+    if !cut && at < end { cut = true }
+    let (pages, count) = (move p).finish()
+    .Ok(Index { pages, count, ifaces, cut_short: cut, format: "pcapng" })
+}
+
+// ---------------------------------------------------------------------------
+// Finding the headers
+// ---------------------------------------------------------------------------
+
+/// Packets that start with their IP header.
+pub fn is_raw(link: u64) -> bool { link == 12u64 || link == 14u64 || link == 101u64 || link == LINK_IPV4 || link == LINK_IPV6 }
+
+/// Captures of all of a Linux machine's network cards at once, as `tcpdump -i any` makes them.
+pub fn is_cooked(link: u64) -> bool { link == LINK_SLL || link == LINK_SLL2 }
+
+/// Where the parts of a Linux cooked header are.
+@derive(Copy)
+pub struct Cooked { proto: u64, hw: u64, kind: u64, kind_len: u64, addr_len: u64, addr: u64, size: u64 }
+
+pub fn cooked(link: u64) -> Cooked {
+    if link == LINK_SLL { Cooked { proto: 14u64, hw: 2u64, kind: 0u64, kind_len: 2u64, addr_len: 4u64, addr: 6u64, size: 16u64 } }
+    else { Cooked { proto: 0u64, hw: 8u64, kind: 10u64, kind_len: 1u64, addr_len: 11u64, addr: 12u64, size: 20u64 } }
+}
+
+/// The number in a loopback header: the address family of some BSD, or an EtherType.
+pub fn loop_kind(p: [u8], link: u64) -> u64 {
+    let big = r32(p, 0u64)
+    if link == LINK_LOOP { return big }
+    // It is in the byte order of the machine that wrote it, and some wrote only 16 bits.
+    let v = std.bytes.load_u32_le(p, 0u64).to_u64()
+    if (v & 0xffff0000u64) != 0u64 { if v < 0x60000u64 { v >> 16u64 } else { big } }
+    else if (v & 255u64) == 0u64 && v < 0x600u64 { v >> 8u64 }
+    else { v }
+}
+
+/// The EtherType and offset of the network header in frame `p`, or `(0, 0)`.
+/// VLAN tags and PPPoE session headers are stepped over.
+pub fn find_l3(p: [u8], link: u64) -> (u64, u64) {
+    let n = p.len()
+    let et: u64 = 0u64
+    let at: u64 = 0u64
+    if link == LINK_ETHER {
+        if n < 14u64 { return (0u64, 0u64) }
+        et = r16(p, 12u64)
+        at = 14u64
+    } else if is_cooked(link) {
+        let c = cooked(link)
+        if n < c.size { return (0u64, 0u64) }
+        et = r16(p, c.proto)
+        at = c.size
+        if et <= 1536u64 { return (0u64, at) }
+    } else if link == LINK_NULL || link == LINK_LOOP {
+        if n < 5u64 { return (0u64, 0u64) }
+        at = 4u64
+        et = match loop_kind(p, link) { 2u64 => 0x0800u64, 24u64 | 28u64 | 30u64 => 0x86ddu64, k => if k > 1500u64 && link == LINK_NULL { k & 0xffffu64 } else { 0u64 } }
+    } else if is_raw(link) {
+        if n < 1u64 { return (0u64, 0u64) }
+        let version = r8(p, 0u64) >> 4u64
+        et = if link == LINK_IPV4 || (version == 4u64 && link != LINK_IPV6) { 0x0800u64 } else if link == LINK_IPV6 || version == 6u64 { 0x86ddu64 } else { 0u64 }
+    } else {
+        return (0u64, 0u64)
+    }
+    for _ in 0u64..4u64 {
+        if (et == 0x8100u64 || et == 0x88a8u64 || et == 0x9100u64) && at + 4u64 <= n {
+            et = r16(p, at + 2u64)
+            at += 4u64
+        } else if et == 0x8864u64 && at + 8u64 <= n {
+            let ppp = r16(p, at + 6u64)
+            at += 8u64
+            et = if ppp == 0x21u64 { 0x0800u64 } else if ppp == 0x57u64 { 0x86ddu64 } else { 0u64 }
+        } else { break }
+    }
+    // What the packet itself says counts for more than the type before it.
+    if et == 0x0800u64 && link != LINK_IPV4 && at < n && (r8(p, at) >> 4u64) == 6u64 { et = 0x86ddu64 }
+    (et, at)
+}
+
+/// The transport protocol, its offset, and whether it is a fragment, after any extension headers.
+pub fn skip_ip6_ext(p: [u8], l3: u64) -> (u64, u64, bool) {
+    let next = r8(p, l3 + 6u64)
+    let at = l3 + 40u64
+    let frag = false
+    for _ in 0u64..16u64 {
+        if at + 8u64 > p.len() { break }
+        if next == 0u64 || next == 43u64 || next == 60u64 {
+            next = r8(p, at)
+            at += (r8(p, at + 1u64) + 1u64) * 8u64
+        } else if next == 51u64 {
+            next = r8(p, at)
+            at += (r8(p, at + 1u64) + 2u64) * 4u64
+        } else if next == 44u64 {
+            let bits = r16(p, at + 2u64)
+            next = r8(p, at)
+            at += 8u64
+            if (bits & 0xfff9u64) != 0u64 { frag = true; break }
+        } else { break }
+    }
+    (next, at, frag)
+}

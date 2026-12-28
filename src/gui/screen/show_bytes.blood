@@ -1,0 +1,539 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The bytes of a field, decoded and shown in many forms. Ledger: D-ANA-43 to 54. Made of: Talk, Menu, Paper.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` is `FRAME,SOURCE,FROM,LENGTH,FIELD NAME`. The desk decodes (src/gui/desk/show_bytes.blood), the talk block shows.
+//
+// Follows Wireshark's ui/qt/show_packet_bytes_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.show_bytes
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ShowPacketBytesDialog"
+
+pub struct State {
+    frame: u32 = 0u32
+    field: str = ""
+    data: vamptap.data.Talk
+    talk: vamptap.talk.State
+    came: bool = false
+    /// Place in HOW.
+    how: u64 = 0u64
+    /// The numbers as they are being typed.
+    first: ui.TextField = ui.TextField {}
+    last: ui.TextField = ui.TextField {}
+    find: ui.TextField = ui.TextField {}
+    exact: bool = false
+    pattern: bool = false
+    /// What takes the whole text for Copy, Save as… or Print…, beside the one on show.
+    taker: Option<vamptap.talk.State> = .None
+    task: Task = .Copy
+    /// The text that goes on paper, and how far it is written.
+    sheet: Option<vamptap.paper.Paper> = .None
+    text: str = ""
+    at: u64 = 0u64
+    ticking: bool = false
+    settled: bool = false
+    menu: vamptap.menu.State
+    which: Which = .Show
+    said: str = ""
+    trouble: str = ""
+}
+
+@derive(Copy, Eq) pub enum Task { Copy, Save, Print }
+@derive(Copy, Eq) pub enum Which { How, Show, Text }
+
+pub enum Act {
+    Talk { act: vamptap.talk.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    First { change: ui.FieldChange }
+    Last { change: ui.FieldChange }
+    /// The numbers were typed.
+    Take
+    Find { change: ui.FieldChange }
+    Next
+    Previous
+    Exact
+    Pattern
+    GoFind
+}
+
+/// Wireshark's words for the ways to decode: in its settings, and in the window.
+priv const HOW: [(str, str); 7] = [
+    ("NONE", "None"), ("BASE64", "Base64"), ("COMPRESSED", "Compressed"), ("HEX_DIGITS", "Hex Digits"), ("PERCENT_ENCODING", "Percent-Encoding"), ("QUOTED_PRINTABLE", "Quoted-Printable"), ("ROT13", "ROT13")
+]
+
+/// Title and two lines.
+priv const ABOVE: f32 = vamptap.window.TITLE_H + vamptap.window.LINE_H * 2.0
+priv const FIND_W: f32 = 220.0
+
+priv fn all_forms() -> Vec<(vamptap.talk.Form, str)> { let v = vamptap.talk.forms(.Bytes); for x in vamptap.talk.pages() { v.push(x.clone()) }; v }
+priv fn form_name(f: vamptap.talk.Form) -> str { for x in all_forms() { if x.0 == f { return x.1.clone() } }; "" }
+/// Wireshark's word for it in its settings.
+priv fn kept_name(f: vamptap.talk.Form) -> str {
+    match f {
+        .Ascii => "ASCII", .Control => "ASCII_CONTROL", .CArray => "C_ARRAYS", .Ebcdic => "EBCDIC", .Hex => "HEX_DUMP", .Html => "HTML", .Image => "IMAGE", .Json => "JSON", .Raw => "RAW", .Rust => "RUST_ARRAY"
+        .Yaml => "YAML", .Unescaped => "UTF8_UNESCAPED", _ => "UTF-8"
+    }
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let p = about.split(",")
+    let whole = p.len() >= 4u64
+    let s = State { data: vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "" }, talk: vamptap.talk.State.new(.Bytes), menu: vamptap.menu.State.new() }
+    let report = ""
+    if whole {
+        s.frame = (std.num.parse_u64(p[0u64]) ?? 0u64).to_u32()
+        report = "bytes,${p[0u64]},${p[1u64]},${p[2u64]},${p[3u64]}"
+        // The name may have commas of its own.
+        for k in 4u64..p.len() { s.field = if k == 4u64 { p[k].clone() } else { "${s.field},${p[k]}" } }
+    }
+    s.talk.load(s.data)
+    s.fit(here.w, here.h)
+    let title = if s.field.len() > 0u64 { s.field.clone() } else { "Bytes" }
+    vamptap.windows.Opened { state: move s, title: "Show Packet Bytes", about: title, w: 900.0, h: 560.0, report }
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.talk.sized(s.data, w, vamptap.fmax(h - ABOVE - vamptap.window.FOOT_H, 60.0)) }
+
+/// How many bytes the field has, and the first and the last that are used.
+priv fn State.reach(s: State) -> (u64, u64, u64) { if s.data.subs.len() < 3u64 { (0u64, 0u64, 0u64) } else { (s.data.subs[0u64].to_u64(), s.data.subs[1u64].to_u64(), s.data.subs[2u64].to_u64()) } }
+priv fn State.part(s: State) -> bool { let (all, from, to) = s.reach(); all > 0u64 && to + 1u64 - from < all }
+
+/// The bytes of the field that are selected. Only where what shows is what is there, letter by letter.
+priv fn State.chosen(s: State) -> Option<(u64, u64)> {
+    if s.how != 0u64 && HOW[s.how].0 != "ROT13" { return .None }
+    let raw = s.talk.form() == .Raw
+    match s.talk.form() { .Ascii | .Control | .Ebcdic | .Raw => {}, _ => return .None }
+    let .Some(p) = s.talk.picked_from_to() else { return .None }
+    let (a, b) = p
+    let from = if raw { a.at + (a.col / 2u32).to_u64() } else { a.at }
+    let to = if raw { b.at + ((b.col + 1u32) / 2u32).to_u64() } else { b.at }
+    let to = vamptap.min64(to, s.data.bytes.len())
+    if to > from { .Some((from, to)) } else { .None }
+}
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    match s.which {
+        .How => { for k in 0u64..HOW.len() { out.push(vamptap.menu.Entry { words: HOW[k].1.clone(), what: k.to_u32(), mark: .Dot, on: k == s.how }) } }
+        .Show => {
+            let first = vamptap.talk.forms(.Bytes).len()
+            let k = 0u64
+            for x in all_forms() {
+                if k == first { out.push(vamptap.menu.line()); out.push(vamptap.menu.heading("Text encodings")) }
+                out.push(vamptap.menu.Entry { words: x.1.clone(), what: k.to_u32(), mark: .Dot, on: x.0 == s.talk.form() })
+                k += 1u64
+            }
+        }
+        .Text => {
+            out.push(vamptap.menu.Entry { words: "Copy", what: 0u32, key: "⌘C" })
+            out.push(vamptap.menu.Entry { words: "Select All", what: 1u32, key: "⌘A" })
+            out.push(vamptap.menu.line())
+            out.push(vamptap.menu.Entry { words: "Show Selected", what: 2u32, enabled: s.chosen() is .Some(_) })
+            out.push(vamptap.menu.Entry { words: "Show All", what: 3u32, enabled: s.part() })
+            out.push(vamptap.menu.line())
+            out.push(vamptap.menu.Entry { words: "Wrap long lines", what: 4u32, mark: .Tick, on: s.talk.wrapped() })
+        }
+    }
+    out
+}
+
+priv fn State.is_picture(s: State) -> bool { s.talk.form() == .Image }
+priv fn many(n: u64) -> str { if n == 1u64 { "1 byte" } else { "${vamptap.commas(n)} bytes" } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let (all, from, to) = s.reach()
+    let full = s.data.bytes.len() > 0u64
+    let facts: Vec<str> = []
+    if s.said.len() > 0u64 { facts.push(s.said.clone()) } else if s.came {
+        facts.push("Packet ${vamptap.commas(s.frame.to_u64())}")
+        facts.push(if s.part() { "Using ${vamptap.commas(to + 1u64 - from)} of ${many(all)}" } else { many(all) })
+        if s.data.note.len() > 0u64 { facts.push(if s.data.note.starts_with("not ") { "The bytes are ${s.data.note}" } else { "Decoded as ${s.data.note}" }) }
+    }
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.press("print", "Print…", full), vamptap.window.press("copy", "Copy", full), vamptap.window.press("save", "Save as…", full)]
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .GoFind)
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Next)
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .Previous)
+        s.draw_choices(mut v, l)
+        s.draw_find(mut v, here.w, l)
+        if full {
+            v.scope("talk", |move act: vamptap.talk.Act| -> Act { .Talk { act } }, |mut v: ui.View<vamptap.talk.Act>| -> () { vamptap.talk.draw(mut v, "text", s.data, s.talk, l) })
+        } else {
+            let words = if s.came { if all == 0u64 { "The field has no bytes." } else if HOW[s.how].0 == "COMPRESSED" { "These bytes are not compressed in a way that is known." } else { "Nothing is left when this is decoded as ${HOW[s.how].1}." } } else if s.trouble.len() > 0u64 { "No bytes to show." } else if here.file.len() == 0u64 { "No capture is open." } else { "Reading…" }
+            vamptap.window.empty(mut v, "none", l, words)
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+priv fn State.draw_choices(s: State, mut v: ui.View<Act>, l: vamptap.Look) {
+    let soft = v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })
+    v.row("choices", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        v.text("how-word", "Decode as", soft)
+        vamptap.window.action(mut v, vamptap.window.menu("how", HOW[s.how].1, s.came), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        v.text("show-word", "Show as", soft)
+        vamptap.window.action(mut v, vamptap.window.menu("show", form_name(s.talk.form()), s.came), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if s.chosen() is .Some(_) { vamptap.window.action(mut v, vamptap.window.press("selected", "Show Selected"), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+        if s.part() { vamptap.window.action(mut v, vamptap.window.press("all", "Show All"), l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+        v.text("first-word", "Start", soft)
+        vamptap.window.field(mut v, "first", "0", s.first, 74.0, l, |move change| -> Act { .First { change } })
+        v.on_key(.Enter, ui.Mods {}, .Take)
+        v.text("last-word", "End", soft)
+        vamptap.window.field(mut v, "last", "0", s.last, 74.0, l, |move change| -> Act { .Last { change } })
+        v.on_key(.Enter, ui.Mods {}, .Take)
+    }
+}
+
+priv fn State.draw_find(s: State, mut v: ui.View<Act>, w: f32, l: vamptap.Look) {
+    let f = s.talk.facts()
+    let (text, fault) = s.talk.sought()
+    v.row("search", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        vamptap.window.field(mut v, "find", if s.is_picture() { "A picture has no text" } else if s.pattern { "Find a regular expression" } else { "Find" }, s.find, FIND_W, l, |move change| -> Act { .Find { change } }, fault.len() > 0u64, s.is_picture())
+        v.on_key(.Enter, ui.Mods {}, .Next)
+        v.on_key(.Enter, ui.Mods { shift: true }, .Previous)
+        vamptap.window.tick(mut v, "exact", "Case sensitive", s.exact, l, Act.Exact)
+        vamptap.window.tick(mut v, "pattern", "Regular expression", s.pattern, l, Act.Pattern)
+        vamptap.parts.sign_button(mut v, "previous", "Find Previous", .Up, f.hits > 0u64, l, Act.Previous, 24.0)
+        vamptap.parts.sign_button(mut v, "next", "Find Next", .Down, f.hits > 0u64, l, Act.Next, 24.0)
+        let says = if fault.len() > 0u64 { fault.clone() } else if text.len() == 0u64 { "" } else if f.finding && f.hits == 0u64 { "Looking…" } else if f.hits == 0u64 { "Not found" } else if f.hit > 0u64 { "${vamptap.commas(f.hit)} of ${vamptap.commas(f.hits)}" } else { "${vamptap.commas(f.hits)} found" }
+        v.text("hits", vamptap.menu.fit(mut v, says, vamptap.face(12.0, ui.FACE_REGULAR), vamptap.fmax(w - 660.0, 40.0)), v.style(ui.Style { color: .Some(if fault.len() > 0u64 { l.bad } else { l.soft }), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+    }
+}
+
+/// Sends the block a message, and does what it cannot do itself.
+priv fn State.say(mut s: State, move act: vamptap.talk.Act) -> Vec<vamptap.windows.Effect> {
+    s.talk.hear(s.data, move act)
+    s.carry()
+}
+
+priv fn State.carry(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let w = s.talk.take_wants()
+    let out: Vec<vamptap.windows.Effect> = []
+    if w.copy is .Some(text) { out.push(.Copy { text: text.clone() }) }
+    if w.menu is .Some(at) { s.which = .Text; s.menu.open_at(at.0, at.1 + ABOVE) }
+    if w.find { out.push(.Focus { id: vamptap.window.inside().child("search").child("find") }) }
+    if w.picture is .Some(p) { out.push(.Pixels { verb: "picture", rgba: p.rgba.clone(), w: p.w, h: p.h }) }
+    s.rouse(w.tick, mut out)
+    out
+}
+
+/// The clock runs only while something is to be done.
+priv fn State.rouse(mut s: State, more: bool, mut out: Vec<vamptap.windows.Effect>) {
+    let on = more || s.talk.busy() || s.taker is .Some(_) || s.sheet is .Some(_)
+    if on != s.ticking { s.ticking = on; out.push(.Tick { on }) }
+}
+
+/// Takes the whole text, as it shows.
+priv fn State.take_all(mut s: State, task: Task) -> Vec<vamptap.windows.Effect> {
+    let t = s.talk.clone()
+    t.hear(s.data, .All)
+    t.hear(s.data, .Copy)
+    s.taker = .Some(move t)
+    s.task = task
+    s.trouble = ""
+    s.said = ""
+    let out: Vec<vamptap.windows.Effect> = []
+    s.rouse(true, mut out)
+    out
+}
+
+priv fn State.seek(mut s: State) -> Vec<vamptap.windows.Effect> { let text = s.find.value.clone(); let (exact, pattern) = (s.exact, s.pattern); s.say(.Find { text, exact, pattern }) }
+
+/// Asks for the bytes from `first` to `last` of the field, both counted from 0, decoded as is set.
+priv fn State.ask(mut s: State, here: vamptap.windows.Here, first: u64, last: u64) -> Vec<vamptap.windows.Effect> {
+    s.said = ""
+    s.trouble = ""
+    [.Ask { ask: .Do { win: here.win, verb: "decode", keys: [], value: "${HOW[s.how].0} $first $last" } }]
+}
+
+priv fn set(name: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Set { name: name.clone(), value: value.clone() } } }
+
+/// The end of a name that says what is in the file.
+priv fn State.ending(s: State) -> str {
+    let b = s.data.bytes.view_of()
+    if s.is_picture() {
+        if b.len() > 3u64 && b[0u64] == 0x89u8 { "png" } else if b.len() > 3u64 && b[0u64] == 0xFFu8 { "jpg" } else if b.len() > 3u64 && b[0u64] == 'G' { "gif" } else if b.len() > 3u64 && b[0u64] == 'B' { "bmp" } else { "bin" }
+    } else { match s.talk.form() { .Raw => "bin", .Html => "html", .Json => "json", .CArray => "c", .Rust => "rs", .Yaml => "yaml", _ => "txt" } }
+}
+
+/// Copies the picture as PNG onto the clipboard.
+priv fn State.copy_picture(mut s: State) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    s.said = ""
+    let raw = s.data.bytes.view_of()
+    let bytes: Vec<u8> = if raw.len() > 7u64 && raw[0u64] == 0x89u8 && raw[1u64] == 'P' && raw[2u64] == 'N' && raw[3u64] == 'G' {
+        s.data.bytes.clone()
+    } else {
+        match try image.decode(raw, image.Caps { max_pixels: 24000000u64 }) {
+            .Ok(img) => try { vamptap.graph.encoded(img, .Png)? } catch { _ => [] }
+            .Err(_) => []
+        }
+    }
+    if bytes.len() == 0u64 { s.trouble = "The picture could not be copied."; return [] }
+    s.said = "Copied"
+    [.CopyPicture { bytes }]
+}
+
+/// What is typed as a number, or what was there.
+priv fn number(f: ui.TextField, was: u64) -> u64 { std.num.parse_u64(f.value.trim()) ?? was }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Talk { act } => s.say(move act)
+        .Foot { id, at } => match id {
+            "how" => { s.which = .How; s.menu.open_under(at); [] }
+            "show" => { s.which = .Show; s.menu.open_under(at); [] }
+            "selected" => s.narrow(here)
+            "all" => { let (all, _, _) = s.reach(); s.ask(here, 0u64, all.saturating_sub(1u64)) }
+            "copy" => if s.is_picture() { s.copy_picture() } else { s.take_all(.Copy) }
+            // A picture and Raw are saved as the bytes themselves, and Raw is shown as digits.
+            "save" => if s.is_picture() || s.talk.form() == .Raw { [.Save { verb: "save", name: "bytes.${s.ending()}", bytes: s.data.bytes.clone() }] } else { s.take_all(.Save) }
+            // The system's program for pictures prints them.
+            "print" => if s.is_picture() { [.Save { verb: "print", name: "bytes.${s.ending()}", bytes: s.data.bytes.clone() }] } else { s.take_all(.Print) }
+            _ => []
+        }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            let k = what.to_u64()
+            match s.which {
+                .How => { s.how = k; let (_, from, to) = s.reach(); let out = s.ask(here, from, to); out.push(set("gui.show_bytes_decode", HOW[k].0)); out }
+                .Show => { let (form, _) = all_forms()[k].clone(); s.settled = true; let out = s.say(.Show { form }); out.push(set("gui.show_bytes_show", kept_name(form))); out }
+                .Text => match what {
+                    0u32 => s.say(.Copy)
+                    1u32 => s.say(.All)
+                    2u32 => s.narrow(here)
+                    3u32 => { let (all, _, _) = s.reach(); s.ask(here, 0u64, all.saturating_sub(1u64)) }
+                    _ => { let on = !s.talk.wrapped(); s.say(.Wrap { on }) }
+                }
+            }
+        }
+        .First { change } => { s.first.apply_change(change); [] }
+        .Last { change } => { s.last.apply_change(change); [] }
+        .Take => {
+            let (all, from, to) = s.reach()
+            let last = vamptap.min64(number(s.last, to), all.saturating_sub(1u64))
+            s.ask(here, vamptap.min64(number(s.first, from), last), last)
+        }
+        .Find { change } => { s.find.apply_change(change); s.seek() }
+        .Exact => { s.exact = !s.exact; s.seek() }
+        .Pattern => { s.pattern = !s.pattern; s.seek() }
+        .Next => s.say(.Next)
+        .Previous => s.say(.Previous)
+        .GoFind => [.Focus { id: vamptap.window.inside().child("search").child("find") }]
+    }
+}
+
+/// Only what is selected.
+priv fn State.narrow(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let .Some(p) = s.chosen() else { return [] }
+    let (_, from, _) = s.reach()
+    s.ask(here, from + p.0, from + p.1 - 1u64)
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Talk { of } {
+                let first = !s.came
+                s.came = true
+                s.trouble = ""
+                s.data = move of
+                let out: Vec<vamptap.windows.Effect> = []
+                // A picture is shown as one at the start, whatever was shown last.
+                if first && vamptap.talk.is_picture(s.data.bytes.view_of()) { s.settled = true; s.talk.load(s.data); s.fit(here.w, here.h); out.append_move(s.say(.Show { form: .Image })) }
+                else { let form = s.talk.form(); s.talk.load(s.data); s.fit(here.w, here.h); out.append_move(s.say(.Show { form })) }
+                let (_, from, to) = s.reach()
+                s.first.set("$from")
+                s.last.set("$to")
+                if s.find.value.len() > 0u64 { out.append_move(s.seek()) }
+                if first { out.push(.Focus { id: vamptap.window.inside().child("talk").child("text") }) }
+                return out
+            }
+            []
+        }
+        .Pixels { verb, image } => {
+            if verb == "picture" { if image == 0u32 { s.trouble = "The picture could not be shown."; [] } else { s.say(.Loaded { image: ui.ImageId { raw: image } }) } } else { [] }
+        }
+        .Text { verb, text, .. } => match verb {
+            "sized" => { s.fit(here.w, here.h); let out: Vec<vamptap.windows.Effect> = []; s.rouse(false, mut out); out }
+            "print" => { s.said = "Printed to ${vamptap.files.leaf(text)}"; [.Page { url: "file://$text" }] }
+            "save" => { s.said = "Saved as ${vamptap.files.leaf(text)}"; [] }
+            _ => []
+        }
+        // How it was shown last time. What the reader has chosen since stays.
+        .Settings { of } => {
+            if s.settled { return [] }
+            let out: Vec<vamptap.windows.Effect> = []
+            for x in of {
+                if x.name == "gui.show_bytes_show" { s.settled = true; for f in vamptap.talk.forms(.Bytes) { if kept_name(f.0) == x.value.trim() && f.0 != .Image { out.append_move(s.say(.Show { form: f.0 })) } } }
+                if x.name == "gui.show_bytes_decode" { for k in 0u64..HOW.len() { if HOW[k].0 == x.value.trim() && k != s.how { s.how = k; let (all, _, _) = s.reach(); out.append_move(s.ask(here, 0u64, if s.came { all.saturating_sub(1u64) } else { 0xFFFFFFFFu64 })) } } }
+            }
+            out
+        }
+        .Trouble { title, text, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        _ => []
+    }
+}
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out = s.say(.Tick)
+    let done: Option<str> = .None
+    if move std.mem.replace(mut s.taker, Option<vamptap.talk.State>.None) is .Some(t) {
+        t.hear(s.data, .Tick)
+        let w = t.take_wants()
+        if w.copy is .Some(text) { done = .Some(text.clone()) } else { s.taker = .Some(move t) }
+    }
+    if move done is .Some(text) {
+        match s.task {
+            .Copy => { s.said = "Copied"; out.push(.Copy { text }) }
+            .Save => { let b: Vec<u8> = []; b.push_str(text); out.push(.Save { verb: "save", name: "bytes.${s.ending()}", bytes: move b }) }
+            .Print => s.start_paper(move text)
+        }
+    }
+    if s.write_paper() is .Some(bytes) { out.push(.Save { verb: "print", name: "bytes.pdf", bytes }) }
+    s.rouse(false, mut out)
+    out
+}
+
+/// Print… writes a PDF and opens it: the system prints from there. In pieces, since there may be much.
+priv fn State.start_paper(mut s: State, move text: str) {
+    let p = vamptap.paper.Paper.new(vamptap.paper.A4, "Packet ${s.frame}, ${s.field}")
+    p.say("Packet ${s.frame}, ${s.field}", 0.0, vamptap.paper.Pen { size: 11.0, face: .Bold })
+    p.gap(8.0)
+    s.sheet = .Some(move p)
+    s.text = move text
+    s.at = 0u64
+}
+
+/// Some more lines on the paper. The file, once it is whole.
+priv fn State.write_paper(mut s: State) -> Option<Vec<u8>> {
+    let .Some(p) = std.mem.replace(mut s.sheet, Option<vamptap.paper.Paper>.None) else { return .None }
+    let text = std.mem.replace(mut s.text, "")
+    let end = text.len()
+    for _ in 0u64..300u64 {
+        if s.at >= end { break }
+        let to = s.at
+        while to < end && text.byte(to) != '\n' { to += 1u64 }
+        let line = text[s.at..to].trim_end()
+        if line.len() == 0u64 { p.gap(5.0) } else { p.say(line, 0.0, vamptap.paper.Pen { size: 8.0, face: .Mono }) }
+        s.at = to + 1u64
+    }
+    if s.at < end { s.sheet = .Some(move p); s.text = move text; return .None }
+    .Some(p.done())
+}
+
+// ---- tests ----
+
+priv fn bench(dark: bool, bytes: [u8], how: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(dark), file: "office.pcapng", count: 5000u32, shown: 5000u32, frame: 7u32 }, .ShowBytes, "7,1,20,${bytes.len()},Line-based text data (data-text-lines)")
+    answer(mut b, bytes, how, bytes.len(), 0u64, bytes.len().saturating_sub(1u64))
+    b
+}
+
+priv fn answer(mut b: vamptap.windows.Bench, bytes: [u8], note: str, all: u64, from: u64, to: u64) {
+    let turns = [vamptap.data.Turn { at: 0u64, len: bytes.len(), side: 0u8, frame: 0u32, time: 0.0 }]
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Talk { of: vamptap.data.Talk { bytes: bytes.to_vec(), turns: turns.to_vec(), sides: [], note: note.clone(), subs: [all.to_u32(), from.to_u32(), to.to_u32()] } } })
+    settle(mut b)
+}
+priv fn settle(mut b: vamptap.windows.Bench) { for k in 0u64..12u64 { b.tick((k + 1u64) * 16000000u64) } }
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .ShowBytes { act }) { b.did.push(move e) }; b.frame() }
+priv fn foot(id: str) -> Act { .Foot { id: id.clone(), at: ui.Rect { x: 10.0, y: 10.0, w: 40.0, h: 20.0 } } }
+priv fn picks(mut b: vamptap.windows.Bench, menu: str, what: u32) { does(mut b, foot(menu)); does(mut b, .Menu { act: .Take { level: 0u32, row: what } }) }
+
+/// What was asked for last with `decode`.
+priv fn sent(b: vamptap.windows.Bench) -> str { let out = ""; for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } && verb == "decode" { out = value.clone() } }; out }
+priv fn saved(b: vamptap.windows.Bench) -> str { let out = ""; for e in b.did { if e is .Save { name, bytes, .. } { out = "$name ${std.text.from_utf8_lossy(bytes.view_of())}" } }; out }
+
+test "a field is shown, decoded, and narrowed to a part of it" {
+    let b = bench(true, b"SGVsbG8gd29ybGQ=", "")
+    assert b.asked("bytes,7,1,20,16")
+    assert b.shows("SGVsbG8gd29ybGQ=") && b.shows("Packet 7") && b.shows("16 bytes")
+    picks(mut b, "how", 1u32)
+    assert sent(b) == "BASE64 0 15"
+    answer(mut b, b"Hello world", "base64", 16u64, 0u64, 15u64)
+    assert b.shows("Hello world") && b.shows("Decoded as base64") && b.shows("Base64")
+    does(mut b, foot("all"))
+    assert sent(b) == "BASE64 0 15"
+}
+
+test "it is saved and copied in the form that shows" {
+    let b = bench(true, b"{\"b\":[1],\"a\":2}", "")
+    picks(mut b, "show", 2u32)
+    settle(mut b)
+    assert b.shows("char packet_bytes[] = {")
+    does(mut b, foot("save"))
+    settle(mut b)
+    assert saved(b).starts_with("bytes.c char packet_bytes[] = {\n  0x7b, 0x22,")
+    does(mut b, foot("copy"))
+    settle(mut b)
+    assert (b.copied() ?? "").starts_with("char packet_bytes[]")
+}
+
+test "words are found, with the case or without it" {
+    let b = bench(true, b"late Late early late", "")
+    b.click(120.0, 110.0)
+    b.type("late")
+    settle(mut b)
+    assert b.shows("1 of 3")
+    b.press(.Enter)
+    settle(mut b)
+    assert b.shows("2 of 3")
+    b.press(.Enter, ui.Mods { shift: true })
+    does(mut b, .Exact)
+    settle(mut b)
+    assert b.shows("1 of 2")
+    b.type("r")
+    settle(mut b)
+    assert b.shows("Not found")
+}
+
+test "a picture is shown as one, and what is none says so" {
+    let b = bench(true, b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\xda\x63\x64\xf8\xcf\x50\x0f\x00\x03\x86\x01\x80\x5a\x34\x7d\x6b\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82", "")
+    picks(mut b, "show", 6u32)
+    settle(mut b)
+    let got = ""
+    for e in b.did { if e is .Pixels { w, h, rgba, .. } { got = "$w x $h: ${rgba[0u64]} ${rgba[1u64]} ${rgba[2u64]} ${rgba[3u64]}" } }
+    assert got == "1 x 1: 0 255 0 127"
+    b.told(.Pixels { verb: "picture", image: 5u32 })
+    assert b.shows("A picture has no text")
+    does(mut b, foot("copy"))
+    let copied_png = false
+    for e in b.did { if e is .CopyPicture { bytes } && bytes.len() > 8u64 && bytes[0u64] == 0x89u8 && bytes[1u64] == 'P' { copied_png = true } }
+    assert copied_png && b.shows("Copied")
+    let c = bench(true, b"no picture", "")
+    picks(mut c, "show", 6u32)
+    settle(mut c)
+    assert c.shows("no picture") == false
+    does(mut c, foot("copy"))
+    let bad_copy = false
+    for e in c.did { if e is .CopyPicture { .. } { bad_copy = true } }
+    assert !bad_copy && c.shows("The picture could not be copied.")
+}
+
+test "a GIF is a picture too" {
+    let b = bench(true, b"\x47\x49\x46\x38\x37\x61\x10\x00\x10\x00\x91\x00\x00\x00\x00\x00\xc8\x64\x32\xff\xff\xff\x00\x00\x00\x21\xf9\x04\x04\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x10\x00\x10\x00\x00\x02\x0e\x8c\x8f\xa9\xcb\xed\x0f\xa3\x9c\xb4\xda\x8b\xb3\x3e\x05\x00\x3b", "")
+    picks(mut b, "show", 6u32)
+    settle(mut b)
+    let got = ""
+    for e in b.did { if e is .Pixels { w, h, rgba, .. } { got = "$w x $h: ${rgba[0u64]} ${rgba[1u64]} ${rgba[2u64]} ${rgba[3u64]}" } }
+    assert got == "16 x 16: 200 100 50 255"
+    does(mut b, foot("copy"))
+    let copied_png = false
+    for e in b.did { if e is .CopyPicture { bytes } && bytes.len() > 8u64 && bytes[0u64] == 0x89u8 && bytes[1u64] == 'P' { copied_png = true } }
+    assert copied_png && b.shows("Copied")
+}

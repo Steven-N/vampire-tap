@@ -1,0 +1,979 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 1B (E1.3 + E1.4 + E2.2) golden bit-exact unit tests.
+
+namespace rt_tests
+
+// ---------------------------------------------------------------------------
+// Custom Calls & Os test layers for Wave 1B fallback & clock verification
+// ---------------------------------------------------------------------------
+
+priv const W1B_LOG_COUNT: u32 = 0xd000u32
+priv const W1B_LOG_BASE: u32 = 0xd004u32
+
+priv const W1B_CUSTOM_HASH: u32 = 9001u32
+priv const W1B_CUSTOM_EQ: u32 = 9002u32
+priv const W1B_DESTROY_K: u32 = 9003u32
+priv const W1B_DESTROY_V: u32 = 9004u32
+priv const W1B_OTHER_ALLOC: u32 = 9010u32
+priv const W1B_OTHER_FREE: u32 = 9011u32
+priv const W1B_OTHER_REALLOC: u32 = 9012u32
+priv const W1B_OTHER_FREE_ALL: u32 = 9013u32
+priv const W1B_OTHER_GC: u32 = 9014u32
+
+@overflow(wrap)
+priv fn w1b_log_push(mut c: rt.Cx, f: u32, a0: u32, a1: u32) {
+    let n = c.u32(W1B_LOG_COUNT)
+    let off = W1B_LOG_BASE + n * 12u32
+    c.set_u32(off, f)
+    c.set_u32(off + 4u32, a0)
+    c.set_u32(off + 8u32, a1)
+    c.set_u32(W1B_LOG_COUNT, n + 1u32)
+}
+
+priv fn w1b_log_clear(mut c: rt.Cx) { c.set_u32(W1B_LOG_COUNT, 0u32) }
+
+priv layer W1bCalls: rt.Calls needs { rt.Os } {
+    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } {
+        let a0 = if a.len() > 0u64 { a[0].to_u32() } else { 0u32 }
+        let a1 = if a.len() > 1u64 { a[1].to_u32() } else { 0u32 }
+        let a2 = if a.len() > 2u64 { a[2].to_u32() } else { 0u32 }
+        w1b_log_push(mut c, f, a0, a1)
+        if f == W1B_CUSTOM_HASH { return (a0 ^ 0x5A5A5A5Au32).to_u64() }
+        if f == W1B_CUSTOM_EQ { return (if a0 == a1 { 1u64 } else { 0u64 }) }
+        if f == W1B_DESTROY_K || f == W1B_DESTROY_V { return 0u64 }
+        if f == W1B_OTHER_ALLOC { return c.malloc(a1).to_u64() }
+        if f == W1B_OTHER_FREE { c.free(a1); return 0u64 }
+        if f == W1B_OTHER_REALLOC { return c.realloc(a1, a2).to_u64() }
+        if f == W1B_OTHER_FREE_ALL || f == W1B_OTHER_GC { return 0u64 }
+        // Block-fast slow-path handler (new block or jumbo) for tests:
+        let bf = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn
+        if f == bf {
+            // Allocate jumbo or fresh block
+            if a1 > 2097136u32 {
+                let blk = c.malloc(a1 + 16u32)
+                c.set_u32(blk, 0u32)
+                c.set_u32(blk + 4u32, c.u32(a0 + 4u32))
+                if c.u32(blk + 4u32) != 0u32 { c.set_u32(c.u32(blk + 4u32), blk) }
+                c.set_u32(a0 + 4u32, blk)
+                c.set_u32(blk + 8u32, 0xFFFFFFFFu32)
+                return (blk + 16u32).to_u64()
+            }
+            let blk = c.malloc(2097152u32)
+            c.set_u32(blk, c.u32(a0))
+            let real = (((a1 + 7u32) & 0xFFFFFFF8u32) + 8u32)
+            c.set_u32(blk + 4u32, 8u32 + real)
+            c.set_u32(blk + 8u32, a1)
+            c.set_u32(a0, blk)
+            return (blk + 16u32).to_u64()
+        }
+        if f == bf + 1u32 {
+            // Realloc slow-path: return sentinel address tagged in log
+            let p = c.malloc(a2)
+            let old_len = c.u32(a1 - 8u32)
+            if old_len != 0xFFFFFFFFu32 {
+                let n = if old_len < a2 { old_len } else { a2 }
+                let _ = c.memcpy(p, a1, n)
+            }
+            return p.to_u64()
+        }
+        0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers to construct block-fast wmem allocator, GHashTable, and wmem_map
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn make_block_fast_allocator(mut c: rt.Cx) -> u32 {
+    let bf = ws.at.wsutil_wmem_wmem_allocator_block_fast_fn
+    let alloc = c.malloc(40u32)
+    let pd = c.malloc(8u32)
+    let blk = c.malloc(2097152u32)
+    c.set_u32(blk, 0u32)
+    c.set_i32(blk + 4u32, 8i32)
+    c.set_u32(pd, blk)
+    c.set_u32(pd + 4u32, 0u32)
+    c.set_u32(alloc, bf)
+    c.set_u32(alloc + 4u32, bf + 2u32)
+    c.set_u32(alloc + 8u32, bf + 1u32)
+    c.set_u32(alloc + 12u32, bf + 3u32)
+    c.set_u32(alloc + 16u32, bf + 4u32)
+    c.set_u32(alloc + 20u32, bf + 5u32)
+    c.set_u32(alloc + 24u32, 0u32)
+    c.set_u32(alloc + 28u32, pd)
+    c.set_u32(alloc + 32u32, 3u32)
+    c.set_bool(alloc + 36u32, true)
+    alloc
+}
+
+@overflow(wrap)
+priv fn make_ghash_table(mut c: rt.Cx, hf: u32, ef: u32, kdf: u32, vdf: u32) -> u32 {
+    let ht = c.calloc(1u32, 60u32)
+    let size = 8u32
+    let keys = c.calloc(size, 4u32)
+    let hashes = c.calloc(size, 4u32)
+    c.set_u32(ht, size)
+    c.set_u32(ht + 4u32, 7u32)
+    c.set_u32(ht + 8u32, size - 1u32)
+    c.set_u32(ht + 12u32, 0u32)
+    c.set_u32(ht + 16u32, 0u32)
+    c.set_u32(ht + 20u32, 3u32)
+    c.set_u32(ht + 24u32, keys)
+    c.set_u32(ht + 28u32, hashes)
+    c.set_u32(ht + 32u32, keys) // starts as a set (keys == values)
+    c.set_u32(ht + 36u32, if hf != 0u32 { hf } else { ws.f.g_direct_hash })
+    c.set_u32(ht + 40u32, ef)
+    c.set_i32(ht + 44u32, 1i32)
+    c.set_u32(ht + 48u32, 0u32)
+    c.set_u32(ht + 52u32, kdf)
+    c.set_u32(ht + 56u32, vdf)
+    ht
+}
+
+@overflow(wrap)
+priv fn make_wmem_map(mut c: rt.Cx, alloc: u32, hf: u32, ef: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let map = c.wmem_alloc(alloc, 52u32)?
+    let fl = c.wmem_alloc(alloc, 16u32)?
+    c.set_u32(fl, 0u32)
+    c.set_u32(fl + 4u32, 0u32)
+    c.set_u32(fl + 8u32, 0u32)
+    c.set_u32(fl + 12u32, alloc)
+    c.set_u32(map, 0u32)
+    c.set_u32(map + 4u32, 0u32)
+    c.set_u32(map + 8u32, 5u32) // WMEM_MAP_DEFAULT_CAPACITY = 5
+    c.set_u32(map + 12u32, 0u32)
+    c.set_u32(map + 16u32, 0u32)
+    c.set_u32(map + 20u32, 0u32)
+    c.set_u32(map + 24u32, fl)
+    c.set_u32(map + 28u32, hf)
+    c.set_u32(map + 32u32, ef)
+    c.set_u32(map + 36u32, 0u32)
+    c.set_u32(map + 40u32, 0u32)
+    c.set_u32(map + 44u32, alloc)
+    c.set_u32(map + 48u32, alloc)
+    map
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: XXH3_64bits_withSeed / XXH3_64bits / wmem_str_hash / wmem_strong_hash
+// ---------------------------------------------------------------------------
+
+// Authoritative xxhash-0.8.3 test vectors across all length buckets & seeds.
+// Buffer generated by: byteGen = 2654435761; buf[i] = byteGen >> 56; byteGen *= 2654435761.
+priv const XXH3_VECTORS: [(u32, u64, u64); 165] = [
+    (0u32, 0x0000000000000000u64, 0x2d06800538d394c2u64),
+    (1u32, 0x0000000000000000u64, 0xc44bdff4074eecdbu64),
+    (2u32, 0x0000000000000000u64, 0x892b8dfd07cb7c54u64),
+    (3u32, 0x0000000000000000u64, 0xbdf115d0c51d96f8u64),
+    (4u32, 0x0000000000000000u64, 0x1140d789802760c1u64),
+    (5u32, 0x0000000000000000u64, 0x629542ab5d8fff28u64),
+    (7u32, 0x0000000000000000u64, 0x0ae638854efaa9a8u64),
+    (8u32, 0x0000000000000000u64, 0xe5f50f74062121d6u64),
+    (9u32, 0x0000000000000000u64, 0x82bdf8d6898de971u64),
+    (12u32, 0x0000000000000000u64, 0x62ce77d53d3fe17fu64),
+    (16u32, 0x0000000000000000u64, 0x1533dfd7cbb66732u64),
+    (17u32, 0x0000000000000000u64, 0x7beffd0713870d4eu64),
+    (24u32, 0x0000000000000000u64, 0x699ded00334c3d19u64),
+    (32u32, 0x0000000000000000u64, 0xd14b8be69ff2f093u64),
+    (33u32, 0x0000000000000000u64, 0x29dc5891899c64bcu64),
+    (48u32, 0x0000000000000000u64, 0xfc4573b13693867fu64),
+    (64u32, 0x0000000000000000u64, 0x9a6982990d00a5a9u64),
+    (65u32, 0x0000000000000000u64, 0x525a4cef4cb11548u64),
+    (96u32, 0x0000000000000000u64, 0x0853b148b391658bu64),
+    (97u32, 0x0000000000000000u64, 0xf47cb533229f47b9u64),
+    (128u32, 0x0000000000000000u64, 0xcc25a59ce43282c3u64),
+    (129u32, 0x0000000000000000u64, 0x8943250d97c42893u64),
+    (144u32, 0x0000000000000000u64, 0xec0aa189cc8a1eb4u64),
+    (160u32, 0x0000000000000000u64, 0x2fc052f5d565f1abu64),
+    (192u32, 0x0000000000000000u64, 0x22b14b821d84af11u64),
+    (239u32, 0x0000000000000000u64, 0x1b73b0fbd905c3b6u64),
+    (240u32, 0x0000000000000000u64, 0xe8f243d7a3d8badau64),
+    (241u32, 0x0000000000000000u64, 0x57b0620ee7064bdau64),
+    (256u32, 0x0000000000000000u64, 0xdfd527ea3bc8b7bau64),
+    (512u32, 0x0000000000000000u64, 0x60eb3eac5b50a35au64),
+    (1024u32, 0x0000000000000000u64, 0x245728e1402a961fu64),
+    (1025u32, 0x0000000000000000u64, 0x816cc2856bc658feu64),
+    (2048u32, 0x0000000000000000u64, 0x1a6a346a5b72ea7bu64),
+    (0u32, 0x0000000000000001u64, 0x4dc5b0cc826f6703u64),
+    (1u32, 0x0000000000000001u64, 0x5eaac1f7b17ef730u64),
+    (2u32, 0x0000000000000001u64, 0x43eefff9a56c0339u64),
+    (3u32, 0x0000000000000001u64, 0xaac2a7f8ceeaf8f2u64),
+    (4u32, 0x0000000000000001u64, 0x46bf0d00649ce177u64),
+    (5u32, 0x0000000000000001u64, 0x88e3f4fb0bf10536u64),
+    (7u32, 0x0000000000000001u64, 0x3e76fde0d5400adcu64),
+    (8u32, 0x0000000000000001u64, 0x3794b57e8431d025u64),
+    (9u32, 0x0000000000000001u64, 0x66fab38de6d9b168u64),
+    (12u32, 0x0000000000000001u64, 0x5232ce78ec45cbceu64),
+    (16u32, 0x0000000000000001u64, 0xb07dbee55e507693u64),
+    (17u32, 0x0000000000000001u64, 0x3cab4e4fcccfb7f8u64),
+    (24u32, 0x0000000000000001u64, 0x0d75738879c83930u64),
+    (32u32, 0x0000000000000001u64, 0x76b05921926ed3d7u64),
+    (33u32, 0x0000000000000001u64, 0x0d04c11015388a49u64),
+    (48u32, 0x0000000000000001u64, 0x6170446acb0b80f8u64),
+    (64u32, 0x0000000000000001u64, 0x975ac2707835a2bbu64),
+    (65u32, 0x0000000000000001u64, 0xaec7de217d6cc511u64),
+    (96u32, 0x0000000000000001u64, 0x11e9ad1aa1f72ce9u64),
+    (97u32, 0x0000000000000001u64, 0x3c19f44220c7ae37u64),
+    (128u32, 0x0000000000000001u64, 0x28bb09da29900ba1u64),
+    (129u32, 0x0000000000000001u64, 0x135548a23109b65du64),
+    (144u32, 0x0000000000000001u64, 0x9decf590a3670491u64),
+    (160u32, 0x0000000000000001u64, 0xeac198c2f7ecd9c0u64),
+    (192u32, 0x0000000000000001u64, 0x56e4c052fe58fd4eu64),
+    (239u32, 0x0000000000000001u64, 0xe12a63a1c896d60fu64),
+    (240u32, 0x0000000000000001u64, 0xfd944a0eb11f9518u64),
+    (241u32, 0x0000000000000001u64, 0x234dfc574d7ec964u64),
+    (256u32, 0x0000000000000001u64, 0xbdcb401d34849b8eu64),
+    (512u32, 0x0000000000000001u64, 0xecc3a02a94455c20u64),
+    (1024u32, 0x0000000000000001u64, 0xc5793d3e346006e1u64),
+    (1025u32, 0x0000000000000001u64, 0xcd0c183fb9e81e68u64),
+    (2048u32, 0x0000000000000001u64, 0x336d9f5a785d5637u64),
+    (0u32, 0x9e3779b97f4a7c15u64, 0x602b0e2cd6662c8bu64),
+    (1u32, 0x9e3779b97f4a7c15u64, 0x062b185e4e01441au64),
+    (2u32, 0x9e3779b97f4a7c15u64, 0xabc4f6294a81ef24u64),
+    (3u32, 0x9e3779b97f4a7c15u64, 0x1cdccdd6c1ef9d8du64),
+    (4u32, 0x9e3779b97f4a7c15u64, 0x2fbe01b1e4713df6u64),
+    (5u32, 0x9e3779b97f4a7c15u64, 0x3eb63368236bd3dfu64),
+    (7u32, 0x9e3779b97f4a7c15u64, 0x1f97999b84396fafu64),
+    (8u32, 0x9e3779b97f4a7c15u64, 0x46203b98b8a6de0bu64),
+    (9u32, 0x9e3779b97f4a7c15u64, 0x625dae1ba1e49f02u64),
+    (12u32, 0x9e3779b97f4a7c15u64, 0x630d3d5b2d63d887u64),
+    (16u32, 0x9e3779b97f4a7c15u64, 0x553516a2af556bcdu64),
+    (17u32, 0x9e3779b97f4a7c15u64, 0x39bab7c75b0de693u64),
+    (24u32, 0x9e3779b97f4a7c15u64, 0x5cef335b1ceb1096u64),
+    (32u32, 0x9e3779b97f4a7c15u64, 0x300c1f1d933273c4u64),
+    (33u32, 0x9e3779b97f4a7c15u64, 0x32f53092120b93bcu64),
+    (48u32, 0x9e3779b97f4a7c15u64, 0x3f7556270dfdcb6cu64),
+    (64u32, 0x9e3779b97f4a7c15u64, 0x13cf9ace85a15404u64),
+    (65u32, 0x9e3779b97f4a7c15u64, 0xa2019e8fabdbecc8u64),
+    (96u32, 0x9e3779b97f4a7c15u64, 0x1fca05a7f2a8f389u64),
+    (97u32, 0x9e3779b97f4a7c15u64, 0x4e9a3d69fbbf2611u64),
+    (128u32, 0x9e3779b97f4a7c15u64, 0x7dce809c7674cbe4u64),
+    (129u32, 0x9e3779b97f4a7c15u64, 0x9520854c4bdb2aa5u64),
+    (144u32, 0x9e3779b97f4a7c15u64, 0x68df20e6faa91dc6u64),
+    (160u32, 0x9e3779b97f4a7c15u64, 0x49f8bc8bffdeadfeu64),
+    (192u32, 0x9e3779b97f4a7c15u64, 0xc99060e352b5040eu64),
+    (239u32, 0x9e3779b97f4a7c15u64, 0x98fab6fdb1e2433bu64),
+    (240u32, 0x9e3779b97f4a7c15u64, 0x1da9dfe353cb9f85u64),
+    (241u32, 0x9e3779b97f4a7c15u64, 0xc103f79fd54edcebu64),
+    (256u32, 0x9e3779b97f4a7c15u64, 0xf03ac7d4e05c883fu64),
+    (512u32, 0x9e3779b97f4a7c15u64, 0xd674e2a83d5f9ad7u64),
+    (1024u32, 0x9e3779b97f4a7c15u64, 0xe2e95119c6f967c9u64),
+    (1025u32, 0x9e3779b97f4a7c15u64, 0x0b4dee2fe29f0088u64),
+    (2048u32, 0x9e3779b97f4a7c15u64, 0x79f77b64add8ff8bu64),
+    (0u32, 0xdeadbeefcafebabeu64, 0x21605795bc1bc9c4u64),
+    (1u32, 0xdeadbeefcafebabeu64, 0x532c3edcbf9fa806u64),
+    (2u32, 0xdeadbeefcafebabeu64, 0x35df7db10d9f1b64u64),
+    (3u32, 0xdeadbeefcafebabeu64, 0x518b35171644e23cu64),
+    (4u32, 0xdeadbeefcafebabeu64, 0xfa5a3c525f6994f1u64),
+    (5u32, 0xdeadbeefcafebabeu64, 0xe04feeb9064ba00bu64),
+    (7u32, 0xdeadbeefcafebabeu64, 0x2ad15ce0bb071cdeu64),
+    (8u32, 0xdeadbeefcafebabeu64, 0xb3c6b1d5c9d6061bu64),
+    (9u32, 0xdeadbeefcafebabeu64, 0xd1e7d36e48615f53u64),
+    (12u32, 0xdeadbeefcafebabeu64, 0x3d3b7ee95f995c16u64),
+    (16u32, 0xdeadbeefcafebabeu64, 0xca4867b554f1f535u64),
+    (17u32, 0xdeadbeefcafebabeu64, 0x7027980fea6cef8au64),
+    (24u32, 0xdeadbeefcafebabeu64, 0x1219b1274174d45du64),
+    (32u32, 0xdeadbeefcafebabeu64, 0xd4dcbd2a3a846352u64),
+    (33u32, 0xdeadbeefcafebabeu64, 0x9edfad3a7340b0ffu64),
+    (48u32, 0xdeadbeefcafebabeu64, 0x1e699908f4dcdcb6u64),
+    (64u32, 0xdeadbeefcafebabeu64, 0xe99a51b930c6b6b1u64),
+    (65u32, 0xdeadbeefcafebabeu64, 0x7a27c3647df7361cu64),
+    (96u32, 0xdeadbeefcafebabeu64, 0xef509a199006a244u64),
+    (97u32, 0xdeadbeefcafebabeu64, 0x557e9b2534c09751u64),
+    (128u32, 0xdeadbeefcafebabeu64, 0x631c30fa38b3f36au64),
+    (129u32, 0xdeadbeefcafebabeu64, 0xe004532dfdb0757cu64),
+    (144u32, 0xdeadbeefcafebabeu64, 0xb6d02604fd188338u64),
+    (160u32, 0xdeadbeefcafebabeu64, 0xae04d770e0969158u64),
+    (192u32, 0xdeadbeefcafebabeu64, 0xf7c04fcbd5ca0797u64),
+    (239u32, 0xdeadbeefcafebabeu64, 0x40a0dc8c5715b86bu64),
+    (240u32, 0xdeadbeefcafebabeu64, 0x04e318d36b71fadfu64),
+    (241u32, 0xdeadbeefcafebabeu64, 0xb6ed2438be77d9bfu64),
+    (256u32, 0xdeadbeefcafebabeu64, 0xf7a3c6ce67650305u64),
+    (512u32, 0xdeadbeefcafebabeu64, 0x1b4bc746afdb29b6u64),
+    (1024u32, 0xdeadbeefcafebabeu64, 0x87b1ecb1234f939bu64),
+    (1025u32, 0xdeadbeefcafebabeu64, 0xca77788396f2e757u64),
+    (2048u32, 0xdeadbeefcafebabeu64, 0xffd8b568586508a2u64),
+    (0u32, 0x0000000012345678u64, 0x4edeab530a54fdceu64),
+    (1u32, 0x0000000012345678u64, 0x3437aead29ec7361u64),
+    (2u32, 0x0000000012345678u64, 0x35d2fa36fda5aed6u64),
+    (3u32, 0x0000000012345678u64, 0xf75e5b18d019e1f9u64),
+    (4u32, 0x0000000012345678u64, 0x9e338e8034aa5684u64),
+    (5u32, 0x0000000012345678u64, 0x0ef60f9bbd1a4881u64),
+    (7u32, 0x0000000012345678u64, 0x0ffa84aa3ddea2c9u64),
+    (8u32, 0x0000000012345678u64, 0xfc5571d9372e7f0eu64),
+    (9u32, 0x0000000012345678u64, 0x3cbdb21d4a1c8960u64),
+    (12u32, 0x0000000012345678u64, 0x66091a1ee3b2a4fcu64),
+    (16u32, 0x0000000012345678u64, 0x0e662bd280eae04bu64),
+    (17u32, 0x0000000012345678u64, 0xafe26579ceb20572u64),
+    (24u32, 0x0000000012345678u64, 0x1bb2e22d0bfecd97u64),
+    (32u32, 0x0000000012345678u64, 0xd34ad1d7a54c070du64),
+    (33u32, 0x0000000012345678u64, 0xf6e2f507b4bc44bfu64),
+    (48u32, 0x0000000012345678u64, 0xb924b6937fe9ec28u64),
+    (64u32, 0x0000000012345678u64, 0xc964f71f5ad7edbau64),
+    (65u32, 0x0000000012345678u64, 0x479ef28f6834b274u64),
+    (96u32, 0x0000000012345678u64, 0xe5f8a9237ddced5au64),
+    (97u32, 0x0000000012345678u64, 0xe5b8d5e70e87d517u64),
+    (128u32, 0x0000000012345678u64, 0xf8a1fc0eef74d416u64),
+    (129u32, 0x0000000012345678u64, 0xe474393c902f1bb7u64),
+    (144u32, 0x0000000012345678u64, 0x54494fb9232c8d00u64),
+    (160u32, 0x0000000012345678u64, 0xe9e6ca90dd6868a9u64),
+    (192u32, 0x0000000012345678u64, 0x437f5306389939d6u64),
+    (239u32, 0x0000000012345678u64, 0x02f0fe58ab80cedeu64),
+    (240u32, 0x0000000012345678u64, 0x4d133d030e5834eau64),
+    (241u32, 0x0000000012345678u64, 0x51bb126c9b37ce82u64),
+    (256u32, 0x0000000012345678u64, 0x3cf9c6f43b6c5e1fu64),
+    (512u32, 0x0000000012345678u64, 0xfcf5a4099464fe69u64),
+    (1024u32, 0x0000000012345678u64, 0x8463f2c94e5f9acau64),
+    (1025u32, 0x0000000012345678u64, 0x51a1ad812932202eu64),
+    (2048u32, 0x0000000012345678u64, 0x4cbf7e5b57afb357u64)
+]
+
+test "w1b xxh3 bit-exact vectors across all lengths and seeds" {
+    provide { rt.NoOs, W1bCalls } {
+        let c = new_machine()
+        // Test at both aligned (+0) and unaligned (+3) addresses.
+        let raw = c.malloc(2064u32)
+        for off in [0u32, 3u32] {
+            let buf = raw + off
+            let prime = 2654435761u64
+            let gen = prime
+            for i in 0u32..2048u32 {
+                c.set_u8(buf + i, (gen >> 56u64).to_u8())
+                gen = gen.wrapping_mul(prime)
+            }
+            for (len, seed, want) in XXH3_VECTORS {
+                let got = c.XXH3_64bits_withSeed(buf, len, seed) catch { _ => 0u64 }
+                if got != want { std.test.fail_msg("XXH3_64bits_withSeed(off=$off, len=$len, seed=$seed): got=$got want=$want") }
+                if seed == 0u64 {
+                    let got0 = c.XXH3_64bits(buf, len) catch { _ => 0u64 }
+                    assert got0 == want
+                }
+            }
+        }
+        // Verify wmem_strong_hash & wmem_str_hash read live postseed at wsutil_wmem_wmem_map_rw + 4.
+        let postseed_addr = ws.at.wsutil_wmem_wmem_map_rw + 4u32
+        let s = put(mut c, "wireshark.tcp.port")
+        let slen = c.strlen(s)
+        c.set_u32(postseed_addr, 0x12345678u32)
+        let h_str1 = c.wmem_str_hash(s) catch { _ => 0u32 }
+        let h_strong1 = c.wmem_strong_hash(s, slen) catch { _ => 0u32 }
+        let h_ref1 = (c.XXH3_64bits_withSeed(s, slen, 0x12345678u64) catch { _ => 0u64 }).to_u32()
+        assert h_str1 == h_ref1
+        assert h_strong1 == h_ref1
+        c.set_u32(postseed_addr, 0x9ABCDEF0u32)
+        let h_str2 = c.wmem_str_hash(s) catch { _ => 0u32 }
+        let h_ref2 = (c.XXH3_64bits_withSeed(s, slen, 0x9ABCDEF0u64) catch { _ => 0u64 }).to_u32()
+        assert h_str2 == h_ref2
+        assert h_str2 != h_str1
+        assert !c.fault
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Signed-byte g_str_hash & GLib hash/equal primitives
+// ---------------------------------------------------------------------------
+
+test "w1b g_str_hash signed bytes and glib hash/equal primitives" {
+    provide { rt.NoOs, W1bCalls } {
+        let c = new_machine()
+        // NULL and empty string both return 5381 (0x1505)
+        assert (c.g_str_hash(0u32) catch { _ => 0u32 }) == 0x00001505u32
+        assert (c.g_str_hash(put(mut c, "")) catch { _ => 0u32 }) == 0x00001505u32
+        assert (c.g_str_hash(put(mut c, "a")) catch { _ => 0u32 }) == 0x0002b606u32
+        assert (c.g_str_hash(put(mut c, "hello")) catch { _ => 0u32 }) == 0x0f923099u32
+        assert (c.g_str_hash(put(mut c, "tcp.port")) catch { _ => 0u32 }) == 0x570ebdffu32
+        // High-bit bytes >= 0x80 MUST sign-extend via to_i8().to_u32()
+        assert (c.g_str_hash(put_raw(mut c, [0x80u8])) catch { _ => 0u32 }) == 0x0002b525u32
+        assert (c.g_str_hash(put_raw(mut c, [0xffu8])) catch { _ => 0u32 }) == 0x0002b5a4u32
+        assert (c.g_str_hash(put_raw(mut c, [0x80u8, 0x81u8, 0xfeu8, 0xffu8])) catch { _ => 0u32 }) == 0x7c14c283u32
+        assert (c.g_str_hash(put(mut c, "café")) catch { _ => 0u32 }) == 0x0f35547bu32
+        assert (c.g_str_hash(put(mut c, "🔥vampire-tap")) catch { _ => 0u32 }) == 0xa9116af3u32
+        let all255 = c.malloc(256u32)
+        for i in 1u32..256u32 { c.set_u8(all255 + i - 1u32, i.to_u8()) }
+        c.set_u8(all255 + 255u32, 0u8)
+        assert (c.g_str_hash(all255) catch { _ => 0u32 }) == 0x142e07e5u32
+
+        // g_str_equal
+        let s1 = put(mut c, "http.request.method.very.long.key.0123456789")
+        let s2 = put(mut c, "http.request.method.very.long.key.0123456789")
+        let s3 = put(mut c, "http.request.method.very.long.key.0123456780")
+        assert (c.g_str_equal(s1, s1) catch { _ => 0i32 }) == 1i32
+        assert (c.g_str_equal(s1, s2) catch { _ => 0i32 }) == 1i32
+        assert (c.g_str_equal(s1, s3) catch { _ => 0i32 }) == 0i32
+
+        // g_direct, g_int, g_uint, g_int64, g_double (NaN != NaN)
+        assert (c.g_direct_hash(0x12345678u32) catch { _ => 0u32 }) == 0x12345678u32
+        assert (c.g_direct_equal(42u32, 42u32) catch { _ => 0i32 }) == 1i32
+        assert (c.g_direct_equal(42u32, 43u32) catch { _ => 0i32 }) == 0i32
+
+        let ip1 = c.malloc(8u32); let ip2 = c.malloc(8u32)
+        c.set_i32(ip1, -123456i32); c.set_i32(ip2, -123456i32)
+        assert (c.g_int_hash(ip1) catch { _ => 0u32 }) == (-123456i32).to_u32()
+        assert (c.g_int_equal(ip1, ip2) catch { _ => 0i32 }) == 1i32
+        assert (c.g_uint_hash(ip1) catch { _ => 0u32 }) == (-123456i32).to_u32()
+        assert (c.g_uint_equal(ip1, ip2) catch { _ => 0i32 }) == 1i32
+
+        c.set_u64(ip1, 0x1122334455667788u64); c.set_u64(ip2, 0x1122334455667788u64)
+        let h64 = 0x11223344u32 ^ 0x55667788u32
+        assert (c.g_int64_hash(ip1) catch { _ => 0u32 }) == h64
+        assert (c.wmem_int64_hash(ip1) catch { _ => 0u32 }) == h64
+        assert (c.g_int64_equal(ip1, ip2) catch { _ => 0i32 }) == 1i32
+
+        let dp1 = c.malloc(8u32); let dp2 = c.malloc(8u32)
+        let nan = 0.0 / 0.0
+        c.set_f64(dp1, nan); c.set_f64(dp2, nan)
+        assert (c.g_double_equal(dp1, dp2) catch { _ => 1i32 }) == 0i32
+        c.set_f64(dp1, 0.0); c.set_f64(dp2, -0.0)
+        assert (c.g_double_equal(dp1, dp2) catch { _ => 0i32 }) == 1i32
+        c.set_f64(dp1, 3.141592653589793); c.set_f64(dp2, 3.141592653589793)
+        assert (c.g_double_equal(dp1, dp2) catch { _ => 0i32 }) == 1i32
+        let dbits = std.f64.to_bits(3.141592653589793)
+        let dh = ((dbits >> 32u64) ^ (dbits & 0xFFFFFFFFu64)).to_u32()
+        assert (c.g_double_hash(dp1) catch { _ => 0u32 }) == dh
+        assert (c.wmem_double_hash(dp1) catch { _ => 0u32 }) == dh
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: GHashTable prime reciprocal modulo + full table parity
+// ---------------------------------------------------------------------------
+
+priv const TEST_PRIMES: [u32; 32] = [
+    1u32, 2u32, 3u32, 7u32, 13u32, 31u32, 61u32, 127u32,
+    251u32, 509u32, 1021u32, 2039u32, 4093u32, 8191u32, 16381u32, 32749u32,
+    65521u32, 131071u32, 262139u32, 524287u32, 1048573u32, 2097143u32, 4194301u32, 8388593u32,
+    16777213u32, 33554393u32, 67108859u32, 134217689u32, 268435399u32, 536870909u32, 1073741789u32, 2147483647u32
+]
+
+test "w1b ghash prime reciprocal modulo bit-exact across all shifts" { run_w1b_prime_mod_test() }
+
+@overflow(wrap)
+priv fn run_w1b_prime_mod_test() needs { std.test.Asserts } {
+    let rng = 0x123456789ABCDEF0u64
+    for sh in 3u32..32u32 {
+        let size = 1u32 << sh
+        let p = TEST_PRIMES[sh.to_u64()]
+        let edges: [u32; 12] = [0u32, 1u32, 2u32, 3u32, p - 1u32, p, p + 1u32, 0x7FFFFFFEu32, 0x7FFFFFFFu32, 0x80000000u32, 0xFFFFFFFEu32, 0xFFFFFFFFu32]
+        for h in edges {
+            let want = (h * 11u32) % p
+            let got = vamptap.over.hash.gh_prime_mod_fast(h, size, p)
+            if got != want { std.test.fail_msg("prime_mod edge fail sh=$sh p=$p h=$h got=$got want=$want") }
+        }
+        for _ in 0u32..250u32 {
+            rng = rng ^ (rng << 13u64); rng = rng ^ (rng >> 7u64); rng = rng ^ (rng << 17u64)
+            let h = rng.to_u32()
+            let want = (h * 11u32) % p
+            let got = vamptap.over.hash.gh_prime_mod_fast(h, size, p)
+            if got != want { std.test.fail_msg("prime_mod rand fail sh=$sh p=$p h=$h got=$got want=$want") }
+        }
+    }
+}
+
+test "w1b ghash lookup insert replace add set-split tombstone resize and callbacks" { run_w1b_ghash_test() }
+
+@overflow(wrap)
+priv fn run_w1b_ghash_test() needs { std.test.Asserts } {
+    provide { rt.NoOs, W1bCalls } {
+        let c = new_machine()
+        // 1. Direct table with equal_func == 0 (raw pointer compare) + <2 -> 2 hash clamp + set->map split + resize
+        let ht = make_ghash_table(mut c, ws.f.g_direct_hash, 0u32, 0u32, 0u32)
+        // Add keys 0 and 1 (both clamp to hash_value == 2!) in set mode
+        assert (c.g_hash_table_add(ht, 0u32) catch { _ => -1i32 }) == 1i32
+        assert (c.g_hash_table_add(ht, 1u32) catch { _ => -1i32 }) == 1i32
+        assert (c.g_hash_table_add(ht, 2u32) catch { _ => -1i32 }) == 1i32
+        assert c.u32(ht + 24u32) == c.u32(ht + 32u32) // still a set!
+        assert (c.g_hash_table_contains(ht, 0u32) catch { _ => 0i32 }) == 1i32
+        assert (c.g_hash_table_contains(ht, 1u32) catch { _ => 0i32 }) == 1i32
+        assert (c.g_hash_table_contains(ht, 2u32) catch { _ => 0i32 }) == 1i32
+        assert (c.g_hash_table_contains(ht, 3u32) catch { _ => 0i32 }) == 0i32
+        // Insert key=10 -> val=999 triggers set->map split
+        assert (c.g_hash_table_insert(ht, 10u32, 999u32) catch { _ => -1i32 }) == 1i32
+        assert c.u32(ht + 24u32) != c.u32(ht + 32u32)
+        assert (c.g_hash_table_lookup(ht, 10u32) catch { _ => 0u32 }) == 999u32
+        assert (c.g_hash_table_lookup(ht, 1u32) catch { _ => 0u32 }) == 1u32
+        // Insert 200 items to exercise multiple resizes (8 -> 16 -> 32 -> 64 -> 128 -> 256 -> 512)
+        for i in 100u32..300u32 {
+            assert (c.g_hash_table_insert(ht, i, i * 7u32 + 3u32) catch { _ => -1i32 }) == 1i32
+        }
+        assert c.u32(ht) >= 256u32
+        assert c.u32(ht + 12u32) == 204u32
+        let ok_p = c.malloc(4u32); let ov_p = c.malloc(4u32)
+        for i in 100u32..300u32 {
+            assert (c.g_hash_table_lookup(ht, i) catch { _ => 0u32 }) == i * 7u32 + 3u32
+            assert (c.g_hash_table_lookup_extended(ht, i, ok_p, ov_p) catch { _ => 0i32 }) == 1i32
+            assert c.u32(ok_p) == i && c.u32(ov_p) == i * 7u32 + 3u32
+        }
+        // Miss zeros orig_key and value
+        c.set_u32(ok_p, 777u32); c.set_u32(ov_p, 888u32)
+        assert (c.g_hash_table_lookup_extended(ht, 99999u32, ok_p, ov_p) catch { _ => 1i32 }) == 0i32
+        assert c.u32(ok_p) == 0u32 && c.u32(ov_p) == 0u32
+        assert c.u32(W1B_LOG_COUNT) == 0u32 // zero indirect c.call!
+
+        // 2. String table with destroy-notify order: insert vs replace
+        let sht = make_ghash_table(mut c, ws.f.g_str_hash, ws.f.g_str_equal, W1B_DESTROY_K, W1B_DESTROY_V)
+        let ka = put(mut c, "café_key")
+        let kb = put(mut c, "café_key")
+        let kc = put(mut c, "café_key")
+        assert (c.g_hash_table_insert(sht, ka, 100u32) catch { _ => -1i32 }) == 1i32
+        // insert on existing key: keeps old key (ka), destroys NEW key (kb) first, then old val (100)
+        w1b_log_clear(mut c)
+        assert (c.g_hash_table_insert(sht, kb, 200u32) catch { _ => -1i32 }) == 0i32
+        assert c.u32(W1B_LOG_COUNT) == 2u32
+        assert c.u32(W1B_LOG_BASE) == W1B_DESTROY_K && c.u32(W1B_LOG_BASE + 4u32) == kb
+        assert c.u32(W1B_LOG_BASE + 12u32) == W1B_DESTROY_V && c.u32(W1B_LOG_BASE + 16u32) == 100u32
+        assert (c.g_hash_table_lookup_extended(sht, kc, ok_p, ov_p) catch { _ => 0i32 }) == 1i32
+        assert c.u32(ok_p) == ka && c.u32(ov_p) == 200u32
+        // replace on existing key: keeps NEW key (kc), destroys OLD key (ka) first, then old val (200)
+        w1b_log_clear(mut c)
+        assert (c.g_hash_table_replace(sht, kc, 300u32) catch { _ => -1i32 }) == 0i32
+        assert c.u32(W1B_LOG_COUNT) == 2u32
+        assert c.u32(W1B_LOG_BASE) == W1B_DESTROY_K && c.u32(W1B_LOG_BASE + 4u32) == ka
+        assert c.u32(W1B_LOG_BASE + 12u32) == W1B_DESTROY_V && c.u32(W1B_LOG_BASE + 16u32) == 200u32
+        assert (c.g_hash_table_lookup_extended(sht, ka, ok_p, ov_p) catch { _ => 0i32 }) == 1i32
+        assert c.u32(ok_p) == kc && c.u32(ov_p) == 300u32
+
+        // 3. Tombstone reuse: manually place a tombstone at slot of key 55 and verify reuse without noccupied bump
+        let tht = make_ghash_table(mut c, ws.f.g_direct_hash, ws.f.g_direct_equal, 0u32, 0u32)
+        assert (c.g_hash_table_insert(tht, 55u32, 550u32) catch { _ => -1i32 }) == 1i32
+        let slot55 = vamptap.over.hash.gh_prime_mod_fast(55u32, 8u32, 7u32)
+        assert c.u32(c.u32(tht + 28u32) + slot55 * 4u32) == 55u32
+        // Convert to tombstone
+        c.set_u32(c.u32(tht + 28u32) + slot55 * 4u32, 1u32)
+        c.set_u32(tht + 12u32, 0u32)
+        let occ_before = c.u32(tht + 16u32)
+        assert (c.g_hash_table_contains(tht, 55u32) catch { _ => 1i32 }) == 0i32
+        assert (c.g_hash_table_insert(tht, 55u32, 551u32) catch { _ => -1i32 }) == 1i32
+        assert c.u32(tht + 16u32) == occ_before // reused tombstone, did not increment noccupied!
+        assert (c.g_hash_table_lookup(tht, 55u32) catch { _ => 0u32 }) == 551u32
+
+        // 4. Custom hash & equal callback fallback + exact (node_key, lookup_key) arg order
+        w1b_log_clear(mut c)
+        let cht = make_ghash_table(mut c, W1B_CUSTOM_HASH, W1B_CUSTOM_EQ, 0u32, 0u32)
+        assert (c.g_hash_table_insert(cht, 77u32, 770u32) catch { _ => -1i32 }) == 1i32
+        w1b_log_clear(mut c)
+        assert (c.g_hash_table_lookup(cht, 77u32) catch { _ => 0u32 }) == 770u32
+        assert c.u32(W1B_LOG_COUNT) == 2u32
+        assert c.u32(W1B_LOG_BASE) == W1B_CUSTOM_HASH && c.u32(W1B_LOG_BASE + 4u32) == 77u32
+        assert c.u32(W1B_LOG_BASE + 12u32) == W1B_CUSTOM_EQ && c.u32(W1B_LOG_BASE + 16u32) == 77u32 && c.u32(W1B_LOG_BASE + 20u32) == 77u32
+        assert !c.fault
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: wmem_map operations, grow, free-list reuse, and conversation hashing
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn make_conv_key(mut c: rt.Cx, a1: [u8; 4], port1: u32, a2: [u8; 4], port2: u32, iface: str, u64v: u64, blob: [u8], conv_type: u32) -> u32 {
+    // 8 elements * 24 bytes = 192 bytes
+    let k = c.calloc(1u32, 192u32)
+    let d1 = c.malloc(4u32)
+    for i in 0u32..4u32 { c.set_u8(d1 + i, a1[i.to_u64()]) }
+    let d2 = c.malloc(4u32)
+    for i in 0u32..4u32 { c.set_u8(d2 + i, a2[i.to_u64()]) }
+    let sp = put(mut c, iface)
+    let bp = c.malloc(blob.len().to_u32())
+    for i in 0u64..blob.len() { c.set_u8(bp + i.to_u32(), blob[i]) }
+    // elem 0: CE_ADDRESS (1)
+    c.set_u32(k + 0u32, 1u32); c.set_i32(k + 8u32, 2i32); c.set_i32(k + 12u32, 4i32); c.set_u32(k + 16u32, d1)
+    // elem 1: CE_PORT (2)
+    c.set_u32(k + 24u32, 2u32); c.set_u32(k + 32u32, port1)
+    // elem 2: CE_ADDRESS (1)
+    c.set_u32(k + 48u32, 1u32); c.set_i32(k + 56u32, 2i32); c.set_i32(k + 60u32, 4i32); c.set_u32(k + 64u32, d2)
+    // elem 3: CE_PORT (2)
+    c.set_u32(k + 72u32, 2u32); c.set_u32(k + 80u32, port2)
+    // elem 4: CE_STRING (3)
+    c.set_u32(k + 96u32, 3u32); c.set_u32(k + 104u32, sp)
+    // elem 5: CE_UINT64 (5)
+    c.set_u32(k + 120u32, 5u32); c.set_u64(k + 128u32, u64v)
+    // elem 6: CE_BLOB (8)
+    c.set_u32(k + 144u32, 8u32); c.set_u32(k + 152u32, bp); c.set_u32(k + 156u32, blob.len().to_u32())
+    // elem 7: CE_CONVERSATION_TYPE (0)
+    c.set_u32(k + 168u32, 0u32); c.set_u32(k + 176u32, conv_type)
+    k
+}
+
+test "w1b wmem_map direct str wmem_str conversation grow and freelist" { run_w1b_wmem_map_test() }
+
+@overflow(wrap)
+priv fn run_w1b_wmem_map_test() needs { std.test.Asserts } {
+    provide { rt.NoOs, W1bCalls } {
+        let c = new_machine()
+        // Initialize wmem_map random multiplier `x` (must be odd!) and `postseed`
+        c.set_u32(ws.at.wsutil_wmem_wmem_map_rw + 0u32, 0x9E3779B1u32)
+        c.set_u32(ws.at.wsutil_wmem_wmem_map_rw + 4u32, 0x13579BDFu32)
+        let alloc = make_block_fast_allocator(mut c)
+
+        // 1. Direct map: insert 100 keys (triggers grow 5 -> 6 -> 7), replace, remove, re-insert via free_list
+        w1b_log_clear(mut c)
+        let dm = make_wmem_map(mut c, alloc, ws.f.g_direct_hash, ws.f.g_direct_equal) catch { _ => 0u32 }
+        assert dm != 0u32
+        for i in 1u32..101u32 {
+            assert (c.wmem_map_insert(dm, i, i * 11u32) catch { _ => 999u32 }) == 0u32
+        }
+        assert c.u32(dm) == 100u32
+        assert c.u32(dm + 4u32) == 7u32 // grew from 5 (32) -> 6 (64) -> 7 (128)
+        for i in 1u32..101u32 {
+            assert (c.wmem_map_contains(dm, i) catch { _ => false })
+            assert (c.wmem_map_lookup(dm, i) catch { _ => 0u32 }) == i * 11u32
+        }
+        // Replace returns old value
+        assert (c.wmem_map_insert(dm, 50u32, 5555u32) catch { _ => 0u32 }) == 550u32
+        assert (c.wmem_map_lookup(dm, 50u32) catch { _ => 0u32 }) == 5555u32
+        assert c.u32(dm) == 100u32
+        // Remove puts item on free_list, next insert pops from free_list
+        assert (c.wmem_map_remove(dm, 50u32) catch { _ => 0u32 }) == 5555u32
+        assert !(c.wmem_map_contains(dm, 50u32) catch { _ => true })
+        assert c.u32(dm) == 99u32
+        let fl = c.u32(dm + 24u32)
+        assert c.u32(fl) == 1u32
+        let next_before = c.u32(dm + 20u32)
+        assert (c.wmem_map_insert(dm, 500u32, 5000u32) catch { _ => 999u32 }) == 0u32
+        assert c.u32(fl) == 0u32
+        assert c.u32(dm + 20u32) == next_before // reused item from free_list!
+        assert (c.wmem_map_lookup(dm, 500u32) catch { _ => 0u32 }) == 5000u32
+        assert c.u32(W1B_LOG_COUNT) == 0u32 // ZERO indirect c.call!
+
+        // 2. wmem_str_hash + g_str_equal map
+        let sm = make_wmem_map(mut c, alloc, ws.f.wmem_str_hash, ws.f.g_str_equal) catch { _ => 0u32 }
+        let sk1 = put(mut c, "dns.qry.name")
+        let sk2 = put(mut c, "dns.qry.name")
+        let sk3 = put(mut c, "http.host")
+        assert (c.wmem_map_insert(sm, sk1, 111u32) catch { _ => 1u32 }) == 0u32
+        assert (c.wmem_map_insert(sm, sk3, 222u32) catch { _ => 1u32 }) == 0u32
+        assert (c.wmem_map_lookup(sm, sk2) catch { _ => 0u32 }) == 111u32
+        assert (c.wmem_map_lookup(sm, sk3) catch { _ => 0u32 }) == 222u32
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // 3. Conversation map (epan_conversation_fn + 0 / + 1) with exact OAT hash check
+        let cm = make_wmem_map(mut c, alloc, ws.at.epan_conversation_fn + 0u32, ws.at.epan_conversation_fn + 1u32) catch { _ => 0u32 }
+        let ck1 = make_conv_key(mut c, [192u8, 168u8, 1u8, 10u8], 443u32, [10u8, 0u8, 0u8, 1u8], 54321u32, "eth0", 0x1122334455667788u64, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8], 2u32)
+        let ck2 = make_conv_key(mut c, [192u8, 168u8, 1u8, 10u8], 443u32, [10u8, 0u8, 0u8, 1u8], 54321u32, "eth0", 0x1122334455667788u64, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8], 2u32)
+        let ck_diff = make_conv_key(mut c, [192u8, 168u8, 1u8, 10u8], 444u32, [10u8, 0u8, 0u8, 1u8], 54321u32, "eth0", 0x1122334455667788u64, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8], 2u32)
+        assert (c.wmem_map_insert(cm, ck1, 0xCAFEu32) catch { _ => 1u32 }) == 0u32
+        // Verify stored item hash == expected_conv_oat_hash (0xd85d37d3) * x!
+        let want_hash = 0xd85d37d3u32 * 0x9E3779B1u32
+        let slot = want_hash >> (32u32 - 5u32)
+        let stored_item = c.u32(c.u32(cm + 12u32) + slot * 4u32)
+        assert stored_item != 0u32
+        assert c.u32(stored_item + 12u32) == want_hash
+        assert (c.wmem_map_lookup(cm, ck2) catch { _ => 0u32 }) == 0xCAFEu32
+        assert !(c.wmem_map_contains(cm, ck_diff) catch { _ => true })
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // 4. Custom hash/equal callback fallback (wmem_map arg order: lookup_key, item_key)
+        let custom_m = make_wmem_map(mut c, alloc, W1B_CUSTOM_HASH, W1B_CUSTOM_EQ) catch { _ => 0u32 }
+        assert (c.wmem_map_insert(custom_m, 88u32, 880u32) catch { _ => 1u32 }) == 0u32
+        w1b_log_clear(mut c)
+        assert (c.wmem_map_lookup(custom_m, 88u32) catch { _ => 0u32 }) == 880u32
+        assert c.u32(W1B_LOG_COUNT) == 2u32
+        assert c.u32(W1B_LOG_BASE) == W1B_CUSTOM_HASH
+        assert c.u32(W1B_LOG_BASE + 12u32) == W1B_CUSTOM_EQ && c.u32(W1B_LOG_BASE + 16u32) == 88u32 && c.u32(W1B_LOG_BASE + 20u32) == 88u32
+        assert !c.fault
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: wmem block-fast allocator (alloc, alloc0, free, realloc, free_all, gc)
+// ---------------------------------------------------------------------------
+
+test "w1b wmem block-fast alloc alloc0 free realloc free_all gc and fallbacks" { run_w1b_wmem_test() }
+
+@overflow(wrap)
+priv fn run_w1b_wmem_test() needs { std.test.Asserts } {
+    provide { rt.NoOs, W1bCalls } {
+        let c = new_machine()
+        let alloc = make_block_fast_allocator(mut c)
+        let pd = c.u32(alloc + 28u32)
+        let blk = c.u32(pd)
+        // Pre-poison entire 2 MiB block payload with 0xAA to verify wmem_alloc0 exact zeroing
+        let _ = c.memset(blk + 8u32, 0xAAi32, 65536u32)
+        w1b_log_clear(mut c)
+
+        // size == 0 returns 0
+        assert (c.wmem_alloc(alloc, 0u32) catch { _ => 1u32 }) == 0u32
+        assert (c.wmem_alloc0(alloc, 0u32) catch { _ => 1u32 }) == 0u32
+
+        // wmem_alloc alignment (8 bytes) & chunk length header
+        let sizes: [u32; 14] = [1u32, 2u32, 3u32, 4u32, 7u32, 8u32, 9u32, 15u32, 16u32, 17u32, 31u32, 33u32, 64u32, 129u32]
+        for sz in sizes {
+            let p = c.wmem_alloc(alloc, sz) catch { _ => 0u32 }
+            assert p != 0u32
+            assert (p & 7u32) == 0u32
+            assert c.u32(p - 8u32) == sz
+        }
+        assert c.u32(W1B_LOG_COUNT) == 0u32 // zero indirect calls!
+
+        // wmem_alloc0 exact size zeroing (never over-zeroes padding byte after size when unaligned!)
+        let zsizes: [u32; 20] = [1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32, 15u32, 16u32, 17u32, 31u32, 32u32, 33u32, 63u32, 64u32, 65u32, 127u32, 128u32, 257u32]
+        for sz in zsizes {
+            let p = c.wmem_alloc0(alloc, sz) catch { _ => 0u32 }
+            assert p != 0u32 && (p & 7u32) == 0u32
+            assert c.u32(p - 8u32) == sz
+            for i in 0u32..sz {
+                if c.u8(p + i) != 0u8 { std.test.fail_msg("wmem_alloc0(sz=$sz) byte $i not zero") }
+            }
+            if (sz & 7u32) != 0u32 && sz < 1000u32 {
+                // Next byte in 8-byte alignment slack was 0xAA and must stay 0xAA (proves exact size zeroed!)
+                assert c.u8(p + sz) == 0xAAu8
+            }
+        }
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // wmem_free and wmem_gc on block-fast are zero-call no-ops
+        let p_test = c.wmem_alloc(alloc, 20u32) catch { _ => 0u32 }
+        for i in 0u32..20u32 { c.set_u8(p_test + i, (i + 10u32).to_u8()) }
+        c.wmem_free(alloc, p_test) catch { _ => {} }
+        c.wmem_gc(alloc) catch { _ => {} }
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // wmem_realloc shrink & same-size return same ptr; grow copies exact old_len bytes
+        let p_same = c.wmem_realloc(alloc, p_test, 20u32) catch { _ => 0u32 }
+        assert p_same == p_test
+        let p_shrink = c.wmem_realloc(alloc, p_test, 10u32) catch { _ => 0u32 }
+        assert p_shrink == p_test
+        let p_grow = c.wmem_realloc(alloc, p_test, 64u32) catch { _ => 0u32 }
+        assert p_grow != p_test && p_grow != 0u32
+        assert c.u32(p_grow - 8u32) == 64u32
+        for i in 0u32..20u32 { assert c.u8(p_grow + i) == (i + 10u32).to_u8() }
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // wmem_realloc with ptr == 0 -> alloc; size == 0 -> free & return 0
+        let p_r0 = c.wmem_realloc(alloc, 0u32, 32u32) catch { _ => 0u32 }
+        assert p_r0 != 0u32 && c.u32(p_r0 - 8u32) == 32u32
+        assert (c.wmem_realloc(alloc, p_r0, 0u32) catch { _ => 1u32 }) == 0u32
+        assert c.u32(W1B_LOG_COUNT) == 0u32
+
+        // Block-wrap triggers fallback to c.call(BF_ALLOC, [pd, size])
+        w1b_log_clear(mut c)
+        let p_big = c.wmem_alloc(alloc, 2097136u32) catch { _ => 0u32 }
+        assert p_big != 0u32
+        assert c.u32(W1B_LOG_COUNT) == 1u32
+        assert c.u32(W1B_LOG_BASE) == ws.at.wsutil_wmem_wmem_allocator_block_fast_fn
+
+        // Jumbo allocation (size > 2097136) triggers fallback to c.call(BF_ALLOC)
+        w1b_log_clear(mut c)
+        let p_jumbo = c.wmem_alloc(alloc, 2097137u32) catch { _ => 0u32 }
+        assert p_jumbo != 0u32
+        assert c.u32(p_jumbo - 8u32) == 0xFFFFFFFFu32
+        assert c.u32(W1B_LOG_COUNT) == 1u32
+        // Jumbo realloc MUST fall back to c.call(BF_REALLOC)
+        w1b_log_clear(mut c)
+        let p_jre = c.wmem_realloc(alloc, p_jumbo, 2097200u32) catch { _ => 0u32 }
+        assert p_jre != 0u32
+        assert c.u32(W1B_LOG_COUNT) == 1u32
+        assert c.u32(W1B_LOG_BASE) == ws.at.wsutil_wmem_wmem_allocator_block_fast_fn + 1u32
+
+        // wmem_free_all resets first block pos to 8 and clears jumbo_list
+        c.wmem_free_all(alloc) catch { _ => {} }
+        let head_blk = c.u32(pd)
+        assert head_blk != 0u32
+        assert c.i32(head_blk + 4u32) == 8i32
+        assert c.u32(head_blk) == 0u32
+        assert c.u32(pd + 4u32) == 0u32
+
+        // Non-block-fast allocator (e.g. WIRESHARK_DEBUG_WMEM_OVERRIDE=simple/strict) ALWAYS falls back to c.call
+        let other = c.malloc(40u32)
+        c.set_u32(other, W1B_OTHER_ALLOC)
+        c.set_u32(other + 4u32, W1B_OTHER_FREE)
+        c.set_u32(other + 8u32, W1B_OTHER_REALLOC)
+        c.set_u32(other + 12u32, W1B_OTHER_FREE_ALL)
+        c.set_u32(other + 16u32, W1B_OTHER_GC)
+        c.set_u32(other + 24u32, 0u32)
+        c.set_u32(other + 28u32, 0x1111u32)
+        w1b_log_clear(mut c)
+        let op = c.wmem_alloc(other, 32u32) catch { _ => 0u32 }
+        assert op != 0u32
+        let op2 = c.wmem_realloc(other, op, 64u32) catch { _ => 0u32 }
+        assert op2 != 0u32
+        c.wmem_free(other, op2) catch { _ => {} }
+        c.wmem_gc(other) catch { _ => {} }
+        c.wmem_free_all(other) catch { _ => {} }
+        assert c.u32(W1B_LOG_COUNT) == 5u32
+        assert c.u32(W1B_LOG_BASE + 0u32) == W1B_OTHER_ALLOC
+        assert c.u32(W1B_LOG_BASE + 12u32) == W1B_OTHER_REALLOC
+        assert c.u32(W1B_LOG_BASE + 24u32) == W1B_OTHER_FREE
+        assert c.u32(W1B_LOG_BASE + 36u32) == W1B_OTHER_GC
+        assert c.u32(W1B_LOG_BASE + 48u32) == W1B_OTHER_FREE_ALL
+        assert !c.fault
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: glib_fast (g_ascii_*, g_atomic_ref_count_*, g_get_monotonic_time*, strto*ll)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ref_ascii_strcasecmp(c: rt.Cx, s1_0: u32, s2_0: u32) -> i32 {
+    let s1 = s1_0
+    let s2 = s2_0
+    while c.u8(s1) != 0u8 && c.u8(s2) != 0u8 {
+        let a = c.u8(s1)
+        let b = c.u8(s2)
+        let c1 = (if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }).to_i32()
+        let c2 = (if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }).to_i32()
+        if c1 != c2 { return c1 - c2 }
+        s1 += 1u32
+        s2 += 1u32
+    }
+    c.u8(s1).to_i32() - c.u8(s2).to_i32()
+}
+
+@overflow(wrap)
+priv fn ref_ascii_strncasecmp(c: rt.Cx, s1_0: u32, s2_0: u32, n0: u32) -> i32 {
+    let s1 = s1_0
+    let s2 = s2_0
+    let n = n0
+    while n != 0u32 && c.u8(s1) != 0u8 && c.u8(s2) != 0u8 {
+        n -= 1u32
+        let a = c.u8(s1)
+        let b = c.u8(s2)
+        let c1 = (if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }).to_i32()
+        let c2 = (if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }).to_i32()
+        if c1 != c2 { return c1 - c2 }
+        s1 += 1u32
+        s2 += 1u32
+    }
+    if n != 0u32 { c.u8(s1).to_i32() - c.u8(s2).to_i32() } else { 0i32 }
+}
+
+test "w1b glib_fast ascii case compare strdown refcount clock and strtoll" {
+    provide { std.sys.Host, rt.System, W1bCalls } { run_w1b_glib_fast_test() }
+}
+
+@overflow(wrap)
+priv fn run_w1b_glib_fast_test() needs { rt.World, std.test.Asserts } {
+    let c = new_machine()
+
+        // 1. g_ascii_tolower / g_ascii_toupper over all 256 byte values
+        for i in 0u32..256u32 {
+            let b = i.to_u8()
+            let lo_want = if i >= 65u32 && i <= 90u32 { (i + 32u32).to_u8().to_i8() } else { b.to_i8() }
+            let hi_want = if i >= 97u32 && i <= 122u32 { (i - 32u32).to_u8().to_i8() } else { b.to_i8() }
+            assert (c.g_ascii_tolower(b.to_i8()) catch { _ => 0i8 }) == lo_want
+            assert (c.g_ascii_toupper(b.to_i8()) catch { _ => 0i8 }) == hi_want
+        }
+
+        // 2. g_ascii_strcasecmp / g_ascii_strncasecmp critical edge cases
+        let e_empty = put(mut c, "")
+        let e_A = put(mut c, "A")
+        let e_a = put(mut c, "a")
+        // Raw unsigned diff on NUL stop (MUST be +65 / -65, NOT +97 / -97!)
+        assert (c.g_ascii_strcasecmp(e_A, e_empty) catch { _ => 0i32 }) == 65i32
+        assert (c.g_ascii_strcasecmp(e_empty, e_A) catch { _ => 0i32 }) == -65i32
+        assert (c.g_ascii_strncasecmp(e_A, e_empty, 1u32) catch { _ => 0i32 }) == 65i32
+        assert (c.g_ascii_strncasecmp(e_a, e_A, 1u32) catch { _ => 99i32 }) == 0i32
+        assert (c.g_ascii_strncasecmp(e_A, e_empty, 0u32) catch { _ => 99i32 }) == 0i32
+        // NEON loop NUL stop (past byte 16!) MUST return raw unsigned +65 / -65!
+        let long_base = put(mut c, "0123456789abcdef0123456789abcdef")
+        let long_plus_A = put(mut c, "0123456789ABCDEF0123456789abcdefA")
+        assert (c.g_ascii_strcasecmp(long_plus_A, long_base) catch { _ => 0i32 }) == 65i32
+        assert (c.g_ascii_strcasecmp(long_base, long_plus_A) catch { _ => 0i32 }) == -65i32
+        assert (c.g_ascii_strncasecmp(long_plus_A, long_base, 32u32) catch { _ => 99i32 }) == 0i32
+        assert (c.g_ascii_strncasecmp(long_plus_A, long_base, 33u32) catch { _ => 0i32 }) == 65i32
+        // High-bit bytes >= 0x80 MUST NOT case-fold
+        let hi1 = put_raw(mut c, [0x41u8, 0xC0u8, 0xFFu8])
+        let hi2 = put_raw(mut c, [0x61u8, 0xE0u8, 0xFFu8])
+        assert (c.g_ascii_strcasecmp(hi1, hi2) catch { _ => 0i32 }) == (0xC0i32 - 0xE0i32)
+        // NULL args return 0 cleanly
+        assert (c.g_ascii_strcasecmp(0u32, e_a) catch { _ => 99i32 }) == 0i32
+        assert (c.g_ascii_strcasecmp(e_a, 0u32) catch { _ => 99i32 }) == 0i32
+        assert (c.g_ascii_strncasecmp(0u32, e_a, 5u32) catch { _ => 99i32 }) == 0i32
+        // Differential sweep across lengths 0..64 and differing positions
+        let b1 = c.malloc(80u32)
+        let b2 = c.malloc(80u32)
+        for len in [0u32, 1u32, 2u32, 7u32, 8u32, 15u32, 16u32, 17u32, 31u32, 32u32, 33u32, 48u32, 63u32, 64u32] {
+            for i in 0u32..len {
+                let ch = (65u32 + (i % 26u32)).to_u8()
+                c.set_u8(b1 + i, ch)
+                c.set_u8(b2 + i, if (i & 1u32) == 0u32 { ch + 32u8 } else { ch })
+            }
+            c.set_u8(b1 + len, 0u8)
+            c.set_u8(b2 + len, 0u8)
+            assert (c.g_ascii_strcasecmp(b1, b2) catch { _ => 99i32 }) == 0i32
+            if len > 0u32 {
+                // Perturb last byte with '[' (91), 'Z' (90), 0x80, or NUL
+                for repl in [0u8, 64u8, 90u8, 91u8, 96u8, 123u8, 0x80u8, 0xFFu8] {
+                    c.set_u8(b2 + len - 1u32, repl)
+                    let want = ref_ascii_strcasecmp(c, b1, b2)
+                    let got = c.g_ascii_strcasecmp(b1, b2) catch { _ => 9999i32 }
+                    if got != want { std.test.fail_msg("strcasecmp diff len=$len repl=$repl got=$got want=$want") }
+                    for nlim in [0u32, 1u32, len - 1u32, len, len + 5u32] {
+                        let want_n = ref_ascii_strncasecmp(c, b1, b2, nlim)
+                        let got_n = c.g_ascii_strncasecmp(b1, b2, nlim) catch { _ => 9999i32 }
+                        if got_n != want_n { std.test.fail_msg("strncasecmp diff len=$len repl=$repl n=$nlim got=$got_n want=$want_n") }
+                    }
+                }
+            }
+        }
+
+        // 3. g_ascii_strdown (single-pass, len < 0 and len >= 0 with zero padding, high-bit untouched)
+        let up = put(mut c, "HeLLo-WORLD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_[@\\`{]!")
+        let dn = c.g_ascii_strdown(up, -1i32) catch { _ => 0u32 }
+        assert dn != 0u32
+        assert get(c, dn) == "hello-world_0123456789_abcdefghijklmnopqrstuvwxyz_[@\\`{]!"
+        let dn5 = c.g_ascii_strdown(up, 5i32) catch { _ => 0u32 }
+        assert get(c, dn5) == "hello"
+        let short_up = put(mut c, "AB")
+        let dn_pad = c.g_ascii_strdown(short_up, 24i32) catch { _ => 0u32 }
+        assert c.u8(dn_pad) == 'a' && c.u8(dn_pad + 1u32) == 'b'
+        for k in 2u32..25u32 { assert c.u8(dn_pad + k) == 0u8 }
+        assert (c.g_ascii_strdown(0u32, -1i32) catch { _ => 1u32 }) == 0u32
+
+        // 4. g_atomic_ref_count_{init,inc,dec}
+        let arc = c.malloc(4u32)
+        c.g_atomic_ref_count_init(arc) catch { _ => {} }
+        assert c.i32(arc) == 1i32
+        c.g_atomic_ref_count_inc(arc) catch { _ => {} }
+        assert c.i32(arc) == 2i32
+        c.g_atomic_ref_count_inc(arc) catch { _ => {} }
+        assert c.i32(arc) == 3i32
+        assert (c.g_atomic_ref_count_dec(arc) catch { _ => -1i32 }) == 0i32
+        assert c.i32(arc) == 2i32
+        assert (c.g_atomic_ref_count_dec(arc) catch { _ => -1i32 }) == 0i32
+        assert c.i32(arc) == 1i32
+        assert (c.g_atomic_ref_count_dec(arc) catch { _ => -1i32 }) == 1i32
+        assert c.i32(arc) == 0i32
+
+        // 5. g_get_monotonic_time & g_get_monotonic_time_ns (real host monotonic clock)
+        let t1_ns = c.g_get_monotonic_time_ns() catch { _ => 0u64 }
+        let t_us = c.g_get_monotonic_time() catch { _ => 0i64 }
+        let t2_ns = c.g_get_monotonic_time_ns() catch { _ => 0u64 }
+        assert t1_ns > 0u64 && t2_ns >= t1_ns
+        assert t_us >= (t1_ns / 1000u64).to_i64() && t_us <= (t2_ns / 1000u64).to_i64()
+
+        // 6. g_ascii_strtoull & g_ascii_strtoll (bypasses get_C_locale, clears errno)
+        let ep = c.malloc(4u32)
+        c.set_errno(rt.ENOENT)
+        let ns1 = put(mut c, "  18446744073709551615xyz")
+        assert (c.g_ascii_strtoull(ns1, ep, 10u32) catch { _ => 0u64 }) == 0xFFFFFFFFFFFFFFFFu64
+        assert c.errno() == 0i32
+        assert c.u32(ep) == ns1 + 22u32
+
+        c.set_errno(rt.ENOENT)
+        let ns_hex = put(mut c, "0xdeadbeef!")
+        assert (c.g_ascii_strtoull(ns_hex, ep, 0u32) catch { _ => 0u64 }) == 0xDEADBEEFu64
+        assert c.errno() == 0i32
+        assert c.u32(ep) == ns_hex + 10u32
+
+        c.set_errno(0i32)
+        let ns_over = put(mut c, "99999999999999999999999999")
+        assert (c.g_ascii_strtoull(ns_over, ep, 10u32) catch { _ => 0u64 }) == 0xFFFFFFFFFFFFFFFFu64
+        assert c.errno() == rt.ERANGE
+
+        c.set_errno(rt.ENOENT)
+        let ns_neg = put(mut c, " -9223372036854775808end")
+        assert (c.g_ascii_strtoll(ns_neg, ep, 10u32) catch { _ => 0i64 }) == -9223372036854775808i64
+        assert c.errno() == 0i32
+        assert c.u32(ep) == ns_neg + 21u32
+
+        c.set_errno(0i32)
+        let ns_bad = put(mut c, "nope")
+        assert (c.g_ascii_strtoll(ns_bad, ep, 10u32) catch { _ => 1i64 }) == 0i64
+        assert c.u32(ep) == ns_bad
+    assert c.errno() == rt.EINVAL
+    assert !c.fault
+}

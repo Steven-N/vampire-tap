@@ -1,0 +1,413 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// How the four Bluetooth windows count. From Wireshark's ui/qt/bluetooth_att_server_attributes_dialog.cpp,
+//     bluetooth_devices_dialog.cpp, bluetooth_device_dialog.cpp and bluetooth_hci_summary_dialog.cpp,
+//   Copyright 2015 Michal Labedzki for Tieto Corporation
+//
+// The tape gives [[BtNote]]s, in the order of the packets. Nothing here knows the library, so it is tested below.
+
+namespace vamptap.desk
+
+/// What a tap said about a packet. The meaning of `n` depends on the window:
+/// attributes: handle, kind (0 a service, 1 a characteristic, 2 other), service, characteristic, uuid of 16 bits;
+/// devices: kind, the interface, the adapter; HCI: kind, ogf, ocf, event, subevent, status, reason, hardware error, adapter.
+pub struct BtNote {
+    frame: u32
+    n: [u32; 9]
+    /// Attributes: uuid, its name, the device. Devices: address, maker, and the texts of what is said. HCI: the name.
+    texts: Vec<str>
+    /// Devices: it is the adapter of this computer.
+    own: bool = false
+}
+
+// ----------------------------------------------------------------------------
+// Attributes of ATT servers
+// ----------------------------------------------------------------------------
+
+pub struct BtAttribute { frame: u32, handle: u32, uuid: str, name: str, above: Option<u64> = .None, place: u64 = 0, under: Vec<u64> = [] }
+
+/// A tree: which are at the top, all of them, and the topmost one with a handle.
+pub struct BtAttributes { tops: Vec<u64>, all: Vec<BtAttribute>, first: std.Map<u32, u64> }
+
+/// `once`: an attribute that is there with the same words is not listed again.
+pub fn bt_attributes(notes: [BtNote], once: bool) -> BtAttributes {
+    let t = BtAttributes { tops: [], all: [], first: std.Map.new() }
+    for x in notes {
+        let handle = x.n[0]
+        // As in Wireshark, the first one with that handle speaks for all.
+        if once && t.first.lookup(handle) is .Some(i) && t.all[i].uuid == x.texts[0] && t.all[i].name == x.texts[1] { continue }
+        let above: Option<u64> = .None
+        if x.n[1] != 0 {
+            // Parts of a service, or of a characteristic. Without the one it belongs to it is left out: that comes later.
+            let part = x.n[4] == 0x2802 || x.n[4] == 0x2803
+            above = t.first.lookup(if part { x.n[2] } else { x.n[3] })
+            if above is .None { continue }
+        }
+        let at = t.all.len()
+        let place = if above is .Some(i) { t.all[i].under.len() } else { t.tops.len() }
+        t.all.push(BtAttribute { frame: x.frame, handle, uuid: x.texts[0].clone(), name: x.texts[1].clone(), above, place })
+        if above is .Some(i) { t.all[i].under.push(at) } else { t.tops.push(at) }
+        let first = if t.first.lookup(handle) is .Some(i) { t.path(at) < t.path(i) } else { true }
+        if first { let _ = t.first.insert(handle, at) }
+    }
+    t
+}
+/// Where it stands: its place among its brothers, and before that the places of those above it.
+priv fn BtAttributes.path(t: BtAttributes, i: u64) -> str {
+    let a = t.all[i]
+    let own = "${1000000000 + a.place}"
+    if a.above is .Some(k) { "${t.path(k)}$own" } else { own }
+}
+
+// ----------------------------------------------------------------------------
+// Devices
+// ----------------------------------------------------------------------------
+
+// As `enum bluetooth_device_type` has them.
+pub const BT_ADDRESS: u32 = 0
+pub const BT_NAME: u32 = 1
+pub const BT_OWN: u32 = 2
+pub const BT_LOCAL_VERSION: u32 = 3
+pub const BT_REMOTE_VERSION: u32 = 4
+pub const BT_RESET: u32 = 5
+
+/// What a row of the devices says: address, maker, name, LMP version and subversion, manufacturer, HCI version and revision.
+pub struct BtDevice { frame: u32, face: u32, adapter: u32, own: bool, says: [str; 8] }
+
+/// `steps`: a row for each thing that was learned, instead of one for each device.
+pub fn bt_devices(notes: [BtNote], steps: bool) -> Vec<BtDevice> {
+    let out: Vec<BtDevice> = []
+    // The first row with an address, and the first of each own adapter.
+    let by: std.Map<str, u64> = std.Map.new()
+    for x in notes {
+        let address = x.texts[0].clone()
+        let at: Option<u64> = .None
+        if !steps {
+            if !address.is_empty() { at = by.lookup(address) }
+            if x.own && by.lookup("${x.n[1]} ${x.n[2]}") is .Some(k) { at = .Some(if at is .Some(i) && i < k { i } else { k }) }
+        }
+        let i = at ?? out.len()
+        if at is .None { out.push(BtDevice { frame: x.frame, face: x.n[1], adapter: x.n[2], own: x.own, says: [address.clone(), x.texts[1].clone(), "", "", "", "", "", ""] }) }
+        match x.n[0] {
+            BT_OWN => { out[i].own = true }
+            BT_ADDRESS => {
+                let old = out[i].says[0].clone()
+                out[i].says[0] = address.clone()
+                out[i].says[1] = x.texts[1].clone()
+                // The old address finds the next row that has it.
+                if !steps && old != address && by.lookup(old) is .Some(k) && k == i {
+                    let _ = by.remove(old)
+                    for j in 0u64..out.len() { if out[j].says[0] == old { let _ = by.insert(old, j); break } }
+                }
+            }
+            BT_NAME => { out[i].says[2] = x.texts[2].clone() }
+            // LMP version, subversion, maker, HCI version, revision.
+            BT_LOCAL_VERSION => { for k in 0u64..5 { out[i].says[3 + k] = x.texts[2 + k].clone() } }
+            BT_REMOTE_VERSION => { for k in 0u64..3 { out[i].says[3 + k] = x.texts[2 + k].clone() } }
+            _ => {}
+        }
+        if !steps {
+            if !out[i].says[0].is_empty() { bt_earlier(mut by, out[i].says[0], i) }
+            if out[i].own { bt_earlier(mut by, "${out[i].face} ${out[i].adapter}", i) }
+        }
+    }
+    out
+}
+priv fn bt_earlier(mut by: std.Map<str, u64>, name: str, i: u64) { if !(by.lookup(name) is .Some(k) && k <= i) { let _ = by.insert(name.clone(), i) } }
+
+// ----------------------------------------------------------------------------
+// One device
+// ----------------------------------------------------------------------------
+
+/// The lines of the window, and which one a kind of note speaks of: its texts from the third on belong to these.
+pub const BT_LINES: [str; 24] = [
+    "BD_ADDR", "OUI", "Name", "Class of Device", "LMP Version", "LMP Subversion", "Manufacturer", "HCI Version", "HCI Revision", "Scan", "Authentication", "Encryption"
+    "ACL MTU", "ACL Total Packets", "SCO MTU", "SCO Total Packets", "LE ACL MTU", "LE ACL Total Packets", "LE ISO MTU", "LE ISO Total Packets", "Inquiry Mode", "Page Timeout"
+    "Simple Pairing Mode", "Voice Setting"
+]
+/// Which line the texts of a note belong to, from its third text on, by its kind. 255: it has fewer.
+priv const BT_SAYS: [[u8; 5]; 16] = [
+    [255, 255, 255, 255, 255], [2, 255, 255, 255, 255], [255, 255, 255, 255, 255], [4, 5, 6, 7, 8], [4, 5, 6, 255, 255], [255, 255, 255, 255, 255]
+    [9, 255, 255, 255, 255], [23, 255, 255, 255, 255], [10, 255, 255, 255, 255], [11, 255, 255, 255, 255], [3, 255, 255, 255, 255], [22, 255, 255, 255, 255]
+    [21, 255, 255, 255, 255], [20, 255, 255, 255, 255], [12, 13, 14, 15, 255], [16, 17, 18, 19, 255]
+]
+
+/// A line: what it says, how often that changed (below 0: it was never set), the packet of the last change.
+pub struct BtFact { value: str = "", changes: i64 = -1, frame: u32 = 0 }
+pub struct BtOne { facts: Vec<BtFact>, changes: u64 = 0 }
+
+/// What is known about one device: that with an address, or an own adapter.
+pub fn bt_one(notes: [BtNote], address: str, own: bool, face: u32, adapter: u32) -> BtOne {
+    let d = BtOne { facts: [] }
+    for _ in 0u64..24 { d.facts.push(BtFact {}) }
+    for x in notes {
+        let known = !x.texts[0].is_empty()
+        if x.own { if !own || x.n[1] != face || x.n[2] != adapter { continue } } else if !known || x.texts[0] != address { continue }
+        if known { d.says(0, x.texts[0], x.frame); d.says(1, x.texts[1], x.frame) }
+        if x.n[0] == BT_RESET {
+            for f in mut d.facts {
+                if f.frame == 0 { f.frame = x.frame }
+                if f.changes >= 0 { f.frame = x.frame }
+                f.changes += 1
+                f.value = ""
+            }
+            d.changes += 1
+            continue
+        }
+        for k in 2u64..x.texts.len() { d.says(BT_SAYS[x.n[0]][k - 2].to_u64(), x.texts[k], x.frame) }
+    }
+    d
+}
+priv fn BtOne.says(mut d: BtOne, line: u64, value: str, frame: u32) {
+    if d.facts[line].frame == 0 { d.facts[line].frame = frame }
+    if d.facts[line].value == value { return }
+    d.facts[line].value = value.clone()
+    if d.facts[line].changes < 0 { d.facts[line].changes = 0; return }
+    d.facts[line].changes += 1
+    d.facts[line].frame = frame
+    d.changes += 1
+}
+
+// ----------------------------------------------------------------------------
+// Commands, events, errors and reasons
+// ----------------------------------------------------------------------------
+
+/// The branches of the summary. The first nine are the kinds of commands, named by their OGF.
+pub const BT_BRANCHES: [(str, u32); 14] = [
+    ("Link Control Commands", 0x01), ("Link Policy Commands", 0x02), ("Controller & Baseband Commands", 0x03), ("Informational Parameters", 0x04), ("Status Parameters", 0x05)
+    ("Testing Commands", 0x06), ("LE Controller Commands", 0x08), ("Bluetooth Logo Testing Commands", 0x3E), ("Vendor-Specific Commands", 0x3F), ("Unknown OGF", 0), ("Events", 0), ("Status", 0), ("Reason", 0)
+    ("Hardware Errors", 0)
+]
+// The columns between the name and the number. -1 in one of them: it is empty.
+pub const BT_OGF: u64 = 0
+pub const BT_OCF: u64 = 1
+pub const BT_OPCODE: u64 = 2
+pub const BT_EVENT: u64 = 3
+pub const BT_SUBEVENT: u64 = 4
+pub const BT_STATUS: u64 = 5
+pub const BT_REASON: u64 = 6
+pub const BT_HARDWARE: u64 = 7
+/// Added to a status that says how many commands wait, which is written as a plain number.
+pub const BT_PENDING: i32 = 0x1000
+
+/// `count` below 0: none is shown. A packet has a frame and nothing below it.
+pub struct BtLine { name: str, n: [i32; 8], count: i64, frame: u32 = 0, under: Vec<u64> = [] }
+/// `all` begins with the branches.
+pub struct BtSummary { all: Vec<BtLine> }
+
+priv const BT_BLANK: [i32; 8] = [-1, -1, -1, -1, -1, -1, -1, -1]
+
+fn bt_summary(notes: [BtNote]) -> BtSummary {
+    let t = BtSummary { all: [] }
+    for (name, ogf) in BT_BRANCHES {
+        let n = BT_BLANK
+        if ogf != 0 { n[BT_OGF] = ogf.to_i32() }
+        t.all.push(BtLine { name: name.clone(), n, count: 0 })
+    }
+    for x in notes { t.add(x) }
+    t
+}
+
+/// The line of a branch with this in a column.
+priv fn BtSummary.find(t: BtSummary, branch: u64, column: u64, n: i32) -> Option<u64> {
+    for k in t.all[branch].under { if t.all[k].n[column] == n { return .Some(k) } }
+    .None
+}
+priv fn BtSummary.put(mut t: BtSummary, under: u64, move line: BtLine) -> u64 {
+    let at = t.all.len()
+    t.all.push(move line)
+    t.all[under].under.push(at)
+    at
+}
+/// A new line, among its brothers in the order of a column; what is empty comes first.
+priv fn BtSummary.put_in_order(mut t: BtSummary, under: u64, column: u64, move line: BtLine) -> u64 {
+    let n = line.n[column]
+    let at = t.put(under, move line)
+    let k = t.all[under].under.len() - 1
+    while k > 0 && t.all[t.all[under].under[k - 1]].n[column] > n {
+        t.all[under].under[k] = t.all[under].under[k - 1]
+        k -= 1
+    }
+    t.all[under].under[k] = at
+    at
+}
+
+priv fn BtSummary.add(mut t: BtSummary, x: BtNote) {
+    let name: str = if x.texts[0].is_empty() { "Unknown" } else { x.texts[0].clone() }
+    let named = !x.texts[0].is_empty()
+    let frame = "Frame ${x.frame}"
+    let event = x.n[3].to_i32()
+    match x.n[0] {
+        // A command, or an event that answers one; 4 and 5 are the same from a vendor's dissector, which only knows the name better.
+        0 | 1 | 4 | 5 => {
+            let branch: u64 = 9
+            for k in 0u64..9 { if BT_BRANCHES[k].1 == x.n[1] { branch = k } }
+            let n = BT_BLANK
+            n[BT_OGF] = x.n[1].to_i32()
+            n[BT_OCF] = x.n[2].to_i32()
+            n[BT_OPCODE] = ((x.n[1] << 10) | x.n[2]).to_i32()
+            let i = 0u64
+            if t.find(branch, BT_OPCODE, n[BT_OPCODE]) is .Some(k) {
+                i = k
+                if x.n[0] == 4 && named { t.all[i].name = move name; t.all[i].count -= 1 }
+            } else {
+                i = t.put_in_order(branch, BT_OPCODE, BtLine { name, n, count: if x.n[0] == 0 { 0 } else { 1 } })
+                t.all[branch].count += 1
+            }
+            if x.n[0] == 0 || x.n[0] == 4 { t.all[i].count += 1 }
+            if x.n[0] > 1 { return }
+            if x.n[0] == 1 { n[BT_EVENT] = event }
+            let _ = t.put(i, BtLine { name: frame, n, count: -1, frame: x.frame })
+        }
+        2 | 6 => {
+            let i = 0u64
+            let n = BT_BLANK
+            n[BT_EVENT] = event
+            if t.find(10, BT_EVENT, event) is .Some(k) {
+                i = k
+                if x.n[0] == 6 && named { t.all[i].name = move name }
+            } else {
+                i = t.put_in_order(10, BT_EVENT, BtLine { name, n, count: 0 })
+                t.all[10].count += 1
+            }
+            if x.n[0] == 6 { return }
+            t.all[i].count += 1
+            // An LE Meta event is unknown until its subevent is told, which comes next.
+            if event == 0x3E { i = t.put_in_order(i, BT_SUBEVENT, BtLine { name: "Unknown", n: BT_BLANK, count: 1 }) }
+            let _ = t.put(i, BtLine { name: frame, n, count: -1, frame: x.frame })
+        }
+        3 => {
+            let .Some(meta) = t.find(10, BT_EVENT, event) else { return }
+            let n = BT_BLANK
+            n[BT_SUBEVENT] = x.n[4].to_i32()
+            let i = 0u64
+            if t.find(meta, BT_SUBEVENT, n[BT_SUBEVENT]) is .Some(k) { i = k; t.all[i].count += 1 } else {
+                i = t.put_in_order(meta, BT_SUBEVENT, BtLine { name: x.texts[0].clone(), n, count: 1 })
+                t.all[meta].count += 1
+            }
+            n[BT_EVENT] = event
+            let _ = t.put(i, BtLine { name: frame.clone(), n, count: -1, frame: x.frame })
+            // Now it is known. Wireshark looks no further than the first unknown one, so after a subevent that nobody told
+            // all later ones are there twice; here the right one goes, which is among the last.
+            let p = t.all[meta].under.len()
+            while p > 0 {
+                p -= 1
+                let u = t.all[meta].under[p]
+                if t.all[u].n[BT_SUBEVENT] >= 0 { continue }
+                if t.all[u].under.len() == 1 && t.all[t.all[u].under[0]].frame == x.frame {
+                    let _ = t.all[meta].under.remove(p) ?? 0
+                    t.all[meta].count -= 1
+                    break
+                }
+            }
+        }
+        7 | 8 | 9 | 10 => {
+            let (branch, column) = match x.n[0] { 7 | 8 => (11u64, BT_STATUS), 9 => (12u64, BT_REASON), _ => (13u64, BT_HARDWARE) }
+            let n = BT_BLANK
+            n[column] = match x.n[0] { 7 => x.n[5].to_i32(), 8 => BT_PENDING + x.n[5].to_i32(), 9 => x.n[6].to_i32(), _ => x.n[7].to_i32() }
+            let i = 0u64
+            if t.find(branch, column, n[column]) is .Some(k) { i = k } else {
+                let words: str = if x.n[0] == 8 { "Pending" } else if x.n[0] == 10 { "Hardware error ${bt_hex(x.n[7], 2)}" } else { name }
+                i = t.put(branch, BtLine { name: move words, n, count: 0 })
+                t.all[branch].count += 1
+            }
+            t.all[i].count += 1
+            let _ = t.put(i, BtLine { name: frame, n, count: -1, frame: x.frame })
+        }
+        _ => {}
+    }
+}
+
+/// `0x` and at least so many digits.
+pub fn bt_hex(n: u32, digits: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(10)
+    o.push_str("0x")
+    let k = 8u32
+    while k > 0 {
+        k -= 1
+        if k < digits || (n >> (k * 4)) != 0 { o.push_byte(b"0123456789abcdef"[(n >> (k * 4)) & 15]) }
+    }
+    o.into_str_lossy()
+}
+
+// ----------------------------------------------------------------------------
+
+priv fn bt_test(frame: u32, n: [u32; 9], texts: [str], own: bool = false) -> BtNote {
+    let t: Vec<str> = []
+    for x in texts { t.push(x.clone()) }
+    BtNote { frame, n, texts: move t, own }
+}
+
+test "attributes stand below their service and characteristic" {
+    let notes = [
+        // A characteristic before its service is left out.
+        bt_test(1, [3, 1, 1, 3, 0x2803, 0, 0, 0, 0], ["2803", "Characteristic", ""])
+        bt_test(2, [1, 0, 1, 0, 0x2800, 0, 0, 0, 0], ["1800", "Generic Access", ""])
+        bt_test(3, [2, 1, 1, 2, 0x2803, 0, 0, 0, 0], ["2803", "Characteristic", ""])
+        bt_test(4, [3, 2, 1, 2, 0x2A00, 0, 0, 0, 0], ["2a00", "Device Name", ""])
+        bt_test(5, [3, 2, 1, 2, 0x2A00, 0, 0, 0, 0], ["2a00", "Device Name", ""])
+    ]
+    let t = bt_attributes(notes, false)
+    assert t.tops.len() == 1 && t.all.len() == 4 && t.all[1].under.len() == 2 && t.all[2].frame == 4
+    let once = bt_attributes(notes, true)
+    assert once.all.len() == 3 && once.all[once.tops[0]].under.len() == 1
+}
+
+test "a device is one row, or one for each step" {
+    let notes = [
+        bt_test(1, [BT_OWN, 0, 7, 0, 0, 0, 0, 0, 0], ["", ""], true)
+        bt_test(2, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["", "", "lab"], true)
+        bt_test(3, [BT_ADDRESS, 0, 7, 0, 0, 0, 0, 0, 0], ["00:1b:dc:00:00:01", "Vencer"], true)
+        bt_test(4, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["10:20:30:40:50:60", "", "phone"])
+        bt_test(5, [BT_REMOTE_VERSION, 0, 7, 0, 0, 0, 0, 0, 0], ["10:20:30:40:50:60", "", "4.0", "77", "Nokia"])
+        bt_test(6, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["00:1b:dc:00:00:01", "Vencer", "lab 2"])
+    ]
+    let d = bt_devices(notes, false)
+    assert d.len() == 2 && d[0].says[0] == "00:1b:dc:00:00:01" && d[0].says[2] == "lab 2" && d[0].own && !d[1].own
+    assert d[1].says[2] == "phone" && d[1].says[3] == "4.0" && d[1].says[5] == "Nokia" && d[1].frame == 4
+    assert bt_devices(notes, true).len() == 6
+}
+
+test "what is known about one device, and how often it changed" {
+    let notes = [
+        bt_test(1, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["", "", "lab"], true)
+        bt_test(2, [6, 0, 7, 0, 0, 0, 0, 0, 0], ["", "", "Inquiry Scan enabled/Page Scan enabled"], true)
+        bt_test(3, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["", "", "lab"], true)
+        bt_test(4, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["", "", "den"], true)
+        bt_test(5, [BT_RESET, 0, 7, 0, 0, 0, 0, 0, 0], ["", ""], true)
+        bt_test(6, [BT_NAME, 0, 8, 0, 0, 0, 0, 0, 0], ["", "", "another"], true)
+        bt_test(7, [BT_NAME, 0, 7, 0, 0, 0, 0, 0, 0], ["10:20:30:40:50:60", "", "phone"])
+    ]
+    let d = bt_one(notes, "", true, 0, 7)
+    // Renamed once and reset once; the reset counts once more for the whole.
+    assert d.facts[2].value == "" && d.facts[2].changes == 2 && d.facts[2].frame == 5 && d.changes == 2
+    assert d.facts[9].changes == 1 && d.facts[3].changes == 0
+    let p = bt_one(notes, "10:20:30:40:50:60", false, 0, 7)
+    assert p.facts[0].value == "10:20:30:40:50:60" && p.facts[2].value == "phone" && p.changes == 0 && p.facts[2].frame == 7
+}
+
+test "commands, events and errors are counted by kind" {
+    let notes = [
+        bt_test(1, [0, 3, 3, 0, 0, 0, 0, 0, 0], ["Reset"])
+        bt_test(2, [2, 0, 0, 0x0E, 0, 0, 0, 0, 0], ["Command Complete"])
+        bt_test(2, [1, 3, 3, 0x0E, 0, 0, 0, 0, 0], ["Reset"])
+        bt_test(2, [7, 0, 0, 0, 0, 0, 0, 0, 0], ["Success"])
+        bt_test(3, [2, 0, 0, 0x3E, 0, 0, 0, 0, 0], ["LE Meta"])
+        bt_test(3, [3, 0, 0, 0x3E, 2, 0, 0, 0, 0], ["LE Advertising Report"])
+        bt_test(4, [2, 0, 0, 0x3E, 0, 0, 0, 0, 0], ["LE Meta"])
+        bt_test(5, [2, 0, 0, 0x3E, 0, 0, 0, 0, 0], ["LE Meta"])
+        bt_test(5, [3, 0, 0, 0x3E, 1, 0, 0, 0, 0], ["LE Connection Complete"])
+        bt_test(6, [0, 1, 1, 0, 0, 0, 0, 0, 0], ["Inquiry"])
+        bt_test(7, [8, 0, 0, 0, 0, 1, 0, 0, 0], [""])
+        bt_test(8, [10, 0, 0, 0, 0, 0, 0, 5, 0], [""])
+    ]
+    let t = bt_summary(notes)
+    assert t.all[2].count == 1 && t.all[t.all[2].under[0]].count == 1 && t.all[t.all[2].under[0]].under.len() == 2
+    // Two subevents that are known, and packet 4, whose subevent nobody told.
+    let meta = t.all[t.all[10].under[1]]
+    assert t.all[10].count == 2 && meta.name == "LE Meta" && meta.count == 3 && meta.under.len() == 3
+    assert t.all[meta.under[0]].name == "Unknown" && t.all[meta.under[1]].name == "LE Connection Complete"
+    assert t.all[11].count == 2 && t.all[t.all[11].under[1]].name == "Pending" && t.all[t.all[13].under[0]].name == "Hardware error 0x05"
+    assert t.all[0].count == 1 && bt_hex(0x1F, 4) == "0x001f" && bt_hex(0x12345, 4) == "0x12345"
+}

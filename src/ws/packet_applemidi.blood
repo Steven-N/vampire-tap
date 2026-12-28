@@ -1,0 +1,276 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's epan/dissectors/packet-applemidi.c by port/. Do not edit.
+//   packet-applemidi.c
+//   Routines for dissection of Apple network-midi session establishment.
+//   Copyright 2006-2012, Tobias Erichsen <t.erichsen@gmx.de>
+//
+//   Wireshark - Network traffic analyzer
+//   By Gerald Combs <gerald@wireshark.org>
+//   Copyright 1998 Gerald Combs
+//
+//   Copied from packet-data.c, README.developer, and various other files.
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+//
+//
+//   Apple network-midi session establishment is a lightweight protocol for
+//   providing a simple session establishment for MIDI-data sent in the form
+//   of RTP-MIDI (RFC 4695 / 6295).  Peers recognize each other using the
+//   Apple Bonjour scheme with the service-name "_apple-midi._udp", establish
+//   a connection using AppleMIDI (no official name, just an abbreviation)
+//   and then send payload using RTP-MIDI.  The implementation of this
+//   dissector is based on the Apple implementation summary from May 6th, 2005
+//   and the extension from August 13th, 2010.
+//
+//   2010-11-29
+//   - initial version of dissector
+//   2012-02-24
+//   - implemented dynamic payloadtype support to automatically punt
+//   the decoding to the RTP-MIDI dissector via the RTP dissector
+//   - added new bitrate receive limit feature
+//
+//   Here are some links:
+//
+//   http://www.cs.berkeley.edu/~lazzaro/rtpmidi/
+//   https://tools.ietf.org/html/rfc4695
+//   https://tools.ietf.org/html/rfc6925
+
+namespace ws.packet_applemidi
+
+const S: u32 = ws.at.packet_applemidi_ro
+const D: u32 = ws.at.packet_applemidi_rw
+const F: u32 = ws.at.packet_applemidi_fn
+
+const HEURISTIC_DISABLE: u32 = 0
+const PT_UDP: u32 = 3
+const APPLEMIDI_PROTOCOL_SIGNATURE: i32 = 65535
+const APPLEMIDI_COMMAND_INVITATION: i32 = 18766
+const APPLEMIDI_COMMAND_INVITATION_REJECTED: i32 = 20047
+const APPLEMIDI_COMMAND_INVITATION_ACCEPTED: i32 = 20299
+const APPLEMIDI_COMMAND_ENDSESSION: i32 = 16985
+const APPLEMIDI_COMMAND_SYNCHRONIZATION: i32 = 17227
+const APPLEMIDI_COMMAND_RECEIVER_FEEDBACK: i32 = 21075
+const APPLEMIDI_COMMAND_BITRATE_RECEIVE_LIMIT: i32 = 21068
+const COL_PROTOCOL: i32 = 35
+const COL_INFO: i32 = 25
+const ENC_NA: u32 = 0
+const ENC_BIG_ENDIAN: u32 = 0
+const ENC_UTF_8: u32 = 2
+const hf_applemidi_signature: u32 = D + 968
+const hf_applemidi_command: u32 = D + 972
+const hf_applemidi_protocol_version: u32 = D + 976
+const hf_applemidi_token: u32 = D + 980
+const hf_applemidi_ssrc: u32 = D + 984
+const hf_applemidi_name: u32 = D + 988
+const hf_applemidi_count: u32 = D + 992
+const hf_applemidi_padding: u32 = D + 996
+const hf_applemidi_timestamp1: u32 = D + 1000
+const hf_applemidi_timestamp2: u32 = D + 1004
+const hf_applemidi_timestamp3: u32 = D + 1008
+const hf_applemidi_sequence_num: u32 = D + 1012
+const hf_applemidi_rtp_sequence_num: u32 = D + 1016
+const hf_applemidi_rtp_bitrate_limit: u32 = D + 1020
+const hf_applemidi_unknown_data: u32 = D + 1024
+const ett_applemidi: u32 = D + 1036
+const ett_applemidi_seq_num: u32 = D + 1040
+const applemidi_commands: u32 = S + 112
+const proto_applemidi: u32 = D + 0
+const applemidi_handle: u32 = D + 1044
+const rtp_handle: u32 = D + 1048
+const applemidi_unknown_command: u32 = S + 800
+const proto_register_applemidi_hf: u32 = D + 8
+const proto_register_applemidi_ett: u32 = D + 1028
+const fn_dissect_applemidi: u32 = F + 0
+const fn_dissect_applemidi_heur: u32 = F + 1
+
+@overflow(wrap)
+pub fn rt.Cx.proto_register_applemidi(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(proto_applemidi, c.proto_register_protocol(S, S + 36, S + 46)?)  // "Apple Network-MIDI Session Protocol", "AppleMIDI", "applemidi"
+    c.proto_register_field_array(c.i32(proto_applemidi), proto_register_applemidi_hf, 15)?
+    c.proto_register_subtree_array(proto_register_applemidi_ett, 2)?
+    c.set_u32(applemidi_handle, c.register_dissector(S + 46, fn_dissect_applemidi, c.i32(proto_applemidi))?)  // "applemidi"
+}
+
+@overflow(wrap)
+pub fn rt.Cx.proto_reg_handoff_applemidi(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    // If we cannot decode the data it will be RTP-MIDI since the Apple session protocol uses
+    // two ports: the control-port and the MIDI-port.  On both ports an invitation is being sent.
+    // The second port is then used for the RTP-MIDI-data. So if we can't find valid AppleMidi
+    // packets, it will be most likely RTP-MIDI...
+    c.set_u32(rtp_handle, c.find_dissector_add_dependency(S + 748, c.i32(proto_applemidi))?)  // "rtp"
+    c.heur_dissector_add(S + 752, fn_dissect_applemidi_heur, S + 756, S + 776, c.i32(proto_applemidi), HEURISTIC_DISABLE)?  // "udp", "Apple MIDI over UDP", "applemidi_udp"
+}
+
+@overflow(wrap)
+fn dissect_applemidi_common(mut c: rt.Cx, tvb: u32, pinfo: u32, tree: u32, command: u16) needs { rt.World } fails { rt.Thrown } {
+    let ti: u32 = 0
+    let seq_num: u16 = 0
+    let count: u8 = 0
+    let name: u32 = 0
+    let offset: i32 = 0
+    let len: i32 = 0
+    let string_size: i32 = 0
+    let applemidi_tree: u32 = 0
+    let applemidi_tree_seq_num: u32 = 0
+    c.col_set_str(c.u32(pinfo + 4), COL_PROTOCOL, S + 36)?  // "AppleMIDI"
+    c.col_add_str(c.u32(pinfo + 4), COL_INFO, c.val_to_str(c.u32(pinfo + 292), command.to_u32(), applemidi_commands, applemidi_unknown_command)?)?
+    ti = c.proto_tree_add_item(tree, c.i32(proto_applemidi), tvb, 0, -1, ENC_NA)?
+    applemidi_tree = c.proto_item_add_subtree(ti, c.i32(ett_applemidi))?
+    c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_signature), tvb, offset.to_u32(), 2, ENC_BIG_ENDIAN)?
+    offset += 2
+    c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_command), tvb, offset.to_u32(), 2, ENC_BIG_ENDIAN)?
+    offset += 2
+    // the format of packets for "IN", "NO", "OK" and "BY" is identical and contains
+    // the protocol version, a random number generated by the initiator of the session,
+    // the SSRC that is used by the respective sides RTP-entity and optionally the
+    // name of the participant
+    if APPLEMIDI_COMMAND_INVITATION == command.to_i32() || APPLEMIDI_COMMAND_INVITATION_REJECTED == command.to_i32() || APPLEMIDI_COMMAND_INVITATION_ACCEPTED == command.to_i32() || APPLEMIDI_COMMAND_ENDSESSION == command.to_i32() {
+        c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_protocol_version), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+        offset += 4
+        c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_token), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+        offset += 4
+        c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_ssrc), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+        offset += 4
+        len = (c.tvb_reported_length(tvb)? - offset.to_u32()).to_i32()
+        // Name is optional
+        if len > 0 {
+            name = c.tvb_get_string_enc(c.u32(pinfo + 292), tvb, offset.to_u32(), len.to_u32(), 2)?
+            string_size = (c.strlen(name) + 1).to_i32()
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_name), tvb, offset.to_u32(), string_size, ENC_UTF_8)?
+            c.col_append_fstr(c.u32(pinfo + 4), COL_INFO, S + 824, c.va([name.to_u64()]))?  // ": peer = \"%s\""
+            offset += string_size
+        }
+    } else {
+        // the synchronization packet contains three 64bit timestamps,  and a value to define how
+        // many of the timestamps transmitted are valid
+        if APPLEMIDI_COMMAND_SYNCHRONIZATION == command.to_i32() {
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_ssrc), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+            offset += 4
+            count = c.tvb_get_uint8(tvb, offset.to_u32())?
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_count), tvb, offset.to_u32(), 1, ENC_BIG_ENDIAN)?
+            c.col_append_fstr(c.u32(pinfo + 4), COL_INFO, S + 838, c.va([count.to_i32().to_u64()]))?  // ": count = %u"
+            offset += 1
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_padding), tvb, offset.to_u32(), 3, ENC_BIG_ENDIAN)?
+            offset += 3
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_timestamp1), tvb, offset.to_u32(), 8, ENC_BIG_ENDIAN)?
+            offset += 8
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_timestamp2), tvb, offset.to_u32(), 8, ENC_BIG_ENDIAN)?
+            offset += 8
+            c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_timestamp3), tvb, offset.to_u32(), 8, ENC_BIG_ENDIAN)?
+            offset += 8
+        } else {
+            // With the receiver feedback packet, the recipient can tell the sender up to what sequence
+            // number in the RTP-stream the packets have been received; this can be used to shorten the
+            // recovery-journal-section in the RTP-session
+            if APPLEMIDI_COMMAND_RECEIVER_FEEDBACK == command.to_i32() {
+                c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_ssrc), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+                offset += 4
+                ti = c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_sequence_num), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+                // Apple includes a 32bit sequence-number, but the RTP-packet only specifies 16bit.
+                // this subtree and subitem are added to be able to associate the sequence-number
+                // here easier with the one specified in the corresponding RTP-packet
+                applemidi_tree_seq_num = c.proto_item_add_subtree(ti, c.i32(ett_applemidi_seq_num))?
+                seq_num = c.tvb_get_ntohs(tvb, offset.to_u32())?
+                c.proto_tree_add_uint(applemidi_tree_seq_num, c.i32(hf_applemidi_rtp_sequence_num), tvb, offset.to_u32(), 2, seq_num.to_u32())?
+                offset += 4
+                c.col_append_fstr(c.u32(pinfo + 4), COL_INFO, S + 851, c.va([seq_num.to_i32().to_u64()]))?  // ": seq = %u"
+            } else {
+                // With the bitrate receive limit packet, the recipient can tell the sender to limit
+                // the transmission to a certain bitrate.  This is important if the peer is a gateway
+                // to a hardware-device that only supports a certain speed.  Like the MIDI 1.0 DIN-cable
+                // MIDI-implementation which is limited to 31250.
+                if APPLEMIDI_COMMAND_BITRATE_RECEIVE_LIMIT == command.to_i32() {
+                    c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_ssrc), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+                    offset += 4
+                    c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_rtp_bitrate_limit), tvb, offset.to_u32(), 4, ENC_BIG_ENDIAN)?
+                    offset += 4
+                }
+            }
+        }
+    }
+    // If there is any remaining data (possibly because an unknown command was encountered),
+    // we just dump it here
+    len = c.tvb_reported_length_remaining(tvb, offset.to_u32())?.to_i32()
+    if len > 0 {
+        let _ = c.proto_tree_add_item(applemidi_tree, c.i32(hf_applemidi_unknown_data), tvb, offset.to_u32(), len, ENC_NA)?
+    }
+}
+
+@overflow(wrap)
+fn test_applemidi(mut c: rt.Cx, tvb: u32, command_p: u32, conversation_established: bool) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_u16(command_p, 65535)
+    // An applemidi session protocol UDP-packet must start with the "magic value" of 0xffff ...
+    if APPLEMIDI_PROTOCOL_SIGNATURE != c.tvb_get_ntohs(tvb, 0)?.to_i32() {
+        return false
+    }
+    c.set_u16(command_p, c.tvb_get_ntohs(tvb, 2)?)
+    // If the conversation is established (one prior packet with a valid known command)
+    // we won't check the commands anymore - this way we still show new commands
+    // Apple might introduce as "unknown" instead of punting to RTP-dissector
+    if conversation_established {
+        return true
+    }
+    // ... followed by packet-command: "IN", "NO", "OK", "BY", "CK" and "RS" and "RL"
+    if APPLEMIDI_COMMAND_INVITATION == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_INVITATION_REJECTED == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_INVITATION_ACCEPTED == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_ENDSESSION == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_SYNCHRONIZATION == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_RECEIVER_FEEDBACK == c.u16(command_p).to_i32() || APPLEMIDI_COMMAND_BITRATE_RECEIVE_LIMIT == c.u16(command_p).to_i32() {
+        return true
+    }
+    return false
+}
+
+/// If the packet isn't a valid applemidi packet, assume it's an RTP-MIDI packet.
+@overflow(wrap)
+fn dissect_applemidi(mut c: rt.Cx, tvb: u32, pinfo: u32, tree: u32, data: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(2)?
+    let command = fp
+    if test_applemidi(mut c, tvb, command, true)? {
+        dissect_applemidi_common(mut c, tvb, pinfo, tree, c.u16(command))?
+    } else {
+        let _ = c.call_dissector(c.u32(rtp_handle), tvb, pinfo, tree)?
+    }
+    let _r: i32 = c.tvb_captured_length(tvb)?.to_i32()
+    c.leave(fp)
+    return _r
+}
+
+@overflow(wrap)
+fn dissect_applemidi_heur(mut c: rt.Cx, tvb: u32, pinfo: u32, tree: u32, data: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(2)?
+    let command = fp
+    let p_conv: u32 = 0
+    let rtp_dyn_payload: u32 = 0
+    if c.tvb_captured_length(tvb)? < 4 {
+        c.leave(fp)
+        return false
+    }
+    // not enough bytes to check
+    if !test_applemidi(mut c, tvb, command, false)? {
+        c.leave(fp)
+        return false
+    }
+    // set dynamic payload-type 97 which is used by Apple for their RTP-MIDI implementation for this
+    // address/port-tuple to cause RTP-dissector to call the RTP-MIDI-dissector for payload-decoding
+    rtp_dyn_payload = c.rtp_dyn_payload_new()?
+    c.rtp_dyn_payload_insert(rtp_dyn_payload, 97, S + 790, 10000, 1)?  // "rtp-midi"
+    c.rtp_add_address(pinfo, PT_UDP, pinfo + 148, c.u32(pinfo + 204).to_i32(), 0, S + 36, c.u32(pinfo + 12), 0, rtp_dyn_payload)?  // "AppleMIDI"
+    // call dissect_applemidi() from now on for UDP packets on this "connection"
+    // it is important to do this step after calling rtp_add_address, otherwise
+    // all further packets will go directly to the RTP-dissector!
+    p_conv = c.find_or_create_conversation(pinfo)?
+    c.conversation_set_dissector(p_conv, c.u32(applemidi_handle))?
+    // punt to actual decoding
+    dissect_applemidi_common(mut c, tvb, pinfo, tree, c.u16(command))?
+    c.leave(fp)
+    return true
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => dissect_applemidi(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32())?.to_u64()
+        1u32 => rt.int(dissect_applemidi_heur(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32())?).to_u64()
+        _ => c.bad_call()?
+    }
+}

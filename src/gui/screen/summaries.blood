@@ -1,0 +1,270 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Reports in words: Capture File Properties, GSM MAP Summary, MTP3 Summary, Conversation Hash Tables, Compiled Filter Output.
+// Ledger: D-STAT-01 to 04, D-TEL-16 to 19, D-CAP-42 to 43, D-VIEW-18 to 19. Made of: Table, and summaries_paper.blood.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about`: properties, gsm-map, mtp3, hash-tables, or `bpf,FILTER`: a capture filter compiled for the interfaces selected;
+// `bpf` alone takes the filter that each of them has.
+//
+// Follows Wireshark's ui/qt/capture_file_properties_dialog.cpp, gsm_map_summary_dialog.cpp, mtp3_summary_dialog.cpp,
+// conversation_hash_tables_dialog.cpp and compiled_filter_output.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.summaries
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "CaptureFilePropertiesDialog"
+
+@derive(Copy, Eq)
+priv enum What { Properties, GsmMap, Mtp3, Tables, Filter }
+
+pub struct State {
+    what: What
+    report: str
+    /// The sections, as they came. All of the same `rev`.
+    parts: Vec<vamptap.data.Sheet>
+    rev: u64 = 0u64
+    came: bool = false
+    /// What is on show: of the properties the report or the packets, otherwise a hash table or an interface, by its place.
+    tab: u64 = 0u64
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    menu: vamptap.menu.State
+    said: str = ""
+    trouble: str = ""
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Tab { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Copy { text: str }
+}
+
+priv fn bare() -> vamptap.data.Sheet { vamptap.data.Sheet { columns: [], cells: [], keys: [], depth: [], ink: [], frame: [], note: "" } }
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let what: What = if about == "gsm-map" { .GsmMap } else if about == "mtp3" { .Mtp3 } else if about == "hash-tables" { .Tables } else if about.starts_with("bpf") { .Filter } else { .Properties }
+    let (report, title) = match what { .Properties => ("properties", "Capture File Properties"), .GsmMap => ("gsm_map,summary", "GSM MAP Summary"), .Mtp3 => ("mtp3,summary", "MTP3 Summary"), .Tables => ("hash-tables", "Conversation Hash Tables"), .Filter => (about.clone(), "Compiled Filter Output") }
+    let t = vamptap.table.Table.new()
+    t.go_on_pick = true
+    t.title = title.clone()
+    t.file = here.file.clone()
+    t.wide = if what == .Properties { "comment" } else { "" }
+    let s = State { what, report: report.clone(), parts: [], sheet: bare(), table: move t, menu: vamptap.menu.State.new() }
+    s.fit(here.w, here.h)
+    let o = vamptap.windows.Opened { state: move s, title, w: if what == .Tables { 900.0 } else { 760.0 }, h: if what == .Filter { 480.0 } else { 680.0 }, report }
+    if what == .Filter { o.about = if about.len() > 4u64 { about[4u64..about.len()].clone() } else { "" } }
+    o
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.table.sized(w, vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.LINE_H - vamptap.window.FOOT_H, 60.0)) }
+
+/// The comments of packets, which have a list of their own.
+priv fn State.packets(s: State) -> Option<u64> { if s.what == .Properties { for k in 0u64..s.parts.len() { if s.parts[k].note == vamptap.desk.PACKETS { return .Some(k) } } }; .None }
+
+/// `NAME<tab>FILTER<tab>!`, of a compiled filter.
+priv fn named(note: str, k: u64) -> str { let at = 0u64; for x in note.split("\t") { if at == k { return x.clone() }; at += 1u64 }; "" }
+
+priv fn State.pills(s: State) -> Vec<vamptap.window.Pill> {
+    match s.what {
+        .Properties => if s.packets() is .Some(k) { [vamptap.window.Pill { id: "0", words: "Report" }, vamptap.window.Pill { id: "1", words: "Packet Comments", count: vamptap.commas(s.parts[k].len()) }] } else { [] }
+        .Tables => [vamptap.window.Pill { id: "$k", words: s.parts[k].note.clone(), count: vamptap.commas(s.parts[k].len()) } for k in 0u64..s.parts.len()]
+        .Filter => [vamptap.window.Pill { id: "$k", words: named(s.parts[k].note, 0u64), count: if named(s.parts[k].note, 2u64).len() > 0u64 { "!" } else { "" } } for k in 0u64..s.parts.len()]
+        _ => []
+    }
+}
+
+/// Puts what is on show into the table.
+priv fn State.show(mut s: State) {
+    if s.packets() is .None && s.what == .Properties { s.tab = 0u64 }
+    if s.what != .Properties && s.tab >= s.parts.len() { s.tab = 0u64 }
+    let k: Option<u64> = match s.what { .Tables => .Some(s.tab), .Properties => if s.tab == 1u64 { s.packets() } else { .None }, _ => Option<u64>.None }
+    s.sheet = if k is .Some(k) && k < s.parts.len() { s.parts[k].clone() } else { bare() }
+    s.table.fill(s.sheet)
+}
+
+/// Whether the page is a report, and not a table or code.
+priv fn State.is_paper(s: State) -> bool { match s.what { .Properties => s.tab == 0u64, .GsmMap | .Mtp3 => true, _ => false } }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let full = s.parts.len() > 0u64
+    let facts: Vec<str> = []
+    if s.said.len() > 0u64 { facts.push(s.said.clone()) } else if full {
+        match s.what {
+            .Tables => facts.push(if s.sheet.len() == 1u64 { "1 entry" } else { "${vamptap.commas(s.sheet.len())} entries" })
+            .Filter => { let f = named(s.parts[s.tab].note, 1u64); facts.push(if f.len() == 0u64 { "No capture filter" } else { "Capture filter: $f" }) }
+            .Properties => if s.tab == 1u64 { facts.push(if s.sheet.len() == 1u64 { "1 comment" } else { "${vamptap.commas(s.sheet.len())} comments" }) }
+            _ => {}
+        }
+    }
+    let actions: Vec<vamptap.window.Action> = []
+    if s.what == .Properties {
+        actions.push(vamptap.window.press("refresh", "Refresh", full))
+        actions.push(vamptap.window.press("comments", "Edit Comments…", full))
+    }
+    actions.push(vamptap.window.press("copy", if s.what == .Filter || s.what == .Tables { "Copy" } else { "Copy To Clipboard" }, full))
+    let pills = s.pills()
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Foot { id: "copy", at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+        if pills.len() > 0u64 { vamptap.window.pills(mut v, "tabs", l, here.w, pills.view_of(), "${s.tab}", 0.0, |id, at| -> Act { .Tab { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {}) }
+        if !full { vamptap.window.empty(mut v, "none", l, s.why_empty(here)) }
+        else if s.is_paper() { draw_paper(s.parts, mut v, here.w, l, |text: str| -> Act { .Copy { text: text.clone() } }) }
+        else if s.what == .Filter { draw_code(s.parts[s.tab], named(s.parts[s.tab].note, 2u64).len() > 0u64, mut v, here.w, l) }
+        else if s.sheet.len() == 0u64 { vamptap.window.empty(mut v, "none", l, "This table is empty.") }
+        else { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        if s.menu.is_open() {
+            let list = vamptap.window.behind(pills.view_of(), "${s.tab}")
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+priv fn State.why_empty(s: State, here: vamptap.windows.Here) -> str {
+    if s.what == .Filter { return if s.came { "No interface to compile a capture filter for." } else { "Compiling…" } }
+    if here.file.len() == 0u64 { return "No capture is open." }
+    if s.what == .Tables && s.came { return "No conversations are kept." }
+    "Reading the file…"
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => {
+            let out: Vec<vamptap.windows.Effect> = []
+            for w in move s.table.hear(mut s.sheet, move act) { match move w { .Copy { text } => out.push(.Copy { text }), .Go { frame } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }, _ => {} } }
+            if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { out.push(.Focus { id }) }
+            out
+        }
+        .Tab { id, at } => { if id == "more" { s.menu.open_under(at) } else { s.tab = std.num.parse_u64(id) ?? 0u64; s.show() }; [] }
+        .Menu { act } => {
+            let list = vamptap.window.behind(s.pills().view_of(), "${s.tab}")
+            if s.menu.hear(list.view_of(), act) is .Some(what) { s.tab = what.to_u64(); s.show() }
+            []
+        }
+        .Copy { text } => [.Copy { text }]
+        .Foot { id, .. } => match id {
+            "refresh" => { s.said = ""; [.Ask { ask: .Do { win: here.win, verb: "refresh", keys: [], value: "" } }] }
+            "comments" => [.Open { kind: .Comments, about: "file" }]
+            "copy" => match s.what {
+                .Tables => [.Copy { text: s.table.export(s.sheet, .Text) }]
+                .Filter => { let t = ""; for r in 0u64..s.parts[s.tab].len() { t = "$t${s.parts[s.tab].words(r, 0u64)}\n" }; [.Copy { text: move t }] }
+                _ => [.Copy { text: paper_text(s.parts) }]
+            }
+            _ => []
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { rev, part, body, .. } => {
+            if move body is .Sheet { of } {
+                if rev != s.rev || part == 0u16 { s.parts = []; s.rev = rev }
+                s.came = true
+                s.trouble = ""
+                if part.to_u64() < s.parts.len() { s.parts[part.to_u64()] = move of } else { s.parts.push(move of) }
+                s.show()
+                if s.what == .Filter { return [.Title { title: "Compiled Filter Output", about: s.filters() }] }
+            }
+            []
+        }
+        .Text { verb, .. } => { if verb == "sized" { s.fit(here.w, here.h) }; [] }
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => { s.table.file = name.clone(); if name.len() == 0u64 && s.what != .Filter { s.parts = []; s.came = false; s.show() }; [] }
+        _ => []
+    }
+}
+
+/// The filter that was compiled, in the words of Wireshark's title.
+priv fn State.filters(s: State) -> str {
+    let one = named(s.parts[0u64].note, 1u64)
+    for p in s.parts { if named(p.note, 1u64) != one { return "Multiple filters" } }
+    if one.len() == 0u64 { "No capture filter" } else { one }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---- tests ----
+
+priv fn section(title: str, titles: [str], rows: [[str]]) -> vamptap.data.Sheet {
+    let facts = titles.len() == 0u64
+    let s = vamptap.data.Sheet.new(if facts { [vamptap.data.Column { id: "what", title: "" }, vamptap.data.Column { id: "value", title: "" }] } else { [vamptap.data.Column { id: "c$i", title: titles[i].clone(), unit: if i > 0u64 && title == "Statistics" { .Count } else { .Text } } for i in 0u64..titles.len()] })
+    s.note = title.clone()
+    for r in 0u64..rows.len() { s.add(r); for c in 0u64..rows[r].len() { s.push_text(c, rows[r][c]) } }
+    s
+}
+priv fn office() -> Vec<vamptap.data.Sheet> {
+    [
+        section("File", [], [["Name", "/Users/somebody/Documents/captures/2024/office/tuesday morning, second floor, printer and coffee machine.pcapng"], ["Length", "1,204 kB"], ["Hash (SHA256)", "e2ace90f2a0df341a28bec156278bc4ec7f1fc7351be2752bc924854f2d52145"], ["Hash (SHA1)", "6d9b5191850879d51ed6eb4f8ab48df03596568e"], ["Format", "Wireshark/... - pcapng"], ["Encapsulation", "Ethernet"]])
+        section("Time", [], [["First packet", "2024-05-07 09:02:11"], ["Last packet", "2024-05-07 09:58:14"], ["Elapsed (first to last packet)", "00:56:03"]])
+        section("Capture", [], [["Hardware", "Apple M2"], ["OS", "macOS 15.2, build 24C101"], ["Application", "Dumpcap (Wireshark) 5.0.1"]])
+        section("Interfaces", ["Interface", "Interface Description", "Dropped packets", "Capture filter", "Link type", "Packet size limit (snaplen)"], [["en0", "Wi-Fi", "0 (0.0%)", "none", "Ethernet", "524288 bytes"], ["bridge100", "The bridge to all of the virtual machines of the test bench", "12 (0.1%)", "not port 22 and not port 5353", "Ethernet", "524288 bytes"]])
+        section("Comments", ["", ][0u64..1u64], [["The coffee machine asks for the time once a second.\nIt never gets an answer it likes."]])
+        section("Statistics", ["Measurement", "Captured", "Displayed", "Marked"], [["Packets", "12402", "340 (2.7%)", "—"], ["Time span, s", "3363.104", "3301.556", "—"], ["Average pps", "3.7", "0.1", "—"], ["Average packet size, B", "92", "341", "—"], ["Bytes", "1140984", "115940 (10.2%)", "0"], ["Average bytes/s", "339", "35", "—"], ["Average bits/s", "2714", "280", "—"]])
+    ]
+}
+priv fn said(rows: [(u32, str)]) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "packet", title: "Packet", unit: .Real { digits: 0u8 } }, vamptap.data.Column { id: "comment", title: "Comment" }])
+    s.note = "Packet Comments"
+    for (frame, text) in rows { s.add(s.len()); s.frame.push(frame); s.push_num(0u64, frame.to_f64()); s.push_text(1u64, text) }
+    s
+}
+priv fn answer(mut b: vamptap.windows.Bench, rev: u64, move parts: Vec<vamptap.data.Sheet>) { let win = b.id; let part = 0u16; for p in move parts { b.told(.Body { win, rev, part, body: .Sheet { of: p } }); part += 1u16 } }
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Summaries { act }) { b.did.push(move e) }; b.frame() }
+priv fn foot(id: str) -> Act { .Foot { id: id.clone(), at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } }
+priv fn tab(id: str) -> Act { .Tab { id: id.clone(), at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } } }
+
+test "the properties of a file" {
+    let b = vamptap.windows.Bench.open(.Summaries, "properties")
+    assert b.asked("properties")
+    answer(mut b, 1u64, office())
+    assert b.shows("Hash (SHA256)") && b.shows("Dumpcap (Wireshark) 5.0.1") && b.shows("115940 (10.2%)") && b.shows("Interfaces")
+    assert !b.shows("Packet Comments")
+    does(mut b, foot("copy"))
+    assert b.copied() is .Some(text) && text.starts_with("Created by Vampire Tap\n\nFile\nName: /Users/somebody") && text.contains("Measurement\tCaptured\tDisplayed\tMarked\nPackets\t12402\t340 (2.7%)\t—\n") && text.contains("Comments\nThe coffee machine asks")
+    does(mut b, foot("comments"))
+    assert b.did[b.did.len() - 1u64] is .Open { kind, about } && kind is .Comments && about == "file"
+    does(mut b, foot("refresh"))
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, .. } && verb == "refresh"
+}
+
+test "comments of packets have a list, and lead to them" {
+    let b = vamptap.windows.Bench.open(.Summaries, "properties")
+    let parts = office()
+    parts.push(said([(3u32, "hello hello"), (704u32, "goodbye goodbye")]))
+    answer(mut b, 1u64, move parts)
+    assert b.shows("Packet Comments") && !b.shows("goodbye goodbye")
+    does(mut b, tab("1"))
+    assert b.shows("goodbye goodbye") && b.shows("2 comments")
+    b.click(200.0, 44.0 + 44.0 + 26.0 + 22.0 * 1.5)
+    assert b.went_to() == .Some(704u32)
+    // The comments are gone after somebody deleted them.
+    answer(mut b, 2u64, office())
+    assert b.shows("Hash (SHA256)") && !b.shows("goodbye goodbye")
+}
+
+test "hash tables, filters and what is empty" {
+    let b = vamptap.windows.Bench.open(.Summaries, "hash-tables")
+    assert b.asked("hash-tables")
+    answer(mut b, 1u64, [section("conversation_hashtable_exact_addr_port", ["Address 1", "Port 1", "Endpoint"], [["10.0.0.7", "51324", "2"], ["10.0.0.9", "53", "3"]]), section("conversation_hashtable_id", ["UInt 1", "Endpoint"], [["7", "2"]])])
+    assert b.shows("10.0.0.9") && b.shows("2 entries")
+    does(mut b, tab("1"))
+    assert b.shows("1 entry") && !b.shows("10.0.0.9")
+    let f = vamptap.windows.Bench.open(.Summaries, "bpf,tcp port 80")
+    assert f.asked("bpf,tcp port 80")
+    answer(mut f, 1u64, [section("Wi-Fi: en0\ttcp port 80", ["", ][0u64..1u64], [["(000) ldh      [12]"], ["(001) jeq      #0x86dd          jt 2\tjf 8"]]), section("Pipe\ttcp port 80\t!", ["", ][0u64..1u64], [["Capture filters cannot be compiled for pipes."]])])
+    assert f.shows("(000) ldh      [12]") && f.shows("Capture filter: tcp port 80")
+    does(mut f, foot("copy"))
+    assert f.copied() is .Some(text) && text == "(000) ldh      [12]\n(001) jeq      #0x86dd          jt 2\tjf 8\n"
+    does(mut f, tab("1"))
+    assert f.shows("Capture filters cannot be compiled for pipes.")
+    let e = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Summaries, "")
+    assert e.shows("No capture is open.")
+}

@@ -1,0 +1,428 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The table without a window: what tshark printed goes into a Sheet, is sorted, looked through, folded, added up and written out.
+// The files in tests/table are what Wireshark 5.0.1's tshark prints with -z conv,tcp, endpoints,ip, http,tree and io,phs.
+
+namespace vamptap.table.tests
+
+// ----------------------------------------------------------------------------
+// Reading tshark's reports
+// ----------------------------------------------------------------------------
+
+fn file(name: str) -> str needs { std.sys.Fs } { try { std.text.from_utf8(std.sys.Fs.read("tests/table/$name")?)? } catch { _ => "" } }
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if w.len() > 0u64 { out.push(w.clone()) } }
+    out
+}
+
+priv fn number(text: str) -> f64 { try { std.num.parse_f64(text)? } catch { _ => std.f64.from_bits(0x7ff8000000000000u64) } }
+
+fn text_column(id: str, title: str) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone() } }
+fn num_column(id: str, title: str, move unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit: move unit } }
+
+/// `address:port` cut in two.
+priv fn cut_port(text: str) -> (str, str) {
+    let at: u64 = 0u64
+    for k in 0u64..text.len() { if text.byte(k) == 58u8 { at = k } }
+    (text[0u64..at].clone(), text[(at + 1u64)..text.len()].clone())
+}
+
+pub fn conversations(text: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        text_column("a", "Address A"), num_column("pa", "Port A", .Real { digits: 0u8 }), text_column("b", "Address B"), num_column("pb", "Port B", .Real { digits: 0u8 })
+        num_column("packets", "Packets", .Count), num_column("bytes", "Bytes", .Bytes)
+        num_column("packets.ab", "Packets A → B", .Count), num_column("bytes.ab", "Bytes A → B", .Bytes), num_column("packets.ba", "Packets B → A", .Count), num_column("bytes.ba", "Bytes B → A", .Bytes)
+        num_column("start", "Rel Start", .Seconds), num_column("duration", "Duration", .Seconds)
+        num_column("bits.ab", "Bits/s A → B", .BitsPerSecond), num_column("bits.ba", "Bits/s B → A", .BitsPerSecond)
+    ])
+    for line in text.split("\n") {
+        let w = words(line)
+        if w.len() < 11u64 || w[1u64] != "<->" { continue }
+        let (a, pa) = cut_port(w[0u64])
+        let (b, pb) = cut_port(w[2u64])
+        s.add(1000u64 + s.len())
+        s.push_text(0u64, a)
+        s.push_num(1u64, number(pa))
+        s.push_text(2u64, b)
+        s.push_num(3u64, number(pb))
+        let long = number(w[10u64])
+        for (c, k) in [(4u64, 7u64), (5u64, 8u64), (6u64, 5u64), (7u64, 6u64), (8u64, 3u64), (9u64, 4u64), (10u64, 9u64), (11u64, 10u64)] { s.push_num(c, number(w[k])) }
+        s.push_num(12u64, number(w[6u64]) * 8.0 / long)
+        s.push_num(13u64, number(w[4u64]) * 8.0 / long)
+    }
+    s
+}
+
+pub fn endpoints(text: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([text_column("a", "Address"), num_column("packets", "Packets", .Count), num_column("tx", "Tx Packets", .Count), num_column("rx", "Rx Packets", .Count)])
+    for line in text.split("\n") {
+        let w = words(line)
+        // Address, packets, bytes and their unit, and the same for both ways.
+        if w.len() != 10u64 || w[0u64].byte(0u64) < 48u8 || w[0u64].byte(0u64) > 57u8 { continue }
+        s.add(1u64 + s.len())
+        s.push_text(0u64, w[0u64])
+        s.push_num(1u64, number(w[1u64]))
+        s.push_num(2u64, number(w[4u64]))
+        s.push_num(3u64, number(w[7u64]))
+    }
+    s
+}
+
+/// The cells of a line of CSV.
+priv fn cells(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let o = std.bytes.Bytes.with_capacity(32u64)
+    let inside = false
+    for b in std.bytes.of_str(line) {
+        if b == 34u8 { inside = !inside } else if b == 44u8 && !inside { out.push((o.to_str() ?? "")); o.clear() } else { o.push_byte(b) }
+    }
+    out.push((o.to_str() ?? ""))
+    out
+}
+
+/// A statistics tree from its CSV: the library's texts, and the counts as numbers.
+pub fn stats(text: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([])
+    for line in text.split("\n") {
+        let w = cells(line)
+        if w.len() < 4u64 { continue }
+        if s.columns.len() == 0u64 {
+            let columns: Vec<vamptap.data.Column> = []
+            for k in 2u64..(w.len() - 1u64) { columns.push(num_column(small(w[k]), w[k], if k == 2u64 { .Text } else if w[k] == "Percent" { .Share } else { .Real { digits: 4u8 } })) }
+            s = vamptap.data.Sheet.new(move columns)
+            continue
+        }
+        s.add_at(1u64 + s.len(), number(w[0u64]).to_i64().to_u8())
+        s.push_text(0u64, w[2u64])
+        for k in 3u64..w.len() {
+            let t = w[k]
+            s.push_both(k - 2u64, t, number(if t.ends_with("%") { t[0u64..(t.len() - 1u64)] } else { t }))
+        }
+    }
+    s
+}
+
+priv fn small(text: str) -> str { vamptap.table.small_letters(text) }
+
+pub fn hierarchy(text: str) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([text_column("protocol", "Protocol"), num_column("packets", "Packets", .Count), num_column("bytes", "Bytes", .Bytes)])
+    for line in text.split("\n") {
+        let at = std.bytes.find(std.bytes.of_str(line), 0u64, line.len(), b"frames:")
+        if at >= line.len() { continue }
+        let deep: u64 = 0u64
+        while line.byte(deep) == 32u8 { deep += 1u64 }
+        let w = words(line)
+        s.add_at(1u64 + s.len(), (deep / 2u64).to_u8())
+        s.push_text(0u64, w[0u64])
+        s.push_num(1u64, number(w[1u64][7u64..w[1u64].len()]))
+        s.push_num(2u64, number(w[2u64][6u64..w[2u64].len()]))
+    }
+    s
+}
+
+/// The same rows from the last to the first; only for flat tables.
+priv fn turned(s: vamptap.data.Sheet) -> vamptap.data.Sheet {
+    let out = s.clone()
+    let rows: Vec<u32> = []
+    for k in 0u64..s.len() { rows.push((s.len() - 1u64 - k).to_u32()) }
+    out.arrange(rows)
+    out
+}
+
+priv fn column_of(s: vamptap.data.Sheet, rows: [u32], column: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push(s.words(r.to_u64(), column)) }
+    out
+}
+
+priv fn joined(all: Vec<str>) -> str {
+    let o = std.bytes.Bytes.with_capacity(64u64)
+    for t in all { if o.len() > 0u64 { o.push_byte(32u8) }; o.push_str(t) }
+    o.into_str_lossy()
+}
+
+priv fn by(column: str, down: bool) -> vamptap.table.Sort { vamptap.table.Sort { column: column.clone(), down } }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+test "conversations sort as tshark sorts them, and sizes read as it prints them" {
+    provide { std.sys.Host } {
+        let s = conversations(file("conv-tcp-raw.txt"))
+        assert s.len() == 12u64
+        // tshark sorts by packets, the most first.
+        let mixed = turned(s)
+        let order = vamptap.table.order_of(mixed, [by("packets", true)])
+        for k in 1u64..order.len() { assert mixed.num(order[k - 1u64].to_u64(), 4u64) >= mixed.num(order[k].to_u64(), 4u64) }
+        assert mixed.keys[order[0u64].to_u64()] == s.keys[0u64]
+        // Ports are numbers: 8871 before 31600.
+        let ports = vamptap.table.order_of(s, [by("pa", false)])
+        for k in 1u64..ports.len() { assert s.num(ports[k - 1u64].to_u64(), 1u64) <= s.num(ports[k].to_u64(), 1u64) }
+        // `971 kB` and `8660 bytes`, cut and not rounded.
+        let printed = file("conv-tcp.txt")
+        let row: u64 = 0u64
+        for line in printed.split("\n") {
+            let w = words(line)
+            if w.len() < 14u64 || w[1u64] != "<->" { continue }
+            let plain: str = ""
+            for part in s.words(row, 9u64).split(",") { plain.push(part) }
+            assert plain == "${w[4u64]} ${w[5u64]}"
+            row += 1u64
+        }
+        assert row == s.len()
+        // The sum is that of the raw report.
+        let all: Vec<u32> = []
+        let sum: f64 = 0.0
+        for r in 0u64..s.len() { all.push(r.to_u32()); sum += s.num(r, 5u64) }
+        assert vamptap.table.sum_of(s, 5u64, all) == sum && sum > 2000000.0
+    }
+}
+
+test "addresses sort by their numbers" {
+    provide { std.sys.Host } {
+        let s = endpoints(file("endpoints-ip-many.txt"))
+        assert s.len() > 40u64
+        let up = column_of(s, vamptap.table.order_of(s, [by("a", false)]), 0u64)
+        assert up[0u64] == "10.0.0.1"
+        let last: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        for a in up {
+            let now: Vec<f64> = []
+            for part in a.split(".") { now.push(number(part)) }
+            let first: Option<bool> = .None
+            for k in 0u64..4u64 { if first is .None && now[k] != last[k] { first = .Some(now[k] > last[k]) } }
+            assert (first ?? true)
+            last = move now
+        }
+        // Equal rows are decided by the column sorted by before.
+        let two = vamptap.table.order_of(s, [by("packets", true), by("a", false)])
+        for k in 1u64..two.len() {
+            let x = two[k - 1u64].to_u64()
+            let y = two[k].to_u64()
+            assert s.num(x, 1u64) > s.num(y, 1u64) || (s.num(x, 1u64) == s.num(y, 1u64) && place(up, s.words(x, 0u64)) < place(up, s.words(y, 0u64)))
+        }
+    }
+}
+
+priv fn place(all: Vec<str>, text: str) -> u64 { for k in 0u64..all.len() { if all[k] == text { return k } }; all.len() }
+
+test "a statistics tree sorts among brothers, and is written as tshark writes it" {
+    provide { std.sys.Host } {
+        let s = stats(file("http-tree.csv"))
+        assert s.len() > 10u64 && s.is_tree()
+        // Names first, so that the tree is out of order, and then as tshark sorts: by count, and by name where it is equal.
+        let mixed = s.clone()
+        mixed.arrange(vamptap.table.order_of(s, [by("packet type", false)]))
+        assert mixed.words(1u64, 0u64) != s.words(1u64, 0u64)
+        let order = vamptap.table.order_of(mixed, [by("count", true), by("packet type", true)])
+        assert joined(column_of(mixed, order, 0u64)) == joined(column_of(s, vamptap.table.order_of(s, []), 0u64))
+        let columns: Vec<u32> = []
+        for c in 0u64..s.columns.len() { columns.push(c.to_u32()) }
+        for (form, name) in [(vamptap.table.Form.Text, "http-tree.text"), (vamptap.table.Form.Csv, "http-tree.csv"), (vamptap.table.Form.Xml, "http-tree.xml"), (vamptap.table.Form.Yaml, "http-tree.yaml")] {
+            let mine = vamptap.table.write_table(mixed, columns, order, .Stats, form, false, "HTTP / Packet Counter", "")
+            let real = file(name)
+            if mine != real { std.sys.Fs.write("out/$name.mine", std.bytes.of_str(mine))? }
+            assert mine == real
+        }
+    }
+}
+
+test "rows that stay on top do so whichever way the table is sorted" {
+    let s = vamptap.data.Sheet.new([text_column("a", "Name"), num_column("n", "Count", .Count)])
+    for (name, n) in [("b", 2.0f64), ("total", 1.0f64), ("a", 3.0f64)] { s.add(s.len()); s.push_text(0u64, name); s.push_num(1u64, n) }
+    s.top = [false, true, false]
+    assert vamptap.table.order_of(s, [vamptap.table.Sort { column: "n", down: false }]) == [1u32, 0u32, 2u32]
+    assert vamptap.table.order_of(s, [vamptap.table.Sort { column: "n", down: true }]) == [1u32, 2u32, 0u32]
+}
+
+test "looking for a word keeps the branches it is in" {
+    provide { std.sys.Host } {
+        let s = hierarchy(file("io-phs.txt"))
+        assert s.len() == 11u64
+        let t = vamptap.table.Table.new()
+        t.find_in = ["protocol"]
+        t.totals = ["packets"]
+        t.sized(600.0, 400.0)
+        t.fill(s)
+        assert t.seen.len() == 11u64
+        let _ = t.hear(mut s, .Find { text: "JSON" })
+        assert t.found == 1u64
+        // The way down to it, and what is below it.
+        assert joined(column_of(s, t.seen, 0u64)) == "frame eth ip tcp http json data-text-lines"
+        let _ = t.hear(mut s, .Find { text: "data-text" })
+        assert t.found == 2u64
+        assert joined(column_of(s, t.seen, 0u64)) == "frame eth ip tcp http json data-text-lines data-text-lines"
+        // Only found rows are added up, and a row inside another one that counts is not counted twice.
+        assert t.sums[1u64] == 34.0
+        let _ = t.hear(mut s, .Find { text: "no such thing" })
+        assert t.found == 0u64 && t.seen.len() == 0u64
+        let _ = t.hear(mut s, .Find { text: "" })
+        assert t.seen.len() == 11u64 && t.sums[1u64] == 1985.0
+    }
+}
+
+test "a limit compares numbers as they are read" {
+    provide { std.sys.Host } {
+        let s = endpoints(file("endpoints-ip-many.txt"))
+        let t = vamptap.table.Table.new()
+        t.sized(600.0, 400.0)
+        t.fill(s)
+        let _ = t.hear(mut s, .Limit { to: .Some(vamptap.table.Limit { column: "packets", op: .Greater, text: "40" }) })
+        assert joined(column_of(s, t.seen, 0u64)) == "10.0.0.1 212.199.202.53 192.118.82.149 199.203.85.10"
+        let _ = t.hear(mut s, .Limit { to: .Some(vamptap.table.Limit { column: "packets", op: .Equal, text: "17" }) })
+        for r in t.seen { assert s.num(r.to_u64(), 1u64) == 17.0 }
+        assert t.seen.len() > 0u64
+        let _ = t.hear(mut s, .Limit { to: .None })
+        assert t.seen.len() == s.len()
+    }
+}
+
+test "folding, and what is folded stays so when the tree is filled again" {
+    provide { std.sys.Host } {
+        let s = stats(file("http-tree.csv"))
+        let t = vamptap.table.Table.new()
+        t.sized(900.0, 500.0)
+        t.fill(s)
+        // Fewer than 100 rows: all of it is open.
+        assert t.seen.len() == s.len()
+        let _ = t.hear(mut s, .Do { verb: "collapse" })
+        assert t.seen.len() == 1u64
+        t.select(s, s.keys[2u64])
+        assert t.seen.len() > 1u64 && t.at is .Some(_)
+        let open = joined(column_of(s, t.seen, 0u64))
+        t.sort = [by("packet type", false)]
+        t.fill(s)
+        assert t.seen.len() == words(open).len() || t.seen.len() > 1u64
+        // Unfolded below, folded again from the parent.
+        let _ = t.hear(mut s, .Do { verb: "expand" })
+        assert t.seen.len() == s.len()
+        let _ = t.hear(mut s, .Key { key: .Left, mods: ui.Mods {} })
+        assert t.seen.len() < s.len()
+        assert t.current is .Some(k) && k == s.keys[2u64]
+    }
+}
+
+test "traffic is copied as Wireshark copies it" {
+    provide { std.sys.Host } {
+        let s = conversations(file("conv-tcp-raw.txt"))
+        let t = vamptap.table.Table.new()
+        t.sized(900.0, 500.0)
+        t.fill(s)
+        for id in ["packets.ab", "bytes.ab", "packets.ba", "bytes.ba", "start", "duration", "bits.ab", "bits.ba"] { let _ = t.hear(mut s, .Show { column: id.clone(), on: false }) }
+        let csv = t.export(s, .Csv)
+        assert csv.starts_with("Address A,Port A,Address B,Port B,Packets,Bytes\n\"172.16.30.190\",8871,\"172.16.210.84\",31600,695,985414\n")
+        assert t.export(s, .Yaml).starts_with("---\n-\n - Address A: 172.16.30.190\n - Port A: 8871\n")
+        assert t.export(s, .Json).starts_with("[\n    {\n        \"Address A\": \"172.16.30.190\",\n        \"Address B\": \"172.16.210.84\",\n        \"Bytes\": \"985414\",\n        \"Packets\": \"695\",\n")
+        // Not raw: as the table shows it.
+        let _ = t.hear(mut s, .Do { verb: "raw" })
+        assert t.export(s, .Csv).split("\n")[1u64] == "\"172.16.30.190\",\"8871\",\"172.16.210.84\",\"31600\",\"695\",\"985 kB\""
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Speed
+// ----------------------------------------------------------------------------
+
+/// A hundred thousand conversations, as a scan of a network makes them.
+fn many(n: u64) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        text_column("a", "Address A"), num_column("pa", "Port A", .Real { digits: 0u8 }), text_column("b", "Address B"), num_column("pb", "Port B", .Real { digits: 0u8 })
+        num_column("packets", "Packets", .Count), num_column("bytes", "Bytes", .Bytes), num_column("start", "Rel Start", .Seconds), num_column("duration", "Duration", .Seconds)
+    ])
+    let x: u64 = 88172645463325252u64
+    for k in 0u64..n {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        s.add(k + 1u64)
+        s.push_text(0u64, "10.${x % 7u64}.${(x >> 8u64) % 256u64}.${(x >> 16u64) % 256u64}")
+        s.push_num(1u64, ((x >> 24u64) % 65536u64).to_f64())
+        s.push_text(2u64, "192.168.${(x >> 30u64) % 256u64}.${(x >> 38u64) % 256u64}")
+        s.push_num(3u64, ((x >> 40u64) % 1024u64).to_f64())
+        s.push_num(4u64, ((x >> 44u64) % 5000u64).to_f64())
+        s.push_num(5u64, ((x >> 20u64) % 90000000u64).to_f64())
+        s.push_num(6u64, (x % 100000000u64).to_f64() / 1000000.0)
+        s.push_num(7u64, ((x >> 9u64) % 10000000u64).to_f64() / 1000000.0)
+    }
+    s
+}
+
+priv fn ms(from: u64) -> str { std.text.fmt_f64_fixed_ties_even((std.perf.now_ns() - from).to_f64() / 1000000.0, 1u64) }
+
+/// Does it seven times, each time with the table filled again, so that nothing is ready from before, and writes the best and the
+/// middle time: other work on the machine disturbs single ones.
+priv fn timed(mut o: std.bytes.Bytes, mut slowest: u64, name: str, mut t: vamptap.table.Table, mut s: vamptap.data.Sheet, first: vamptap.table.Act, then: vamptap.table.Act) {
+    let all: Vec<u64> = []
+    for _ in 0u64..7u64 {
+        let _ = t.hear(mut s, first.clone())
+        t.fill(s)
+        let at = std.perf.now_ns()
+        let _ = t.hear(mut s, then.clone())
+        all.push(std.perf.now_ns() - at)
+    }
+    all.sort()
+    slowest = vamptap.max64(slowest, all[3u64])
+    o.push_str("\n  $name: ${std.text.fmt_f64_fixed_ties_even(all[0u64].to_f64() / 1000000.0, 1u64)}, middle ${std.text.fmt_f64_fixed_ties_even(all[3u64].to_f64() / 1000000.0, 1u64)}")
+}
+
+test "a hundred thousand rows" {
+    provide { std.sys.Host } {
+        let s = many(100000u64)
+        let t = vamptap.table.Table.new()
+        t.bars = ["packets", "bytes"]
+        t.totals = ["packets", "bytes"]
+        t.sized(900.0, 600.0)
+        let o = std.bytes.Bytes.with_capacity(400u64)
+        let at = std.perf.now_ns()
+        t.fill(s)
+        o.push_str("fill ${ms(at)}")
+        let slowest: u64 = 0u64
+        for (column, down) in [("bytes", true), ("a", false), ("a", true), ("b", false), ("start", false)] {
+            timed(mut o, mut slowest, "sort by $column", mut t, mut s, .Sort { column: "packets", down: false }, .Sort { column: column.clone(), down })
+        }
+        for k in 1u64..t.seen.len() { assert s.num(t.seen[k - 1u64].to_u64(), 6u64) <= s.num(t.seen[k].to_u64(), 6u64) }
+        for text in ["1", "19", "192.168.7", "192.168.77", "443"] {
+            timed(mut o, mut slowest, "find '$text'", mut t, mut s, .Find { text: "" }, .Find { text: text.clone() })
+        }
+        timed(mut o, mut slowest, "end the search", mut t, mut s, .Find { text: "443" }, .Find { text: "" })
+        // The same as a tree: a hundred groups of 999.
+        for k in 0u64..s.len() { s.depth.push(if k % 1000u64 == 0u64 { 0u8 } else { 1u8 }) }
+        t = vamptap.table.Table.new()
+        t.open_to = .Some(255u8)
+        t.sized(900.0, 600.0)
+        t.fill(s)
+        assert t.tree
+        for column in ["bytes", "a"] { timed(mut o, mut slowest, "tree by $column", mut t, mut s, .Sort { column: "packets", down: false }, .Sort { column: column.clone(), down: false }) }
+        timed(mut o, mut slowest, "tree, find '192.168.77'", mut t, mut s, .Find { text: "" }, .Find { text: "192.168.77" })
+        timed(mut o, mut slowest, "tree, find '1'", mut t, mut s, .Find { text: "" }, .Find { text: "1" })
+        std.sys.Stdio.eprintln("100,000 rows, ms: ${o.into_str_lossy()}")
+        // Only a fast build says anything about speed; the slow one still has to be bearable.
+        assert slowest < 3000000000u64
+    }
+}
+
+test "rows and cells are marked, and copied side by side" {
+    let s = vamptap.data.Sheet.new([text_column("handle", "Handle"), text_column("name", "Name")])
+    for (key, handle, name) in [(5u64, "0x0001", "GATT"), (9u64, "0x0002", "Device Name")] { s.add(key); s.push_text(0u64, handle); s.push_text(1u64, name) }
+    let t = vamptap.table.Table.new()
+    t.copies = .Padded { widths: [10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    t.sized(400.0, 300.0)
+    t.fill(s)
+    t.select(s, 9u64)
+    t.column = "name"
+    let _ = t.hear(mut s, .Do { verb: "mark.cell" })
+    assert t.is_tinted(s, 1u64, 1u64) && !t.is_tinted(s, 1u64, 0u64) && !t.is_tinted(s, 0u64, 1u64)
+    // A row with one marked cell is marked whole, and then not at all.
+    let _ = t.hear(mut s, .Key { key: .Char { ch: 'm' }, mods: ui.Mods { cmd: true } })
+    assert t.is_tinted(s, 1u64, 0u64) && t.is_tinted(s, 1u64, 1u64)
+    let _ = t.hear(mut s, .Do { verb: "mark.row" })
+    assert t.tinted.len() == 0u64
+    assert t.export(s, .Text) == "Handle      Name\n0x0001      GATT\n0x0002      Device Name\n"
+    let copied = t.hear(mut s, .Do { verb: "copy.rows" })
+    assert copied[0u64] is .Copy { text } && text == "0x0002      Device Name\n"
+    let cell = t.hear(mut s, .Do { verb: "copy.cell" })
+    assert cell[0u64] is .Copy { text } && text == "Device Name"
+}

@@ -1,0 +1,528 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Plots: every value of a field over time. Ledger: D-STAT-78 to 103. Made of: Graph, Table.
+// What it does is that of Wireshark's ui/qt/plot_dialog.cpp and plot.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// The plots are the rows of the user's table `plots`; the desk gathers the values (src/gui/desk/plots.blood).
+
+namespace vamptap.screen.plots_time
+
+pub struct State {
+    graph: vamptap.graph.State
+    rows: vamptap.graph_rows.Rows
+    menu: vamptap.menu.State
+    /// Whose menu it is.
+    board: Board
+    /// The time since the capture started, not since the first value.
+    capture: bool
+    /// The file does not say when that was.
+    timeless: bool
+    /// Changes and new packets show at once.
+    auto: bool
+    /// Without `auto`: the graphs as they would be, how many, and whether packets have to go by for them.
+    later: Vec<(u64, vamptap.data.Graph)>
+    groups: Vec<str>
+    due: bool
+    child: bool
+    parent: bool
+    profiles: Vec<(str, str)>
+    /// What the numbers are for, once they come: the clipboard or a file.
+    copies: bool
+    /// The plots asked for from outside have been sent to the desk.
+    asked: bool
+    about: str
+    drawn: bool
+    /// The graph has had the keyboard once.
+    ready: bool
+    /// The answer that is drawn although nothing shall be drawn by itself: the one the window opens with.
+    first: u64
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Board { Edit, View, Save, Point, Colour }
+
+const STRIP_H: f32 = 40.0
+/// Wireshark follows a live capture with so many points.
+const LAST: u64 = 100u64
+/// The numbers of the menu entries.
+const M_SAVE: u32 = 10u32
+const M_EDIT: u32 = 30u32
+const M_COLOUR: u32 = 50u32
+const M_GRAPH: u32 = 100u32
+const M_ORIGIN: u32 = 200u32
+const M_AUTO: u32 = 201u32
+const M_FOLLOW: u32 = 202u32
+const M_PROFILE: u32 = 400u32
+const FORMS: [(str, str); 5] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg"), ("CSV of the Selected Plot…", "csv")]
+const EDITS: [(str, str); 5] = [("Remove", "remove"), ("Duplicate", "copy"), ("Move Up", "up"), ("Move Down", "down"), ("Remove All", "clear")]
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let g = vamptap.graph.State.new(.Plots)
+    g.legend_at = .TopRight
+    let rows = vamptap.graph_rows.Rows.new("Plots")
+    rows.table.empty = "No plots. “Add” makes one."
+    vamptap.windows.Opened {
+        state: State {
+            graph: move g, rows: move rows, menu: vamptap.menu.State.new(), board: .Edit, capture: false, timeless: false, auto: true, later: [], groups: [], due: false, child: false, parent: false
+            profiles: [], copies: false, asked: false, about: about.clone(), drawn: false, ready: false, first: 0u64, trouble: ""
+        }
+        title: "Plots", about: here.file.clone(), w: 1080.0, h: 720.0, report: "plot,table"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+/// What the names of the lines and the times take, and what a group should have at least.
+const LEGEND_H: f32 = 56.0
+const GROUP_H: f32 = 100.0
+/// The room for the table: its rows, but not more than a third of the window, and less where several groups need it.
+fn table_h(s: State, h: f32) -> f32 {
+    let rows = vamptap.fmax(vamptap.fmin(s.rows.sheet.len().to_f32() + 1.0, 9.0), 4.0)
+    let least = vamptap.table.HEAD_H + 2.0 * vamptap.table.ROW_H + 10.0
+    let groups = s.graph.panes.len().to_f32()
+    let left = if groups > 1.0 { h - STRIP_H - LEGEND_H - groups * GROUP_H } else { h }
+    vamptap.fmax(vamptap.fmin(vamptap.fmin(vamptap.table.HEAD_H + rows * vamptap.table.ROW_H, h * 0.36), left), least)
+}
+/// Graph and table: their heights.
+fn heights(s: State, here: vamptap.windows.Here) -> (f32, f32) {
+    let all = vamptap.window.room(here).h
+    let low = std.f32.round(table_h(s, all))
+    (vamptap.fmax(all - low - STRIP_H, 0.0), low)
+}
+
+/// Plots that are on, and their points.
+fn shown(s: State) -> (u64, u64) {
+    let (n, points) = (0u64, 0u64)
+    for p in s.graph.panes { for c in p.curves { if c.shown { n += 1u64; points += c.line.x.len() } } }
+    (n, points)
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let (n, points) = shown(s)
+    if !here.file.is_empty() && s.drawn {
+        if s.graph.found() is .Some(_) { facts = [s.graph.hint()] }
+        else if n > 0u64 { facts = [vamptap.pane.counted(n, "plot", "plots"), vamptap.pane.counted(points, "value", "values"), "Point at a plot for its values"] }
+    }
+    let any = points > 0u64
+    let actions: Vec<vamptap.window.Action> = []
+    if s.due || s.later.len() > 0u64 { actions.push(vamptap.window.press("update", "Update")) }
+    actions.push(vamptap.window.press("reset", "Reset", any))
+    actions.push(vamptap.window.press("copy", "Copy as CSV", any))
+    actions.push(vamptap.window.menu("save", "Save As", any))
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: move actions }
+}
+
+/// Why there is no plot, if there is none.
+fn nothing(s: State, here: vamptap.windows.Here) -> (str, str) {
+    if here.file.is_empty() || here.count == 0u32 { return (vamptap.window.none(here, "packets", false), "") }
+    if !s.drawn { return ("Reading the values …", "") }
+    if shown(s).1 > 0u64 { return ("", "") }
+    if s.rows.sheet.len() == 0u64 { return ("There are no plots.", "“Add” makes one: any field with a number can be drawn, for example tcp.seq or frame.len.") }
+    if s.groups.len() == 0u64 { return ("No plot is switched on in the table.", "") }
+    for f in s.rows.sheet.faults { let _ = f; return ("The filter or the field of a plot is not right.", "The table says why.") }
+    if s.timeless { return ("The file does not say when its capture started.", "Switch off “Since Capture Start” to count the time from the first value.") }
+    ("No packet has these fields.", "")
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let l = here.look
+    let (high, low) = heights(s, here)
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<vamptap.screen.plots.Act>| -> () {
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+            let (why, more) = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why, more) }
+            else { v.scope("graph", |move act: vamptap.graph.Act| -> vamptap.screen.plots.Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, here.w, high) }) }
+        }
+        strip(s, here, mut v)
+        s.rows.draw(mut v, l, here.w, low, |move act| -> vamptap.screen.plots.Act { .Table { act } })
+    }, |mut v: ui.View<vamptap.screen.plots.Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.rows.sheet, s.rows.table, l, |move act| -> vamptap.screen.plots.Act { .Table { act } })
+        v.scope("menu", |move act: vamptap.menu.Act| -> vamptap.screen.plots.Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s, here), s.menu, l) })
+        if s.rows.ask is .Some(q) { v.scope("ask", |move act: vamptap.window.Asked| -> vamptap.screen.plots.Act { .Ask { act } }, |mut v: ui.View<vamptap.window.Asked>| -> () { vamptap.window.ask(mut v, "ask", q, l) }) }
+    })
+}
+
+/// Between the graphs and the table: what makes the plots at the left, how they are shown at the right.
+fn strip(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let l = here.look
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed(STRIP_H), align: .Center, gap: 4.0, pad: ui.Insets { left: vamptap.window.SIDE - 8.0, right: vamptap.window.SIDE - 8.0 }, style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        vamptap.window.action(mut v, vamptap.window.press("add", "Add"), l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.menu("edit", "Edit"), l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } })
+        v.space()
+        for a in [
+            vamptap.window.switch("origin", "Since Capture Start", s.capture), vamptap.window.switch("follow", "Auto Scroll", s.graph.follow > 0u64)
+            vamptap.window.switch("log", "Log Scale", s.graph.log), vamptap.window.menu("view", "View")
+        ] { vamptap.window.action(mut v, a, l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } }) }
+    }
+}
+
+fn entries(s: State, here: vamptap.windows.Here) -> Vec<vamptap.menu.Entry> {
+    let o: Vec<vamptap.menu.Entry> = []
+    match s.board {
+        .Edit => {
+            let any = s.rows.table.current is .Some(_)
+            for k in 0u64..EDITS.len() {
+                if k == 2u64 || k == 4u64 { o.push(vamptap.menu.line()) }
+                o.push(vamptap.menu.Entry { words: EDITS[k].0.clone(), what: M_EDIT + k.to_u32(), enabled: if k == 4u64 { s.rows.sheet.len() > 0u64 } else { any }, danger: k == 4u64 })
+            }
+            o.push(vamptap.menu.line())
+            let under: Vec<vamptap.menu.Entry> = []
+            for k in 0u64..s.profiles.len() { under.push(vamptap.menu.entry(s.profiles[k].0, M_PROFILE + k.to_u32())) }
+            if under.len() == 0u64 { under.push(vamptap.menu.Entry { words: "No other profile has plots", enabled: false }) }
+            o.push(vamptap.menu.inside("Copy Plots from", move under))
+            if s.child { o.push(vamptap.menu.Entry { words: "Include Plots of Parent Profile", what: M_EDIT + 9u32, mark: .Tick, on: s.parent }) }
+        }
+        .Save => { for k in 0u64..FORMS.len() { if k == 4u64 { o.push(vamptap.menu.line()) }; o.push(vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32())) } }
+        .View | .Point => {
+            o = s.graph.menu(M_GRAPH)
+            o.push(vamptap.menu.line())
+            o.push(vamptap.menu.Entry { words: "Time Since Capture Start", what: M_ORIGIN, key: "T", mark: .Tick, on: s.capture })
+            o.push(vamptap.menu.Entry { words: "Auto Scroll to the Last Values", what: M_FOLLOW, mark: .Tick, on: s.graph.follow > 0u64 })
+            o.push(vamptap.menu.Entry { words: "Automatic Update", what: M_AUTO, mark: .Tick, on: s.auto })
+        }
+        .Colour => { o = s.rows.colours(here.look, M_COLOUR) }
+    }
+    o
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+fn tell(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+
+fn set(name: str, on: bool) -> vamptap.windows.Effect { .Ask { ask: .Set { name: name.clone(), value: if on { "TRUE" } else { "FALSE" } } } }
+
+fn turn_origin(mut s: State, here: vamptap.windows.Here) -> vamptap.windows.Effect { s.capture = !s.capture; s.graph.run(.Reset); tell(here, "origin", if s.capture { "1" } else { "0" }) }
+
+fn turn_follow(mut s: State) -> vamptap.windows.Effect { s.graph.follow = if s.graph.follow > 0u64 { 0u64 } else { LAST }; s.graph.run(.Reset); set("gui.plot_enable_auto_scroll", s.graph.follow > 0u64) }
+
+/// What the graphs want from the window, and settings that go with it.
+fn wants(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>, legend: bool) {
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Double { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Menu { x, y, .. } => { s.board = .Point; s.menu.open_at(x, y) }
+            .Origin => { out.push(turn_origin(mut s, here)) }
+            .Shown { key, on } => out.push(.Ask { ask: .Do { win: here.win, verb: "cell", keys: [key], value: "enabled\t${if on { "TRUE" } else { "FALSE" }}" } })
+            _ => {}
+        }
+    }
+    if s.graph.legend != legend { out.push(set("gui.plot_enable_legend", s.graph.legend)) }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: vamptap.screen.plots.Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let legend = s.graph.legend
+    match move act {
+        .Graph { act } => { s.graph.hear(move act); wants(mut s, here, mut out, legend) }
+        .Table { act } => {
+            let (_, low) = heights(s, here)
+            out = s.rows.hear(here, here.w, low, move act)
+            if s.rows.colour is .Some(_) && s.rows.ask is .None && !(s.menu.is_open() && s.board == .Colour) { s.board = .Colour; s.menu.open_under(s.rows.colour_at) }
+        }
+        .Ask { act } => { out = s.rows.answered(here, move act) }
+        .Foot { id, at } => out = pressed(mut s, here, id, at)
+        .Menu { act } => {
+            let all = entries(s, here)
+            if s.menu.hear(all, act) is .Some(what) { out = chosen(mut s, here, what) }
+            if s.board == .Colour && !s.menu.is_open() && s.rows.ask is .None { s.rows.colour = .None }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn pressed(mut s: State, here: vamptap.windows.Here, id: str, at: ui.Rect) -> Vec<vamptap.windows.Effect> {
+    let board: Option<Board> = match id { "edit" => .Some(.Edit), "view" => .Some(.View), "save" => .Some(.Save), _ => .None }
+    if board is .Some(b) {
+        s.board = b
+        s.menu.open_under(at)
+        return if b == .Edit { [tell(here, "profiles", "")] } else { [] }
+    }
+    match id {
+        "add" => s.rows.add(here)
+        "origin" => [turn_origin(mut s, here)]
+        "follow" => [turn_follow(mut s)]
+        "log" => { s.graph.run(.Log); [] }
+        "reset" => { s.graph.run(.Reset); [] }
+        "copy" => { s.copies = true; [numbers(s, here)] }
+        "update" => { up_to_date(mut s); if s.due { s.due = false; [tell(here, "again", "")] } else { [] } }
+        _ => []
+    }
+}
+
+/// Asks for the numbers of the selected plot; if none is selected, of the first one that is on.
+fn numbers(s: State, here: vamptap.windows.Here) -> vamptap.windows.Effect {
+    let key = s.rows.table.current
+    if key is .None { for p in s.graph.panes { for c in p.curves { if key is .None && c.shown { key = .Some(c.key) } } } }
+    .Ask { ask: .Do { win: here.win, verb: "csv", keys: if key is .Some(k) { [k] } else { [] }, value: "" } }
+}
+
+/// Shows what was kept back.
+fn up_to_date(mut s: State) {
+    if s.later.len() == 0u64 { return }
+    s.graph.cut(s.groups.len())
+    for (part, g) in move std.mem.take(mut s.later) { put(mut s, part, move g) }
+}
+
+fn chosen(mut s: State, here: vamptap.windows.Here, what: u32) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    if what >= M_PROFILE { let k = (what - M_PROFILE).to_u64(); return if k < s.profiles.len() { [tell(here, "from", s.profiles[k].1)] } else { [] } }
+    if what == M_ORIGIN { return [turn_origin(mut s, here)] }
+    if what == M_FOLLOW { return [turn_follow(mut s)] }
+    if what == M_AUTO {
+        s.auto = !s.auto
+        if s.auto { up_to_date(mut s); s.due = false }
+        return [tell(here, "hold", if s.auto { "0" } else { "1" }), set("gui.plot_automatic_update", s.auto)]
+    }
+    if what >= M_GRAPH {
+        let legend = s.graph.legend
+        if s.graph.chosen(what, M_GRAPH) is .Some(d) { s.graph.run(d); wants(mut s, here, mut out, legend) }
+        return out
+    }
+    if what >= M_COLOUR { return s.rows.coloured(here, what - M_COLOUR) }
+    if what == M_EDIT + 9u32 { return [tell(here, "parent", if s.parent { "0" } else { "1" })] }
+    if what >= M_EDIT {
+        let (_, low) = heights(s, here)
+        return s.rows.hear(here, here.w, low, .Do { verb: EDITS[(what - M_EDIT).to_u64()].1.clone() })
+    }
+    let form = FORMS[(what - M_SAVE).to_u64()].1
+    match form {
+        "csv" => { s.copies = false; [numbers(s, here)] }
+        "pdf" => [.Save { verb: "saved", name: "plots.pdf", bytes: s.graph.pdf("Plots: ${here.file}", here.w, heights(s, here).0) }]
+        _ => [.Picture { verb: "saved", name: "plots.$form", of: .Graph { s: s.graph.clone() }, w: here.w, h: heights(s, here).0 }]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// What the desk says
+// ----------------------------------------------------------------------------
+
+fn put(mut s: State, part: u64, move g: vamptap.data.Graph) {
+    let on: Vec<(u64, bool)> = [(x.key, x.shown) for x in g.series]
+    s.graph.put(part, move g)
+    // The table says which are on, not what was clicked in the legend before.
+    for (key, shown) in on { s.graph.show(key, shown) }
+}
+
+/// The plots `about` names; without any, those that Wireshark starts with, if the profile has none.
+fn first_plots(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for one in vamptap.graph_rows.wishes(s.about, here.filter, true) { out.push(tell(here, "plot", one)) }
+    if out.len() == 0u64 { out.push(tell(here, "default", "")) }
+    out
+}
+
+fn plot() -> ui.Id { vamptap.graph.focus_id(vamptap.window.inside().child("top").child("graph"), "graph") }
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { rev, part, body, .. } => match move body {
+            .Sheet { of } => {
+                let (_, low) = heights(s, here)
+                s.rows.take(here, here.w, low, move of)
+                // Another number of rows, another height.
+                let (_, now) = heights(s, here)
+                s.rows.table.sized(here.w, now)
+                s.trouble = ""
+                if !s.asked { s.asked = true; return first_plots(s, here) }
+            }
+            .Graph { of } => {
+                if s.auto || s.first == rev { put(mut s, part.to_u64() - 2u64, move of); s.rows.table.sized(here.w, heights(s, here).1) } else { s.later.push((part.to_u64() - 2u64, move of)) }
+                if !s.ready { s.ready = true; return [.Focus { id: plot() }] }
+            }
+            .Form { of } => {
+                s.graph.origin_ns = std.num.parse_i64(vamptap.desk.fact_of(of, "origin")) ?? 0i64
+                s.graph.zone_s = std.num.parse_i32(vamptap.desk.fact_of(of, "zone")) ?? 0i32
+                s.parent = vamptap.desk.fact_of(of, "parent") == "1"
+                s.child = vamptap.desk.fact_of(of, "child") == "1"
+                s.due = vamptap.desk.fact_of(of, "again") == "1"
+                s.timeless = vamptap.desk.fact_of(of, "timeless") == "1"
+                s.groups = []
+                for g in vamptap.desk.fact_of(of, "groups").split(" ") { if !g.is_empty() { s.groups.push(g.clone()) } }
+                s.later = []
+                if !s.drawn { s.first = rev }
+                if s.auto || s.first == rev { s.graph.cut(s.groups.len()); s.rows.table.sized(here.w, heights(s, here).1) }
+                s.drawn = s.drawn || (s.asked && s.rows.sheet.len() > 0u64)
+                if s.due && s.auto { s.due = false; return [tell(here, "again", "")] }
+            }
+            _ => {}
+        }
+        .Text { verb, text, .. } => {
+            if verb == "csv" {
+                if s.copies { return [.Copy { text }] }
+                return [.Save { verb: "saved", name: "plot.csv", bytes: std.bytes.of_str(text) }]
+            }
+            if verb == "profiles" {
+                s.profiles = []
+                for line in text.split("\n") { let t = line.find("\t") ?? line.len(); if t < line.len() { s.profiles.push((line[0u64..t].clone(), line[t + 1u64..line.len()].clone())) } }
+            }
+        }
+        .Settings { of } => {
+            for one in of {
+                let on = one.value.starts_with("T") || one.value.starts_with("t") || one.value == "1"
+                match one.name {
+                    "gui.plot_enable_legend" => { s.graph.legend = on }
+                    "gui.plot_enable_auto_scroll" => { s.graph.follow = if on { LAST } else { 0u64 } }
+                    "gui.plot_automatic_update" => { if on != s.auto { s.auto = on; return [tell(here, "hold", if on { "0" } else { "1" })] } }
+                    _ => {}
+                }
+            }
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+/// Two plots in two groups, and one that is off.
+fn made_up(b: vamptap.windows.Bench, groups: str, again: str) -> Vec<vamptap.desk.Told> {
+    // Each answer has its own number.
+    let rev = b.did.len() + 1u64
+    let names = ["enabled", "group", "name", "dfilter", "color", "style", "yfield", "y_axis_factor"]
+    let columns: Vec<vamptap.data.Column> = []
+    for k in 0u64..names.len() {
+        columns.push(vamptap.data.Column {
+            id: names[k].clone(), title: names[k].clone()
+            cell: match names[k] { "enabled" => .Switch, "color" => .Colour, "dfilter" => .Filter { capture: false }, "style" => .Choice { names: ["Line", "Dot Line", "Dot"] }, _ => .Line }
+        })
+    }
+    let s = vamptap.data.Sheet.new(move columns)
+    let rows = [(3u64, "TRUE|1|Frame num.||#257DE0|Line|frame.number|1"), (4u64, "TRUE|2|Seq. num.|tcp.srcport == 80|#D9601F|Dot|tcp.seq|1"), (6u64, "FALSE|2|Length||#257DE0|Line|frame.len|1")]
+    for (key, cells) in rows { s.add(key); let k = 0u64; for t in cells.split("|") { s.push_text(k, t); k += 1u64 } }
+    let facts: Vec<vamptap.data.Item> = []
+    for (id, value) in [("groups", groups.clone()), ("origin", "1295981542484409000"), ("parent", "0"), ("child", "0"), ("again", again.clone()), ("zone", "3600"), ("timeless", "0")] { facts.push(vamptap.desk.fact_item(id, value)) }
+    let out: Vec<vamptap.desk.Told> = [
+        .Body { win: b.id, rev, part: 0u16, body: .Sheet { of: s } }
+        .Body { win: b.id, rev, part: 1u16, body: .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } } }
+    ]
+    let part = 2u16
+    for g in groups.split(" ") {
+        if g.is_empty() { continue }
+        let x = vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: if g == "1" { "frame.number" } else { "tcp.seq" }, unit: .Count }, series: [], note: "" }
+        let one = vamptap.data.Series { key: if g == "1" { 3u64 } else { 4u64 }, name: if g == "1" { "Frame num." } else { "Seq. num." }, mark: if g == "1" { .Line } else { .Dot }, ink: .Series { n: 0u8 }, shown: true, dots: false, x: [], y: [], to: [], frame: [] }
+        for k in 0u64..200u64 { one.x.push(k.to_f64() * 0.5); one.y.push(k.to_f64() * 3.0); one.frame.push(k.to_u32() + 1u32) }
+        x.series.push(move one)
+        out.push(.Body { win: b.id, rev, part, body: .Graph { of: x } })
+        part += 1u16
+    }
+    out
+}
+
+fn ready(about: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32 }, .Plots, about)
+    for t in move made_up(b, "1 2", "0") { b.told(move t) }
+    b
+}
+
+/// What the desk was asked to do last: the verb, the first key and the value.
+fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out: (str, u64, str) = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), if keys.len() > 0u64 { keys[0u64] } else { 0u64 }, value.clone()) } }
+    out
+}
+fn state_of(b: vamptap.windows.Bench) -> State {
+    for w in b.wins.list { if w.screen is .Plots { s } { return s.time.clone() } }
+    open("", b.here).state
+}
+
+test "it opens with two groups, asks for the defaults, and a click goes to a packet" {
+    let b = ready("")
+    assert b.asked("plot,table") && b.shows("2 plots") && b.shows("400 values")
+    let (verb, _, _) = last_do(b)
+    assert verb == "default" && state_of(b).graph.panes.len() == 2u64
+    b.click(500.0, 120.0)
+    assert b.went_to() is .Some(frame) && frame > 60u32 && frame < 140u32
+}
+
+test "a field from outside gets its own plot" {
+    let b = ready("name: Window\nfilter: tcp\nfield: tcp.window_size")
+    let (verb, _, value) = last_do(b)
+    assert verb == "plot" && value.contains("field: tcp.window_size") && value.contains("filter: tcp\n")
+}
+
+test "the words of the menu of a field are understood" {
+    let b = ready("tcp.len,ip.src == 10.0.0.1")
+    let (verb, _, value) = last_do(b)
+    assert verb == "plot" && value == "field: tcp.len\nfilter: ip.src == 10.0.0.1"
+    let c = ready("tcp.len")
+    let (_, _, plain) = last_do(c)
+    assert plain == "field: tcp.len\nfilter: "
+}
+
+test "a group that is gone takes its graph along" {
+    let b = ready("")
+    for t in move made_up(b, "2", "0") { b.told(move t) }
+    assert state_of(b).graph.panes.len() == 1u64 && b.shows("1 plot ")
+}
+
+test "T, the switch and the legend tell the desk" {
+    let b = ready("")
+    b.click(500.0, 120.0)
+    b.press(.Char { ch: 't' })
+    let (verb, _, value) = last_do(b)
+    assert verb == "origin" && value == "1" && state_of(b).capture
+    b.press(.Char { ch: 't' })
+    let (_, _, back) = last_do(b)
+    assert back == "0"
+}
+
+test "new packets that need another run ask for it, and wait for a button without automatic update" {
+    let b = ready("")
+    for t in move made_up(b, "1 2", "1") { b.told(move t) }
+    let (verb, _, _) = last_do(b)
+    assert verb == "again" && !b.shows("Update")
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.plot_automatic_update", value: "FALSE" }] })
+    let (hold, _, value) = last_do(b)
+    assert hold == "hold" && value == "1"
+    for t in move made_up(b, "1", "0") { b.told(move t) }
+    assert b.shows("Update") && state_of(b).graph.panes.len() == 2u64
+    b.act("update")
+    assert !b.shows("Update") && state_of(b).graph.panes.len() == 1u64
+}
+
+test "without automatic update the window still opens with its graphs" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32 }, .Plots, "")
+    b.told(.Settings { of: [vamptap.desk.Setting { name: "gui.plot_automatic_update", value: "FALSE" }] })
+    for t in move made_up(b, "1 2", "0") { b.told(move t) }
+    assert state_of(b).graph.panes.len() == 2u64 && b.shows("400 values") && !b.shows("Update")
+}
+
+test "auto scroll shows the last values, and the setting is kept" {
+    let b = ready("")
+    let all = state_of(b).graph.across(1000.0)
+    assert b.hit(vamptap.window.inside().child("strip").child("act-follow"))
+    let last = state_of(b).graph.across(1000.0)
+    assert last.lo > all.lo + 40.0 && last.hi >= 99.0
+    let kept = false
+    for e in b.did { if e is .Ask { ask } && ask is .Set { name, value } && name == "gui.plot_enable_auto_scroll" { kept = value == "TRUE" } }
+    assert kept
+}
+
+test "numbers are of the selected plot, or of the first" {
+    let b = ready("")
+    b.act("copy")
+    let (verb, key, _) = last_do(b)
+    assert verb == "csv" && key == 3u64
+    b.told(.Text { win: b.id, verb: "csv", text: "\"Time (s)\"" })
+    assert b.copied() is .Some(t) && t == "\"Time (s)\""
+}
+
+test "what cannot be shown is said in a sentence" {
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .Plots, "")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+    let b = ready("")
+    for t in move made_up(b, "", "0") { b.told(move t) }
+    assert b.shows("No plot is switched on")
+}

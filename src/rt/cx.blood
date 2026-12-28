@@ -1,0 +1,99 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// The machine that translated C code runs on: flat memory with 32-bit addresses
+// ============================================================================
+//
+//   0x000000  always zero: what a NULL pointer sees
+//   0x001000  globals of `rt` itself (errno, the allocator's lists)
+//   0x010000  the shadow stack, growing up
+//   0x810000  static data of the C sources, then the heap
+
+pub const RT_LO: u32 = 0x1000u32
+pub const STACK_LO: u32 = 0x10000u32
+pub const STACK_HI: u32 = 0x810000u32
+pub const DATA_LO: u32 = 0x810000u32
+
+/// A C exception on its way to its handler. What was thrown is in the machine's `exc_*`.
+pub struct Thrown {}
+
+/// How much memory a machine has: every address of 32 bits, and room for a value that begins at the last one. So no
+/// access can miss, and the compiler knows it: only the first of several checks the length. The system gives a page
+/// when something is written to it.
+pub const MEMORY: u64 = 0x100000010u64
+
+pub struct Cx {
+    /// The memory, always MEMORY bytes.
+    pub m: Vec<u8>
+    /// The end of the heap.
+    pub brk: u64
+    /// The top of the shadow stack.
+    pub sp: u32
+    /// Something read or wrote outside memory.
+    pub fault: bool
+    pub exc_group: u32
+    pub exc_code: u32
+    pub exc_msg: u32
+    pub exc_data: u32
+    /// Functions to run, with their argument, when an exception passes.
+    pub cleanups: Vec<(u32, u32)>
+    /// True when this machine was restored from a post-`epan_init` snapshot (`epan.snap`).
+    pub restored: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Reading and writing
+// ---------------------------------------------------------------------------
+
+/// All of the memory, with a length that the compiler knows.
+@inline pub fn Cx.all(c: Cx) -> [u8] from { c } { c.m[0u64..MEMORY] }
+
+@inline pub fn Cx.u8(c: Cx, p: u32) -> u8 { c.all()[p.to_u64()] }
+@inline pub fn Cx.u16(c: Cx, p: u32) -> u16 { std.bytes.load_u16_le(c.all(), p.to_u64()) }
+@inline pub fn Cx.u32(c: Cx, p: u32) -> u32 { std.bytes.load_u32_le(c.all(), p.to_u64()) }
+@inline pub fn Cx.u64(c: Cx, p: u32) -> u64 { std.bytes.load_u64_le(c.all(), p.to_u64()) }
+@inline pub fn Cx.i8(c: Cx, p: u32) -> i8 { c.u8(p).to_i8() }
+@inline pub fn Cx.i16(c: Cx, p: u32) -> i16 { c.u16(p).to_i16() }
+@inline pub fn Cx.i32(c: Cx, p: u32) -> i32 { c.u32(p).to_i32() }
+@inline pub fn Cx.i64(c: Cx, p: u32) -> i64 { c.u64(p).to_i64() }
+@inline pub fn Cx.bool(c: Cx, p: u32) -> bool { c.u8(p) != 0u8 }
+@inline pub fn Cx.f32(c: Cx, p: u32) -> f32 { std.f32.from_bits(c.u32(p)) }
+@inline pub fn Cx.f64(c: Cx, p: u32) -> f64 { std.f64.from_bits(c.u64(p)) }
+
+@inline priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
+@inline pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) { put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v) }
+@inline pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) { std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v) }
+@inline pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) { std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v) }
+@inline pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) { std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v) }
+@inline pub fn Cx.set_i8(mut c: Cx, p: u32, v: i8) { c.set_u8(p, v.to_u8()) }
+@inline pub fn Cx.set_i16(mut c: Cx, p: u32, v: i16) { c.set_u16(p, v.to_u16()) }
+@inline pub fn Cx.set_i32(mut c: Cx, p: u32, v: i32) { c.set_u32(p, v.to_u32()) }
+@inline pub fn Cx.set_i64(mut c: Cx, p: u32, v: i64) { c.set_u64(p, v.to_u64()) }
+@inline pub fn Cx.set_bool(mut c: Cx, p: u32, v: bool) { c.set_u8(p, if v { 1u8 } else { 0u8 }) }
+@inline pub fn Cx.set_f32(mut c: Cx, p: u32, v: f32) { c.set_u32(p, std.f32.to_bits(v)) }
+@inline pub fn Cx.set_f64(mut c: Cx, p: u32, v: f64) { c.set_u64(p, std.f64.to_bits(v)) }
+
+// ---------------------------------------------------------------------------
+// The shadow stack
+// ---------------------------------------------------------------------------
+
+/// Reserves `n` bytes (16-byte aligned, not cleared) and returns their address.
+@inline @overflow(wrap) pub fn Cx.enter(mut c: Cx, n: u32) -> u32 fails { Thrown } {
+    let fp = c.sp
+    let top = fp + ((n + 15u32) & 0xfffffff0u32)
+    if top > STACK_HI { return c.stack_full()? }
+    c.sp = top
+    fp
+}
+@inline pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
+
+/// The code of an exception for running out of stack (`DissectorError` in Wireshark's exceptions.h).
+@cold priv fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+    c.exc_group = 1u32
+    c.exc_code = 6u32
+    c.exc_msg = 0u32
+    fail Thrown {}
+}

@@ -1,0 +1,716 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The rules for zone files, TZ strings and mktime follow Apple's and FreeBSD's localtime.c, which
+// its authors placed in the public domain: "This file is in the public domain, so clarified as of
+// 1996-06-05 by Arthur David Olson."
+
+namespace rt
+
+// ============================================================================
+// Time zones: the files of the system, TZ, and times of the clock on the wall
+// ============================================================================
+//
+// The zone in use is a block of memory: counts, the times at which something changes, which kind
+// of time begins then, the kinds (offset, summer time, name) and the names.
+
+priv const Z_TIMES: u32 = 0
+priv const Z_KINDS: u32 = 4
+priv const Z_CHARS: u32 = 8
+priv const Z_BACK: u32 = 12
+priv const Z_AHEAD: u32 = 16
+priv const Z_AT: u32 = 32
+priv const Z_TYPE: u32 = 9632
+priv const Z_INFO: u32 = 10832
+priv const Z_NAMES: u32 = 12880
+priv const Z_BYTES: u32 = 13408
+priv const MAX_TIMES: u32 = 1200
+priv const MAX_KINDS: u32 = 256
+priv const MAX_CHARS: u32 = 50
+
+/// Where the block is, what it was read for (0 nothing, 1 TZ, 2 the system's own), and how often
+/// the environment had changed by then.
+priv const ZONE: u32 = 0x1180
+priv const ZONE_SET: u32 = 0x1184
+priv const ZONE_ENV: u32 = 0x1188
+/// What `timezone` is for summer time.
+const ALTZONE: u32 = 0x1190u32
+priv const ENV_CHANGES: u32 = 0x118c
+
+/// "UTC" and three spaces: names that stay.
+priv const UTC_NAME: u32 = 0x4b80
+priv const NO_NAME: u32 = 0x4b84
+
+priv const DAY: i64 = 86400
+
+@derive(Copy) priv struct Kind { off: i64, dst: bool, std_time: bool, utc_time: bool, name: u32 }
+@inline @overflow(wrap) priv fn kind_at(c: Cx, z: u32, i: u32) -> Kind {
+    let p = z + Z_INFO + i * 8
+    Kind { off: c.i32(p).to_i64(), dst: c.u8(p + 4) != 0, std_time: c.u8(p + 5) != 0, utc_time: c.u8(p + 6) != 0, name: z + Z_NAMES + c.u8(p + 7).to_u32() }
+}
+@overflow(wrap) priv fn set_kind(mut c: Cx, z: u32, i: u32, off: i64, dst: bool, name: u32) {
+    let p = z + Z_INFO + i * 8
+    c.set_i32(p, off.to_i32())
+    c.set_u8(p + 4, if dst { 1 } else { 0 })
+    c.set_u16(p + 5, 0)
+    c.set_u8(p + 7, name.to_u8())
+}
+@inline @overflow(wrap) priv fn change_at(c: Cx, z: u32, i: u32) -> i64 { c.i64(z + Z_AT + i * 8) }
+@inline @overflow(wrap) priv fn type_at(c: Cx, z: u32, i: u32) -> u32 { c.u8(z + Z_TYPE + i).to_u32() }
+
+// ---------------------------------------------------------------------------
+// Days
+// ---------------------------------------------------------------------------
+
+@inline priv fn is_leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+@inline priv fn year_days(y: i64) -> i64 { if is_leap(y) { 366 } else { 365 } }
+/// The days before each month, in a plain year and in a leap year.
+priv const BEFORE_MONTH: [i32; 26] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365, 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366]
+@inline @overflow(wrap) priv fn before_month(leap: bool, m: i64) -> i64 {
+    let i = (if leap { 13i64 } else { 0i64 }) + m
+    if i < 0 || i > 25 { 0 } else { BEFORE_MONTH[i.to_u64()].to_i64() }
+}
+@inline @overflow(wrap) priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+
+/// Days from 1970 to the first of January of a year.
+@inline @overflow(wrap) priv fn year_start(y: i64) -> i64 {
+    let p = y - 1
+    p * 365 + floor_div(p, 4) - floor_div(p, 100) + floor_div(p, 400) - 719162
+}
+/// The year that a day is in, and which day of it.
+@inline @overflow(wrap) priv fn year_of(days: i64) -> (i64, i64) {
+    // From the first of March of the year 0, in stretches of 400 years.
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let d = z - era * 146097
+    let yoe = (d - d / 1460 + d / 36524 - d / 146096) / 365
+    let y = yoe + era * 400
+    let yday = d - (365 * yoe + yoe / 4 - yoe / 100)
+    if yday >= 306 { (y + 1, yday - 306) } else { (y, yday + 59 + (if is_leap(y) { 1i64 } else { 0i64 })) }
+}
+
+// ---------------------------------------------------------------------------
+// `struct tm`
+// ---------------------------------------------------------------------------
+
+@derive(Copy) priv struct Tm { sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, dst: i32 }
+@overflow(wrap) priv fn get_tm(c: Cx, p: u32) -> Tm {
+    Tm { sec: c.i32(p), min: c.i32(p + 4), hour: c.i32(p + 8), mday: c.i32(p + 12), mon: c.i32(p + 16), year: c.i32(p + 20), wday: c.i32(p + 24), yday: c.i32(p + 28), dst: c.i32(p + 32) }
+}
+
+/// Fills in a `struct tm`. False if the year is too large for it.
+@overflow(wrap) priv fn put_tm(mut c: Cx, p: u32, t: i64, off: i64, dst: bool, name: u32) -> bool {
+    let days = floor_div(t, DAY)
+    let rest = t - days * DAY + off
+    while rest < 0 { rest = rest + DAY; days = days - 1 }
+    while rest >= DAY { rest = rest - DAY; days = days + 1 }
+    let (y, yday) = year_of(days)
+    if y - 1900 > 0x7fffffff || y - 1900 < -0x80000000 { c.set_errno(EOVERFLOW); return false }
+    let leap = is_leap(y)
+    let m = yday / 31
+    if yday >= before_month(leap, m + 1) { m = m + 1 }
+    let s = rest.to_i32()
+    c.set_i32(p, s % 60)
+    c.set_i32(p + 4, s / 60 % 60)
+    c.set_i32(p + 8, s / 3600)
+    c.set_i32(p + 12, (yday - before_month(leap, m)).to_i32() + 1)
+    c.set_i32(p + 16, m.to_i32())
+    c.set_i32(p + 20, (y - 1900).to_i32())
+    c.set_i32(p + 24, ((days % 7 + 11) % 7).to_i32())
+    c.set_i32(p + 28, yday.to_i32())
+    c.set_i32(p + 32, if dst { 1 } else { 0 })
+    c.set_i32(p + 36, off.to_i32())
+    c.set_u32(p + 40, name)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Reading a zone
+// ---------------------------------------------------------------------------
+
+@inline priv fn be32(b: [u8], at: u64) -> i32 { if at + 4 > b.len() { 0 } else { std.bytes.load_u32_be(b, at).to_i32() } }
+@inline priv fn be64(b: [u8], at: u64) -> i64 { if at + 8 > b.len() { 0 } else { std.bytes.load_u64_be(b, at).to_i64() } }
+
+/// Reads a file whole, up to `most` bytes. Empty if it cannot be read.
+@overflow(wrap) priv fn read_all(path: [u8], most: u64) -> Vec<u8> needs { Os } {
+    let v: Vec<u8> = []
+    let fd = Os.open(path, 0, 0)
+    if fd < 0 { return v }
+    let s = no_info()
+    if Os.stat_open(fd, mut s) == 0 && (s.mode.to_u32() & S_IFMT) == S_IFREG {
+        v.resize_u8(std.num.min(std.num.max(s.size, 0).to_u64(), most), 0)
+        let have = 0u64
+        while have < v.len() {
+            let r = Os.read(fd, mut v[have..v.len()])
+            if r <= 0 { break }
+            have = have + r.to_u64()
+        }
+        v.truncate(have)
+    }
+    let _ = Os.close(fd)
+    v
+}
+
+/// Reads the zone called `name` (empty: the system's own) into a block.
+@overflow(wrap) priv fn load_zone(mut c: Cx, z: u32, name: [u8], extend: bool) -> bool needs { Os } {
+    c.set_u32(z + Z_BACK, 0)
+    c.set_u32(z + Z_AHEAD, 0)
+    let path: Vec<u8> = []
+    let from = if name.len() > 0 && name[0] == ':' { 1u64 } else { 0u64 }
+    if name.len() == 0 { path.push_bytes(std.bytes.of_str("/etc/localtime")) }
+    else {
+        if !(name.len() > from && name[from] == '/') { path.push_bytes(std.bytes.of_str("/usr/share/zoneinfo/")) }
+        path.push_bytes(name[from..name.len()])
+    }
+    let b = read_all(path, 65536)
+    if b.len() < 44 { return false }
+    let at = 0u64
+    let wide = false
+    let times = 0u32
+    let kinds = 0u32
+    let chars = 0u32
+    while true {
+        let utc_marks = be32(b, at + 20)
+        let std_marks = be32(b, at + 24)
+        let leaps = be32(b, at + 28)
+        times = be32(b, at + 32).to_u32()
+        kinds = be32(b, at + 36).to_u32()
+        chars = be32(b, at + 40).to_u32()
+        if leaps < 0 || leaps > 50 || kinds == 0 || kinds > MAX_KINDS || times > MAX_TIMES || chars > MAX_CHARS { return false }
+        if (std_marks != 0 && std_marks.to_u32() != kinds) || (utc_marks != 0 && utc_marks.to_u32() != kinds) { return false }
+        let size = if wide { 8u64 } else { 4u64 }
+        let all = times.to_u64() * (size + 1) + kinds.to_u64() * 6 + chars.to_u64() + leaps.to_u64() * (size + 4) + std_marks.to_u64() + utc_marks.to_u64()
+        if at + 44 + all > b.len() { return false }
+        if !wide && b[4] != 0 {
+            // The same again with 64 bits follows.
+            at = at + 44 + all
+            if at + 44 > b.len() { return false }
+            wide = true
+            continue
+        }
+        let p = at + 44
+        for i in 0u32..times { c.set_i64(z + Z_AT + i * 8, if wide { be64(b, p + i.to_u64() * 8) } else { be32(b, p + i.to_u64() * 4).to_i64() }) }
+        p = p + times.to_u64() * size
+        for i in 0u32..times {
+            let k = b[p + i.to_u64()]
+            if k.to_u32() >= kinds { return false }
+            c.set_u8(z + Z_TYPE + i, k)
+        }
+        p = p + times.to_u64()
+        for i in 0u32..kinds {
+            let q = p + i.to_u64() * 6
+            if b[q + 4] > 1 || b[q + 5].to_u32() > chars { return false }
+            set_kind(mut c, z, i, be32(b, q).to_i64(), b[q + 4] != 0, b[q + 5].to_u32())
+        }
+        p = p + kinds.to_u64() * 6
+        put_bytes(mut c, z + Z_NAMES, b[p..p + chars.to_u64()])
+        c.set_u8(z + Z_NAMES + chars, 0)
+        p = p + chars.to_u64() + leaps.to_u64() * (size + 4)
+        for i in 0u32..kinds {
+            let q = z + Z_INFO + i * 8
+            if std_marks != 0 { c.set_u8(q + 5, b[p + i.to_u64()]) }
+            if utc_marks != 0 { c.set_u8(q + 6, b[p + std_marks.to_u64() + i.to_u64()]) }
+        }
+        at = p + std_marks.to_u64() + utc_marks.to_u64()
+        break
+    }
+    c.set_u32(z + Z_TIMES, times)
+    c.set_u32(z + Z_KINDS, kinds)
+    c.set_u32(z + Z_CHARS, chars)
+    // Times that go down: what follows is not used.
+    let i: u32 = 0
+    while i + 2 < times {
+        if change_at(c, z, i) > change_at(c, z, i + 1) { times = i + 1; c.set_u32(z + Z_TIMES, times); break }
+        i = i + 1
+    }
+    // A rule for the time after the last change.
+    if extend && wide && at + 2 < b.len() && b[at] == '\n' && b[b.len() - 1] == '\n' && kinds + 2 <= MAX_KINDS {
+        let more = c.malloc(Z_BYTES)
+        if more != 0 && parse_zone(mut c, more, b[at + 1..b.len() - 1], false) && c.u32(more + Z_KINDS) == 2 && chars + c.u32(more + Z_CHARS) <= MAX_CHARS {
+            add_rule(mut c, z, more)
+        }
+        c.free(more)
+    }
+    find_cycles(mut c, z)
+    true
+}
+
+/// Puts the changes of a rule behind those of the file.
+@overflow(wrap) priv fn add_rule(mut c: Cx, z: u32, more: u32) {
+    let times = c.u32(z + Z_TIMES)
+    let kinds = c.u32(z + Z_KINDS)
+    let chars = c.u32(z + Z_CHARS)
+    let n = c.u32(more + Z_CHARS)
+    copy(mut c, z + Z_NAMES + chars, more + Z_NAMES, n)
+    let i: u32 = 0
+    let last = if times > 0 { change_at(c, z, times - 1) } else { -0x7fffffffffffffff }
+    while i < c.u32(more + Z_TIMES) && change_at(c, more, i) <= last { i = i + 1 }
+    while i < c.u32(more + Z_TIMES) && times < MAX_TIMES {
+        c.set_i64(z + Z_AT + times * 8, change_at(c, more, i))
+        c.set_u8(z + Z_TYPE + times, (kinds + type_at(c, more, i)).to_u8())
+        times = times + 1
+        i = i + 1
+    }
+    for k in 0u32..2 {
+        let w = kind_at(c, more, k)
+        set_kind(mut c, z, kinds + k, w.off, w.dst, w.name - (more + Z_NAMES) + chars)
+    }
+    c.set_u32(z + Z_TIMES, times)
+    c.set_u32(z + Z_KINDS, kinds + 2)
+    c.set_u32(z + Z_CHARS, chars + n)
+}
+
+/// 400 years have the same days of the week again. If the list is that long, it goes on so.
+@overflow(wrap) priv fn find_cycles(mut c: Cx, z: u32) {
+    let n = c.u32(z + Z_TIMES)
+    if n < 2 { return }
+    let cycle = 12622780800i64
+    let i: u32 = 1
+    while i < n {
+        if change_at(c, z, i) - change_at(c, z, 0) == cycle && same_kind(c, z, type_at(c, z, i), type_at(c, z, 0)) { c.set_u32(z + Z_BACK, 1); break }
+        i = i + 1
+    }
+    i = n - 1
+    while i > 0 {
+        i = i - 1
+        if change_at(c, z, n - 1) - change_at(c, z, i) == cycle && same_kind(c, z, type_at(c, z, n - 1), type_at(c, z, i)) { c.set_u32(z + Z_AHEAD, 1); break }
+    }
+}
+priv fn same_kind(c: Cx, z: u32, a: u32, b: u32) -> bool {
+    let x = kind_at(c, z, a)
+    let y = kind_at(c, z, b)
+    x.off == y.off && x.dst == y.dst && x.std_time == y.std_time && x.utc_time == y.utc_time && compare_text(c, x.name, y.name, 1000) == 0
+}
+
+// ---------------------------------------------------------------------------
+// TZ strings such as EST5EDT,M3.2.0,M11.1.0
+// ---------------------------------------------------------------------------
+
+/// A place in a text; `bad` once something was wrong.
+priv struct Reader { b: Vec<u8>, i: u64, bad: bool }
+@inline priv fn Reader.ch(r: Reader) -> u8 { if r.i < r.b.len() { r.b[r.i] } else { 0 } }
+
+@overflow(wrap) priv fn read_name(mut r: Reader) -> (u64, u64) {
+    let from = r.i
+    if r.ch() == '<' {
+        let end = std.bytes.find_byte(r.b, from, r.b.len(), '>')
+        if end < r.b.len() { r.i = end + 1; return (from + 1, end) }
+    }
+    while r.i < r.b.len() && !is_digit(r.ch()) && r.ch() != ',' && r.ch() != '-' && r.ch() != '+' { r.i = r.i + 1 }
+    (from, r.i)
+}
+@overflow(wrap) priv fn read_number(mut r: Reader, least: i64, most: i64) -> i64 {
+    if r.bad || !is_digit(r.ch()) { r.bad = true; return 0 }
+    let n = 0i64
+    while is_digit(r.ch()) {
+        n = n * 10 + (r.ch() - 48).to_i64()
+        if n > most { r.bad = true; return 0 }
+        r.i = r.i + 1
+    }
+    if n < least { r.bad = true }
+    n
+}
+@overflow(wrap) priv fn read_seconds(mut r: Reader) -> i64 {
+    let n = read_number(mut r, 0, 167) * 3600
+    if r.ch() == ':' {
+        r.i = r.i + 1
+        n = n + read_number(mut r, 0, 59) * 60
+        if r.ch() == ':' { r.i = r.i + 1; n = n + read_number(mut r, 0, 60) }
+    }
+    n
+}
+@overflow(wrap) priv fn read_offset(mut r: Reader) -> i64 {
+    let neg = r.ch() == '-'
+    if neg || r.ch() == '+' { r.i = r.i + 1 }
+    let n = read_seconds(mut r)
+    if neg { 0 - n } else { n }
+}
+
+/// `kind`: 'J' a day without 29 February, 'M' a day of a week of a month, 0 a day of the year.
+@derive(Copy) priv struct Rule { kind: u8, day: i64, week: i64, mon: i64, time: i64 }
+@overflow(wrap) priv fn read_rule(mut r: Reader) -> Rule {
+    let u = Rule { kind: r.ch(), day: 0, week: 0, mon: 0, time: 7200 }
+    if u.kind == 'J' { r.i = r.i + 1; u.day = read_number(mut r, 1, 365) }
+    else if u.kind == 'M' {
+        r.i = r.i + 1
+        u.mon = read_number(mut r, 1, 12)
+        if r.ch() != '.' { r.bad = true }
+        r.i = r.i + 1
+        u.week = read_number(mut r, 1, 5)
+        if r.ch() != '.' { r.bad = true }
+        r.i = r.i + 1
+        u.day = read_number(mut r, 0, 6)
+    }
+    else { u.kind = 0; u.day = read_number(mut r, 0, 365) }
+    if !r.bad && r.ch() == '/' { r.i = r.i + 1; u.time = read_seconds(mut r) }
+    u
+}
+/// When the rule applies in a year, given the offset at that time.
+@overflow(wrap) priv fn rule_time(year: i64, u: Rule, off: i64) -> i64 {
+    let leap = is_leap(year)
+    let start = year_start(year)
+    let day = if u.kind == 'J' { start + u.day - 1 + (if leap && u.day >= 60 { 1i64 } else { 0i64 }) }
+        else if u.kind == 0 { start + u.day }
+        else {
+            let first = start + before_month(leap, u.mon - 1)
+            let size = before_month(leap, u.mon) - before_month(leap, u.mon - 1)
+            let d = (u.day - (first % 7 + 11) % 7 + 7) % 7
+            let k = 1i64
+            while k < u.week && d + 7 < size { d = d + 7; k = k + 1 }
+            first + d
+        }
+    day * DAY + u.time + off
+}
+
+/// Makes a zone from a TZ string. `last`: the whole text is a name, without an offset.
+@overflow(wrap) priv fn parse_zone(mut c: Cx, z: u32, text: [u8], last: bool) -> bool needs { Os } {
+    let b: Vec<u8> = []
+    b.push_bytes(text)
+    let r = Reader { b, i: 0, bad: false }
+    let std_name = (0u64, std.num.min(r.b.len(), 255))
+    let dst_name = (0u64, 0u64)
+    let std_off = 0i64
+    let dst_off = 0i64
+    if last { r.i = r.b.len() } else {
+        std_name = read_name(mut r)
+        if r.i >= r.b.len() { return false }
+        std_off = read_offset(mut r)
+        if r.bad { return false }
+    }
+    for at in [Z_TIMES, Z_KINDS, Z_CHARS, Z_BACK, Z_AHEAD] { c.set_u32(z + at, 0) }
+    let loaded = !last && r.i < r.b.len() && load_zone(mut c, z, std.bytes.of_str("posixrules"), false)
+    let first = (std_name.1 - std_name.0).to_u32() + 1
+    if r.i < r.b.len() {
+        dst_name = read_name(mut r)
+        if r.ch() != 0 && r.ch() != ',' && r.ch() != ';' {
+            dst_off = read_offset(mut r)
+            if r.bad { return false }
+        } else { dst_off = std_off - 3600 }
+        if r.i >= r.b.len() && !loaded { r.b.push_bytes(std.bytes.of_str(",M4.1.0,M10.5.0")) }
+        if r.ch() == ',' || r.ch() == ';' {
+            r.i = r.i + 1
+            let start = read_rule(mut r)
+            if r.bad || r.ch() != ',' { return false }
+            r.i = r.i + 1
+            let end = read_rule(mut r)
+            if r.bad || r.i < r.b.len() { return false }
+            c.set_u32(z + Z_KINDS, 2)
+            set_kind(mut c, z, 0, 0 - dst_off, true, first)
+            set_kind(mut c, z, 1, 0 - std_off, false, 0)
+            let n: u32 = 0
+            let year = 1970i64
+            while n + 2 <= MAX_TIMES {
+                let on = rule_time(year, start, std_off)
+                let off = rule_time(year, end, dst_off)
+                let swap = on > off
+                c.set_i64(z + Z_AT + n * 8, if swap { off } else { on })
+                c.set_u8(z + Z_TYPE + n, if swap { 1 } else { 0 })
+                c.set_i64(z + Z_AT + n * 8 + 8, if swap { on } else { off })
+                c.set_u8(z + Z_TYPE + n + 1, if swap { 0 } else { 1 })
+                n = n + 2
+                year = year + 1
+            }
+            c.set_u32(z + Z_TIMES, n)
+        } else {
+            if r.i < r.b.len() { return false }
+            shift_rules(mut c, z, std_off, dst_off, first)
+        }
+    } else {
+        c.set_u32(z + Z_KINDS, 1)
+        c.set_u32(z + Z_TIMES, 0)
+        set_kind(mut c, z, 0, 0 - std_off, false, 0)
+    }
+    let two = dst_name.1 > dst_name.0
+    let size = first + (if two { (dst_name.1 - dst_name.0).to_u32() + 1 } else { 0u32 })
+    if size > 512 { return false }
+    c.set_u32(z + Z_CHARS, size)
+    put_bytes(mut c, z + Z_NAMES, r.b[std_name.0..std_name.1])
+    c.set_u8(z + Z_NAMES + first - 1, 0)
+    if two {
+        put_bytes(mut c, z + Z_NAMES + first, r.b[dst_name.0..dst_name.1])
+        c.set_u8(z + Z_NAMES + size - 1, 0)
+    }
+    true
+}
+
+/// A TZ string that names summer time but no rule takes the days from the file "posixrules".
+@overflow(wrap) priv fn shift_rules(mut c: Cx, z: u32, std_off: i64, dst_off: i64, dst_name: u32) {
+    let n = c.u32(z + Z_TIMES)
+    let their_std = 0i64
+    let their_dst = 0i64
+    let i: u32 = 0
+    while i < n { let k = kind_at(c, z, type_at(c, z, i)); if !k.dst { their_std = 0 - k.off; break }; i = i + 1 }
+    i = 0
+    while i < n { let k = kind_at(c, z, type_at(c, z, i)); if k.dst { their_dst = 0 - k.off; break }; i = i + 1 }
+    i = 0
+    while i < n {
+        let k = kind_at(c, z, type_at(c, z, i))
+        // Its own rule: `isdst` stays false in the original, so the standard offset counts.
+        if !k.utc_time { c.set_i64(z + Z_AT + i * 8, change_at(c, z, i) + std_off - their_std) }
+        if k.dst { their_dst = 0 - k.off } else { their_std = 0 - k.off }
+        c.set_u8(z + Z_TYPE + i, if k.dst { 1 } else { 0 })
+        i = i + 1
+    }
+    set_kind(mut c, z, 0, 0 - std_off, false, 0)
+    set_kind(mut c, z, 1, 0 - dst_off, true, dst_name)
+    c.set_u32(z + Z_KINDS, 2)
+}
+
+// ---------------------------------------------------------------------------
+// The zone in use
+// ---------------------------------------------------------------------------
+
+/// Reads the zone again if TZ may have changed. Returns its block, or 0 for lack of memory.
+@inline priv fn zone(mut c: Cx) -> u32 needs { Os } {
+    if c.u32(ZONE_SET) != 0 && c.u32(ZONE_ENV) == c.u32(ENV_CHANGES) { return c.u32(ZONE) }
+    set_zone(mut c)
+}
+@inline(never) @overflow(wrap) priv fn set_zone(mut c: Cx) -> u32 needs { Os } {
+    let old = c.errno()
+    let z = c.u32(ZONE)
+    if z == 0 {
+        // The name that it was read for stands behind the block.
+        z = c.calloc(1, Z_BYTES + 256)
+        if z == 0 { return 0 }
+        c.set_u32(ZONE, z)
+    }
+    let name = c.getenv(put_word(mut c, std.bytes.of_str("TZ")))
+    c.set_u32(ZONE_ENV, c.u32(ENV_CHANGES))
+    let kind: u32 = if name == 0 { 2 } else { 1 }
+    let same = c.u32(ZONE_SET) == kind && (name == 0 || compare_text(c, z + Z_BYTES, name, 256) == 0)
+    if same { c.set_errno(old); return z }
+    c.set_u32(ZONE_SET, kind)
+    let n = if name == 0 { 0u32 } else { std.num.min(text_len(c, name), 255) }
+    copy(mut c, z + Z_BYTES, name, n)
+    c.set_u8(z + Z_BYTES + n, 0)
+    let v: Vec<u8> = []
+    if name != 0 { v.push_bytes(text(c, name)) }
+    if name != 0 && n == 0 {
+        // An empty TZ means UTC.
+        for at in [Z_TIMES, Z_KINDS, Z_CHARS, Z_BACK, Z_AHEAD] { c.set_u32(z + at, 0) }
+        set_kind(mut c, z, 0, 0, false, 0)
+        put_bytes(mut c, z + Z_NAMES, std.bytes.of_str("UTC\0"))
+    } else if !load_zone(mut c, z, v, true) {
+        if name == 0 || v[0] == ':' || !parse_zone(mut c, z, v, false) {
+            let utc = std.bytes.of_str("UTC")
+            if !load_zone(mut c, z, utc, true) { parse_zone(mut c, z, utc, true) }
+        }
+    }
+    set_names(mut c, z)
+    c.set_errno(old)
+    z
+}
+
+/// C's `tzname`, `timezone` and `daylight`.
+@overflow(wrap) priv fn set_names(mut c: Cx, z: u32) {
+    c.set_u32(var_tzname, NO_NAME)
+    c.set_u32(var_tzname + 4, NO_NAME)
+    c.set_i32(var_timezone, 0)
+    c.set_i32(ALTZONE, 0)
+    c.set_i32(var_daylight, 0)
+    let n = c.u32(z + Z_TIMES)
+    let one = n == 0 && c.u32(z + Z_KINDS) == 1
+    let i = if one { 1u32 } else { n }
+    let need_std = true
+    let need_dst = true
+    // From the last change back.
+    while i > 0 && (need_std || need_dst) {
+        i = i - 1
+        let k = kind_at(c, z, if one { 0u32 } else { type_at(c, z, i) })
+        if k.dst {
+            c.set_i32(var_daylight, 1)
+            if need_dst { need_dst = false; c.set_u32(var_tzname + 4, k.name); c.set_i32(ALTZONE, (0 - k.off).to_i32()) }
+        } else if need_std {
+            need_std = false
+            c.set_u32(var_tzname, k.name)
+            c.set_i32(var_timezone, (0 - k.off).to_i32())
+        }
+        if i == 0 && need_std { c.set_i32(var_timezone, (0 - k.off).to_i32()) }
+        if i == 0 && need_dst { c.set_i32(ALTZONE, (0 - k.off).to_i32()) }
+    }
+}
+pub fn Cx.tzset(mut c: Cx) needs { Os } { let _ = zone(mut c) }
+
+/// Which kind of time it is at `t`.
+@inline @overflow(wrap) priv fn kind_of(c: Cx, z: u32, t: i64) -> u32 {
+    let n = c.u32(z + Z_TIMES)
+    let t = t
+    if n > 0 {
+        let first = change_at(c, z, 0)
+        let last = change_at(c, z, n - 1)
+        if (t < first && c.u32(z + Z_BACK) != 0) || (t > last && c.u32(z + Z_AHEAD) != 0) {
+            let far = (if t < first { first - t } else { t - last }) - 1
+            let shift = (far / 12622780800 + 1) * 12622780800
+            t = if t < first { t + shift } else { t - shift }
+        }
+        if t >= first {
+            let lo: u32 = 1
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if t < change_at(c, z, mid) { hi = mid } else { lo = mid + 1 }
+            }
+            return type_at(c, z, lo - 1)
+        }
+    }
+    // Before the first change: the first kind that is not summer time.
+    for i in 0u32..c.u32(z + Z_KINDS) { if !kind_at(c, z, i).dst { return i } }
+    0
+}
+
+@overflow(wrap) priv fn local_tm(mut c: Cx, z: u32, t: i64, to: u32) -> bool {
+    if z == 0 { return put_tm(mut c, to, t, 0, false, UTC_NAME) }
+    let k = kind_at(c, z, kind_of(c, z, t))
+    if !put_tm(mut c, to, t, k.off, k.dst, k.name) { return false }
+    c.set_u32(var_tzname + (if k.dst { 4u32 } else { 0u32 }), k.name)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// From a `struct tm` to a time
+// ---------------------------------------------------------------------------
+
+/// The time for a `struct tm` whose fields may be out of range. `z` 0 is UTC. The answer is a time
+/// and whether there is one.
+@overflow(wrap) priv fn find_time(c: Cx, z: u32, w: Tm, with_seconds: bool) -> (i64, bool) {
+    let none = (-1i64, false)
+    let sec = w.sec.to_i64()
+    let min = w.min.to_i64()
+    if with_seconds {
+        min = min + floor_div(sec, 60)
+        sec = sec - floor_div(sec, 60) * 60
+        if min != min.to_i32().to_i64() { return none }
+    }
+    let hour = w.hour.to_i64() + floor_div(min, 60)
+    min = min - floor_div(min, 60) * 60
+    let mday = w.mday.to_i64() + floor_div(hour, 24)
+    if hour != hour.to_i32().to_i64() || mday != mday.to_i32().to_i64() { return none }
+    hour = hour - floor_div(hour, 24) * 24
+    let mon = w.mon.to_i64()
+    let year = w.year.to_i64() + 1900 + floor_div(mon, 12)
+    mon = mon - floor_div(mon, 12) * 12
+    let day = year_start(year) + before_month(is_leap(year), mon) + mday - 1
+    let (y, _yday) = year_of(day)
+    // Not below 1900, and not above what an int holds.
+    if y < 1900 || y - 1900 > 0x7fffffff { return none }
+    let kept = 0i64
+    if sec < 0 || sec >= 60 {
+        if y < 1970 { kept = sec - 59; sec = 59 } else { kept = sec; sec = 0 }
+    }
+    let want = day * DAY + hour * 3600 + min * 60 + sec
+    let dst = w.dst
+    let t = want
+    if z == 0 {
+        if dst > 0 { dst = 0 }
+    } else {
+        let (at, found) = clock_time(c, z, want)
+        if !found { return none }
+        t = at
+        let kinds = c.u32(z + Z_KINDS)
+        if kinds == 1 && dst > 0 { dst = 0 }
+        if dst >= 0 && kind_at(c, z, kind_of(c, z, t)).dst != (dst != 0) {
+            // The right time but not the kind that was asked for: is there another?
+            let (other, found) = other_time(c, z, want, t, dst != 0)
+            if !found { return none }
+            t = other
+        }
+    }
+    (t + kept, true)
+}
+
+/// When the clocks show `want`. If they show it twice, the answer is the one that macOS's search
+/// comes across first.
+@overflow(wrap) priv fn clock_time(c: Cx, z: u32, want: i64) -> (i64, bool) {
+    let found = 0i64
+    let count: u32 = 0
+    for i in 0u32..std.num.max(c.u32(z + Z_KINDS), 1) {
+        let off = kind_at(c, z, i).off
+        let t = want - off
+        if kind_at(c, z, kind_of(c, z, t)).off == off && (count == 0 || t != found) { found = t; count = count + 1 }
+    }
+    if count < 2 { return (found, count == 1) }
+    let lo = -0x7fffffffffffffff - 1
+    let hi = 0x7fffffffffffffff
+    while true {
+        let t = std.num.min(std.num.max(lo / 2 + hi / 2, lo), hi)
+        let shows = t + kind_at(c, z, kind_of(c, z, t)).off
+        // Far out, adding the offset may have gone round.
+        let above = if t > 0x4000000000000000 { true } else if t < -0x4000000000000000 { false } else { shows > want }
+        if shows == want { return (t, true) }
+        if t == lo { lo = lo + 1; t = t + 1 } else if t == hi { hi = hi - 1; t = t - 1 }
+        if lo > hi { return (0, false) }
+        if above { hi = t } else { lo = t }
+    }
+    (0, false)
+}
+
+@overflow(wrap) priv fn other_time(c: Cx, z: u32, want: i64, t: i64, dst: bool) -> (i64, bool) {
+    let n = c.u32(z + Z_KINDS)
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let a = kind_at(c, z, i)
+        if a.dst != dst { continue }
+        let j = n
+        while j > 0 {
+            j = j - 1
+            let b = kind_at(c, z, j)
+            if b.dst == dst { continue }
+            let next = t + b.off - a.off
+            let k = kind_at(c, z, kind_of(c, z, next))
+            if next + k.off == want && k.dst == dst { return (next, true) }
+        }
+    }
+    (0, false)
+}
+
+@overflow(wrap) priv fn find_time_either(c: Cx, z: u32, w: Tm) -> (i64, bool) {
+    let r = find_time(c, z, w, false)
+    if r.1 { r } else { find_time(c, z, w, true) }
+}
+
+/// Puts what `t` really is back into the `struct tm`, and returns it.
+priv fn settle_tm(mut c: Cx, z: u32, t: i64, p: u32) -> i64 {
+    if z == 0 { if put_tm(mut c, p, t, 0, false, UTC_NAME) { t } else { -1 } }
+    else if local_tm(mut c, z, t, p) { t } else { -1 }
+}
+
+@overflow(wrap) pub fn Cx.mktime(mut c: Cx, p: u32) -> i64 needs { Os } {
+    let old = c.errno()
+    let z = zone(mut c)
+    let w = get_tm(c, p)
+    if w.dst > 1 { w.dst = 1; c.set_i32(p + 32, 1) }
+    let (t, ok) = find_time_either(c, z, w)
+    if ok { let r = settle_tm(mut c, z, t, p); c.set_errno(old); return r }
+    if w.dst < 0 { w.dst = 0; c.set_i32(p + 32, 0) }
+    if z == 0 { return -1 }
+    // Somebody added to a time of the other kind. Which kinds there are, the latest first:
+    let seen: [bool; 256] = [false; 256]
+    let kinds: Vec<u32> = []
+    let i = c.u32(z + Z_TIMES)
+    while i > 0 {
+        i = i - 1
+        let k = type_at(c, z, i)
+        if !seen[k.to_u64()] { seen[k.to_u64()] = true; kinds.push(k) }
+    }
+    for same in kinds {
+        let a = kind_at(c, z, same)
+        if a.dst != (w.dst != 0) { continue }
+        for other in kinds {
+            let b = kind_at(c, z, other)
+            if b.dst == a.dst { continue }
+            let v = w
+            v.sec = w.sec + (b.off - a.off).to_i32()
+            v.dst = if w.dst != 0 { 0 } else { 1 }
+            let (t, ok) = find_time_either(c, z, v)
+            if ok { let r = settle_tm(mut c, z, t, p); c.set_errno(old); return r }
+        }
+    }
+    -1
+}
+pub fn Cx.timelocal(mut c: Cx, p: u32) -> i64 needs { Os } { c.set_i32(p.wrapping_add(32), -1); c.mktime(p) }
+pub fn Cx.timegm(mut c: Cx, p: u32) -> i64 {
+    c.set_i32(p.wrapping_add(32), 0)
+    let (t, ok) = find_time_either(c, 0, get_tm(c, p))
+    if ok { settle_tm(mut c, 0, t, p) } else { -1 }
+}

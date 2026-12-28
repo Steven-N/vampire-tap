@@ -1,0 +1,221 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The escapes are read as wsutil/str_util.c reads them.
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.talk
+
+// ============================================================================
+// Text that is made from the bytes: JSON set in, HTML without its tags, escapes read
+// ============================================================================
+
+/// Whether the text of a form is made in one go from all bytes. These are the forms of Show Packet Bytes: a field, not a stream.
+pub fn Form.remakes(f: Form) -> bool { match f { .Json | .Html | .Unescaped => true, _ => false } }
+
+/// The text, and how it is to be read.
+pub fn remade(f: Form, b: [u8]) -> (Vec<u8>, Read) {
+    let o = std.bytes.Bytes.with_capacity(b.len() + b.len() / 4u64)
+    match f {
+        .Json => put_json(mut o, b)
+        .Html => put_page(mut o, b)
+        _ => put_unescaped(mut o, b)
+    }
+    (o.into_vec(), .Utf8)
+}
+
+/// JSON with each value on a line of its own. The text of the values is not touched; what is not JSON is shown as it is.
+priv fn put_json(mut o: std.bytes.Bytes, b: [u8]) {
+    let deep: u64 = 0u64
+    let k: u64 = 0u64
+    let quoted = false
+    let wrong = false
+    let part = std.bytes.Bytes.with_capacity(b.len() * 2u64)
+    while k < b.len() {
+        let c = b[k]
+        k += 1u64
+        if quoted {
+            part.push_byte(c)
+            if c == '\\' && k < b.len() { part.push_byte(b[k]); k += 1u64 } else if c == '"' { quoted = false }
+            continue
+        }
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {}
+            '"' => { part.push_byte(c); quoted = true }
+            '{' | '[' => {
+                part.push_byte(c)
+                let m = k
+                while m < b.len() && blank(b[m]) { m += 1u64 }
+                if m < b.len() && b[m] == c + 2u8 { part.push_byte(b[m]); k = m + 1u64; continue }
+                deep += 1u64
+                line_in(mut part, deep)
+            }
+            '}' | ']' => {
+                if deep == 0u64 { wrong = true; break }
+                deep -= 1u64
+                line_in(mut part, deep)
+                part.push_byte(c)
+            }
+            ',' => { part.push_byte(c); line_in(mut part, deep) }
+            ':' => part.push_str(": ")
+            _ => {
+                if !letter_or_digit(c) && c != '-' && c != '+' && c != '.' { wrong = true; break }
+                part.push_byte(c)
+            }
+        }
+    }
+    if wrong || quoted || deep != 0u64 { o.push_bytes(b) } else { o.push_bytes(part.view_of()) }
+}
+
+priv fn letter(c: u8) -> bool { let d = c | 32u8; d >= 'a' && d <= 'z' }
+priv fn letter_or_digit(c: u8) -> bool { letter(c) || (c >= '0' && c <= '9') }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn line_in(mut o: std.bytes.Bytes, deep: u64) { o.push_byte('\n'); for _ in 0u64..deep { o.push_str("    ") } }
+
+/// The words of a page. Where a block begins or ends there is a new line; scripts and styles are left out.
+priv fn put_page(mut o: std.bytes.Bytes, b: [u8]) {
+    let k: u64 = 0u64
+    // Line feeds that are due before the next word, and whether a space is.
+    let breaks: u64 = 0u64
+    let space = false
+    let kept = false
+    while k < b.len() {
+        let c = b[k]
+        if c == '<' && k + 1u64 < b.len() && (letter(b[k + 1u64]) || b[k + 1u64] == '/' || b[k + 1u64] == '!' || b[k + 1u64] == '?') {
+            if b[k..].starts_with("<!--") {
+                k = k + 4u64
+                while k < b.len() && !b[(k - 1u64)..].starts_with("->") && !(b[k] == '>' && b[k - 1u64] == '-' && b[k - 2u64] == '-') { k += 1u64 }
+                k = std.num.min(k + 1u64, b.len())
+                continue
+            }
+            let close = b[k + 1u64] == '/'
+            let from = if close { k + 2u64 } else { k + 1u64 }
+            let to = from
+            while to < b.len() && (letter_or_digit(b[to]) || b[to] == '!') { to += 1u64 }
+            let name = std.bytes.Bytes.with_capacity(16u64)
+            for x in b[from..to] { name.push_byte(if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }) }
+            let tag = name.into_str_lossy()
+            k = std.bytes.find_byte(b, to, b.len(), '>')
+            k = std.num.min(k + 1u64, b.len())
+            match tag {
+                "script" | "style" | "head" | "title" => if !close && (tag != "head") { k = after_tag(b, k, tag) }
+                "br" => breaks += 1u64
+                "li" => if !close { breaks = std.num.max(breaks, 1u64); if o.len() > 0u64 { o.push_byte('\n') }; breaks = 0u64; space = false; o.push_str("  • ") }
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "ul" | "ol" | "hr" | "blockquote" => breaks = std.num.max(breaks, 2u64)
+                "div" | "tr" | "section" | "article" | "header" | "footer" | "nav" | "form" | "dt" | "dd" | "body" | "html" => breaks = std.num.max(breaks, 1u64)
+                "pre" => { breaks = std.num.max(breaks, 1u64); kept = !close }
+                "td" | "th" => if close { space = false; o.push_byte('\t') }
+                _ => {}
+            }
+            continue
+        }
+        k += 1u64
+        if blank(c) && !kept { space = true; continue }
+        if breaks > 0u64 { if o.len() > 0u64 { for _ in 0u64..breaks { o.push_byte('\n') } } } else if space && o.len() > 0u64 { let t = o.view_of(); if t[t.len() - 1u64] != '\n' && t[t.len() - 1u64] != '\t' { o.push_byte(' ') } }
+        breaks = 0u64
+        space = false
+        if c == '&' { k = put_entity(mut o, b, k) } else { o.push_byte(c) }
+    }
+}
+
+/// Behind the tag that ends this one.
+priv fn after_tag(b: [u8], from: u64, tag: str) -> u64 {
+    let k = from
+    while k < b.len() {
+        k = std.bytes.find_byte(b, k, b.len(), '<')
+        if k + 2u64 + tag.len() <= b.len() && b[k + 1u64] == '/' && same_letters(b, k + 2u64, tag) {
+            return std.num.min(std.bytes.find_byte(b, k, b.len(), '>') + 1u64, b.len())
+        }
+        k += 1u64
+    }
+    b.len()
+}
+
+priv fn same_letters(b: [u8], at: u64, tag: str) -> bool { for i in 0u64..tag.len() { if (b[at + i] | 32u8) != tag.byte(i) { return false } }; true }
+
+/// `&amp;` and its like. `k` is behind the `&`; gives the place behind what was read.
+priv fn put_entity(mut o: std.bytes.Bytes, b: [u8], k: u64) -> u64 {
+    let e = std.bytes.find_byte(b, k, std.num.min(b.len(), k + 12u64), ';')
+    if e >= b.len() || b[e] != ';' || e == k { o.push_byte('&'); return k }
+    let ch: Option<u32> = if b[k] == '#' {
+        let hexed = e > k + 1u64 && (b[k + 1u64] == 'x' || b[k + 1u64] == 'X')
+        let n: u32 = 0u32
+        let ok = true
+        for c in b[(if hexed { k + 2u64 } else { k + 1u64 })..e] { if digit_of(c) is .Some(d) && (hexed || d < 10u32) && n < 0x1000000u32 { n = n * (if hexed { 16u32 } else { 10u32 }) + d } else { ok = false } }
+        if ok { .Some(n) } else { .None }
+    } else {
+        match std.text.from_utf8_lossy(b[k..e]) {
+            "amp" => .Some(38u32), "lt" => .Some(60u32), "gt" => .Some(62u32), "quot" => .Some(34u32), "apos" => .Some(39u32), "nbsp" => .Some(32u32)
+            "copy" => .Some(169u32), "reg" => .Some(174u32), "middot" => .Some(183u32), "laquo" => .Some(171u32), "raquo" => .Some(187u32)
+            "ndash" => .Some(0x2013u32), "mdash" => .Some(0x2014u32), "lsquo" => .Some(0x2018u32), "rsquo" => .Some(0x2019u32), "ldquo" => .Some(0x201Cu32)
+            "rdquo" => .Some(0x201Du32), "bull" => .Some(0x2022u32), "hellip" => .Some(0x2026u32), "euro" => .Some(0x20ACu32), "trade" => .Some(0x2122u32)
+            _ => .None
+        }
+    }
+    if ch is .Some(c) && std.text.Char.check(c) is .Some(_) { o.push_scalar(c); return e + 1u64 }
+    o.push_byte('&')
+    k
+}
+
+priv fn digit_of(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10u32) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10u32) } else { .None }
+}
+
+/// A number of `n` hexadecimal digits.
+priv fn hex_at(b: [u8], at: u64, n: u64) -> Option<u32> {
+    if at + n > b.len() { return .None }
+    let v: u32 = 0u32
+    for c in b[at..(at + n)] { let .Some(d) = digit_of(c) else { return .None }; v = (v << 4u32) | d }
+    .Some(v)
+}
+
+/// Reads the escapes of C, Python and JSON. Stops at the first that is wrong, as Wireshark does.
+priv fn put_unescaped(mut o: std.bytes.Bytes, b: [u8]) {
+    let k: u64 = 0u64
+    while k < b.len() {
+        let c = b[k]
+        k += 1u64
+        if c != '\\' { o.push_byte(c); continue }
+        if k >= b.len() { return }
+        let e = b[k]
+        k += 1u64
+        match e {
+            'a' => o.push_byte(7u8)
+            'b' => o.push_byte(8u8)
+            'f' => o.push_byte(12u8)
+            'n' => o.push_byte(10u8)
+            'r' => o.push_byte(13u8)
+            't' => o.push_byte(9u8)
+            'v' => o.push_byte(11u8)
+            '\\' | '"' | '\'' | '?' => o.push_byte(e)
+            'x' => {
+                if k >= b.len() { return }
+                let .Some(d) = digit_of(b[k]) else { return }
+                k += 1u64
+                if k < b.len() && digit_of(b[k]) is .Some(n) { d = d * 16u32 + n; k += 1u64 }
+                o.push_byte(d.to_u8())
+            }
+            'u' => {
+                let .Some(d) = hex_at(b, k, 4u64) else { return }
+                k += 4u64
+                if d >= 0xDC00u32 && d < 0xE000u32 { return }
+                if d >= 0xD800u32 && d < 0xDC00u32 {
+                    if k + 6u64 > b.len() || b[k] != '\\' || b[k + 1u64] != 'u' { return }
+                    let .Some(low) = hex_at(b, k + 2u64, 4u64) else { return }
+                    if low < 0xDC00u32 || low >= 0xE000u32 { return }
+                    k += 6u64
+                    d = 0x10000u32 + ((d - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                }
+                o.push_scalar(d)
+            }
+            'U' => {
+                let .Some(d) = hex_at(b, k, 8u64) else { return }
+                k += 8u64
+                o.push_scalar(if std.text.Char.check(d) is .Some(_) { d } else { 0xFFFDu32 })
+            }
+            _ => return
+        }
+    }
+}

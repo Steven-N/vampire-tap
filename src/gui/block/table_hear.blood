@@ -1,0 +1,698 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What a table does with the pointer, the keys, and the verbs of buttons and menus.
+
+namespace vamptap.table
+
+/// How far the pointer has to go before a press becomes a drag.
+priv const SLACK: f32 = 4.0
+/// Names on show in the list below a cell.
+pub const LIST_ROWS: u64 = 9u64
+pub const LIST_H: f32 = 24.0
+
+/// Does what was asked or done, and says what is left for the window.
+pub fn Table.hear(mut t: Table, mut s: vamptap.data.Sheet, move act: Act) -> Vec<Wish> {
+    let out: Vec<Wish> = []
+    // The field of a cell has lost the keyboard, and what comes now is not a click on its list.
+    if t.edit is .Some(e) && e.away && !(act is .Down { .. }) && !(act is .Move { .. }) && !(act is .Focus { .. }) && !(act is .FieldFocus { .. }) { t.close_edit() }
+    match move act {
+        .Find { text } => { t.look_for(s, text) }
+        .Sort { column, down } => { t.sort_by(s, column, down) }
+        .Show { column, on } => { for k in 0u64..t.places.len() { if t.places[k].id == column { t.places[k].shown = on } }; t.put_slots(s); t.bound() }
+        .Limit { to } => {
+            // The field goes away with the limit, and the rows have the keyboard again.
+            if t.limit is .Some(_) && to is .None { t.want = .Some(WANT_TABLE) }
+            t.limit = to
+            t.put_marks(s)
+            t.put_rows(s)
+        }
+        .Do { verb } => { t.run(mut s, verb, mut out) }
+        .EndEdit { keep } => { t.end_edit(mut s, keep, mut out) }
+        .Down { x, y, right, clicks, mods, home } => { t.home = home; t.down(mut s, x, y, right, clicks, mods, mut out) }
+        .Move { x, y } => { t.moved(s, x, y, mut out) }
+        .Up { x, y } => { t.up(mut s, x, y, mut out) }
+        .Leave => { t.pointer = (-1.0, -1.0); if t.hold is .None { t.over = .None; t.cursor = .Default } }
+        .Wheel { dx, dy } => {
+            if t.list_at(s, t.pointer) is .Some(_) { t.scroll_list(dy) }
+            else if t.menu is .None {
+                t.top += dy.to_f64()
+                t.left += dx
+                t.bound()
+                t.over = .None
+            }
+        }
+        .Key { key, mods, home } => { t.home = home; t.key(mut s, key, mods, mut out) }
+        .Menu { act } => {
+            let (entries, verbs) = t.menu_entries(s)
+            // The menu had the keyboard; now the table has it again.
+            let was = t.board.is_open()
+            if t.board.hear(entries, act) is .Some(k) { let verb = verbs[k.to_u64()].clone(); t.run(mut s, verb, mut out) }
+            if was && !t.board.is_open() { t.menu = .None; if t.want is .None { t.want = .Some(WANT_TABLE) } }
+        }
+        .Letters { text } => { t.letters(mut s, text, mut out) }
+        .Focus { on } => { t.focused = on; if on && t.current is .None { t.first_row(s) }; if !on && t.edit is .Some(e) && !e.typed { t.close_edit() } }
+        .FieldFocus { on } => {
+            if on { t.focused = true }
+            else {
+                t.focused = false
+                // A press on the list takes the keyboard for a moment.
+                let keep = t.list_at(s, t.pointer) is .Some(_)
+                if std.mem.replace(mut t.edit, Option<Edit>.None) is .Some(e) { if keep { e.away = true; t.edit = .Some(move e) } }
+            }
+        }
+        .Typed { text } => { t.set_edit_text(text); t.typed(mut s, text, mut out) }
+        .Field { change } => {
+            let text = ""
+            // Only the caret has moved.
+            let same = true
+            if std.mem.replace(mut t.edit, Option<Edit>.None) is .Some(e) { let _ = e.field.apply_change(change); text = e.field.value.clone(); same = text == e.text; t.edit = .Some(move e) }
+            if !same { t.typed(mut s, text, mut out) }
+        }
+    }
+    out
+}
+
+/// Whether a key means something here; others go on to the window.
+pub fn Table.uses(t: Table, key: ui.KeyIn, m: ui.Mods) -> bool {
+    // The open menu has the keys.
+    if t.board.is_open() { return false }
+    if m.cmd || m.ctrl {
+        return match key {
+            .Char { ch } => ch == 'a' && t.many || ch == 'c' || ch == 'y' && t.copies is .Report || ch == 'm' && t.copies is .Padded { .. }
+            .Up | .Down | .Home | .End => true
+            .Left | .Right => t.tree
+            _ => false
+        }
+    }
+    match key {
+        .Up | .Down | .PageUp | .PageDown | .Home | .End | .Left | .Right | .Enter => true
+        .Space => t.rows > 0u64
+        .Escape => t.edit is .Some(_) || t.find.len() > 0u64 || t.limit is .Some(_)
+        .Backspace | .Delete => t.find.len() > 0u64 || t.rows_change
+        .Tab => t.edit is .Some(_)
+        .F { n } => n == 2u8 || (n == 10u8 && m.shift)
+        _ => false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Finding and sorting
+// ----------------------------------------------------------------------------
+
+fn Table.look_for(mut t: Table, s: vamptap.data.Sheet, text: str) {
+    if text == t.find { return }
+    t.find = text.clone()
+    t.shut.clear()
+    t.put_marks(s)
+    t.put_rows(s)
+    // What was current stays in sight if it still matches; otherwise the view starts at the top.
+    if t.at is .Some(_) { t.reveal() } else { t.top = 0.0 }
+}
+
+fn Table.sort_by(mut t: Table, s: vamptap.data.Sheet, column: str, down: bool) {
+    if t.rows_change { return }
+    let by: Vec<Sort> = [Sort { column: column.clone(), down }]
+    for x in t.sort { if x.column != column && by.len() < 3u64 { by.push(Sort { column: x.column.clone(), down: x.down }) } }
+    t.sort = move by
+    t.put_order(s)
+    t.put_rows(s)
+    t.reveal()
+}
+
+/// A click on a head: numbers start with the largest, text with a; a second click turns it round.
+fn Table.sort_click(mut t: Table, s: vamptap.data.Sheet, column: u64) {
+    let c = s.columns[column]
+    let down = if t.sort.len() > 0u64 && t.sort[0u64].column == c.id { !t.sort[0u64].down } else { c.unit.is_number() }
+    t.sort_by(s, c.id, down)
+}
+
+// ----------------------------------------------------------------------------
+// Selecting
+// ----------------------------------------------------------------------------
+
+/// Makes a row the current one. `add`: turns its own selection over (⌘). `reach`: selects up to it (⇧).
+fn Table.pick(mut t: Table, s: vamptap.data.Sheet, at: u64, add: bool, reach: bool, mut out: Vec<Wish>) {
+    if at >= t.seen.len() { return }
+    let key = s.keys[t.seen[at].to_u64()]
+    let same = t.current is .Some(k) && k == key && t.chosen == 1u64 && t.picked.contains(key)
+    if same && !add { return }
+    if reach && t.many && t.anchor is .Some(_) {
+        let from = t.at_of(s, t.anchor) ?? at
+        t.picked.clear()
+        let (a, b) = if from < at { (from, at) } else { (at, from) }
+        for k in a..(b + 1u64) { t.picked.insert(s.keys[t.seen[k].to_u64()]) }
+    } else if add && t.many {
+        flip(mut t.picked, key)
+        t.anchor = .Some(key)
+    } else {
+        t.picked.clear()
+        t.picked.insert(key)
+        t.anchor = .Some(key)
+    }
+    t.current = .Some(key)
+    t.at = .Some(at)
+    t.put_chosen(s)
+    out.push(.Selected)
+    let frame = t.frame_here(s)
+    if t.go_on_pick && frame != 0u32 && t.chosen == 1u64 { out.push(.Go { frame }) }
+}
+
+/// Where a row is among those on show.
+fn Table.at_of(t: Table, s: vamptap.data.Sheet, key: Option<u64>) -> Option<u64> {
+    if key is .Some(want) { for k in 0u64..t.seen.len() { if s.keys[t.seen[k].to_u64()] == want { return .Some(k) } } }
+    .None
+}
+
+/// The packet of the current row, 0 for none. A group in a tree has none of its own.
+fn Table.frame_here(t: Table, s: vamptap.data.Sheet) -> u32 {
+    if t.at is .Some(k) { let r = t.seen[k].to_u64(); if r < s.frame.len() { return s.frame[r] } }
+    0u32
+}
+
+/// The keyboard came to a table with no current row: the first one is shown as such, but not selected.
+fn Table.first_row(mut t: Table, s: vamptap.data.Sheet) {
+    if t.seen.len() > 0u64 && t.column.len() == 0u64 { t.column = t.first_cell(s) }
+}
+
+/// The column where editing a row starts: the first one that can be typed in, or else the first that can be changed.
+fn Table.first_cell(t: Table, s: vamptap.data.Sheet) -> str {
+    let best: str = ""
+    for x in t.slots {
+        let c = s.columns[x.column.to_u64()]
+        if c.cell is .Note || c.cell is .Heading { continue }
+        if !(c.cell is .Switch) { return c.id.clone() }
+        if best.len() == 0u64 { best = c.id.clone() }
+    }
+    if best.len() == 0u64 && t.slots.len() > 0u64 { best = s.columns[t.slots[0u64].column.to_u64()].id.clone() }
+    best
+}
+
+fn Table.step(mut t: Table, s: vamptap.data.Sheet, to: i64, reach: bool, mut out: Vec<Wish>) {
+    let n = t.seen.len().to_i64()
+    if n == 0 { return }
+    let at = (if to < 0 { 0 } else if to >= n { n - 1 } else { to }).to_u64()
+    t.pick(s, at, false, reach, mut out)
+    t.reveal()
+}
+
+// ----------------------------------------------------------------------------
+// The pointer
+// ----------------------------------------------------------------------------
+
+fn Table.down(mut t: Table, mut s: vamptap.data.Sheet, x: f32, y: f32, right: bool, clicks: u32, mods: ui.Mods, mut out: Vec<Wish>) {
+    t.pointer = (x, y)
+    t.shut_menu()
+    if t.list_at(s, t.pointer) is .Some(name) { if name is .Some(k) { t.take(mut s, k, mut out) }; return }
+    if t.edit is .Some(_) { t.close_edit() }
+    t.want = .Some(WANT_TABLE)
+    let spot = t.spot(x, y)
+    // The other button, or ⌃ and a click as on a Mac.
+    if right || (mods.ctrl && std.os.target() is .MacOs) { t.open_menu(s, spot, x, y, mut out); return }
+    match spot {
+        .Edge { slot } => {
+            if clicks >= 2u32 { t.fit_one(s, slot.to_u64()); t.hold = .None } else { t.hold = .Edge { slot, x0: x, w0: t.slots[slot.to_u64()].w } }
+        }
+        .Head { slot } => { if slot != NO_SLOT { t.hold = .Head { slot, x0: x, x, to: .None } } }
+        .Down => {
+            if t.bar_down() is .Some((from, h)) {
+                // Beside the bar: it comes to the pointer.
+                let grab = if y >= from && y < from + h { y - from } else { h / 2.0 }
+                t.hold = .Down { grab }
+                t.drag_down(y - grab)
+            }
+        }
+        .Along => {
+            if t.bar_along() is .Some((from, w)) {
+                let grab = if x >= from && x < from + w { x - from } else { w / 2.0 }
+                t.hold = .Along { grab }
+                t.drag_along(x - grab)
+            }
+        }
+        .Row { at, slot } => { t.down_on_row(mut s, at.to_u64(), slot, x, y, clicks, mods, mut out) }
+        .None => {
+            if y >= HEAD_H && t.picked.len() > 0u64 && !mods.shift && !mods.cmd { t.picked.clear(); t.put_chosen(s); out.push(.Selected) }
+        }
+        .Foot => {}
+    }
+}
+
+fn Table.down_on_row(mut t: Table, mut s: vamptap.data.Sheet, at: u64, slot: u32, x: f32, y: f32, clicks: u32, mods: ui.Mods, mut out: Vec<Wish>) {
+    let row = t.seen[at].to_u64()
+    let key = s.keys[row]
+    if t.on_fold(s, row, slot, x) {
+        let open = !t.is_open(s, row)
+        if mods.opt || mods.shift { t.fold_below(s, row, open) } else { t.fold_row(s, row, open) }
+        t.put_rows(s)
+        t.hold = .None
+        return
+    }
+    let was_here = t.current is .Some(k) && k == key && t.chosen == 1u64 && t.focused
+    let same_cell = was_here && slot != NO_SLOT && t.column == s.columns[t.slots[slot.to_u64()].column.to_u64()].id
+    let plain = !mods.cmd && !mods.shift
+    let cell: vamptap.data.Control = if slot == NO_SLOT { .Note } else { s.columns[t.slots[slot.to_u64()].column.to_u64()].cell.clone() }
+    let can = slot != NO_SLOT && t.can_change(s, row, t.slots[slot.to_u64()].column.to_u64())
+    if slot != NO_SLOT { t.column = s.columns[t.slots[slot.to_u64()].column.to_u64()].id.clone() }
+    // A press on one of several selected rows may be the start of moving them all.
+    if !(plain && t.rows_change && t.picked.contains(key) && t.chosen > 1u64) { t.pick(s, at, mods.cmd, mods.shift, mut out) } else { t.current = .Some(key); t.at = .Some(at) }
+    t.hold = if t.rows_change { .Carry { y0: y, to: .None } } else if t.many && plain { .Sweep } else { .None }
+    if !plain { return }
+    if can && cell is .Switch {
+        // The mark itself, or anywhere in the cell of the current row.
+        t.turn(mut s, row, t.slots[slot.to_u64()].column.to_u64(), mut out)
+        t.hold = .None
+        return
+    }
+    let opens_at_once = match cell { .Choice { .. } | .File { .. } | .Folder => x + t.left > t.slots[slot.to_u64()].x + t.slots[slot.to_u64()].w - 22.0, .Colour => true, _ => false }
+    if can && opens_at_once && clicks == 1u32 && (cell is .File { .. } || cell is .Folder) { t.hold = .None; t.browse(mut out); return }
+    if can && ((opens_at_once && clicks == 1u32) || (clicks == 2u32) || (same_cell && clicks == 1u32)) { t.hold = .None; t.start_edit(mut s, mut out); return }
+    if clicks == 2u32 {
+        t.hold = .None
+        if t.tree && s.has_more(row) && t.frame_here(s) == 0u32 { let open = !t.is_open(s, row); t.fold_row(s, row, open); t.put_rows(s); return }
+        t.act_on(s, mut out)
+    }
+}
+
+/// Return, or a double-click: to the packet, or whatever the window makes of it.
+fn Table.act_on(mut t: Table, s: vamptap.data.Sheet, mut out: Vec<Wish>) {
+    let frame = t.frame_here(s)
+    if frame != 0u32 { out.push(.Go { frame }) } else if t.current is .Some(key) && t.at is .Some(_) { out.push(.Open { key }) }
+}
+
+fn Table.moved(mut t: Table, s: vamptap.data.Sheet, x: f32, y: f32, mut out: Vec<Wish>) {
+    t.pointer = (x, y)
+    // Over the list below a cell the name under the pointer is marked.
+    if t.hold is .None && t.list_at(s, t.pointer) is .Some(name) { t.over = .None; t.cursor = .Default; if name is .Some(k) { t.mark(k) }; return }
+    match t.hold {
+        .None => {
+            let spot = if t.menu is .Some(_) { Spot.None } else { t.spot(x, y) }
+            t.over = .Some(spot)
+            t.cursor = if spot is .Edge { .. } { .ResizeEW } else { .Default }
+        }
+        .Edge { slot, x0, w0 } => {
+            let w = fmax(w0 + x - x0, 24.0)
+            t.set_width(s, slot.to_u64(), w.round())
+        }
+        .Head { slot, x0, to, .. } => {
+            let now: Option<u32> = if to is .None && (x - x0).abs() < SLACK { .None } else { .Some(t.gap_across(x)) }
+            t.hold = .Head { slot, x0, x, to: now }
+        }
+        .Down { grab } => { t.drag_down(y - grab) }
+        .Along { grab } => { t.drag_along(x - grab) }
+        .Sweep => {
+            // Past the edge the rows run along.
+            let k = ((t.top + (y - HEAD_H).to_f64()) / ROW_H.to_f64()).floor().to_i64()
+            let first = (t.top / ROW_H.to_f64()).to_i64()
+            let last = ((t.top + t.body_h().to_f64()) / ROW_H.to_f64()).to_i64()
+            let to = if k < first { first - 1 } else if k > last { last + 1 } else { k }
+            if t.at is .Some(now) && now.to_i64() != to { t.step(s, to, true, mut out) }
+        }
+        .Carry { y0, to } => {
+            if to is .None && (y - y0).abs() < SLACK { return }
+            if t.block_of(s) is .None { return }
+            if y < HEAD_H { t.top -= ROW_H.to_f64() } else if y > HEAD_H + t.body_h() { t.top += ROW_H.to_f64() }
+            t.bound()
+            t.hold = .Carry { y0, to: .Some(t.gap_at(s, y)) }
+        }
+    }
+}
+
+fn Table.up(mut t: Table, mut s: vamptap.data.Sheet, x: f32, y: f32, mut out: Vec<Wish>) {
+    let hold = std.mem.replace(mut t.hold, Hold.None)
+    match hold {
+        .Head { slot, to, .. } => {
+            if to is .Some(gap) { t.move_column(s, slot.to_u64(), gap.to_u64()) } else { t.sort_click(s, t.slots[slot.to_u64()].column.to_u64()) }
+        }
+        .Carry { to, .. } => {
+            if to is .Some(gap) { t.move_rows(mut s, gap.to_u64(), mut out) }
+            else if t.chosen > 1u64 && t.at is .Some(at) && t.spot(x, y) is .Row { at: here, .. } && here.to_u64() == at {
+                // The press on several rows was only a click after all.
+                if t.current is .Some(k) && t.picked.contains(k) { t.pick(s, at, false, false, mut out) }
+            }
+        }
+        _ => {}
+    }
+    t.over = .Some(t.spot(x, y))
+}
+
+fn Table.drag_down(mut t: Table, from: f32) {
+    if t.bar_down() is .Some((_, h)) {
+        let room = t.body_h() - h - 4.0
+        if room > 0.0 { t.top = ((from - HEAD_H - 2.0) / room).to_f64() * t.most_top() }
+        t.bound()
+    }
+}
+
+fn Table.drag_along(mut t: Table, from: f32) {
+    if t.bar_along() is .Some((_, w)) {
+        let room = t.w - EDGE - w - 4.0
+        if room > 0.0 { t.left = (from - 2.0) / room * t.most_left() }
+        t.bound()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Columns
+// ----------------------------------------------------------------------------
+
+/// The place between two columns nearest to `x`.
+fn Table.gap_across(t: Table, x: f32) -> u32 {
+    let along = x + t.left
+    for k in 0u64..t.slots.len() { if along < t.slots[k].x + t.slots[k].w / 2.0 { return k.to_u32() } }
+    t.slots.len().to_u32()
+}
+
+fn Table.place_of(t: Table, s: vamptap.data.Sheet, slot: u64) -> u64 {
+    let id = s.columns[t.slots[slot].column.to_u64()].id
+    for k in 0u64..t.places.len() { if t.places[k].id == id { return k } }
+    0u64
+}
+
+fn Table.move_column(mut t: Table, s: vamptap.data.Sheet, slot: u64, gap: u64) {
+    if gap == slot || gap == slot + 1u64 { return }
+    let from = t.place_of(s, slot)
+    let to = if gap < t.slots.len() { t.place_of(s, gap) } else { t.places.len() }
+    let p = try { std.Vec.remove(mut t.places, from)? } catch { _ => return }
+    try t.places.insert(if to > from { to - 1u64 } else { to }, move p)
+    t.put_slots(s)
+    t.bound()
+}
+
+fn Table.set_width(mut t: Table, s: vamptap.data.Sheet, slot: u64, w: f32) {
+    let p = t.place_of(s, slot)
+    t.places[p].w = w
+    t.put_slots(s)
+    t.bound()
+}
+
+fn Table.fit_one(mut t: Table, s: vamptap.data.Sheet, slot: u64) { t.set_width(s, slot, 0.0) }
+
+// ----------------------------------------------------------------------------
+// Folding
+// ----------------------------------------------------------------------------
+
+/// Folds or unfolds a row with everything below it.
+fn Table.fold_below(mut t: Table, s: vamptap.data.Sheet, row: u64, open: bool) {
+    let d = s.deep(row)
+    let r = row
+    loop {
+        if s.has_more(r) { t.fold_row(s, r, open) }
+        r += 1u64
+        if r >= s.len() || s.deep(r) <= d { break }
+    }
+}
+
+fn Table.fold_all(mut t: Table, s: vamptap.data.Sheet, open: bool) {
+    if t.find.len() > 0u64 || t.limit is .Some(_) { for r in 0u64..s.len() { if s.has_more(r) { t.fold_row(s, r, open) } } }
+    else { t.turned.clear(); t.open_now = .Some(if open { 255u8 } else { 0u8 }); t.open_to = t.open_now }
+    // A current row that is folded away gives its place to the row above it that can be seen.
+    t.climb(s)
+    t.put_rows(s)
+    t.reveal()
+}
+
+fn Table.climb(mut t: Table, s: vamptap.data.Sheet) {
+    let .Some(key) = t.current else { return }
+    let row: u64 = s.len()
+    for r in 0u64..s.len() { if s.keys[r] == key { row = r; break } }
+    if row == s.len() { return }
+    let up = parents_of(s)
+    let best = row
+    let r = row
+    while up[r] != NO_ROW { r = up[r].to_u64(); if !t.is_open(s, r) { best = r } }
+    if best != row {
+        t.current = .Some(s.keys[best])
+        t.anchor = t.current
+        t.picked.clear()
+        let _ = t.picked.insert(s.keys[best])
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Keys
+// ----------------------------------------------------------------------------
+
+fn Table.key(mut t: Table, mut s: vamptap.data.Sheet, key: ui.KeyIn, m: ui.Mods, mut out: Vec<Wish>) {
+    if t.edit is .Some(_) { if t.edit_key(mut s, key, m, mut out) { return } }
+    t.shut_menu()
+    let n = t.seen.len().to_i64()
+    let here: i64 = if t.at is .Some(k) { k.to_i64() } else { -1 }
+    let page = fmax((t.body_h() / ROW_H).floor() - 1.0, 1.0).to_f64().to_i64()
+    let far = m.cmd || m.ctrl
+    match key {
+        .Down => { if m.opt && t.rows_change { t.run(mut s, "down", mut out) } else { t.step(s, if far { n - 1 } else { here + 1 }, m.shift, mut out) } }
+        .Up => { if m.opt && t.rows_change { t.run(mut s, "up", mut out) } else { t.step(s, if far { 0 } else if here < 0 { 0 } else { here - 1 }, m.shift, mut out) } }
+        .PageDown => t.step(s, here + page, m.shift, mut out)
+        .PageUp => t.step(s, here - page, m.shift, mut out)
+        .Home => t.step(s, 0, m.shift, mut out)
+        .End => t.step(s, n - 1, m.shift, mut out)
+        .Left => t.go_side(s, -1, m, mut out)
+        .Right => t.go_side(s, 1, m, mut out)
+        .Enter => { if t.at is .None { return }; if t.can_edit_here(s) { t.start_edit(mut s, mut out) } else { t.act_on(s, mut out) } }
+        .F { n } => { if n == 2u8 { t.start_edit(mut s, mut out) } else { t.menu_here(s, mut out) } }
+        .Space => {
+            if t.find.len() > 0u64 { t.look_for(s, "${t.find} "); return }
+            if t.switch_here(s) is .Some(c) && t.at is .Some(k) { t.turn(mut s, t.seen[k].to_u64(), c, mut out) } else { t.step(s, here + page, m.shift, mut out) }
+        }
+        .Backspace | .Delete => {
+            if t.find.len() > 0u64 { let less = shorter(t.find); t.look_for(s, less) } else if t.rows_change { t.run(mut s, "remove", mut out) }
+        }
+        .Escape => { if t.find.len() > 0u64 { t.look_for(s, "") } else if t.limit is .Some(_) { t.limit = .None; t.put_marks(s); t.put_rows(s); t.reveal() } }
+        .Char { ch } => { if far && ch == 'a' { t.run(mut s, "all", mut out) } else if far && ch == 'c' { t.run(mut s, "copy.rows", mut out) } else if far && ch == 'y' && t.copies is .Report { t.run(mut s, "copy.yaml", mut out) } else if far && ch == 'm' && t.copies is .Padded { .. } { t.run(mut s, "mark.row", mut out) } }
+        _ => {}
+    }
+}
+
+/// The row and the column of the current cell, as places in the sheet.
+fn Table.cell_now(t: Table, s: vamptap.data.Sheet) -> Option<(u64, u64)> {
+    let .Some(k) = t.at else { return .None }
+    let .Some(slot) = t.slot_of(s, t.column) else { return .None }
+    .Some((t.seen[k].to_u64(), t.slots[slot].column.to_u64()))
+}
+fn Table.shown_columns(t: Table) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in t.slots { out.push(x.column) }
+    out
+}
+
+/// Whether a cell is marked.
+pub fn Table.is_tinted(t: Table, s: vamptap.data.Sheet, row: u64, column: u64) -> bool { t.tinted.contains("${s.keys[row]} ${s.columns[column].id}") }
+
+/// Marks cells of a row, or takes the marks away when all of them have one.
+fn Table.tint(mut t: Table, s: vamptap.data.Sheet, row: u64, columns: [u64]) {
+    let all = true
+    for c in columns { if !t.is_tinted(s, row, c) { all = false } }
+    for c in columns {
+        let name = "${s.keys[row]} ${s.columns[c].id}"
+        if all { let _ = t.tinted.remove(name) } else { t.tinted.insert(name) }
+    }
+}
+
+/// Without its last letter, which may be several bytes long.
+fn shorter(text: str) -> str {
+    let n = text.len()
+    if n == 0u64 { return "" }
+    n -= 1u64
+    while n > 0u64 && text.byte(n) & 0xC0u8 == 0x80u8 { n -= 1u64 }
+    text[0u64..n].clone()
+}
+
+/// Left and right: folds in a tree, goes from cell to cell where cells can be edited, otherwise looks sideways.
+fn Table.go_side(mut t: Table, s: vamptap.data.Sheet, by: i64, m: ui.Mods, mut out: Vec<Wish>) {
+    if t.tree && t.at is .Some(at) {
+        let open = by > 0
+        if m.cmd || m.ctrl { t.fold_all(s, open); return }
+        let row = t.seen[at].to_u64()
+        if m.shift { t.fold_below(s, row, open); t.put_rows(s); return }
+        if s.has_more(row) && t.is_open(s, row) != open { t.fold_row(s, row, open); t.put_rows(s); return }
+        if open { if s.has_more(row) { t.step(s, at.to_i64() + 1, false, mut out) }; return }
+        // Already folded: to the row it belongs to.
+        let d = s.deep(row)
+        let k = at
+        while k > 0u64 { k -= 1u64; if s.deep(t.seen[k].to_u64()) < d { t.step(s, k.to_i64(), false, mut out); return } }
+        return
+    }
+    if t.rows_change || t.has_cells(s) {
+        let now: i64 = if t.slot_of(s, t.column) is .Some(k) { k.to_i64() } else if by > 0 { -1 } else { t.slots.len().to_i64() }
+        let to = now + by
+        if to >= 0 && to < t.slots.len().to_i64() { t.column = s.columns[t.slots[to.to_u64()].column.to_u64()].id.clone(); t.reveal_slot(to.to_u64()) }
+        return
+    }
+    t.left += if by > 0 { 48.0 } else { -48.0 }
+    t.bound()
+}
+
+/// Letters typed on the table: they look for a row, or start to change a cell.
+fn Table.letters(mut t: Table, mut s: vamptap.data.Sheet, text: str, mut out: Vec<Wish>) {
+    if text.len() == 0u64 || text.byte(0u64) < 32u8 { return }
+    if t.edit is .Some(e) {
+        // In a list of names: to the next one that starts so.
+        if !e.typed {
+            let from = (e.marked ?? 0u64) + 1u64
+            let n = e.names.len()
+            let small = small_letters(text)
+            for k in 0u64..n { let j = (from + k) % n; if small_letters(e.names[j]).starts_with(small) { t.mark(j); return } }
+        }
+        return
+    }
+    if t.rows_change && t.at is .Some(_) && t.can_edit_here(s) {
+        t.start_edit(mut s, mut out)
+        if t.edit is .Some(e) && e.typed { t.set_edit_text(text); t.typed(mut s, text, mut out) }
+        return
+    }
+    t.look_for(s, "${t.find}$text")
+}
+
+// ----------------------------------------------------------------------------
+// Verbs
+// ----------------------------------------------------------------------------
+
+fn Table.run(mut t: Table, mut s: vamptap.data.Sheet, verb: str, mut out: Vec<Wish>) {
+    t.shut_menu()
+    match verb {
+        "add" => t.add_row(mut s, mut out)
+        "copy" => t.copy_rows(mut s, mut out)
+        "remove" => t.remove_rows(mut s, false, mut out)
+        "clear" => t.remove_rows(mut s, true, mut out)
+        "up" => { if t.block_of(s) is .Some((from, _)) && from > 0u64 { t.move_rows(mut s, from - 1u64, mut out) } }
+        "down" => { if t.block_of(s) is .Some((_, to)) { t.move_rows(mut s, to + 1u64, mut out) } }
+        "edit" => t.start_edit(mut s, mut out)
+        "expand" => t.fold_all(s, true)
+        "collapse" => t.fold_all(s, false)
+        "expand.row" => { if t.at is .Some(k) { t.fold_below(s, t.seen[k].to_u64(), true); t.put_rows(s) } }
+        "collapse.row" => { if t.at is .Some(k) { t.fold_below(s, t.seen[k].to_u64(), false); t.put_rows(s) } }
+        "go" => { let frame = t.frame_here(s); if frame != 0u32 { out.push(.Go { frame }) } }
+        "copy.text" => out.push(.Copy { text: t.export(s, .Text) })
+        "copy.csv" => out.push(.Copy { text: t.export(s, .Csv) })
+        "copy.yaml" => out.push(.Copy { text: t.export(s, .Yaml) })
+        "copy.json" => out.push(.Copy { text: t.export(s, .Json) })
+        "copy.xml" => out.push(.Copy { text: t.export(s, .Xml) })
+        "copy.html" => out.push(.Copy { text: t.export(s, .Html) })
+        "copy.rows" => { let text = t.copy_picked(s); if text.len() > 0u64 { out.push(.Copy { text }) } }
+        "copy.cell" => { if t.cell_now(s) is .Some((row, c)) { out.push(.Copy { text: s.words(row, c) }) } }
+        "mark.cell" => { if t.cell_now(s) is .Some((row, c)) { t.tint(s, row, [c]) } }
+        "mark.row" => {
+            if t.at is .Some(k) {
+                let all: Vec<u64> = []
+                for x in t.slots { all.push(x.column.to_u64()) }
+                t.tint(s, t.seen[k].to_u64(), all)
+            }
+        }
+        "raw" => { t.raw = !t.raw }
+        "all" => { if t.many { for r in t.seen { t.picked.insert(s.keys[r.to_u64()]) }; t.put_chosen(s); out.push(.Selected) } }
+        "none" => { t.picked.clear(); t.put_chosen(s); out.push(.Selected) }
+        "fit" => { for k in 0u64..t.places.len() { t.places[k].w = 0.0 }; t.put_slots(s); t.bound() }
+        "order" => { t.sort = []; t.put_order(s); t.put_rows(s); t.reveal() }
+        _ => t.run_other(mut s, verb, mut out)
+    }
+}
+
+/// Verbs with a part of their own, and those only the window knows.
+fn Table.run_other(mut t: Table, mut s: vamptap.data.Sheet, verb: str, mut out: Vec<Wish>) {
+    if verb.starts_with("show:") {
+        let id = verb[5u64..verb.len()]
+        for k in 0u64..t.places.len() { if t.places[k].id == id { t.places[k].shown = !t.places[k].shown } }
+        t.put_slots(s)
+        t.bound()
+        return
+    }
+    if verb.starts_with("in:") {
+        // `in:bytes:sort.up`: for that column, and the current cell stays where it is.
+        let end: u64 = verb.len()
+        for k in 3u64..verb.len() { if verb.byte(k) == 58u8 { end = k; break } }
+        if end == verb.len() { return }
+        let was = t.column.clone()
+        t.column = verb[3u64..end].clone()
+        let rest = verb[(end + 1u64)..verb.len()].clone()
+        t.run(mut s, rest, mut out)
+        t.column = was
+        return
+    }
+    if verb.starts_with("col.") {
+        let .Some(k) = t.slot_of(s, t.column) else { return }
+        let id = t.column.clone()
+        match verb {
+            "col.left" => { if k > 0u64 { t.move_column(s, k, k - 1u64) } }
+            "col.right" => { if k + 1u64 < t.slots.len() { t.move_column(s, k, k + 2u64) } }
+            "col.wide" => t.set_width(s, k, (t.slots[k].w * 1.4).round())
+            "col.narrow" => t.set_width(s, k, (t.slots[k].w / 1.4).round())
+            _ => t.fit_one(s, k)
+        }
+        if t.slot_of(s, id) is .Some(now) { t.reveal_slot(now) }
+        return
+    }
+    if verb == "sort.up" || verb == "sort.down" { let id = t.column.clone(); t.sort_by(s, id, verb == "sort.down"); return }
+    if verb.starts_with("limit.") {
+        let op: Option<Op> = match verb { "limit.less" => .Some(.Less), "limit.greater" => .Some(.Greater), "limit.equal" => .Some(.Equal), _ => .None }
+        if op is .Some(op) {
+            let text: str = if t.limit is .Some(l) { l.text.clone() } else { "" }
+            t.limit = .Some(Limit { column: t.column.clone(), op, text })
+            t.want = .Some(WANT_LIMIT)
+        } else { t.limit = .None }
+        t.put_marks(s)
+        t.put_rows(s)
+        return
+    }
+    let keys = t.selection(s)
+    // `apply.is.A->B`: the direction is told apart from the verb.
+    let dots: u64 = 0u64
+    let cut = verb.len()
+    for k in 0u64..verb.len() { if verb.byte(k) == 46u8 { dots += 1u64; if dots == 2u64 { cut = k } } }
+    let filters = verb.starts_with("apply.") || verb.starts_with("prepare.") || verb.starts_with("find.") || verb.starts_with("colorize.")
+    if filters && keys.len() == 0u64 { return }
+    if filters && cut < verb.len() { out.push(.Do { verb: verb[0u64..cut].clone(), keys, value: verb[(cut + 1u64)..verb.len()].clone() }) }
+    else { out.push(.Do { verb: verb.clone(), keys, value: "" }) }
+}
+
+fn Table.open_menu(mut t: Table, s: vamptap.data.Sheet, spot: Spot, x: f32, y: f32, mut out: Vec<Wish>) {
+    t.hold = .None
+    match spot {
+        .Row { at, slot } => {
+            let key = s.keys[t.seen[at.to_u64()].to_u64()]
+            if slot != NO_SLOT { t.column = s.columns[t.slots[slot.to_u64()].column.to_u64()].id.clone() }
+            if t.picked.contains(key) { t.current = .Some(key); t.at = .Some(at.to_u64()) } else { t.pick(s, at.to_u64(), false, false, mut out) }
+            t.show_menu(x, y, false, t.column.clone())
+        }
+        .Head { slot } | .Edge { slot } => {
+            let id: str = if slot == NO_SLOT { "" } else { s.columns[t.slots[slot.to_u64()].column.to_u64()].id.clone() }
+            t.column = id.clone()
+            t.show_menu(x, y, true, id)
+        }
+        _ => { t.show_menu(x, y, false, "") }
+    }
+}
+
+fn Table.show_menu(mut t: Table, x: f32, y: f32, head: bool, column: str) {
+    t.menu = .Some(MenuAt { head, column: column.clone() })
+    t.board.open_at(t.home.x + x, t.home.y + y)
+}
+
+fn Table.shut_menu(mut t: Table) { t.menu = .None; t.board.close() }
+
+/// ⇧F10: the menu at the current row.
+fn Table.menu_here(mut t: Table, s: vamptap.data.Sheet, mut _out: Vec<Wish>) {
+    t.reveal()
+    let y = if t.at is .Some(k) { HEAD_H + (k.to_f64() * ROW_H.to_f64() - t.top).to_f32() + ROW_H } else { HEAD_H }
+    if t.column.len() == 0u64 { t.column = t.first_cell(s) }
+    t.show_menu(24.0, y, false, t.column.clone())
+}
+
+/// The selected rows, one a line, with tabs between the cells: this can be pasted into a spreadsheet.
+pub fn Table.copy_picked(t: Table, s: vamptap.data.Sheet) -> str {
+    if t.copies is .Padded { widths } {
+        let rows: Vec<u32> = []
+        for r in t.seen { if t.picked.contains(s.keys[r.to_u64()]) { rows.push(r) } }
+        return padded_text(s, t.shown_columns(), rows, widths)
+    }
+    let o = std.bytes.Bytes.with_capacity(256u64)
+    for r in t.seen {
+        let row = r.to_u64()
+        if !t.picked.contains(s.keys[row]) { continue }
+        for k in 0u64..t.slots.len() {
+            if k > 0u64 { o.push_byte(9u8) }
+            s.put_words(mut o, row, t.slots[k].column.to_u64(), false)
+        }
+        o.push_byte(10u8)
+    }
+    o.into_str_lossy()
+}

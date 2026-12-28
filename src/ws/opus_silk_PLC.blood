@@ -1,0 +1,513 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Translated from opus/silk/PLC.c by port/. Do not edit.
+//   Copyright (c) 2006-2011, Skype Limited. All rights reserved.
+//   Redistribution and use in source and binary forms, with or without
+//   modification, are permitted provided that the following conditions
+//   are met:
+//   - Redistributions of source code must retain the above copyright notice,
+//   this list of conditions and the following disclaimer.
+//   - Redistributions in binary form must reproduce the above copyright
+//   notice, this list of conditions and the following disclaimer in the
+//   documentation and/or other materials provided with the distribution.
+//   - Neither the name of Internet Society, IETF or IETF Trust, nor the
+//   names of specific contributors, may be used to endorse or promote
+//   products derived from this software without specific prior written
+//   permission.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+//   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+//   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+//   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+//   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+//   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+//   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+//   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+//   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+//   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+//   POSSIBILITY OF SUCH DAMAGE.
+
+namespace ws.opus_silk_PLC
+
+const S: u32 = ws.at.opus_silk_PLC_ro
+const D: u32 = ws.at.opus_silk_PLC_rw
+const F: u32 = ws.at.opus_silk_PLC_fn
+
+const RAND_BUF_SIZE: i32 = 128
+const TYPE_VOICED: i32 = 2
+const LTP_ORDER: i32 = 5
+const RAND_BUF_MASK: i32 = 127
+const MAX_LPC_ORDER: i32 = 16
+const K_silk_int32_MAX: i32 = 2147483647
+const K_silk_int16_MAX: i32 = 32767
+const MAX_NB_SUBFR: i32 = 4
+const V_PITCH_GAIN_START_MIN_Q14: i32 = 11469
+const V_PITCH_GAIN_START_MAX_Q14: i32 = 15565
+const HARM_ATT_Q15: u32 = S + 0
+const PLC_RAND_ATTENUATE_V_Q15: u32 = S + 4
+const PLC_RAND_ATTENUATE_UV_Q15: u32 = S + 8
+
+@inline(always) @overflow(wrap)
+fn silk_CLZ32(mut c: rt.Cx, in32: i32) -> i32 needs { rt.World } {
+    return if in32 != 0 { 32 - (32 - rt.clz32(in32.to_u32())) } else { 32 }
+}
+
+@inline(always) @overflow(wrap)
+fn silk_ROR32(mut c: rt.Cx, a32: i32, rot: i32) -> i32 needs { rt.World } {
+    let x: u32 = a32.to_u32()
+    let r: u32 = rot.to_u32()
+    let m: u32 = (-rot).to_u32()
+    if rot == 0 {
+        return a32
+    } else {
+        if rot < 0 {
+            return ((x << m) | (x >> (32 - m))).to_i32()
+        } else {
+            return ((x << (32 - r)) | (x >> r)).to_i32()
+        }
+    }
+    0
+}
+
+@inline(always) @overflow(wrap)
+fn silk_min_int(mut c: rt.Cx, a: i32, b: i32) -> i32 needs { rt.World } {
+    return if a < b { a } else { b }
+}
+
+@inline(always) @overflow(wrap)
+fn silk_min_32(mut c: rt.Cx, a: i32, b: i32) -> i32 needs { rt.World } {
+    return if a < b { a } else { b }
+}
+
+@inline(always) @overflow(wrap)
+fn silk_max_int(mut c: rt.Cx, a: i32, b: i32) -> i32 needs { rt.World } {
+    return if a > b { a } else { b }
+}
+
+@inline(always) @overflow(wrap)
+fn silk_max_16(mut c: rt.Cx, a: i16, b: i16) -> i16 needs { rt.World } {
+    return (if a.to_i32() > b.to_i32() { a.to_i32() } else { b.to_i32() }).to_i16()
+}
+
+@inline(always) @overflow(wrap)
+fn silk_max_32(mut c: rt.Cx, a: i32, b: i32) -> i32 needs { rt.World } {
+    return if a > b { a } else { b }
+}
+
+@inline(always) @overflow(wrap)
+fn silk_CLZ_FRAC(mut c: rt.Cx, in_: i32, lz: u32, frac_Q7: u32) needs { rt.World } {
+    let lzeros: i32 = silk_CLZ32(mut c, in_)
+    c.set_i32(lz, lzeros)
+    c.set_i32(frac_Q7, silk_ROR32(mut c, in_, 24 - lzeros) & 127)
+}
+
+@inline @overflow(wrap)
+fn silk_SQRT_APPROX(mut c: rt.Cx, x: i32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let lz = fp
+    let frac_Q7 = fp + 4
+    let y: i32 = 0
+    if x <= 0 {
+        c.leave(fp)
+        return 0
+    }
+    silk_CLZ_FRAC(mut c, x, lz, frac_Q7)
+    if c.i32(lz) & 1 != 0 {
+        y = 32768
+    } else {
+        y = 46214
+    }
+    y >>= c.i32(lz) >> 1
+    y = y + ((y >> 16) * (213 * c.i32(frac_Q7).to_i16().to_i32()).to_i16().to_i32() + (((y & 65535) * (213 * c.i32(frac_Q7).to_i16().to_i32()).to_i16().to_i32()) >> 16))
+    c.leave(fp)
+    return y
+}
+
+@overflow(wrap)
+fn silk_INVERSE32_varQ(mut c: rt.Cx, b32: i32, Qres: i32) -> i32 needs { rt.World } {
+    let b_headrm: i32 = 0
+    let lshift: i32 = 0
+    let b32_inv: i32 = 0
+    let b32_nrm: i32 = 0
+    let err_Q32: i32 = 0
+    let result: i32 = 0
+    b_headrm = silk_CLZ32(mut c, if b32 > 0 { b32 } else { -b32 }) - 1
+    b32_nrm = (b32.to_u32() << b_headrm.to_u32()).to_i32()
+    b32_inv = rt.div_i32(536870911, b32_nrm >> 16)
+    result = (b32_inv.to_u32() << 16).to_i32()
+    err_Q32 = ((536870912 - ((b32_nrm >> 16) * b32_inv.to_i16().to_i32() + (((b32_nrm & 65535) * b32_inv.to_i16().to_i32()) >> 16))).to_u32() << 3).to_i32()
+    result = result + ((err_Q32 >> 16) * b32_inv.to_i16().to_i32() + (((err_Q32 & 65535) * b32_inv.to_i16().to_i32()) >> 16)) + err_Q32 * (((b32_inv >> 15) + 1) >> 1)
+    lshift = 61 - b_headrm - Qres
+    if lshift <= 0 {
+        return ((if ((-2147483648i32) >> -lshift) > (2147483647i32 >> -lshift) { if result > ((-2147483648i32) >> -lshift) { (-2147483648i32) >> -lshift } else { if result < (2147483647i32 >> -lshift) { 2147483647i32 >> -lshift } else { result } } } else { if result > (2147483647i32 >> -lshift) { 2147483647i32 >> -lshift } else { if result < ((-2147483648i32) >> -lshift) { (-2147483648i32) >> -lshift } else { result } } }).to_u32() << (-lshift).to_u32()).to_i32()
+    } else {
+        if lshift < 32 {
+            return result >> lshift
+        } else {
+            return 0
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn rt.Cx.silk_PLC_Reset(mut c: rt.Cx, psDec: u32) needs { rt.World } {
+    c.set_i32(psDec + 4172, (c.i32(psDec + 2328).to_u32() << 7).to_i32())
+    c.set_i32(psDec + 4244, (65536.0f64 + 0.5).to_i32())
+    c.set_i32(psDec + 4248, (65536.0f64 + 0.5).to_i32())
+    c.set_i32(psDec + 4260, 20)
+    c.set_i32(psDec + 4256, 2)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.silk_PLC(mut c: rt.Cx, psDec: u32, psDecCtrl: u32, frame: u32, lost: i32, arch: i32) needs { rt.World } fails { rt.Thrown } {
+    // PLC control function
+    if c.i32(psDec + 2316) != c.i32(psDec + 4252) {
+        c.silk_PLC_Reset(psDec)
+        c.set_i32(psDec + 4252, c.i32(psDec + 2316))
+    }
+    if lost != 0 {
+        // Generate Signal
+        silk_PLC_conceal(mut c, psDec, psDecCtrl, frame, arch)?
+        c.set_i32(psDec + 4160, c.i32(psDec + 4160) + 1)
+    } else {
+        // Update state
+        silk_PLC_update(mut c, psDec, psDecCtrl)
+    }
+}
+
+/// Glues concealed frames with new good received frames
+@overflow(wrap)
+pub fn rt.Cx.silk_PLC_glue_frames(mut c: rt.Cx, psDec: u32, frame: u32, length: i32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(8)?
+    let energy_shift = fp
+    let energy = fp + 4
+    let i: i32 = 0
+    let psPLC: u32 = psDec + 4172
+    if c.i32(psDec + 4160) != 0 {
+        // Calculate energy in concealed residual
+        c.silk_sum_sqr_shift(psPLC + 60, psPLC + 64, frame, length)
+        c.set_i32(psPLC + 48, 1)
+    } else {
+        if c.i32(psDec + 4220) != 0 {
+            // Calculate residual in decoded signal if last frame was lost
+            c.silk_sum_sqr_shift(energy, energy_shift, frame, length)
+            // Normalize energies
+            if c.i32(energy_shift) > c.i32(psPLC + 64) {
+                c.set_i32(psPLC + 60, c.i32(psPLC + 60) >> (c.i32(energy_shift) - c.i32(psPLC + 64)))
+            } else {
+                if c.i32(energy_shift) < c.i32(psPLC + 64) {
+                    c.set_i32(energy, c.i32(energy) >> (c.i32(psPLC + 64) - c.i32(energy_shift)))
+                }
+            }
+            // Fade in the energy difference
+            if c.i32(energy) > c.i32(psPLC + 60) {
+                let frac_Q24: i32 = 0
+                let LZ: i32 = 0
+                let gain_Q16: i32 = 0
+                let slope_Q16: i32 = 0
+                LZ = silk_CLZ32(mut c, c.i32(psPLC + 60))
+                LZ = LZ - 1
+                c.set_i32(psPLC + 60, (c.i32(psPLC + 60).to_u32() << LZ.to_u32()).to_i32())
+                c.set_i32(energy, c.i32(energy) >> silk_max_32(mut c, 24 - LZ, 0))
+                frac_Q24 = rt.div_i32(c.i32(psPLC + 60), if c.i32(energy) > 1 { c.i32(energy) } else { 1 })
+                gain_Q16 = (silk_SQRT_APPROX(mut c, frac_Q24)?.to_u32() << 4).to_i32()
+                slope_Q16 = rt.div_i32(65536 - gain_Q16, length)
+                // Make slope 4x steeper to avoid missing onsets after DTX
+                slope_Q16 = (slope_Q16.to_u32() << 2).to_i32()
+                i = 0
+                while i < length {
+                    c.set_i16(frame + i.to_u32() * 2, ((gain_Q16 >> 16) * c.i16(frame + i.to_u32() * 2).to_i32() + (((gain_Q16 & 65535) * c.i16(frame + i.to_u32() * 2).to_i32()) >> 16)).to_i16())
+                    gain_Q16 += slope_Q16
+                    if gain_Q16 > 65536 {
+                        break
+                    }
+                    i += 1
+                }
+            }
+        }
+        c.set_i32(psPLC + 48, 0)
+    }
+    c.leave(fp)
+}
+
+@overflow(wrap)
+fn silk_PLC_update(mut c: rt.Cx, psDec: u32, psDecCtrl: u32) needs { rt.World } {
+    let LTP_Gain_Q14: i32 = 0
+    let temp_LTP_Gain_Q14: i32 = 0
+    let i: i32 = 0
+    let j: i32 = 0
+    let psPLC: u32 = psDec + 4172
+    // Update parameters used in case of packet loss
+    c.set_i32(psDec + 4164, c.i8(psDec + 2765).to_i32())
+    LTP_Gain_Q14 = 0
+    if c.i8(psDec + 2765).to_i32() == TYPE_VOICED {
+        // Find the parameters for the last subframe which contains a pitch pulse
+        j = 0
+        while j * c.i32(psDec + 2332) < c.i32(psDecCtrl + (c.i32(psDec + 2324) - 1).to_u32() * 4) {
+            if j == c.i32(psDec + 2324) {
+                break
+            }
+            temp_LTP_Gain_Q14 = 0
+            i = 0
+            while i < LTP_ORDER {
+                temp_LTP_Gain_Q14 += c.i16(psDecCtrl + ((c.i32(psDec + 2324) - 1 - j) * LTP_ORDER + i).to_u32() * 2 + 96).to_i32()
+                i += 1
+            }
+            if temp_LTP_Gain_Q14 > LTP_Gain_Q14 {
+                LTP_Gain_Q14 = temp_LTP_Gain_Q14
+                c.memcpy(psPLC + 4, psDecCtrl + ((c.i32(psDec + 2324) - 1 - j).to_i16().to_i32() * 5).to_u32() * 2 + 96, 10)
+                c.set_i32(psPLC, (c.i32(psDecCtrl + (c.i32(psDec + 2324) - 1 - j).to_u32() * 4).to_u32() << 8).to_i32())
+            }
+            j += 1
+        }
+        c.memset(psPLC + 4, 0, 10)
+        c.set_i16(psPLC + 8, LTP_Gain_Q14.to_i16())
+        // Limit LT coefs
+        if LTP_Gain_Q14 < V_PITCH_GAIN_START_MIN_Q14 {
+            let scale_Q10: i32 = 0
+            let tmp: i32 = 11744256
+            scale_Q10 = rt.div_i32(tmp, if LTP_Gain_Q14 > 1 { LTP_Gain_Q14 } else { 1 })
+            i = 0
+            while i < LTP_ORDER {
+                c.set_i16(psPLC + i.to_u32() * 2 + 4, ((c.i16(psPLC + i.to_u32() * 2 + 4).to_i32() * scale_Q10.to_i16().to_i32()) >> 10).to_i16())
+                i += 1
+            }
+        } else {
+            if LTP_Gain_Q14 > V_PITCH_GAIN_START_MAX_Q14 {
+                let scale_Q14: i32 = 0
+                let tmp_2: i32 = 255016960
+                scale_Q14 = rt.div_i32(tmp_2, if LTP_Gain_Q14 > 1 { LTP_Gain_Q14 } else { 1 })
+                i = 0
+                while i < LTP_ORDER {
+                    c.set_i16(psPLC + i.to_u32() * 2 + 4, ((c.i16(psPLC + i.to_u32() * 2 + 4).to_i32() * scale_Q14.to_i16().to_i32()) >> 14).to_i16())
+                    i += 1
+                }
+            }
+        }
+    } else {
+        c.set_i32(psPLC, ((c.i32(psDec + 2316).to_i16().to_i32() * 18).to_u32() << 8).to_i32())
+        let _ = c.memset(psPLC + 4, 0, 10)
+    }
+    // Save LPC coeficients
+    c.memcpy(psPLC + 14, psDecCtrl + 64, c.i32(psDec + 2340).to_u32() * 2)
+    c.set_i16(psPLC + 68, c.i32(psDecCtrl + 136).to_i16())
+    // Save last two gains
+    c.memcpy(psPLC + 72, psDecCtrl + (c.i32(psDec + 2324) - 2).to_u32() * 4 + 16, 8)
+    c.set_i32(psPLC + 88, c.i32(psDec + 2332))
+    c.set_i32(psPLC + 84, c.i32(psDec + 2324))
+}
+
+@overflow(wrap)
+fn silk_PLC_conceal(mut c: rt.Cx, psDec: u32, psDecCtrl: u32, frame: u32, arch: i32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(56)?
+    let shift1 = fp
+    let shift2 = fp + 4
+    let energy1 = fp + 8
+    let energy2 = fp + 12
+    let A_Q12 = fp + 16
+    let prevGain_Q10 = fp + 48
+    let i: i32 = 0
+    let j: i32 = 0
+    let k: i32 = 0
+    let lag: i32 = 0
+    let idx: i32 = 0
+    let sLTP_buf_idx: i32 = 0
+    let rand_seed: i32 = 0
+    let harm_Gain_Q15: i32 = 0
+    let rand_Gain_Q15: i32 = 0
+    let inv_gain_Q30: i32 = 0
+    let rand_ptr: u32 = 0
+    let pred_lag_ptr: u32 = 0
+    let LPC_pred_Q10: i32 = 0
+    let LTP_pred_Q12: i32 = 0
+    let rand_scale_Q14: i16 = 0
+    let B_Q14: u32 = 0
+    let sLPC_Q14_ptr: u32 = 0
+    let sLTP: u32 = 0
+    let sLTP_Q14: u32 = 0
+    let psPLC: u32 = psDec + 4172
+    sLTP_Q14 = c.enter(4 * (c.i32(psDec + 2336) + c.i32(psDec + 2328)).to_u32())?
+    // Ugly hack that breaks aliasing rules to save stack: put sLTP at the very end of sLTP_Q14.
+    sLTP = c.enter(2 * c.i32(psDec + 2336).to_u32())?
+    c.set_i32(prevGain_Q10, c.i32(psPLC + 72) >> 6)
+    c.set_i32(prevGain_Q10 + 4, c.i32(psPLC + 76) >> 6)
+    if c.i32(psDec + 2376) != 0 {
+        let _ = c.memset(psPLC + 14, 0, 32)
+    }
+    silk_PLC_energy(mut c, energy1, shift1, energy2, shift2, psDec + 4, prevGain_Q10, c.i32(psDec + 2332), c.i32(psDec + 2324))?
+    if (c.i32(energy1) >> c.i32(shift2)) < (c.i32(energy2) >> c.i32(shift1)) {
+        // First sub-frame has lowest energy
+        rand_ptr = psDec + silk_max_int(mut c, 0, (c.i32(psPLC + 84) - 1) * c.i32(psPLC + 88) - RAND_BUF_SIZE).to_u32() * 4 + 4
+    } else {
+        // Second sub-frame has lowest energy
+        rand_ptr = psDec + silk_max_int(mut c, 0, c.i32(psPLC + 84) * c.i32(psPLC + 88) - RAND_BUF_SIZE).to_u32() * 4 + 4
+    }
+    // Set up Gain to random noise component
+    B_Q14 = psPLC + 4
+    rand_scale_Q14 = c.i16(psPLC + 56)
+    // Set up attenuation gains
+    harm_Gain_Q15 = c.i16(HARM_ATT_Q15 + silk_min_int(mut c, 1, c.i32(psDec + 4160)).to_u32() * 2).to_i32()
+    if c.i32(psDec + 4164) == TYPE_VOICED {
+        rand_Gain_Q15 = c.i16(PLC_RAND_ATTENUATE_V_Q15 + silk_min_int(mut c, 1, c.i32(psDec + 4160)).to_u32() * 2).to_i32()
+    } else {
+        rand_Gain_Q15 = c.i16(PLC_RAND_ATTENUATE_UV_Q15 + silk_min_int(mut c, 1, c.i32(psDec + 4160)).to_u32() * 2).to_i32()
+    }
+    // LPC concealment. Apply BWE to previous LPC
+    c.silk_bwexpander(psPLC + 14, c.i32(psDec + 2340), (0.98999999999999999f64 * 65536.0 + 0.5).to_i32())
+    // Preload LPC coeficients to array on stack. Gives small performance gain
+    c.memcpy(A_Q12, psPLC + 14, c.i32(psDec + 2340).to_u32() * 2)
+    // First Lost frame
+    if c.i32(psDec + 4160) == 0 {
+        rand_scale_Q14 = 16384
+        // Reduce random noise Gain for voiced frames
+        if c.i32(psDec + 4164) == TYPE_VOICED {
+            i = 0
+            while i < LTP_ORDER {
+                rand_scale_Q14 -= c.i16(B_Q14 + i.to_u32() * 2).to_i32().to_i16()
+                i += 1
+            }
+            rand_scale_Q14 = silk_max_16(mut c, 3277, rand_scale_Q14)
+            // 0.2
+            rand_scale_Q14 = ((rand_scale_Q14.to_i32() * c.i16(psPLC + 68).to_i32()) >> 14).to_i16()
+        } else {
+            // Reduce random noise for unvoiced frames with high LPC gain
+            let invGain_Q30: i32 = 0
+            let down_scale_Q30: i32 = 0
+            invGain_Q30 = { (); c.silk_LPC_inverse_pred_gain_c(psPLC + 14, c.i32(psDec + 2340))? }
+            down_scale_Q30 = silk_min_32(mut c, 134217728, invGain_Q30)
+            down_scale_Q30 = silk_max_32(mut c, 4194304, down_scale_Q30)
+            down_scale_Q30 = (down_scale_Q30.to_u32() << 3).to_i32()
+            rand_Gain_Q15 = ((down_scale_Q30 >> 16) * rand_Gain_Q15.to_i16().to_i32() + (((down_scale_Q30 & 65535) * rand_Gain_Q15.to_i16().to_i32()) >> 16)) >> 14
+        }
+    }
+    rand_seed = c.i32(psPLC + 52)
+    lag = ((c.i32(psPLC) >> 7) + 1) >> 1
+    sLTP_buf_idx = c.i32(psDec + 2336)
+    // Rewhiten LTP state
+    idx = c.i32(psDec + 2336) - lag - c.i32(psDec + 2340) - 2
+    c.silk_LPC_analysis_filter(sLTP + idx.to_u32() * 2, psDec + idx.to_u32() * 2 + 1348, A_Q12, c.i32(psDec + 2336) - idx, c.i32(psDec + 2340), arch)
+    // Scale LTP state
+    inv_gain_Q30 = silk_INVERSE32_varQ(mut c, c.i32(psPLC + 76), 46)
+    inv_gain_Q30 = if inv_gain_Q30 < 1073741823 { inv_gain_Q30 } else { 1073741823 }
+    i = idx + c.i32(psDec + 2340)
+    while i < c.i32(psDec + 2336) {
+        c.set_i32(sLTP_Q14 + i.to_u32() * 4, (inv_gain_Q30 >> 16) * c.i16(sLTP + i.to_u32() * 2).to_i32() + (((inv_gain_Q30 & 65535) * c.i16(sLTP + i.to_u32() * 2).to_i32()) >> 16))
+        i += 1
+    }
+    // LTP synthesis filtering
+    k = 0
+    while k < c.i32(psDec + 2324) {
+        // Set up pointer
+        pred_lag_ptr = sLTP_Q14 + (sLTP_buf_idx - lag + 2).to_u32() * 4
+        i = 0
+        while i < c.i32(psDec + 2332) {
+            // Unrolled loop
+            // Avoids introducing a bias because silk_SMLAWB() always rounds to -inf
+            LTP_pred_Q12 = 2
+            LTP_pred_Q12 = LTP_pred_Q12 + ((c.i32(pred_lag_ptr) >> 16) * c.i16(B_Q14).to_i32() + (((c.i32(pred_lag_ptr) & 65535) * c.i16(B_Q14).to_i32()) >> 16))
+            LTP_pred_Q12 = LTP_pred_Q12 + ((c.i32(pred_lag_ptr - 4) >> 16) * c.i16(B_Q14 + 2).to_i32() + (((c.i32(pred_lag_ptr - 4) & 65535) * c.i16(B_Q14 + 2).to_i32()) >> 16))
+            LTP_pred_Q12 = LTP_pred_Q12 + ((c.i32(pred_lag_ptr - 8) >> 16) * c.i16(B_Q14 + 4).to_i32() + (((c.i32(pred_lag_ptr - 8) & 65535) * c.i16(B_Q14 + 4).to_i32()) >> 16))
+            LTP_pred_Q12 = LTP_pred_Q12 + ((c.i32(pred_lag_ptr - 12) >> 16) * c.i16(B_Q14 + 6).to_i32() + (((c.i32(pred_lag_ptr - 12) & 65535) * c.i16(B_Q14 + 6).to_i32()) >> 16))
+            LTP_pred_Q12 = LTP_pred_Q12 + ((c.i32(pred_lag_ptr - 16) >> 16) * c.i16(B_Q14 + 8).to_i32() + (((c.i32(pred_lag_ptr - 16) & 65535) * c.i16(B_Q14 + 8).to_i32()) >> 16))
+            pred_lag_ptr += 4
+            // Generate LPC excitation
+            rand_seed = (907633515 + rand_seed.to_u32() * 196314165).to_i32()
+            idx = (rand_seed >> 25) & RAND_BUF_MASK
+            c.set_i32(sLTP_Q14 + sLTP_buf_idx.to_u32() * 4, ((LTP_pred_Q12 + ((c.i32(rand_ptr + idx.to_u32() * 4) >> 16) * rand_scale_Q14.to_i32() + (((c.i32(rand_ptr + idx.to_u32() * 4) & 65535) * rand_scale_Q14.to_i32()) >> 16))).to_u32() << 2).to_i32())
+            sLTP_buf_idx += 1
+            i += 1
+        }
+        // Gradually reduce LTP gain
+        j = 0
+        while j < LTP_ORDER {
+            c.set_i16(B_Q14 + j.to_u32() * 2, ((harm_Gain_Q15.to_i16().to_i32() * c.i16(B_Q14 + j.to_u32() * 2).to_i32()) >> 15).to_i16())
+            j += 1
+        }
+        // Gradually reduce excitation gain
+        rand_scale_Q14 = ((rand_scale_Q14.to_i32() * rand_Gain_Q15.to_i16().to_i32()) >> 15).to_i16()
+        // Slowly increase pitch lag
+        c.set_i32(psPLC, c.i32(psPLC) + ((c.i32(psPLC) >> 16) * 655 + (((c.i32(psPLC) & 65535) * 655) >> 16)))
+        c.set_i32(psPLC, silk_min_32(mut c, c.i32(psPLC), ((18 * c.i32(psDec + 2316).to_i16().to_i32()).to_u32() << 8).to_i32()))
+        lag = ((c.i32(psPLC) >> 7) + 1) >> 1
+        k += 1
+    }
+    // LPC synthesis filtering
+    sLPC_Q14_ptr = sLTP_Q14 + (c.i32(psDec + 2336) - MAX_LPC_ORDER).to_u32() * 4
+    // Copy LPC state
+    c.memcpy(sLPC_Q14_ptr, psDec + 1284, 64)
+    // check that unrolling works
+    i = 0
+    while i < c.i32(psDec + 2328) {
+        // partly unrolled
+        // Avoids introducing a bias because silk_SMLAWB() always rounds to -inf
+        LPC_pred_Q10 = c.i32(psDec + 2340) >> 1
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 1).to_u32() * 4) >> 16) * c.i16(A_Q12).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 1).to_u32() * 4) & 65535) * c.i16(A_Q12).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 2).to_u32() * 4) >> 16) * c.i16(A_Q12 + 2).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 2).to_u32() * 4) & 65535) * c.i16(A_Q12 + 2).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 3).to_u32() * 4) >> 16) * c.i16(A_Q12 + 4).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 3).to_u32() * 4) & 65535) * c.i16(A_Q12 + 4).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 4).to_u32() * 4) >> 16) * c.i16(A_Q12 + 6).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 4).to_u32() * 4) & 65535) * c.i16(A_Q12 + 6).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 5).to_u32() * 4) >> 16) * c.i16(A_Q12 + 8).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 5).to_u32() * 4) & 65535) * c.i16(A_Q12 + 8).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 6).to_u32() * 4) >> 16) * c.i16(A_Q12 + 10).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 6).to_u32() * 4) & 65535) * c.i16(A_Q12 + 10).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 7).to_u32() * 4) >> 16) * c.i16(A_Q12 + 12).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 7).to_u32() * 4) & 65535) * c.i16(A_Q12 + 12).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 8).to_u32() * 4) >> 16) * c.i16(A_Q12 + 14).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 8).to_u32() * 4) & 65535) * c.i16(A_Q12 + 14).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 9).to_u32() * 4) >> 16) * c.i16(A_Q12 + 16).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 9).to_u32() * 4) & 65535) * c.i16(A_Q12 + 16).to_i32()) >> 16))
+        LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 10).to_u32() * 4) >> 16) * c.i16(A_Q12 + 18).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - 10).to_u32() * 4) & 65535) * c.i16(A_Q12 + 18).to_i32()) >> 16))
+        j = 10
+        while j < c.i32(psDec + 2340) {
+            LPC_pred_Q10 = LPC_pred_Q10 + ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - j - 1).to_u32() * 4) >> 16) * c.i16(A_Q12 + j.to_u32() * 2).to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i - j - 1).to_u32() * 4) & 65535) * c.i16(A_Q12 + j.to_u32() * 2).to_i32()) >> 16))
+            j += 1
+        }
+        // Add prediction to LPC excitation
+        c.set_i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4, if ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4).to_u32() + ((if LPC_pred_Q10 > 134217727 { 134217727i32 } else { if LPC_pred_Q10 < -134217728 { -134217728i32 } else { LPC_pred_Q10 } }).to_u32() << 4).to_i32().to_u32()) & 2147483648) == 0 { if ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & ((if LPC_pred_Q10 > 134217727 { 134217727i32 } else { if LPC_pred_Q10 < -134217728 { -134217728i32 } else { LPC_pred_Q10 } }).to_u32() << 4).to_i32()).to_u32() & 2147483648) != 0 { -2147483648i32 } else { c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) + ((if LPC_pred_Q10 > 134217727 { 134217727i32 } else { if LPC_pred_Q10 < -134217728 { -134217728i32 } else { LPC_pred_Q10 } }).to_u32() << 4).to_i32() } } else { if ((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) | ((if LPC_pred_Q10 > 134217727 { 134217727i32 } else { if LPC_pred_Q10 < -134217728 { -134217728i32 } else { LPC_pred_Q10 } }).to_u32() << 4).to_i32()).to_u32() & 2147483648) == 0 { K_silk_int32_MAX } else { c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) + ((if LPC_pred_Q10 > 134217727 { 134217727i32 } else { if LPC_pred_Q10 < -134217728 { -134217728i32 } else { LPC_pred_Q10 } }).to_u32() << 4).to_i32() } })
+        // Scale with Gain
+        c.set_i16(frame + i.to_u32() * 2, (if (if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) > K_silk_int16_MAX { K_silk_int16_MAX } else { if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) < -32768 { -32768i32 } else { ((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1 } }) > K_silk_int16_MAX { K_silk_int16_MAX } else { if (if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) > K_silk_int16_MAX { K_silk_int16_MAX } else { if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) < -32768 { -32768i32 } else { ((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1 } }) < -32768 { -32768i32 } else { if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) > K_silk_int16_MAX { K_silk_int16_MAX } else { if (((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1) < -32768 { -32768i32 } else { ((((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + 4).to_i16().to_i32() + (((c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + 4).to_i16().to_i32()) >> 16) + c.i32(sLPC_Q14_ptr + (MAX_LPC_ORDER + i).to_u32() * 4) * (((c.i32(prevGain_Q10 + 4) >> 15) + 1) >> 1)) >> 7) + 1) >> 1 } } } }).to_i16())
+        i += 1
+    }
+    // We *should* be able to copy only from psDec->frame_length-MAX_LPC_ORDER, i.e. the last MAX_LPC_ORDER samples.
+    // Save LPC state
+    c.memcpy(psDec + 1284, sLPC_Q14_ptr + c.i32(psDec + 2328).to_u32() * 4, 64)
+    // Update states
+    c.set_i32(psPLC + 52, rand_seed)
+    c.set_i16(psPLC + 56, rand_scale_Q14)
+    i = 0
+    while i < MAX_NB_SUBFR {
+        c.set_i32(psDecCtrl + i.to_u32() * 4, lag)
+        i += 1
+    }
+    c.leave(fp)
+}
+
+@overflow(wrap)
+fn silk_PLC_energy(mut c: rt.Cx, energy1: u32, shift1: u32, energy2: u32, shift2: u32, exc_Q14: u32, prevGain_Q10: u32, subfr_length: i32, nb_subfr: i32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(0)?
+    let i: i32 = 0
+    let k: i32 = 0
+    let exc_buf: u32 = 0
+    let exc_buf_ptr: u32 = 0
+    exc_buf = c.enter(2 * (2 * subfr_length).to_u32())?
+    // Find random noise component
+    // Scale previous excitation signal
+    exc_buf_ptr = exc_buf
+    k = 0
+    while k < 2 {
+        i = 0
+        while i < subfr_length {
+            c.set_i16(exc_buf_ptr + i.to_u32() * 2, (if (((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32() + (((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32()) >> 16) + c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) * (((c.i32(prevGain_Q10 + k.to_u32() * 4) >> 15) + 1) >> 1)) >> 8) > K_silk_int16_MAX { K_silk_int16_MAX } else { if (((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32() + (((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32()) >> 16) + c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) * (((c.i32(prevGain_Q10 + k.to_u32() * 4) >> 15) + 1) >> 1)) >> 8) < -32768 { -32768i32 } else { ((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) >> 16) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32() + (((c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) & 65535) * c.i32(prevGain_Q10 + k.to_u32() * 4).to_i16().to_i32()) >> 16) + c.i32(exc_Q14 + (i + (k + nb_subfr - 2) * subfr_length).to_u32() * 4) * (((c.i32(prevGain_Q10 + k.to_u32() * 4) >> 15) + 1) >> 1)) >> 8 } }).to_i16())
+            i += 1
+        }
+        exc_buf_ptr += subfr_length.to_u32() * 2
+        k += 1
+    }
+    // Find the subframe with lowest energy of the last two and use that as random noise generator
+    c.silk_sum_sqr_shift(energy1, shift1, exc_buf, subfr_length)
+    c.silk_sum_sqr_shift(energy2, shift2, exc_buf + subfr_length.to_u32() * 2, subfr_length)
+    c.leave(fp)
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

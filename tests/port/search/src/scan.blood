@@ -1,0 +1,209 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace search
+
+// ============================================================================
+// Runs tshark, and reads which fields it found
+// ============================================================================
+
+/// What a packet shows, each as a number:
+///   1 << 40 | field        a field of the protocols that are looked for
+///   2 << 40 | protocol     a protocol that was reached
+///   3 << 40 | hash         a text without a field, or an expert message
+pub const FIELD: u64 = 1u64 << 40u64
+pub const REACHED: u64 = 2u64 << 40u64
+pub const TEXT: u64 = 3u64 << 40u64
+
+@derive(Copy)
+pub struct Seen { from: u64, to: u64, lo: u64, hi: u64 }
+
+/// The packets of a run: `lines` of the output for each, and what they show, `marks[lo..hi]`
+pub struct Scan { packets: Vec<Seen>, marks: Vec<u64> }
+
+/// A field in a payload. `big` says that its bytes are in network order.
+@derive(Copy)
+pub struct Spot { field: u32, at: u32, size: u32, big: bool }
+
+pub struct Run { out: Vec<u8>, good: bool, whole: bool, killed: bool, big: bool, ms: u64 }
+
+pub fn run_tshark(path: str, form: str, seconds: u64) -> Run needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    // The form is cut at its spaces, and quotes in it stay: tables of keys have them.
+    std.sys.arg(mut c, "ulimit -t $seconds; ulimit -c 0; set -f; exec nice tshark -n -r \"$$0\" -T $$1 2>/dev/null")
+    std.sys.arg(mut c, path)
+    std.sys.arg(mut c, form)
+    let cs: Vec<std.sys.Command> = Vec.new()
+    cs.push(move c)
+    // More output than Blood takes from a program is a failure here: the caller tries fewer packets.
+    let rs = try { std.sys.run_capture_batch(cs, 1u64)? } catch { std.sys.IoError { .. } => return Run { out: Vec.new(), good: false, whole: false, killed: false, big: true, ms: 0u64 } }
+    let r = try { rs.pop()? } catch { std.NotFound { .. } => return Run { out: Vec.new(), good: false, whole: false, killed: false, big: false, ms: 0u64 } }
+    let good = match r.status { .Code { .. } => !r.truncated && !r.timed_out, _ => false }
+    let whole = match r.status { .Code { code } => code == 0, _ => false }
+    let killed = match r.status { .Signal { number } => number == 24u8 || number == 9u8, _ => false }
+    let ms = r.elapsed_ms
+    Run { out: std.mem.take(mut r.stdout), good, whole, killed, big: r.truncated, ms }
+}
+
+/// The value of an attribute: where it starts and ends, or 0, 0
+pub fn attribute(b: [u8], from: u64, to: u64, name: [u8]) -> Range {
+    let at = std.bytes.find(b, from, to, name)
+    if at >= to { return Range { lo: 0u32, hi: 0u32 } }
+    let lo = at + name.len()
+    Range { lo: lo.to_u32(), hi: std.bytes.find_byte(b, lo, to, '"').to_u32() }
+}
+
+/// A text up to the first thing in it that varies
+priv fn plain(b: [u8]) -> [u8] {
+    let n: u64 = 0u64
+    while n < b.len() && n < 60u64 {
+        let c = b[n]
+        if (c >= '0' && c <= '9') || c == ':' || c == '=' || c == '&' || c == '(' || c == '\'' || c == ',' || c >= 128u8 { break }
+        n += 1u64
+    }
+    b[0u64..n]
+}
+
+/// Whether these protocols only carry the packet
+priv fn wrapper(name: [u8]) -> bool {
+    std.bytes.eq(name, "geninfo") || std.bytes.eq(name, "frame") || std.bytes.eq(name, "exported_pdu")
+}
+
+pub fn scan(d: Dict, t: Target, b: [u8]) -> Scan {
+    let s = Scan { packets: Vec.new(), marks: Vec.new() }
+    let any = t.own.len() == 0u64
+    let at: u64 = 0u64
+    let start: u64 = 0u64
+    let lo: u64 = 0u64
+    let skip = true
+    let mine = any
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), 10u8)
+        let i = at
+        while i < end && b[i] == ' ' { i += 1u64 }
+        let indent = i - at
+        // <packet> </packet> <proto name=" <field name="
+        if i + 9u64 < end || (i + 8u64 <= end && indent == 0u64) {
+            if b[i + 1u64] == 'f' && b[i + 2u64] == 'i' && b[i + 3u64] == 'e' && i + 13u64 <= end {
+                if !skip {
+                    let q = i + 13u64
+                    let e = std.bytes.find_byte(b, q, end, '"')
+                    if e == q {
+                        if mine {
+                            let show = attribute(b, e, end, " show=\"")
+                            let p = plain(part(b, show))
+                            if p.len() > 2u64 { s.marks.push(TEXT | (hash(p) & 0xffffffffffu64)) }
+                        }
+                    } else {
+                        let h = hash(b[q..e])
+                        let id = d.fields.find(h)
+                        if id != NONE {
+                            let pr = d.proto[id.to_u64()]
+                            mine = any || (pr != NONE && t.own[pr.to_u64()])
+                            if mine { s.marks.push(FIELD | id.to_u64()) }
+                            else if b[q] == '_' && std.bytes.eq(b[q..e], "_ws.expert.message") {
+                                let show = attribute(b, e, end, " show=\"")
+                                s.marks.push(TEXT | (hash(plain(part(b, show))) & 0xffffffffffu64))
+                            }
+                        }
+                    }
+                }
+            } else if b[i + 1u64] == 'p' && b[i + 2u64] == 'r' && i + 13u64 <= end {
+                let q = i + 13u64
+                let e = std.bytes.find_byte(b, q, end, '"')
+                let name = b[q..e]
+                if indent == 2u64 { skip = wrapper(name) }
+                if !skip {
+                    let id = d.protos.find(hash(name))
+                    if id != NONE {
+                        s.marks.push(REACHED | id.to_u64())
+                        mine = any || t.own[id.to_u64()]
+                    }
+                }
+            } else if indent == 0u64 && b[i + 1u64] == 'p' && b[i + 2u64] == 'a' {
+                start = end + 1u64
+                lo = s.marks.len()
+                skip = true
+            } else if indent == 0u64 && b[i + 1u64] == '/' && b[i + 2u64] == 'p' && b[i + 3u64] == 'a' {
+                s.packets.push(Seen { from: start, to: at, lo, hi: s.marks.len() })
+            }
+        }
+        at = end + 1u64
+    }
+    s
+}
+
+/// The fields of one packet that lie in its payload of `len` bytes, which starts at `base`.
+/// `data` is the payload.
+@overflow(wrap)
+pub fn spots(d: Dict, b: [u8], from: u64, to: u64, base: u64, data: [u8]) -> Vec<Spot> {
+    let out: Vec<Spot> = Vec.new()
+    let at = from
+    let skip = true
+    while at < to && out.len() < 3000u64 {
+        let end = std.bytes.find_byte(b, at, to, 10u8)
+        let i = at
+        while i < end && b[i] == ' ' { i += 1u64 }
+        if i + 14u64 < end && b[i + 1u64] == 'p' && b[i + 2u64] == 'r' && i - at == 2u64 {
+            skip = wrapper(b[i + 13u64..std.bytes.find_byte(b, i + 13u64, end, '"')])
+        }
+        if !skip && i + 14u64 < end && b[i + 1u64] == 'f' && b[i + 2u64] == 'i' {
+            let q = i + 13u64
+            let e = std.bytes.find_byte(b, q, end, '"')
+            let id = d.fields.find(hash(b[q..e]))
+            if id != NONE {
+                let ps = attribute(b, e, end, " pos=\"")
+                let ss = attribute(b, e, end, " size=\"")
+                let pos = number(b, ps.lo.to_u64(), ps.hi.to_u64()) ?? 0u64
+                let size = number(b, ss.lo.to_u64(), ss.hi.to_u64()) ?? 0u64
+                if pos >= base && pos <= base + data.len() && size > 0u64 && size < 65536u64 && pos + size <= base + data.len() {
+                    let p = pos - base
+                    let big = true
+                    if size > 1u64 && size <= 8u64 {
+                        let sh = attribute(b, e, end, " show=\"")
+                        if number(b, sh.lo.to_u64(), sh.hi.to_u64()) is .Some(v) {
+                            let mask = d.mask[id.to_u64()]
+                            big = read_as(data, p, size, mask, true) == v || read_as(data, p, size, mask, false) != v
+                        }
+                    }
+                    out.push(Spot { field: id, at: p.to_u32(), size: size.to_u32(), big })
+                }
+            }
+        }
+        at = end + 1u64
+    }
+    out
+}
+
+priv fn shift_of(mask: u64) -> u64 {
+    let n: u64 = 0u64
+    while n < 63u64 && ((mask >> n) & 1u64) == 0u64 { n += 1u64 }
+    n
+}
+
+@overflow(wrap)
+priv fn word(b: [u8], at: u64, size: u64, big: bool) -> u64 {
+    let v: u64 = 0u64
+    for k in 0u64..size { v = (v << 8u64) | b[if big { at + k } else { at + size - 1u64 - k }].to_u64() }
+    v
+}
+
+@overflow(wrap)
+pub fn read_as(b: [u8], at: u64, size: u64, mask: u64, big: bool) -> u64 {
+    let v = word(b, at, size, big)
+    if mask == 0u64 { v } else { (v & mask) >> shift_of(mask) }
+}
+
+/// Writes a value into a field, in the bits that belong to it.
+@overflow(wrap)
+pub fn write_as(mut b: Vec<u8>, at: u64, size: u64, mask: u64, big: bool, v: u64) {
+    let n = if size > 8u64 { 4u64 } else { size }
+    if at + n > b.len() || n == 0u64 { return }
+    let w = v
+    if mask != 0u64 && size <= 8u64 { w = (word(b, at, n, big) & (mask ^ 0xffffffffffffffffu64)) | ((v << shift_of(mask)) & mask) }
+    for k in 0u64..n {
+        let i = if big { at + n - 1u64 - k } else { at + k }
+        b[i] = ((w >> (8u64 * k)) & 255u64).to_u8()
+    }
+}

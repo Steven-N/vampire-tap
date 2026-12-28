@@ -1,0 +1,536 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Simple tables and response times: everything the library has a table for by itself.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     dhcp,stat  ansi_a,bsmap  h225,counter ...   the name that tshark gives the table
+//     gtp,srt  smb2,srt ...                       how long the answers took, by procedure
+//     rpc,srt,PROGRAM,VERSION  dcerpc,srt,UUID,VERSION  scsi,srt,COMMANDS     one program of many
+//     radius,rtd  mgcp,rtd ...                    the same by kind of message, with what stayed without an answer
+//
+// Each of them may be followed by a filter. Every name that no other group knows comes here, so that a new table needs no new line in
+// taps.blood. Statistics trees (`NAME,tree`) are in stats.blood.
+//
+// The first Sheet is the table. A cell of the hidden column `kind` says what the first column is called on this row, one of `filter` how to
+// find the packets. `rpc,srt` and `dcerpc,srt` have a second Sheet, `PROGRAMS`: all programs that can be asked for, with the calls the
+// capture has of each; behind a tab its note says which one is on, as `ID,VERSION`. Another one is another report: ask for it by name.
+//
+// The note of the first Sheet is its title, a tab, and how many rows are not shown because they counted nothing. To show them: `empty`,
+// value `1`.
+//
+// From ui/cli/tap-simple_stattable.c, tap-srt.c, tap-rtd.c; ui/qt/simple_statistics_dialog.cpp, service_response_time_dialog.cpp,
+//     rpc_service_response_time_dialog.cpp, scsi_service_response_time_dialog.cpp, response_time_delay_dialog.cpp.
+// Screen: src/gui/screen/counters.blood. Ledger: D-STAT-115 to 126, D-TEL-15, D-TEL-38.
+
+namespace vamptap.desk
+
+/// The note of the Sheet of programs begins with this.
+pub const PROGRAMS: str = "Programs"
+
+// What a report counts in. It begins with what the library's own functions want: stat_data_t, srt_data_t or rtd_data_t. The rest is ours.
+priv const CN_KIND: u32 = 32
+/// The library's description of the table: for a simple one a copy, so that two windows do not count in the same rows.
+priv const CN_OF: u32 = 36
+/// What the library was told to look for. It keeps only one for each protocol, so ours is taken away from it.
+priv const CN_PARAM: u32 = 40
+priv const CN_ERR: u32 = 44
+/// The program that is on, as text.
+priv const CN_ID: u32 = 48
+priv const CN_SIZE: u32 = 56
+
+priv const CN_SIMPLE: u32 = 1
+priv const CN_SRT: u32 = 2
+priv const CN_RTD: u32 = 3
+
+/// `Report.flags`: rows that counted nothing are shown.
+priv const CN_EMPTY: u32 = 1
+
+fn counters_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let first = cut_at_comma(r.name).0
+    let (second, tail) = cut_at_comma(args)
+    r.data = c.calloc(1, CN_SIZE)
+    let e = if second == "srt" { srt_start(mut c, mut r, first, tail)? }
+        else if second == "rtd" { rtd_start(mut c, mut r, first, tail)? }
+        else { simple_start(mut c, mut r, if second.is_empty() { first } else { "$first,$second" }, tail)? }
+    e
+}
+priv fn no_counters(r: Report) -> str { "There is no report “${r.name}”." }
+
+@overflow(wrap)
+priv fn simple_start(mut c: rt.Cx, mut r: Report, name: str, tail: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, name)
+    let theirs = c.stat_tap_by_name(p)?
+    c.free(p)
+    if theirs == 0 { return no_counters(r) }
+    if r.filter.is_empty() { r.filter = tail.clone() }
+    let size = ws.at_of.stat_tap_table_ui_refcount + 4
+    let mine = c.calloc(1, size)
+    let _ = c.memcpy(mine, theirs, size)
+    c.set_u32(mine + ws.at_of.stat_tap_table_ui_tables, c.g_array_new(0, 1, 4)?)
+    c.set_u32(r.data + ws.at_of.stat_data_t_stat_tap_data, mine)
+    c.set_u32(r.data + CN_KIND, CN_SIMPLE)
+    c.set_u32(r.data + CN_OF, mine)
+    let _ = c.call(c.u32(mine + ws.at_of.stat_tap_table_ui_stat_tap_init_cb), [mine.to_u64()])?
+    listen(mut c, mut r, c.u32(mine + ws.at_of.stat_tap_table_ui_tap_name), 0, ws.f.cb_counters_zero, c.u32(mine + ws.at_of.stat_tap_table_ui_packet_func))?
+}
+
+/// How many words behind `srt` say what to look for.
+priv fn srt_words(first: str) -> u32 { if first == "rpc" || first == "dcerpc" { 2 } else if first == "scsi" { 1 } else { 0 } }
+
+@overflow(wrap)
+priv fn srt_start(mut c: rt.Cx, mut r: Report, first: str, tail: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, first)
+    let srt = c.get_srt_table_by_name(p)?
+    c.free(p)
+    if srt == 0 { return no_counters(r) }
+    c.set_u32(r.data + CN_KIND, CN_SRT)
+    c.set_u32(r.data + CN_OF, srt)
+    c.set_u32(r.data + ws.at_of.srt_data_t_srt_array, c.g_array_new(0, 1, 4)?)
+    let which = ""
+    let rest = tail.clone()
+    for i in 0..srt_words(first) { let (word, more) = cut_at_comma(rest); which = if i == 0 { word } else { "$which,$word" }; rest = more }
+    if which == "," { which = "" }
+    if r.filter.is_empty() { r.filter = rest }
+    srt_listen(mut c, mut r, first, which)?
+}
+
+/// Makes the rows and listens. `which`: the program, for the tables that are for one of many.
+@overflow(wrap)
+priv fn srt_listen(mut c: rt.Cx, mut r: Report, first: str, which: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let srt = c.u32(r.data + CN_OF)
+    if first == "rpc" || first == "dcerpc" {
+        if r.more == 0 { r.more = c.calloc(1, CP_FIRST + CP_MOST * CP_SIZE) }
+        let tap = give_text(mut c, first)
+        // Without the filter: the list says what the capture has.
+        let e = listen_too(mut c, mut r, r.more, tap, "", 0, ws.f.cb_programs_zero, if first == "rpc" { ws.f.cb_programs_rpc } else { ws.f.cb_programs_dce })?
+        c.free(tap)
+        if !e.is_empty() { return e }
+    }
+    if srt_words(first) > 0 {
+        if which.is_empty() { return "" }
+        let id = if first == "scsi" { which.clone() } else { program_id(mut c, first, which)? }
+        if id.is_empty() { return "There is no program “$which”." }
+        c.set_u32(r.data + CN_ID, give_text(mut c, ",$id"))
+        c.set_u32(r.data + CN_ERR, 0)
+        let _ = c.call(c.srt_table_get_param_handler_cb(srt)?, [srt.to_u64(), c.u32(r.data + CN_ID).to_u64(), (r.data + CN_ERR).to_u64()])?
+        let wrong = c.u32(r.data + CN_ERR)
+        let param = c.get_srt_table_param_data(srt)?
+        if wrong != 0 {
+            let said = text_at(c, wrong)
+            c.g_free(wrong)?
+            c.set_srt_table_param_data(srt, 0)?
+            c.g_free(param)?
+            return said
+        }
+        c.set_u32(r.data + CN_PARAM, param)
+    }
+    c.srt_table_dissector_init(srt, c.u32(r.data + ws.at_of.srt_data_t_srt_array))?
+    if c.u32(r.data + CN_PARAM) != 0 { c.set_srt_table_param_data(srt, 0)? }
+    listen(mut c, mut r, c.get_srt_tap_listener_name(srt)?, 0, ws.f.cb_counters_zero, c.get_srt_packet_func(srt)?)?
+}
+
+@overflow(wrap)
+priv fn rtd_start(mut c: rt.Cx, mut r: Report, first: str, tail: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, first)
+    let rtd = c.get_rtd_table_by_name(p)?
+    c.free(p)
+    if rtd == 0 { return no_counters(r) }
+    if r.filter.is_empty() { r.filter = tail.clone() }
+    c.set_u32(r.data + CN_KIND, CN_RTD)
+    c.set_u32(r.data + CN_OF, rtd)
+    c.rtd_table_dissector_init(rtd, r.data + ws.at_of.rtd_data_t_stat_table, 0, 0)?
+    listen(mut c, mut r, c.get_rtd_tap_listener_name(rtd)?, 0, ws.f.cb_counters_zero, c.get_rtd_packet_func(rtd)?)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_counters_zero(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    match c.u32(data + CN_KIND) {
+        1 => c.reset_stat_table(c.u32(data + CN_OF))?
+        2 => c.reset_srt_table(c.u32(data + ws.at_of.srt_data_t_srt_array))?
+        _ => c.reset_rtd_table(data + ws.at_of.rtd_data_t_stat_table)?
+    }
+}
+
+fn counters_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if verb != "empty" { return .Nothing }
+    r.flags = if value == "1" { CN_EMPTY } else { 0 }
+    .Draw
+}
+
+
+@overflow(wrap)
+fn counters_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if r.data == 0 { return }
+    let of = c.u32(r.data + CN_OF)
+    match c.u32(r.data + CN_KIND) {
+        1 => {
+            let tables = c.u32(of + ws.at_of.stat_tap_table_ui_tables)
+            c.free_stat_tables(of)?
+            let _ = c.g_array_free(tables, 1)?
+            c.free(of)
+        }
+        2 => {
+            let list = c.u32(r.data + ws.at_of.srt_data_t_srt_array)
+            for i in 0..c.u32(list + 4) { let t = c.u32(c.u32(list) + i * 4); c.free_srt_table_data(t)?; c.g_free(t)? }
+            let _ = c.g_array_free(list, 1)?
+            c.g_free(c.u32(r.data + CN_PARAM))?
+            c.free(c.u32(r.data + CN_ID))
+        }
+        3 => c.free_rtd_table(r.data + ws.at_of.rtd_data_t_stat_table)?
+        _ => {}
+    }
+    c.free(r.data)
+    c.free(r.more)
+    r.data = 0
+    r.more = 0
+}
+
+@overflow(wrap)
+fn counters_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.data == 0 { return [] }
+    match c.u32(r.data + CN_KIND) {
+        1 => [.Sheet { of: simple_sheet(mut c, r)? }]
+        2 => {
+            let all: Vec<vamptap.data.Body> = [.Sheet { of: srt_sheet(mut c, r)? }]
+            if r.more != 0 { all.push(.Sheet { of: program_sheet(mut c, r)? }) }
+            all
+        }
+        3 => [.Sheet { of: rtd_sheet(mut c, r)? }]
+        _ => []
+    }
+}
+
+// ---- Simple tables ----
+
+@overflow(wrap)
+priv fn simple_sheet(mut c: rt.Cx, r: Report) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let of = c.u32(r.data + CN_OF)
+    let n = c.u32(of + ws.at_of.stat_tap_table_ui_nfields)
+    let fields = c.u32(of + ws.at_of.stat_tap_table_ui_fields)
+    let columns: Vec<vamptap.data.Column> = []
+    let formats: Vec<str> = []
+    let texts: Vec<bool> = []
+    for i in 0..n {
+        let f = fields + i * CF_SIZE
+        let of_text = c.u32(f) == ITEM_STRING
+        columns.push(col("c$i", text_at(c, c.u32(f + ws.at_of.stat_tap_table_item_column_name)).trim(), if of_text { .Text } else { .Real { digits: 6 } }))
+        formats.push(text_at(c, c.u32(f + ws.at_of.stat_tap_table_item_field_format)))
+        texts.push(of_text)
+    }
+    columns.push(vamptap.data.Column { shown: false, ..col("filter", "Filter", .Text) })
+    let f = Filler.new(move columns)
+    let tables = c.u32(of + ws.at_of.stat_tap_table_ui_tables)
+    let many = c.u32(tables + 4) > 1
+    let hidden: u32 = 0
+    for t in 0..c.u32(tables + 4) {
+        let table = c.u32(c.u32(tables) + t * 4)
+        let expression = text_at(c, c.u32(table + ws.at_of.stat_tap_table_filter_string))
+        let rows: Vec<u32> = []
+        for e in 0..c.u32(table + ws.at_of.stat_tap_table_num_elements) {
+            if (r.flags & CN_EMPTY) != 0 || has_counted(mut c, table, e)? { rows.push(e) } else { hidden = hidden + 1 }
+        }
+        if rows.is_empty() { continue }
+        if many {
+            f.leaf(t.to_u64() << 32, 0, 0)
+            f.text(text_at(c, c.u32(table + ws.at_of.stat_tap_table_title)))
+            // Every column gets what it is made of, or the cells below would move up by one.
+            for i in 1..n { if texts[i.to_u64()] { f.text("") } else { f.both("", std.f64.NAN) } }
+            f.text("")
+        }
+        for e in rows {
+            f.leaf((t.to_u64() << 32) + e.to_u64() + 1, 0, if many { 1 } else { 0 })
+            for i in 0..n {
+                let item = if i < c.u32(table + ws.at_of.stat_tap_table_num_fields) { c.stat_tap_get_field_data(table, e, i)? } else { 0 }
+                let kind = if item == 0 { 0 } else { c.u32(item + ws.at_of.stat_tap_table_item_type_type) }
+                let v = if kind == 0 || kind == ITEM_STRING { std.f64.NAN } else { item_number(c, item, kind) }
+                let words = if kind == 0 { "" } else if kind == ITEM_STRING { by_format(formats[i.to_u64()], text_at(c, c.u32(item + ws.at_of.stat_tap_table_item_type_value)), 0.0) } else { by_format(formats[i.to_u64()], "", v) }
+                // The column decides, not the value: a column of texts has no numbers at all.
+                if texts[i.to_u64()] { f.text(words) } else { f.both(words, v) }
+            }
+            let id = c.stat_tap_get_field_data(table, e, 0)?
+            f.text(if expression.is_empty() || c.u32(id + ws.at_of.stat_tap_table_item_type_type) != ITEM_UINT { "" } else { "$expression==${c.u32(id + ws.at_of.stat_tap_table_item_type_value)}" })
+        }
+    }
+    f.sheet.note = "${text_at(c, c.u32(of + ws.at_of.stat_tap_table_ui_title))}\t$hidden"
+    f.sheet
+}
+
+/// C's stat_tap_table_item_enum, and the size of a column's description.
+priv const ITEM_UINT: u32 = 1
+priv const ITEM_INT: u32 = 2
+priv const ITEM_STRING: u32 = 3
+priv const ITEM_FLOAT: u32 = 4
+priv const CF_SIZE: u32 = 16
+
+@overflow(wrap)
+priv fn item_number(c: rt.Cx, item: u32, kind: u32) -> f64 {
+    let at = item + ws.at_of.stat_tap_table_item_type_value
+    if kind == ITEM_FLOAT { c.f64(at) } else if kind == ITEM_UINT { c.u32(at).to_f64() } else { c.i32(at).to_f64() }
+}
+/// Whether any number behind the first column is more than nothing.
+@overflow(wrap)
+priv fn has_counted(mut c: rt.Cx, table: u32, row: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    for i in 1..c.u32(table + ws.at_of.stat_tap_table_num_fields) {
+        let item = c.stat_tap_get_field_data(table, row, i)?
+        let kind = c.u32(item + ws.at_of.stat_tap_table_item_type_type)
+        if kind != 0 && kind != ITEM_STRING && item_number(c, item, kind) > 0.0 { return true }
+    }
+    false
+}
+
+/// What printf makes of one value: `%1.3f %%`, `0x%02x`, `%-25s`. The room that it leaves around is taken away: the table lines up by itself.
+@overflow(wrap)
+priv fn by_format(format: str, text: str, value: f64) -> str {
+    let b = std.bytes.of_str(format)
+    let o = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' { let from = i; while i < b.len() && b[i] != '%' { i = i + 1 }; o.push(format[from..i]); continue }
+        i = i + 1
+        if i < b.len() && b[i] == '%' { o.push("%"); i = i + 1; continue }
+        let zeros = false
+        while i < b.len() && (b[i] == '-' || b[i] == '+' || b[i] == ' ' || b[i] == '#' || b[i] == '0') { if b[i] == '0' { zeros = true }; i = i + 1 }
+        let wide: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { wide = wide * 10 + (b[i] - '0').to_u64(); i = i + 1 }
+        let digits: u64 = 6
+        if i < b.len() && b[i] == '.' { i = i + 1; digits = 0; while i < b.len() && b[i] >= '0' && b[i] <= '9' { digits = digits * 10 + (b[i] - '0').to_u64(); i = i + 1 } }
+        while i < b.len() && (b[i] == 'l' || b[i] == 'h' || b[i] == 'z') { i = i + 1 }
+        if i == b.len() { break }
+        let word = match b[i] {
+            's' => text.clone()
+            'f' => fixed_words(value, digits)
+            'x' => hex_in_cell(value)
+            _ => whole_words(value)
+        }
+        if zeros { while word.len() < wide { word = "0$word" } }
+        o.push(word)
+        i = i + 1
+    }
+    o.trim().clone()
+}
+priv fn hex_in_cell(value: f64) -> str {
+    let n = value.to_u64()
+    let o = ""
+    loop { o = "${"0123456789abcdef"[n % 16..n % 16 + 1]}$o"; n = n / 16; if n == 0 { break } }
+    o
+}
+
+// ---- Response times ----
+
+priv fn time_columns() -> Vec<vamptap.data.Column> { [col("min", "Min SRT (s)", .Real { digits: 6 }), col("max", "Max SRT (s)", .Real { digits: 6 }), col("avg", "Avg SRT (s)", .Real { digits: 6 })] }
+@overflow(wrap)
+priv fn put_times(mut c: rt.Cx, mut f: Filler, stats: u32) needs { rt.World } fails { rt.Thrown } {
+    f.num(seconds_at(c, stats + ws.at_of.timestat_t_min))
+    f.num(seconds_at(c, stats + ws.at_of.timestat_t_max))
+    f.num(c.get_average(stats + ws.at_of.timestat_t_tot, c.u32(stats + ws.at_of.timestat_t_num))? / 1000.0)
+}
+
+
+@overflow(wrap)
+priv fn srt_sheet(mut c: rt.Cx, r: Report) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let columns: Vec<vamptap.data.Column> = [col("procedure", "Procedure", .Text), col("index", "Index", .Count), col("calls", "Calls", .Count)]
+    columns.append_move(time_columns())
+    columns.push(col("sum", "Sum SRT (s)", .Real { digits: 6 }))
+    columns.push(vamptap.data.Column { shown: false, ..col("filter", "Filter", .Text) })
+    columns.push(vamptap.data.Column { shown: false, ..col("kind", "Kind", .Text) })
+    let f = Filler.new(move columns)
+    let list = c.u32(r.data + ws.at_of.srt_data_t_srt_array)
+    let many = c.u32(list + 4) > 1
+    // An array of srt_procedure_t: its last member is a pointer, and the times in it begin at eights.
+    let size = (ws.at_of.srt_procedure_t_procedure + 4 + 7) / 8 * 8
+    for t in 0..c.u32(list + 4) {
+        let table = c.u32(c.u32(list) + t * 4)
+        let field = text_at(c, c.u32(table + ws.at_of.srt_stat_table_filter_string))
+        let named = text_at(c, c.u32(table + ws.at_of.srt_stat_table_proc_column_name))
+        if named.is_empty() { named = "Procedure" }
+        let begun = false
+        for i in 0..c.u32(table + ws.at_of.srt_stat_table_num_procs) {
+            let p = c.u32(table + ws.at_of.srt_stat_table_procedures) + i * size
+            let stats = p + ws.at_of.srt_procedure_t_stats
+            let calls = c.u32(stats + ws.at_of.timestat_t_num)
+            if calls == 0 { continue }
+            if many && !begun {
+                begun = true
+                f.leaf(t.to_u64() << 32, 0, 0)
+                f.text(text_at(c, c.u32(table + ws.at_of.srt_stat_table_name)))
+                for _ in 0..6 { f.none() }
+                f.text("")
+                f.text(named)
+            }
+            // The packet with the slowest answer is the one worth going to.
+            f.leaf((t.to_u64() << 32) + i.to_u64() + 1, c.u32(stats + ws.at_of.timestat_t_max_num), if many { 1 } else { 0 })
+            f.text(text_at(c, c.u32(p + ws.at_of.srt_procedure_t_procedure)))
+            f.num(c.i32(p + ws.at_of.srt_procedure_t_proc_index).to_f64())
+            f.num(calls.to_f64())
+            put_times(mut c, mut f, stats)?
+            f.num(seconds_at(c, stats + ws.at_of.timestat_t_tot))
+            f.text(if field.is_empty() { "" } else { "$field==${c.i32(p + ws.at_of.srt_procedure_t_proc_index)}" })
+            f.text(named)
+        }
+    }
+    let short = text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(c.get_srt_proto_id(c.u32(r.data + CN_OF))?)?)?)
+    f.sheet.note = "$short Service Response Time Statistics\t0"
+    f.sheet
+}
+
+@overflow(wrap)
+priv fn rtd_sheet(mut c: rt.Cx, r: Report) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let columns: Vec<vamptap.data.Column> = [col("type", "Type", .Text), col("messages", "Messages", .Count)]
+    columns.append_move(time_columns())
+    for (id, title) in [("min_frame", "Min in Frame"), ("max_frame", "Max in Frame")] { columns.push(col(id, title, .Real { digits: 0 })) }
+    for (id, title) in [("open", "Open Requests"), ("discarded", "Discarded Responses"), ("again", "Repeated Requests"), ("again_back", "Repeated Responses")] { columns.push(col(id, title, .Count)) }
+    let f = Filler.new(move columns)
+    let of = c.u32(r.data + CN_OF)
+    let table = r.data + ws.at_of.rtd_data_t_stat_table
+    let names = c.get_rtd_value_string(of)?
+    let groups = c.u32(table + ws.at_of.rtd_stat_table_num_rtds)
+    let kinds = if groups == 1 { c.u32(c.u32(table + ws.at_of.rtd_stat_table_time_stats) + ws.at_of.rtd_timestat_num_timestat) } else { groups }
+    let size = ws.at_of.srt_procedure_t_procedure - ws.at_of.srt_procedure_t_stats
+    for i in 0..kinds {
+        // Either one group with a time for each kind of message, or a group with one time for each kind.
+        let g = c.u32(table + ws.at_of.rtd_stat_table_time_stats) + (if groups == 1 { 0 } else { i * RTD_SIZE })
+        let stats = c.u32(g + ws.at_of.rtd_timestat_rtd) + (if groups == 1 { i * size } else { 0 })
+        let n = c.u32(stats + ws.at_of.timestat_t_num)
+        if n == 0 { continue }
+        let named = c.val_to_str_const(i, names, 0)?
+        f.row(i.to_u64(), c.u32(stats + ws.at_of.timestat_t_max_num))
+        f.text(if named == 0 { "Other ($i)" } else { text_at(c, named) })
+        f.num(n.to_f64())
+        put_times(mut c, mut f, stats)?
+        for at in [ws.at_of.timestat_t_min_num, ws.at_of.timestat_t_max_num] { f.num(c.u32(stats + at).to_f64()) }
+        for at in [ws.at_of.rtd_timestat_open_req_num, ws.at_of.rtd_timestat_disc_rsp_num, ws.at_of.rtd_timestat_req_dup_num, ws.at_of.rtd_timestat_rsp_dup_num] { f.num(c.u32(g + at).to_f64()) }
+    }
+    let short = text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(c.get_rtd_proto_id(of)?)?)?)
+    f.sheet.note = "$short Response Time Delay Statistics\t0"
+    f.sheet
+}
+/// The size of C's rtd_timestat.
+priv const RTD_SIZE: u32 = 24
+
+// ---- Programs of remote calls ----
+
+// What the capture has: how many, room for one name, then for each its name (16 bytes: a UUID, or a number and nothing), version and calls.
+priv const CP_NAME: u32 = 8
+priv const CP_FIRST: u32 = 32
+priv const CP_SIZE: u32 = 24
+priv const CP_MOST: u32 = 500
+/// PDU_RESP of DCE-RPC.
+priv const DCE_ANSWER: u8 = 2
+
+@overflow(wrap)
+pub fn rt.Cx.cb_programs_zero(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } { c.set_u32(data, 0) }
+@overflow(wrap)
+pub fn rt.Cx.cb_programs_rpc(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, rec: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if c.u8(rec + ws.at_of.rpc_call_info_value_request) != 0 { return 0 }
+    let _ = c.memset(data + CP_NAME, 0, 16)
+    c.set_u32(data + CP_NAME, c.u32(rec + ws.at_of.rpc_call_info_value_prog))
+    count_program(mut c, data, c.u32(rec + ws.at_of.rpc_call_info_value_vers))
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_programs_dce(mut c: rt.Cx, data: u32, pinfo: u32, edt: u32, rec: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let call = c.u32(rec + ws.at_of.dcerpc_info_call_data)
+    if call == 0 || c.u8(rec + ws.at_of.dcerpc_info_ptype) != DCE_ANSWER || c.u32(call + ws.at_of.dcerpc_call_value_req_frame) == 0 { return 0 }
+    let _ = c.memcpy(data + CP_NAME, call + ws.at_of.dcerpc_call_value_uuid, 16)
+    count_program(mut c, data, c.u16(call + ws.at_of.dcerpc_call_value_ver).to_u32())
+}
+@overflow(wrap)
+priv fn count_program(mut c: rt.Cx, data: u32, version: u32) -> u32 needs { rt.World } {
+    c.set_u32(data + CP_NAME + 16, version)
+    let n = c.u32(data)
+    let p = data + CP_FIRST
+    let i: u32 = 0
+    while i < n && c.memcmp(p, data + CP_NAME, 20) != 0 { i = i + 1; p = p + CP_SIZE }
+    if i == n {
+        if n == CP_MOST { return 0 }
+        c.set_u32(data, n + 1)
+        let _ = c.memcpy(p, data + CP_NAME, 20)
+        c.set_u32(p + 20, 0)
+    }
+    c.set_u32(p + 20, c.u32(p + 20) + 1)
+    1
+}
+
+priv struct Programme { name: str, id: str, version: u32 }
+
+/// Every program the library knows, in each of its versions.
+@overflow(wrap)
+priv fn known_programs(mut c: rt.Cx, first: str) -> Vec<Programme> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<Programme> = []
+    let list = c.g_ptr_array_new()?
+    let p = give_text(mut c, first)
+    c.uuid_type_foreach(p, ws.f.cb_programs_pair, list)?
+    c.free(p)
+    let pairs: Vec<(u32, u32)> = []
+    for i in 0..c.u32(list + 4) / 2 { pairs.push((c.u32(c.u32(list) + i * 8), c.u32(c.u32(list) + i * 8 + 4))) }
+    let _ = c.g_ptr_array_free(list, 1)?
+    if first == "dcerpc" {
+        for (key, value) in pairs { out.push(Programme { name: text_at(c, c.u32(value + ws.at_of.dcerpc_uuid_value_name)), id: uuid_text(c, key + ws.at_of.guid_key_guid), version: c.u16(key + ws.at_of.guid_key_ver).to_u32() }) }
+        return out
+    }
+    // The versions are those with a procedure that has a name, and what lies between them.
+    let procedures = c.g_ptr_array_new()?
+    for name in ["rpc.call", "rpc.reply"] { let q = give_text(mut c, name); c.dissector_table_foreach(q, ws.f.cb_programs_procedure, procedures)?; c.free(q) }
+    let spans: Vec<(u32, u32, u32)> = []
+    for i in 0..c.u32(procedures + 4) {
+        let key = c.u32(c.u32(procedures) + i * 4)
+        let (program, version) = (c.u32(key + ws.at_of.rpc_proc_info_key_prog), c.u32(key + ws.at_of.rpc_proc_info_key_vers))
+        let k = spans.len()
+        while k > 0 && spans[k - 1].0 != program { k = k - 1 }
+        if k == 0 { spans.push((program, version, version)) } else { let (_, low, high) = spans[k - 1]; spans[k - 1] = (program, if version < low { version } else { low }, if version > high { version } else { high }) }
+    }
+    let _ = c.g_ptr_array_free(procedures, 1)?
+    for (key, value) in pairs {
+        for (program, low, high) in spans { if program == key { for version in low..high + 1 { out.push(Programme { name: text_at(c, c.u32(value + ws.at_of.rpc_prog_info_value_progname)), id: "$key", version }) } } }
+    }
+    out
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_programs_pair(mut c: rt.Cx, key: u32, value: u32, list: u32) needs { rt.World } fails { rt.Thrown } { c.g_ptr_array_add(list, key)?; c.g_ptr_array_add(list, value)? }
+@overflow(wrap)
+pub fn rt.Cx.cb_programs_procedure(mut c: rt.Cx, table: u32, kind: u32, key: u32, value: u32, list: u32) needs { rt.World } fails { rt.Thrown } { c.g_ptr_array_add(list, key)? }
+
+/// As the library reads it back: `12345778-1234-abcd-ef00-0123456789ab`.
+@overflow(wrap)
+priv fn uuid_text(c: rt.Cx, at: u32) -> str {
+    let o = "${hex_wide(c.u32(at), 8)}-${hex_wide(c.u16(at + 4).to_u32(), 4)}-${hex_wide(c.u16(at + 6).to_u32(), 4)}-"
+    for i in 0u32..8u32 { if i == 2 { o.push("-") }; o.push(hex_wide(c.u8(at + 8 + i).to_u32(), 2)) }
+    o
+}
+priv fn hex_wide(n: u32, digits: u64) -> str { let s = hex_in_cell(n.to_f64()); while s.len() < digits { s = "0$s" }; s }
+
+/// What the library is told for `PROGRAM,VERSION`: the program may be given by name. Empty when nothing has that name.
+priv fn program_id(mut c: rt.Cx, first: str, which: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (name, tail) = cut_at_comma(which)
+    let version = tail.split(".")[0].clone()
+    let id = ""
+    for p in known_programs(mut c, first)? {
+        if p.id == name || p.name.eq_ignore_ascii_case(name) { id = p.id.clone(); if version.is_empty() || version == "${p.version}" { version = "${p.version}"; break } }
+    }
+    if id.is_empty() { "" } else if first == "dcerpc" { "$id,$version.0" } else { "$id,$version" }
+}
+
+@overflow(wrap)
+priv fn program_sheet(mut c: rt.Cx, r: Report) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let first = cut_at_comma(r.name).0
+    let f = Filler.new([col("program", "Program", .Text), col("version", "Version", .Real { digits: 0 }), col("calls", "Calls", .Count), col("id", if first == "rpc" { "Number" } else { "UUID" }, .Text)])
+    let had: Vec<(str, u32, u32)> = []
+    for i in 0..c.u32(r.more) {
+        let p = r.more + CP_FIRST + i * CP_SIZE
+        had.push((if first == "rpc" { "${c.u32(p)}" } else { uuid_text(c, p) }, c.u32(p + 16), c.u32(p + 20)))
+    }
+    let key: u64 = 0
+    for p in known_programs(mut c, first)? {
+        let calls: u32 = 0
+        for (id, version, n) in had { if id == p.id && version == p.version { calls = n } }
+        f.row(key, 0)
+        f.text(p.name)
+        f.num(p.version.to_f64())
+        f.num(calls.to_f64())
+        f.text(p.id)
+        key = key + 1
+    }
+    let on = c.u32(r.data + CN_ID)
+    f.sheet.note = if on == 0 { "$PROGRAMS\t" } else { let t = text_at(c, on); "$PROGRAMS\t${t[1..t.len()]}" }
+    f.sheet
+}

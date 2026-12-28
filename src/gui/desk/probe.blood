@@ -1,0 +1,408 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// The desk without a window: `vamptap --desk FILE COMMANDS…`
+// ============================================================================
+//
+// Asks the desk what the window would ask and prints the answers as text, for tests/desk.sh and for looking at one
+// thing alone. Each command waits for its answer.
+//
+//     lines                  every line of the list, cells between tabs
+//     colours                the number and the colours of every line
+//     tree N / full N        the details of packet N as `tshark -V` prints them / with what each field knows
+//     bytes N                its bytes
+//     filter TEXT            sets the filter
+//     mark N, ignore N, reference N
+//     sort COLUMN [down]     COLUMN counts from 0; `sort -` goes back
+//     watch NAME             a report, as `tshark -z` names it, printed when it is drawn
+//     do VERB VALUE #KEY…    a menu entry on the report watched last
+//     both                   the next command is sent together with the one after it: `both watch NAME do VERB VALUE`
+//     check TEXT, check-capture TEXT      what is wrong with a filter
+//     values FIELD           the values of a field that have a name
+//     count RANGE [#N…]      how many packets each choice of the box "Packet Range" has, packets N being selected
+//     names WORD             waits for the names of all fields, and offers those that begin with WORD
+//     find HOW TEXT          HOW is made of: d details, b bytes; x hex, s string, r regular expression; c case, - back, m many, i inside
+//     select N               selects a line of the details
+//     line N                 the time line in N stretches
+//     facts                  what the foot says of the file
+//     linesof N,N            lines by packet
+//     set NAME VALUE         one setting
+//     settings, file         what the window was told last
+//     hidden                 reports are printed with the columns that are hidden at first
+//     keys                   rows are printed with their keys, which `do` takes
+//     wait MS                listens for so long: a capture, or the traffic of the interfaces
+//     clock                  says after each command how long it took
+//     halt MS                gives the next command up after so many ms, and says how long that took
+//     open PATH, close, reload
+//     stop                   gives up what is going on
+//     times                  how long each part of the start took
+
+priv struct Seen {
+    picks: Vec<u32> = []
+    count: u32 = 0
+    reports: u32 = 0
+    ready: bool = false
+    took: Vec<Took> = []
+    quiet: bool = false
+    facts: str = ""
+    file: str = ""
+    settings: str = ""
+    /// The settings themselves, which are many.
+    table: str = ""
+    hidden: bool = false
+    keys: bool = false
+    clock: bool = false
+    halt: i32 = -1
+    both: bool = false
+    names: u64 = 0
+    list: vamptap.filter_field.Names = vamptap.filter_field.Names.new()
+}
+
+/// `-- OPTIONS … -- COMMANDS…` instead of `FILE COMMANDS…` starts the desk with options of Wireshark's command line.
+pub fn probe(image: rt.Image, environ: [u8], program: str, args: Vec<str>) -> u8 needs { rt.World, std.tasks.Tasks } {
+    probe_with_snap(image, .None, environ, program, args)
+}
+
+/// Like [[probe]], restoring from `snap` when present.
+pub fn probe_with_snap(image: rt.Image, snap: Option<rt.Snap>, environ: [u8], program: str, args: Vec<str>) -> u8 needs { rt.World, std.tasks.Tasks } {
+    let line: Vec<str> = [program.clone()]
+    let args = args.clone()
+    if args.len() > 0 && args[0] == "--" {
+        let i = 1u64
+        while i < args.len() && args[i] != "--" { line.push(args[i].clone()); i = i + 1 }
+        args = args[std.num.min(i, args.len())..args.len()].to_vec()
+        if args.is_empty() { args.push("--") }
+    }
+    with_desk_snap(image, snap, environ, line) { mut d => probe_with(mut d, args) }
+}
+
+priv fn put(s: str) needs { rt.Os } {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < b.len() {
+        let n = rt.Os.write(1, b[at..b.len()])
+        if n <= 0 { return }
+        at = at + n.to_u64()
+    }
+}
+
+/// Listens until the desk has nothing more to do.
+priv fn hear_all(mut d: Desk, mut seen: Seen) needs { rt.Os } {
+    let from = now()
+    let stopped: u64 = 0
+    while !d.gone {
+        while d.hear() is .Some(t) {
+            // A Lua script stands still, and waits for the next command.
+            if t is .Text { verb, .. } && verb == "debugger.rest" { return }
+            if t is .Idle {
+                if stopped != 0 { put("stopped in ${(now() - stopped) / 1000} us\n") } else if seen.clock { put("took ${(now() - from) / 1000} us\n") }
+                seen.halt = -1
+                return
+            }
+            show(mut seen, t)
+        }
+        if seen.halt >= 0 && stopped == 0 {
+            let gone = ((now() - from) / 1000000).to_i32()
+            if gone >= seen.halt { d.stop(); stopped = now() } else { d.wait(seen.halt - gone); continue }
+        }
+        if !d.gone { d.wait(-1) }
+    }
+}
+
+/// Listens for `ms`, also when the desk has nothing to do.
+priv fn hear_for(mut d: Desk, mut seen: Seen, ms: u32) needs { rt.Os } {
+    let from = now()
+    while !d.gone {
+        while d.hear() is .Some(t) { show(mut seen, t) }
+        let gone = ((now() - from) / 1000000).to_u32()
+        if gone >= ms || d.gone { return }
+        d.wait((ms - gone).to_i32())
+    }
+}
+
+priv fn number(s: str) -> u32 { (std.num.parse_u64(s) ?? 0u64).to_u32() }
+
+fn probe_with(mut d: Desk, args: Vec<str>) -> u8 needs { rt.Os } {
+    let seen = Seen {}
+    let at: u64 = 0
+    if args.len() > 0 && args[0] == "--" {} else if args.len() > 0 && args[0] != "-" { d.ask(.Open { path: args[0].clone(), as_type: 0 }) } else { d.ask(.Close) }
+    hear_all(mut d, mut seen)
+    at = 1
+    while at < args.len() && !d.gone {
+        let verb = args[at]
+        let one = if at + 1 < args.len() { args[at + 1].clone() } else { "" }
+        at = at + 2
+        match verb {
+            "times" => { for t in seen.took { put("${t.us} us  ${t.what}\n") }; at = at - 1; continue }
+            "lines" | "colours" => {
+                seen.quiet = verb == "colours"
+                d.ask(.Lines { win: 0, first: 0, count: seen.picks.len().to_u32() })
+                at = at - 1
+            }
+            "tree" => { seen.quiet = true; d.ask(.Packet { win: 0, frame: number(one) }) }
+            "full" => { seen.quiet = false; d.ask(.Packet { win: 0, frame: number(one) }) }
+            "bytes" => { d.ask(.Packet { win: 1, frame: number(one) }) }
+            "filter" => { d.ask(.Filter { text: one }) }
+            "mark" => { d.ask(.Mark { frames: [number(one)], what: MARK, on: true }) }
+            "ignore" => { d.ask(.Mark { frames: [number(one)], what: MARK_IGNORE, on: true }) }
+            "reference" => { d.ask(.Mark { frames: [number(one)], what: MARK_REFERENCE, on: true }) }
+            "sort" => {
+                let down = at < args.len() && args[at] == "down"
+                if down { at = at + 1 }
+                d.ask(.Order { column: if one == "-" { .None } else { .Some(number(one).to_u16()) }, down })
+            }
+            "watch" => { seen.reports = seen.reports + 1; d.ask(.Watch { win: 100 + seen.reports, report: one, filter: "" }) }
+            "open" => { d.ask(.Open { path: one, as_type: 0 }) }
+            "close" => { at = at - 1; d.ask(.Close) }
+            "reload" => { at = at - 1; d.ask(.Reload) }
+            "linesof" => { let v: Vec<u32> = []; for p in one.split(",") { v.push(number(p)) }; seen.quiet = false; d.ask(.LinesOf { win: 0, frames: move v }) }
+            "check" | "check-capture" => { d.ask(.Check { win: 1, text: one, capture: verb == "check-capture" }) }
+            "values" => { d.ask(.Values { win: 1, field: one }) }
+            "count" => {
+                let selected: Vec<u32> = []
+                while at < args.len() && args[at].starts_with("#") { selected.push(number(args[at][1..args[at].len()])); at = at + 1 }
+                d.ask(.Count { win: 1, selected: move selected, typed: one })
+            }
+            "names" => {
+                while seen.names == 0 && !d.gone { if d.hear() is .Some(t) { show(mut seen, t) } else { d.wait(-1) } }
+                put("${seen.names} names\n")
+                for k in seen.list.offer(one, 10) { put("${seen.list.name(k.to_u64())}\t${seen.list.label(k.to_u64())}\n") }
+                continue
+            }
+            "set" => { d.ask(.Set { name: one, value: if at < args.len() { args[at].clone() } else { "" } }); at = at + 1 }
+            "settings" => { at = at - 1; put(seen.settings); put(seen.table); continue }
+            "file" => { at = at - 1; put(seen.file); continue }
+            "hidden" => { at = at - 1; seen.hidden = !seen.hidden; continue }
+            "keys" => { at = at - 1; seen.keys = !seen.keys; continue }
+            "wait" => { hear_for(mut d, mut seen, number(one)); continue }
+            "clock" => { at = at - 1; seen.clock = !seen.clock; continue }
+            "both" => { at = at - 1; seen.both = true; continue }
+            "halt" => { seen.halt = number(one).to_i32(); continue }
+            "select" => { d.ask(.Do { win: 0, verb: "select-field", keys: [number(one).to_u64()], value: "" }) }
+            "find" => {
+                let text = if at < args.len() { args[at].clone() } else { "" }
+                at = at + 1
+                d.ask(.Find {
+                    text: move text, place: if one.contains("d") { 1u8 } else if one.contains("b") { 2u8 } else { 0u8 }
+                    how: if one.contains("x") { 1u8 } else if one.contains("s") { 2u8 } else if one.contains("r") { 3u8 } else { 0u8 }
+                    wide: 0, case: one.contains("c"), back: one.contains("-"), many: one.contains("m"), inside: one.contains("i")
+                })
+            }
+            "line" => { d.ask(.Times { count: number(one) }) }
+            "facts" => { at = at - 1; put(seen.facts); continue }
+            "do" => {
+                let value = if at < args.len() { args[at].clone() } else { "" }
+                let keys: Vec<u64> = []
+                at = at + 1
+                while at < args.len() && args[at].starts_with("#") { keys.push(std.num.parse_u64(args[at][1..args[at].len()]) ?? 0u64); at = at + 1 }
+                d.ask(.Do { win: if seen.reports == 0 { 0 } else { 100 + seen.reports }, verb: one, keys: move keys, value: move value })
+            }
+            "stop" => { at = at - 1; d.stop(); continue }
+            _ => { put("no command $verb\n"); return 2 }
+        }
+        if seen.both { seen.both = false } else { hear_all(mut d, mut seen) }
+    }
+    0
+}
+
+priv fn show(mut seen: Seen, t: Told) needs { rt.Os } {
+    match t {
+        .File { name, count, shown, dropped } => { seen.count = count; seen.file = "$name, $count packets, $shown shown, $dropped dropped\n" }
+        .Shown { picks, filter } => { seen.picks = picks.clone() }
+        .Lines { win, first, lines } => {
+            let o = std.bytes.Bytes.with_capacity(4096)
+            for l in lines {
+                if seen.quiet {
+                    o.push_str("${l.frame} ${l.flags} ${l.severity} ${l.conv}")
+                    for k in l.inks { if k is .Exact { fg, bg } { o.push_str(" ${hex6(fg)}/${hex6(bg)}") } }
+                    for g in l.tags { o.push_str(" <${g.text}>") }
+                } else {
+                    for i in 0..l.cells.len() { if i > 0 { o.push_str("\t") }; o.push_str(l.cells[i]) }
+                }
+                o.push_str("\n")
+            }
+            put(std.text.from_utf8_lossy(o.view_of()))
+        }
+        .Packet { win, frame, parts } => { if win == 0 { put(tree_text(parts, !seen.quiet)) } else { put(source_text(parts)) } }
+        .Trouble { win, title, text } => { let _ = rt.Os.write(2, std.bytes.of_str("! $title | $text\n")) }
+        .Go { frame, field } => { put("go $frame $field\n") }
+        .Open { report } => { put("open $report\n") }
+        .FullScreen => { put("full screen\n") }
+        .Text { win, verb, text } => { put("$verb: $text\n") }
+        .Body { win, rev, part, body } => { put(body_text(body, seen.hidden, seen.keys)) }
+        .Verdict { win, of } => { put("${of.is} ${of.at} ${of.len} ${of.why}\n") }
+        .Values { win, field, values } => { put("${values.len()} values\n"); for v in values { put("${v.text}\t${v.label}\n") } }
+        .Counts { win, of } => {
+            for r in [of.all, of.selected, of.marked, of.first_to_last, of.range] { put("${r.captured} ${r.displayed}  ${r.captured_more} ${r.displayed_more}  ${r.captured_ignored} ${r.displayed_ignored}\n") }
+        }
+        .Names { of, macros } => { seen.names = of.len(); seen.list = of.clone(); let m = ""; for x in macros { m = "$m $x" }; seen.settings = "${seen.settings}macros$m\n" }
+        .Settings { of } => { let v = ""; for x in of { v = "$v${x.name}: ${x.value}\n" }; seen.table = v }
+        .Profiles { names, current } => { let v = ""; for x in names { v = "$v, $x" }; seen.settings = "${seen.settings}profiles$v; now $current\n" }
+        .Recent { of } => { let v = ""; for x in of { v = "${v}recent ${x.path} ${x.size} ${x.missing}\n" }; seen.settings = "${seen.settings}$v" }
+        .Filters { last, saved, buttons } => { seen.settings = "${seen.settings}${last.len()} filters used, ${saved.len()} saved, ${buttons.len()} buttons\n" }
+        .CaptureFilters { last, saved } => { seen.settings = "${seen.settings}${last.len()} capture filters used, ${saved.len()} saved\n" }
+        .Columns { of } => { let v = ""; for x in of { v = "$v ${x.id}|${x.title}|${x.width}|${x.shown}" }; seen.settings = "${seen.settings}columns$v\n" }
+        .Facts { of } => { seen.facts = "severity ${of.severity} comments ${of.comments} marked ${of.marked} ignored ${of.ignored} size ${of.size} comment ${of.comment} unsaved ${of.unsaved} scratch ${of.scratch}\n" }
+        .Interfaces { of, note } => { let v = ""; for x in of { v = "${v}interface ${x.name}|${x.title}|${x.kind}|${x.addresses}|${x.filter}|${x.hidden}|${x.extcap}\n" }; seen.settings = "${seen.settings}${v}interfaces: $note\n" }
+        .Toolbars { of } => { put(toolbars_text(of)) }
+        .Traffic { counts } => { let v = ""; for x in counts { v = "$v $x" }; put("traffic$v\n") }
+        .Times { first, last, all, shown } => {
+            put("from $first to $last\n")
+            for i in 0..all.len() { put("${all[i]} ${shown[i]}\n") }
+        }
+        .Ready { took } => { seen.ready = true; seen.took = took.clone() }
+        _ => {}
+    }
+}
+
+priv fn hex6(v: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(6)
+    for i in 0..6 { o.push_byte(b"0123456789abcdef"[((v >> ((5 - i) * 4).to_u32()) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// The tree as `tshark -V` prints it; `full`: with what is known of each line.
+fn tree_text(p: Parts, full: bool) -> str {
+    let o = std.bytes.Bytes.with_capacity(16384)
+    for i in 0..p.tree.nodes.len() {
+        let n = p.tree.nodes[i]
+        if n.hidden && !full { continue }
+        for _ in 0..n.depth.to_u64() { o.push_str("    ") }
+        o.push_str(p.tree.text(i))
+        if full {
+            let f = p.facts[i]
+            o.push_str("  {${p.tree.field(i)} @${n.at}+${n.len} src ${p.source_of[i]} sev ${n.sev} | ${f.name} | ${f.kind} | ${f.value} | ${f.filter}}")
+        }
+        o.push_str("\n")
+        // tshark shows the bytes of what nobody could dissect.
+        if !full && n.raw && p.tree.field(i) == "data" {
+            let all = p.sources[p.source_of[i].to_u64()].bytes
+            o.push_str("\n")
+            dump(mut o, all[n.at.to_u64()..(n.at + n.len).to_u64()])
+        }
+    }
+    if full {
+        for l in p.links { o.push_str("link ${l.line} -> ${l.frame} ${l.url}\n") }
+        for s in p.streams { o.push_str("stream ${s.name} ${s.report} ${s.filter}\n") }
+        for s in p.sources { o.push_str("source ${s.name} ${s.bytes.len()}\n") }
+        for s in p.comments { o.push_str("comment $s\n") }
+        o.push_str("conversation ${p.conv} ${p.conv_filter}\n")
+    }
+    o.push_str("\n")
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+priv fn dump(mut o: std.bytes.Bytes, b: [u8]) {
+    let digits = b"0123456789abcdef"
+    let at: u64 = 0
+    while at < b.len() {
+        let v = b[at..std.num.min(at + 16, b.len())]
+        for i in 0..4 { o.push_byte(digits[((at >> ((3 - i) * 4).to_u32()) & 15)]) }
+        o.push_str(" ")
+        for i in 0..16 {
+            o.push_str(" ")
+            if i < v.len() { o.push_byte(digits[(v[i] >> 4).to_u64()]); o.push_byte(digits[(v[i] & 15).to_u64()]) } else { o.push_str("  ") }
+        }
+        o.push_str("   ")
+        for x in v { o.push_byte(if x >= 32 && x < 127 { x } else { '.' }) }
+        o.push_str("\n")
+        at = at + 16
+    }
+}
+
+/// The bytes of every source as `tshark -x` prints them.
+fn source_text(p: Parts) -> str {
+    let o = std.bytes.Bytes.with_capacity(16384)
+    for s in p.sources {
+        if p.sources.len() > 1 { o.push_str("${s.name}:\n") }
+        dump(mut o, s.bytes)
+        o.push_str("\n")
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+priv fn plain(n: f64) -> str { if n == n.floor() && n.abs() < 1e15 { "${n.to_i64()}" } else { "$n" } }
+
+/// The text of a cell.
+pub fn cell_text(k: vamptap.data.Cells, row: u64) -> str {
+    if row < k.ends.len() {
+        let from = if row == 0 { 0u64 } else { k.ends[row - 1].to_u64() }
+        return std.text.from_utf8_lossy(k.text[from..k.ends[row].to_u64()])
+    }
+    if row < k.num.len() { plain(k.num[row]) } else { "" }
+}
+
+/// A line end in a cell is printed as \n, so that a row stays one line.
+priv fn on_one_line(s: str) -> str { s.replace("\n", "\\n") }
+
+fn body_text(b: vamptap.data.Body, hidden: bool, keys: bool) -> str {
+    let o = std.bytes.Bytes.with_capacity(16384)
+    match b {
+        .Sheet { of } => {
+            let first = true
+            for i in 0..of.columns.len() { if hidden || of.columns[i].shown { if !first { o.push_str("\t") }; first = false; o.push_str(of.columns[i].title) } }
+            o.push_str("\n")
+            for r in 0..of.keys.len() {
+                if keys { o.push_str("#${of.keys[r]} ") }
+                if r < of.depth.len() { for _ in 0..of.depth[r].to_u64() { o.push_str("  ") } }
+                first = true
+                for i in 0..of.cells.len() { if hidden || of.columns[i].shown { if !first { o.push_str("\t") }; first = false; o.push_str(on_one_line(cell_text(of.cells[i], r))) } }
+                o.push_str("\n")
+            }
+            for f in of.faults { o.push_str("! row ${f.row + 1}, ${of.columns[f.column.to_u64()].title}: ${f.text}\n") }
+            if !of.note.is_empty() { o.push_str("= ${of.note}\n") }
+        }
+        .Talk { of } => {
+            o.push_str("Filter: ${of.note}\n")
+            for i in 0..of.sides.len() { o.push_str("Node $i: ${of.sides[i]}\n") }
+            for t in of.turns {
+                if t.side == 1 { o.push_str("\t") }
+                o.push_str("${t.len}\n")
+                for x in of.bytes[t.at..t.at + t.len] { o.push_byte(if x == 10 || x == 13 || (x >= 32 && x < 127) { x } else { '.' }) }
+                o.push_str("\n")
+            }
+        }
+        .Graph { of } => {
+            for s in of.series { o.push_str("${s.name}\n"); for i in 0..s.x.len() { o.push_str("  ${s.x[i]} ${s.y[i]}${if i < s.to.len() { " ${s.to[i]}" } else { "" }}\n") } }
+        }
+        .Ladder { of } => {
+            for l in of.lanes { o.push_str("lane $l\n") }
+            for a in of.arrows { o.push_str("${a.frame} ${a.time} ${a.from}:${a.from_port} -> ${a.to}:${a.to_port} ${a.label} | ${a.comment}\n") }
+        }
+        .Form { of } => {
+            o.push_str("${of.title}\n")
+            for i in of.items { o.push_str("${i.id}\t${i.label}\t${on_one_line(i.value)}\t${on_one_line(i.first)}\n") }
+        }
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// `IMAGE --desk FILE COMMANDS…` or `IMAGE PROGRAM ARGS…`: for building the desk alone, `ENTRY=vamptap.desk.main`.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, rt.System, ws.call.All } {
+        let a = std.os.args()
+        let image = match rt.Image.open(a[0]) { .Some(i) => i, .None => { return 2u8 } }
+        let env = rt.host_environ()
+        let rest = a[2..a.len()].to_vec()
+        if a[1] == "--desk" {
+            let snap = open_snapshot_for(a[0], image, env.view_of())
+            probe_with_snap(image, snap, env.view_of(), a[0], rest)
+        } else {
+            let snap: Option<rt.Snap> = if program_uses_epan(a[1]) { open_snapshot_for(a[0], image, env.view_of()) } else { .None }
+            run_program_with_snap(image, snap, env.view_of(), a[1], a[1], rest)
+        }
+    }
+}
+
+/// How the toolbars of external programs look: one line for each, and one for each thing in it.
+priv fn toolbars_text(of: Vec<Toolbar>) -> str {
+    let v = ""
+    for t in of {
+        v = "${v}toolbar ${t.title}|${t.help}|${t.faces}|${t.face}\n"
+        for k in t.knobs { v = "$v  ${k.kind}|${k.label}|${k.value}|${k.ticked}|${k.names}|${k.at}|${if k.on { "on" } else { "off" }}${if k.bad { ", bad" } else { "" }}|${k.turn}\n" }
+    }
+    v
+}

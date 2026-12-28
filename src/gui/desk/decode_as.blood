@@ -1,0 +1,488 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Decode As: which dissector gets which port.
+//
+//     decode-as                     the rules in force
+//
+// The rows are the window's own once they are there, as in tables.blood, which also says how rows travel as text and what the
+// form in part 1 holds. The cells: field, value, type, default, current, and three that are not shown: `table`, the library's
+// name of the field; `bound`, for a rule of DCE/RPC, where the library keeps which conversation is meant; and `from`.
+//
+// `Ask.Do`, rows without `from`:
+//
+//     new       "new" and the row for the packet that is selected in the main window
+//     row       `value` is a row whose field or value was changed: "row" and the same row put right, the key is what was sent
+//     choices   `value` is the id of a column, U+001D and the row: "choices" and one row, the id and what can be chosen
+//     apply     the form, U+001D and all own rows: they are in force until the program ends
+//     save      the same, and they are written to `decode_as_entries`
+//     from, parent                  as in tables.blood
+//
+// From epan/decode_as.c; ui/qt/decode_as_dialog.cpp, models/decode_as_model.cpp, models/decode_as_delegate.cpp:
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Screen: src/gui/screen/decode_as.blood. Ledger: D-ANA-23 to 27.
+
+namespace vamptap.desk
+
+priv const RULES_FILE: str = "decode_as_entries"
+priv const NOBODY: str = "(none)"
+priv const DCERPC: str = "dcerpc.uuid"
+
+/// A field whose values choose a dissector: its `decode_as_t`, its name in the library, and the kind of its values.
+priv struct Field { entry: u32, table: str, kind: u32 }
+
+@overflow(wrap)
+priv fn rule_field(mut c: rt.Cx, entry: u32) -> Field needs { rt.World } fails { rt.Thrown } {
+    let p = c.u32(entry + ws.at_of.decode_as_t_table_name)
+    Field { entry, table: text_at(c, p), kind: c.get_dissector_table_selector_type(p)? }
+}
+priv fn entries(c: rt.Cx) -> Vec<u32> { list_at(c, c.u32(ws.g.decode_as_list)) }
+priv fn field_named(mut c: rt.Cx, table: str) -> Option<Field> needs { rt.World } fails { rt.Thrown } {
+    for e in entries(c) { if raw_at(c, c.u32(e.wrapping_add(ws.at_of.decode_as_t_table_name))) == std.bytes.of_str(table) { return .Some(rule_field(mut c, e)?) } }
+    .None
+}
+fn is_uint(kind: u32) -> bool { kind >= ws.at_of.FT_UINT8 && kind <= ws.at_of.FT_UINT32 }
+fn is_string(kind: u32) -> bool {
+    kind == ws.at_of.FT_STRING || kind == ws.at_of.FT_STRINGZ || kind == ws.at_of.FT_UINT_STRING || kind == ws.at_of.FT_STRINGZPAD || kind == ws.at_of.FT_STRINGZTRUNC
+}
+
+/// The name that people see.
+@overflow(wrap)
+priv fn title_of(mut c: rt.Cx, f: Field) -> str needs { rt.World } fails { rt.Thrown } {
+    text_at(c, c.get_dissector_table_ui_name(c.u32(f.entry + ws.at_of.decode_as_t_table_name))?)
+}
+/// What a value is, and in which base it is written.
+fn type_words(mut c: rt.Cx, table: u32, kind: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    if is_string(kind) { return "String" }
+    if is_uint(kind) {
+        let base = c.get_dissector_table_param(table)?.to_u32()
+        return if base == ws.at_of.BASE_OCT { "Integer, base 8" } else if base == ws.at_of.BASE_DEC { "Integer, base 10" } else if base == ws.at_of.BASE_HEX { "Integer, base 16" } else { "Integer, base unknown" }
+    }
+    if kind == ws.at_of.FT_NONE { "<none>" } else if kind == ws.at_of.FT_GUID { "GUID" } else { "" }
+}
+/// A number as the field writes it.
+fn number_words(mut c: rt.Cx, table: u32, kind: u32, n: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let base = c.get_dissector_table_param(table)?.to_u32()
+    if base == ws.at_of.BASE_HEX { return "0x${in_base(n, 16, ((kind - ws.at_of.FT_UINT8 + 1) * 2).to_u64())}" }
+    if base == ws.at_of.BASE_OCT { return "0${in_base(n, 8, 1)}" }
+    "$n"
+}
+fn in_base(n: u32, base: u32, least: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = n
+    while left != 0 || digits.len() < least { digits.insert(0, b"0123456789abcdef"[(left % base).to_u64()]) ?? (); left = left / base }
+    std.text.from_utf8_lossy(digits)
+}
+/// A number as somebody types it: 0x1f, 017 or 31.
+fn selector_in(s: str) -> Option<u32> {
+    let t = s.trim().lower()
+    let base = if t.starts_with("0x") { 16u64 } else if t.len() > 1 && t.starts_with("0") { 8u64 } else { 10u64 }
+    let digits = std.bytes.of_str(t[(if base == 16 { 2u64 } else { 0u64 })..t.len()])
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for b in digits {
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 99u64 }
+        if d >= base { return .None }
+        n = n * base + d
+        if n > 0xFFFFFFFFu64 { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+priv fn name_of(mut c: rt.Cx, handle: u32) -> str needs { rt.World } fails { rt.Thrown } { if handle == 0 { NOBODY.clone() } else { text_at(c, c.dissector_handle_get_description(handle)?) } }
+
+/// Who gets this value when nobody has said otherwise.
+priv fn default_of(mut c: rt.Cx, f: Field, value: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let table = give_text(mut c, f.table)
+    let h = 0u32
+    if is_string(f.kind) { let p = give_text(mut c, value); h = c.dissector_get_default_string_handle(table, p)?; c.free(p) } else if is_uint(f.kind) { h = c.dissector_get_default_uint_handle(table, selector_in(value) ?? 0u32)? }
+    c.free(table)
+    name_of(mut c, h)?
+}
+/// A row, `current` being "" for the default. A value that cannot be read becomes 0, as in Wireshark.
+priv fn rule_row(mut c: rt.Cx, f: Field, value: str, current: str, bound: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let table = give_text(mut c, f.table)
+    let shown = if is_uint(f.kind) { number_words(mut c, table, f.kind, selector_in(value) ?? 0u32)? } else if is_string(f.kind) { value.clone() } else if bound != 0 { "${c.u16(bound.wrapping_add(ws.at_of.decode_dcerpc_bind_values_t_ctx_id))}" } else { NOBODY.clone() }
+    let first = default_of(mut c, f, value)?
+    let kind = if bound != 0 { "ctx_id" } else { type_words(mut c, table, f.kind)? }
+    c.free(table)
+    [title_of(mut c, f)?, shown, kind, first.clone(), if current.is_empty() { first } else { current.clone() }, f.table.clone(), if bound == 0 { "" } else { "$bound" }]
+}
+
+// ---------------------------------------------------------------------------
+// What is in force
+// ---------------------------------------------------------------------------
+
+/// Told of each value that does not go where it goes by itself.
+pub fn rt.Cx.cb_note_changed(mut c: rt.Cx, table: u32, kind: u32, key: u32, value: u32, list: u32) needs { rt.World } fails { rt.Thrown } {
+    for p in [table, kind, key, value] { c.set_u32(list, c.g_slist_append(c.u32(list), p)?) }
+}
+/// The same for the conversations of DCE/RPC.
+pub fn rt.Cx.cb_note_bound(mut c: rt.Cx, bound: u32, list: u32) needs { rt.World } fails { rt.Thrown } { c.set_u32(list, c.g_slist_append(c.u32(list), bound)?) }
+
+priv struct Changed { table: str, kind: u32, number: u32, text: str, to: u32 }
+
+priv fn changed_values(mut c: rt.Cx) -> Vec<Changed> needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.dissector_all_tables_foreach_changed(ws.f.cb_note_changed, fp)?
+    let all = list_at(c, c.u32(fp))
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    let v: Vec<Changed> = []
+    for i in 0..all.len() / 4 {
+        let kind = all[i * 4 + 1]
+        let key = all[i * 4 + 2]
+        v.push(Changed { table: text_at(c, all[i * 4]), kind, number: if is_uint(kind) { key } else { 0u32 }, text: if is_string(kind) { text_at(c, key) } else { "" }, to: c.dtbl_entry_get_handle(all[i * 4 + 3])? })
+    }
+    v
+}
+@overflow(wrap)
+priv fn bound_rules(mut c: rt.Cx, f: Field) -> Vec<u32> needs { rt.World } fails { rt.Thrown } {
+    let ask = c.u32(f.entry + ws.at_of.decode_as_t_build_changed_list)
+    if ask == 0 { return [] }
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    let _ = c.call(ask, [ws.f.cb_note_bound.to_u64(), fp.to_u64()])?
+    let v = list_at(c, c.u32(fp))
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    v
+}
+
+@overflow(wrap)
+priv fn rules_now(mut c: rt.Cx) -> Vec<Row> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Row> = []
+    for w in changed_values(mut c)? {
+        let f = match field_named(mut c, w.table)? { .Some(f) => f, .None => { continue } }
+        let value = if is_string(w.kind) { w.text.clone() } else { "${w.number}" }
+        let now = name_of(mut c, w.to)?
+        // What came from a parent profile is told by its file.
+        let table = give_text(mut c, w.table)
+        let text = give_text(mut c, value)
+        let to = give_text(mut c, now)
+        let theirs = c.decode_as_entry_is_inherited(table, text, to)?
+        for p in [table, text, to] { c.free(p) }
+        if !theirs { v.push(Row { key: v.len(), cells: rule_row(mut c, f, value, now, 0)? }) }
+    }
+    for e in entries(c) {
+        let f = rule_field(mut c, e)?
+        for b in bound_rules(mut c, f)? { v.push(Row { key: v.len(), cells: rule_row(mut c, f, "", gstring(c, c.u32(b + ws.at_of.decode_dcerpc_bind_values_t_ifname)), b)? }) }
+    }
+    if has_parent_rows(mut c, RULES_FILE)? { for w in rules_of_parents(mut c)? { v.push(Row { key: v.len(), cells: w.clone(), fixed: true }) } }
+    v
+}
+
+/// The rules of a file: `decode_as_entry: tcp.port,8080,(none),HTTP`.
+priv fn rules_from(mut c: rt.Cx, path: str) -> Vec<Vec<str>> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Vec<str>> = []
+    for line in std.text.from_utf8_lossy(read_all(mut c, path)).split("\n") {
+        if !line.starts_with("decode_as_entry:") { continue }
+        let parts: Vec<str> = []
+        let rest = line[16..line.len()].trim().clone()
+        while parts.len() < 3 { let (one, more) = cut_at_comma(rest); parts.push(one); rest = more }
+        if rest.is_empty() { continue }
+        let f = match field_named(mut c, parts[0])? { .Some(f) => f, .None => { continue } }
+        v.push(rule_row(mut c, f, parts[1], known_name(mut c, f, rest)?, 0)?)
+    }
+    v
+}
+/// The name of a dissector as the library writes it, "(none)" if the field has no such one.
+priv fn known_name(mut c: rt.Cx, f: Field, name: str) -> str needs { rt.World } fails { rt.Thrown } { name_of(mut c, handle_named(mut c, f, name)?)? }
+priv fn handle_named(mut c: rt.Cx, f: Field, name: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if name == NOBODY { return 0 }
+    let table = give_text(mut c, f.table)
+    let p = give_text(mut c, name)
+    let h = c.dissector_table_get_dissector_handle(c.find_dissector_table(table)?, p)?
+    c.free(table)
+    c.free(p)
+    h
+}
+/// The rules of the parent profiles, the nearest first, with the name of the profile behind them.
+priv fn rules_of_parents(mut c: rt.Cx) -> Vec<Vec<str>> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Vec<str>> = []
+    for (name, path) in parent_files(mut c, RULES_FILE)? {
+        let old = v.len()
+        for w in rules_from(mut c, path)? {
+            let hidden = false
+            for i in 0..old { if v[i][5] == w[5] && v[i][1] == w[1] { hidden = true; break } }
+            if hidden { continue }
+            // Within one file the last one counts.
+            let at = old
+            while at < v.len() && !(v[at][5] == w[5] && v[at][1] == w[1]) { at = at + 1 }
+            let all = w.clone()
+            all.push(name.clone())
+            if at < v.len() { v[at] = all } else { v.push(all) }
+        }
+    }
+    v
+}
+
+fn decode_as_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { r.rows = rules_now(mut c)?; "" }
+
+fn decode_as_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let hidden = [col("table", "Table", .Text), col("bound", "Conversation", .Text), col("from", "From", .Text)]
+    let columns: Vec<vamptap.data.Column> = [cell_col("field", "Field", .Choice { names: [] }), cell_col("value", "Value", .Line), col("type", "Type", .Text), col("default", "Default", .Text), cell_col("current", "Current", .Choice { names: [] })]
+    for one in hidden { let k = one.clone(); k.shown = false; columns.push(move k) }
+    let f = Filler.new(move columns)
+    let any = false
+    for w in r.rows {
+        f.row(w.key, 0)
+        for j in 0..8 { f.text(if j < w.cells.len() { w.cells[j] } else { "" }) }
+        f.sheet.fixed.push(w.fixed)
+        any = any || w.fixed
+    }
+    if !any { f.sheet.fixed = [] }
+    let facts = file_facts(mut c, RULES_FILE, "", true)?
+    facts.push(fact("same", "", .Note, "all table value"))
+    facts.push(fact("packet", "", .Note, "${c.u32(CF.wrapping_add(ws.at_of.capture_file_edt)) != 0}"))
+    [.Sheet { of: move f.sheet }, .Form { of: vamptap.data.Form { title: RULES_FILE.clone(), items: move facts, ok: "OK" } }]
+}
+
+// ---------------------------------------------------------------------------
+// What fits the selected packet
+// ---------------------------------------------------------------------------
+
+/// The fields that the layers of the packet have, the last layer first, and how deep each layer is.
+@overflow(wrap)
+priv fn fields_of_packet(mut c: rt.Cx) -> Vec<(Field, u8)> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<(Field, u8)> = []
+    let edt = c.u32(CF + ws.at_of.capture_file_edt)
+    if edt == 0 { return v }
+    let layers = c.u32(edt + ws.at_of.epan_dissect_pi + ws.at_of.packet_info_layers)
+    let depth = c.wmem_list_count(layers)?
+    let at = c.wmem_list_tail(layers)?
+    while at != 0 {
+        let name = text_at(c, c.proto_get_protocol_filter_name(c.wmem_list_frame_data(at)?.to_i32())?)
+        for e in entries(c) { if raw_at(c, c.u32(e)) == std.bytes.of_str(name) { v.push((rule_field(mut c, e)?, (depth & 255).to_u8())) } }
+        at = c.wmem_list_frame_prev(at)?
+        depth = depth - 1
+    }
+    v
+}
+/// What the packet has there: value number `n` of the field, for the layer.
+@overflow(wrap)
+priv fn value_in_packet(mut c: rt.Cx, f: Field, layer: u8, n: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pi = c.u32(CF + ws.at_of.capture_file_edt) + ws.at_of.epan_dissect_pi
+    let values = c.u32(f.entry + ws.at_of.decode_as_t_values) + n * ws.at_of.size_decode_as_value_t
+    let was = c.u8(pi + ws.at_of.packet_info_curr_layer_num)
+    c.set_u8(pi + ws.at_of.packet_info_curr_layer_num, layer)
+    let got = c.call(c.u32(c.u32(values + ws.at_of.decode_as_value_t_build_values)), [pi.to_u64()])?.to_u32()
+    c.set_u8(pi + ws.at_of.packet_info_curr_layer_num, was)
+    got
+}
+priv fn value_text(c: rt.Cx, f: Field, got: u32) -> str { if is_string(f.kind) { text_at(c, got) } else { "$got" } }
+
+/// The last layer that can be decoded as something else and has a value; else any field that fits, with none.
+priv fn new_rule(mut c: rt.Cx) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let first: Option<Field> = .None
+    for (f, layer) in fields_of_packet(mut c)? {
+        if first is .None { first = .Some(f.clone()) }
+        let got = value_in_packet(mut c, f, layer, 0)?
+        if got == 0 && f.kind != ws.at_of.FT_NONE { continue }
+        return rule_row(mut c, f, value_text(c, f, got), "", if f.table == DCERPC { got } else { 0u32 })?
+    }
+    let any: Option<Field> = first
+    if any is .None { any = field_named(mut c, "tcp.port")? }
+    match any { .Some(f) => rule_row(mut c, f, if is_string(f.kind) { "" } else { "0" }, "", 0)?, .None => [] }
+}
+
+/// Told of each dissector that a field can go to.
+pub fn rt.Cx.cb_note_choice(mut c: rt.Cx, _table: u32, name: u32, value: u32, list: u32) needs { rt.World } fails { rt.Thrown } {
+    for p in [name, value] { c.set_u32(list, c.g_slist_append(c.u32(list), p)?) }
+}
+/// Their names, and what stands for each.
+@overflow(wrap)
+priv fn dissectors_for(mut c: rt.Cx, f: Field) -> Vec<(str, u32)> needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    let _ = c.call(c.u32(f.entry + ws.at_of.decode_as_t_populate_list), [c.u32(f.entry + ws.at_of.decode_as_t_table_name).to_u64(), ws.f.cb_note_choice.to_u64(), fp.to_u64()])?
+    let all = list_at(c, c.u32(fp))
+    c.g_slist_free(c.u32(fp))?
+    c.leave(fp)
+    let v: Vec<(str, u32)> = []
+    for i in 0..all.len() / 2 { v.push((text_at(c, all[i * 2]), all[i * 2 + 1])) }
+    v.sort_by({ a, b => a.0.lower().cmp(b.0.lower()) })
+    v
+}
+
+@overflow(wrap)
+priv fn choices(mut c: rt.Cx, id: str, w: Vec<str>) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<str> = []
+    if id == "field" {
+        for (f, _) in fields_of_packet(mut c)? { let t = title_of(mut c, f)?; if !t.is_empty() && !v.contains(t) { v.push(t) } }
+        let rest: Vec<str> = []
+        for e in entries(c) { let f = rule_field(mut c, e)?; let t = title_of(mut c, f)?; if !t.is_empty() && !v.contains(t) && !rest.contains(t) { rest.push(t) } }
+        rest.sort_by({ a, b => a.lower().cmp(b.lower()) })
+        for t in rest { v.push(t.clone()) }
+        return v
+    }
+    if w.len() < 7 { return v }
+    let f = match field_named(mut c, w[5])? { .Some(f) => f, .None => { return v } }
+    if id == "value" {
+        if !w[6].is_empty() || f.kind == ws.at_of.FT_NONE { return v }
+        for (p, layer) in fields_of_packet(mut c)? {
+            if p.entry != f.entry { continue }
+            for n in 0..c.u32(f.entry + ws.at_of.decode_as_t_num_items) {
+                if c.u32(c.u32(f.entry + ws.at_of.decode_as_t_values) + n * ws.at_of.size_decode_as_value_t + ws.at_of.decode_as_value_t_num_values) != 1 { continue }
+                let got = value_in_packet(mut c, f, layer, n)?
+                let t = rule_row(mut c, f, value_text(c, f, got), "", 0)?[1].clone()
+                if !v.contains(t) { v.push(t) }
+            }
+        }
+        return v
+    }
+    let first = w[3].clone()
+    let names: Vec<str> = []
+    for (t, _) in dissectors_for(mut c, f)? { if !names.contains(t) { names.push(t.clone()) } }
+    if first != NOBODY && names.contains(first) { v.push(first.clone()) }
+    v.push(NOBODY.clone())
+    for t in names { if t != first { v.push(t.clone()) } }
+    v
+}
+
+/// A row whose field or value is another one now.
+priv fn put_right(mut c: rt.Cx, w: Vec<str>) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    if w.len() < 7 { return w.clone() }
+    let f: Option<Field> = .None
+    for e in entries(c) { let one = rule_field(mut c, e)?; if title_of(mut c, one)? == w[0] { f = .Some(one); break } }
+    let f = match f { .Some(f) => f, .None => { return w.clone() } }
+    if f.table == w[5] { return rule_row(mut c, f, w[1], w[4], (std.num.parse_u64(w[6]) ?? 0u64).to_u32())? }
+    // Another field: its value stays if it can be one, and so does the dissector.
+    let value = if is_uint(f.kind) { "${selector_in(w[1]) ?? 0u32}" } else if is_string(f.kind) { if w[1] == NOBODY { "" } else { w[1].clone() } } else { "" }
+    let now = w[4].clone()
+    if now != NOBODY && handle_named(mut c, f, now)? == 0 { now = "" }
+    rule_row(mut c, f, value, now, 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Into the library
+// ---------------------------------------------------------------------------
+
+/// The setting of the protocol behind a dissector that holds the same values, and its module: "tcp.port" of HTTP.
+priv fn setting_for(mut c: rt.Cx, handle: u32, name: str) -> (u32, u32) needs { rt.World } fails { rt.Thrown } {
+    let id = c.dissector_handle_get_protocol_index(handle)?
+    if id < 0 { return (0u32, 0u32) }
+    let module = c.prefs_find_module(c.proto_get_protocol_filter_name(id)?)?
+    if module == 0 { return (0u32, 0u32) }
+    let p = give_text(mut c, name)
+    let pref = c.prefs_find_preference(module, p)?
+    c.free(p)
+    (module, pref)
+}
+@overflow(wrap)
+priv fn note_effect(mut c: rt.Cx, module: u32, pref: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = module + ws.at_of.pref_module_prefs_changed_flags
+    c.set_u32(at, c.u32(at) | c.prefs_get_effect_flags(pref)?)
+}
+
+/// Takes back all that was changed, then puts the rules in.
+@overflow(wrap)
+priv fn use_rules(mut c: rt.Cx, old: Vec<Row>, rules: Vec<Vec<str>>, parents: Vec<Vec<str>>) needs { rt.World } fails { rt.Thrown } {
+    for w in changed_values(mut c)? {
+        let table = give_text(mut c, w.table)
+        if is_uint(w.kind) {
+            let h = c.dissector_get_uint_handle(c.find_dissector_table(table)?, w.number)?
+            if h != 0 {
+                let (module, pref) = setting_for(mut c, h, "${w.table}${if w.to == 0 { "" } else { text_at(c, c.dissector_handle_get_pref_suffix(w.to)?) }}")?
+                if pref != 0 { note_effect(mut c, module, pref)?; c.reset_pref(pref)? }
+            }
+            c.dissector_reset_uint(table, w.number)?
+        } else if is_string(w.kind) { let p = give_text(mut c, w.text); c.dissector_reset_string(table, p)?; c.free(p) } else if w.kind == ws.at_of.FT_NONE { c.dissector_reset_payload(table)? }
+        c.free(table)
+    }
+    // Rules for conversations that are gone from the window. Wireshark forgets to take them back.
+    for w in old {
+        if w.cells.len() < 7 || w.cells[6].is_empty() { continue }
+        let kept = false
+        for n in rules { if n[6] == w.cells[6] { kept = true } }
+        if kept { continue }
+        if field_named(mut c, w.cells[5])? is .Some(f) { let _ = c.call(c.u32(f.entry + ws.at_of.decode_as_t_reset_value), [c.u32(f.entry + ws.at_of.decode_as_t_table_name).to_u64(), std.num.parse_u64(w.cells[6]) ?? 0u64])? }
+    }
+    for w in rules { put_rule(mut c, w)? }
+    c.decode_as_clear_inherited_entries()?
+    for w in parents {
+        put_rule(mut c, w)?
+        let table = give_text(mut c, w[5])
+        let value = give_text(mut c, plain_value(w))
+        let to = give_text(mut c, w[4])
+        c.decode_as_set_inherited_entry(table, value, to)?
+        for p in [table, value, to] { c.free(p) }
+    }
+}
+/// As the file has it: a number in tens, 0 where there is no value.
+priv fn plain_value(w: Vec<str>) -> str { if w[2].starts_with("Integer") { "${selector_in(w[1]) ?? 0u32}" } else if w[2] == "String" { w[1].clone() } else { "0" } }
+
+@overflow(wrap)
+priv fn put_rule(mut c: rt.Cx, w: Vec<str>) needs { rt.World } fails { rt.Thrown } {
+    if w.len() < 7 || w[4].is_empty() { return }
+    let f = match field_named(mut c, w[5])? { .Some(f) => f, .None => { return } }
+    let table = c.u32(f.entry + ws.at_of.decode_as_t_table_name).to_u64()
+    let number = selector_in(w[1]) ?? 0u32
+    let text = if is_string(f.kind) { give_text(mut c, w[1]) } else { 0u32 }
+    let bound = (std.num.parse_u64(w[6]) ?? 0u64).to_u32()
+    let pattern = if is_uint(f.kind) { number } else if is_string(f.kind) { text } else { bound }
+    let handle = 0u32
+    if bound != 0 { for (t, at) in dissectors_for(mut c, f)? { if t == w[4] { handle = at; break } } } else { handle = handle_named(mut c, f, w[4])? }
+    if w[4] == w[3] {
+        let _ = c.call(c.u32(f.entry + ws.at_of.decode_as_t_reset_value), [table, pattern.to_u64()])?
+        if is_uint(f.kind) && handle != 0 {
+            let (module, pref) = setting_for(mut c, handle, f.table)?
+            if pref != 0 { note_effect(mut c, module, pref)?; let _ = c.prefs_remove_decode_as_value(pref, number, true)? }
+        }
+    } else if bound == 0 || handle != 0 {
+        let to = give_text(mut c, w[4])
+        let _ = c.call(c.u32(f.entry + ws.at_of.decode_as_t_change_value), [table, pattern.to_u64(), handle.to_u64(), to.to_u64()])?
+        c.free(to)
+        if is_uint(f.kind) && handle != 0 {
+            let (module, pref) = setting_for(mut c, handle, "${f.table}${text_at(c, c.dissector_handle_get_pref_suffix(handle)?)}")?
+            if pref != 0 { note_effect(mut c, module, pref)?; let _ = c.prefs_add_decode_as_value(pref, number, false)? }
+        }
+    }
+    c.free(text)
+}
+
+fn decode_as_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "new" => .Text { text: rows_text([new_rule(mut c)?]) }
+        "row" => { let v: Vec<Vec<str>> = []; for w in rows_in(value) { v.push(put_right(mut c, w)?) }; .Text { text: rows_text(v) } }
+        "choices" => {
+            let (id, rest) = cut_in_two(value)
+            let rows = rows_in(rest)
+            let v = choices(mut c, id, if rows.is_empty() { [] } else { rows[0].clone() })?
+            v.insert(0, id) ?? ()
+            .Text { text: rows_text([v]) }
+        }
+        "from" => .Text { text: rows_text(rules_from(mut c, value)?) }
+        "parent" => .Text { text: if value == "1" { rows_text(rules_of_parents(mut c)?) } else { "" } }
+        "apply" | "save" => {
+            let (form, text) = cut_in_two(value)
+            let rows = rows_in(text)
+            let given = value_in(pairs_in(form), "parent")
+            let with_parents = if given.is_empty() { has_parent_rows(mut c, RULES_FILE)? } else { given == "TRUE" }
+            let parents: Vec<Vec<str>> = []
+            if with_parents { for w in rules_of_parents(mut c)? {
+                let hidden = false
+                for o in rows { if o[5] == w[5] && o[1] == w[1] { hidden = true; break } }
+                if !hidden { parents.push(w.clone()) }
+            } }
+            use_rules(mut c, r.rows, rows, parents)?
+            c.prefs_apply_all()?
+            let said = ""
+            if verb == "save" {
+                let e = c.enter(16)?
+                c.set_u32(e, 0)
+                if c.save_decode_as_entries(c.application_flavor_name_proper()?, c.application_configuration_environment_prefix()?, e)? < 0 { said = take_text(mut c, c.u32(e)) }
+                c.leave(e)
+            }
+            if said.is_empty() { said = keep_parent_rows(mut c, RULES_FILE, with_parents)? }
+            r.rows = rules_now(mut c)?
+            .Settle { effect: EFFECT_PACKETS, said }
+        }
+        _ => .Nothing
+    }
+}
+
+fn decode_as_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+fn decode_as_act(mut c: rt.Cx, mut _s: Lib, out: Post, win: u32, _verb: str, _keys: Vec<u64>, _value: str) needs { rt.World } fails { rt.Thrown } { say_unwritten(mut c, out, win) }

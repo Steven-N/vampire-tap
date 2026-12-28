@@ -1,0 +1,130 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// Puts linked units into the package that is built
+// ============================================================================
+//
+// A unit is translated without knowing which functions are written by hand or proved non-throwing.
+// Four marks in its text are settled here: \x03KEY\x04 after a call becomes `?` when that function
+// can fail; \x0eKEY\x04 on a function header becomes ` fails { rt.Thrown }` unless KEY is proved
+// non-throwing; the lines from \x05NAME to \x06 define NAME and go when it is written by hand.
+
+pub fn settled(text: [u8], natives: Map<str, Native>, non_throwing: Set<str>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0u64
+    let from: u64 = 0u64
+    while i < text.len() {
+        let ch = text[i]
+        if ch != 3u8 && ch != 5u8 && ch != 6u8 && ch != 14u8 { i += 1u64; continue }
+        out.push_bytes(text[from..i])
+        i += 1u64
+        if ch == 6u8 { i += 1u64; from = i; continue }
+        let end = i
+        while end < text.len() && text[end] != 4u8 && text[end] != '\n' { end += 1u64 }
+        let name = std.text.from_utf8_lossy(text[i..end])
+        i = if end < text.len() { end + 1u64 } else { end }
+        if ch == 3u8 {
+            let fails = if name.contains(":") {
+                !non_throwing.contains(name)
+            } else if natives.lookup(name) is .Some(n) {
+                n.fails
+            } else {
+                !non_throwing.contains(name)
+            }
+            if fails { out.push('?') }
+        } else if ch == 14u8 {
+            if !non_throwing.contains(name) {
+                out.push_bytes(b" fails { rt.Thrown }")
+            }
+        } else if natives.contains(name) {
+            while i < text.len() && text[i] != 6u8 { i += 1u64 }
+            if i + 2u64 <= text.len() { i += 2u64 } else { i = text.len() }
+        }
+        from = i
+    }
+    if from < text.len() { out.push_bytes(text[from..text.len()]) }
+    out
+}
+
+/// Writes a file only when it is different, so that Blood checks no more than it has to.
+fn write_changed(path: str, b: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = read_or_nothing(path)
+    if old.view_of() == b.view_of() { return false }
+    std.sys.Fs.write(path, b)?
+    true
+}
+
+/// Checks that every delivered unit/linked file and image.bin exist in `pkg` with no stale extras.
+priv fn delivered_outputs_valid(to: str, img_path: str, expected_ws: Set<str>) -> bool needs { std.sys.Fs } {
+    let img_ok = std.sys.Fs.exists(img_path) catch { _ => false }
+    if !img_ok { return false }
+    let entries = std.sys.Fs.list(to) catch { _ => { return false } }
+    let found = Set.new<str>()
+    for e in entries {
+        if e.name == "at_of.blood" { continue }
+        if !expected_ws.contains(e.name) { return false }
+        found.insert(e.name.clone())
+    }
+    for name in expected_ws.items_view() {
+        if !found.contains(name) { return false }
+    }
+    true
+}
+
+/// The units and what the linker made, from `dir` to the package's `src/ws`; other files there go.
+fn deliver(dir: str, pkg: str, units: Vec<str>, natives: Map<str, Native>, non_throwing: Set<str>, link_fp: str, no_cache: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let to = "$pkg/src/ws"
+    let img_path = "$pkg/image/image.bin"
+    std.sys.Fs.make_dir_all(to)?
+    std.sys.Fs.make_dir_all("$pkg/image")?
+
+    let expected_ws = Set.new<str>()
+    let blood_hashes: Vec<str> = []
+    for u in units {
+        expected_ws.insert("$u.blood")
+        let raw = std.sys.Fs.read("$dir/$u.blood")?
+        blood_hashes.push(sha256_bytes(raw.view_of()))
+    }
+    let linked_blood: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/linked")? {
+        if !e.name.ends_with(".blood") { continue }
+        expected_ws.insert(e.name.clone())
+        linked_blood.push(e.name.clone())
+    }
+    linked_blood.sort()
+
+    let dfp = deliver_fingerprint(pkg, link_fp, units, blood_hashes, natives, non_throwing)
+    let dcache_path = "$dir/linked/deliver-cache.txt"
+    if !no_cache {
+        let prev = read_or_nothing(dcache_path)
+        if !prev.is_empty() {
+            let ptext = std.text.from_utf8_lossy(prev)
+            if ptext.trim() == "$DELIVER_CACHE_VERSION $dfp" && delivered_outputs_valid(to, img_path, expected_ws) {
+                std.sys.Stdio.eprintln("port link: delivery cache hit (${short_hash(dfp)}), 0 files changed in $to")
+                return
+            }
+        }
+    }
+
+    let keep = Set.new<str>()
+    let changed: u64 = 0u64
+    for u in units {
+        let text = std.sys.Fs.read("$dir/$u.blood")?
+        if write_changed("$to/$u.blood", settled(text, natives, non_throwing))? { changed += 1u64 }
+        keep.insert("$u.blood")
+    }
+    for name in linked_blood {
+        let text = std.sys.Fs.read("$dir/linked/$name")?
+        if write_changed("$to/$name", text)? { changed += 1u64 }
+        keep.insert(name.clone())
+    }
+    keep.insert("at_of.blood")
+    for e in std.sys.Fs.list(to)? { if !keep.contains(e.name) { std.sys.Fs.remove("$to/${e.name}")? } }
+    let image = std.sys.Fs.read("$dir/linked/image.bin")?
+    let _ = write_changed(img_path, image)?
+    std.sys.write_text(dcache_path, "$DELIVER_CACHE_VERSION $dfp\n")?
+    std.sys.Stdio.eprintln("$changed files changed in $to")
+}

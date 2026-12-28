@@ -1,0 +1,302 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Post-`epan_init` memory snapshots (`epan.snap`) mapped Copy-on-Write
+// ============================================================================
+//
+// File layout:
+//   [0 .. 16384)                  16 KiB header page (page-aligned on both 4 KiB and 16 KiB hosts):
+//     [0 .. 8)                    magic: "VTEPAN01"
+//     [8 .. 12)                   format version: u32 = 1
+//     [12 .. 16)                  reserved: u32 = 0
+//     [16 .. 24)                  fingerprint: u64 (fast sampled image + layout fingerprint)
+//     [24 .. 32)                  brk: u64
+//     [32 .. 40)                  payload_len: u64 (16 KiB-rounded brk)
+//     [40 .. 48)                  data_size: u64 (source image.bin byte length)
+//     [48 .. 56)                  checksum: u64 (FNV-1a over header[0..48] + first/mid/last payload pages)
+//     [56 .. 16384)               zero padding
+//   [16384 .. 16384+payload_len)  raw `c.m[0 .. payload_len]` mapped MAP_PRIVATE at c.m[0]
+
+pub const SNAP_HEADER_SIZE: u64 = 16384u64
+pub const SNAP_PAGE_SIZE: u64 = 16384u64
+pub const SNAP_VERSION: u32 = 1u32
+
+priv const SNAP_HEADER_PREFIX_LEN: u64 = 56u64
+priv const SNAP_CHUNK_SIZE: u64 = 4194304u64
+priv const FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+
+/// An opened, validated post-`epan_init` snapshot file ready to map into a fresh [[Cx]].
+@derive(Copy) pub struct Snap {
+    fd: i32
+    pub brk: u64
+    pub payload_len: u64
+    pub data_size: u64
+    pub fingerprint: u64
+}
+
+/// Closes an opened snapshot file without restoring from it.
+pub fn Snap.close(snap: Snap) needs { Os } {
+    if snap.fd >= 0i32 { let _ = Os.close(snap.fd) }
+}
+
+/// True when any cooperative pthread is still queued or pending inside the VM.
+pub fn Cx.has_active_threads(c: Cx) -> bool { c.u32(FIRST_THREAD) != 0u32 }
+
+@inline @overflow(wrap) priv fn round_up_page(n: u64) -> u64 {
+    (n + (SNAP_PAGE_SIZE - 1u64)) & ~(SNAP_PAGE_SIZE - 1u64)
+}
+
+@inline @overflow(wrap) priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap) priv fn fnv_bytes(seed: u64, b: [u8]) -> u64 {
+    let h = seed
+    let i = 0u64
+    while i + 8u64 <= b.len() {
+        h = fnv_u64(h, b.load_u64_le(i))
+        i += 8u64
+    }
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+priv fn read_exact_at(fd: i32, offset: u64, mut into: [u8]) -> bool needs { Os } {
+    let total = into.len()
+    let at = 0u64
+    while at < total {
+        let n = Os.read_at(fd, mut into[at..total], (offset + at).to_i64())
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn write_all_fd(fd: i32, data: [u8]) -> bool needs { Os } {
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + SNAP_CHUNK_SIZE, data.len())
+        let n = Os.write(fd, data[at..end])
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+@inline priv fn sample_page_offsets(payload_len: u64) -> (u64, u64, u64) {
+    let pages = payload_len / SNAP_PAGE_SIZE
+    let mid = (pages / 2u64) * SNAP_PAGE_SIZE
+    let last = if pages > 0u64 { (pages - 1u64) * SNAP_PAGE_SIZE } else { 0u64 }
+    (0u64, mid, last)
+}
+
+/// Fast deterministic fingerprint over `image.size`, `layout_tag`, and three 4 KiB slices sampled
+/// via `Os.read_at` from the start, middle, and end of `image.fd` (zero seek-offset mutation, <0.05 ms).
+@overflow(wrap)
+pub fn image_fingerprint(image: Image, layout_tag: u64) -> u64 needs { Os } {
+    let h = fnv_u64(fnv_u64(FNV_OFFSET, image.size), layout_tag)
+    if image.fd < 0i32 || image.size == 0u64 { return h }
+    let chunk = std.num.min(4096u64, image.size)
+    let off0 = 0u64
+    let off1 = if image.size > chunk { (image.size - chunk) / 2u64 } else { 0u64 }
+    let off2 = if image.size > chunk { image.size - chunk } else { 0u64 }
+    let buf = [0u8; 4096]
+    for off in [off0, off1, off2] {
+        if read_exact_at(image.fd, off, mut buf[0u64..chunk]) {
+            h = fnv_bytes(h, buf[0u64..chunk])
+        } else {
+            h = fnv_u64(h, 0xdeadbeef00000001u64 ^ off)
+        }
+    }
+    h
+}
+
+/// Opens and validates a snapshot file against `expected_fp`.
+/// Any missing, non-regular, mismatched, truncated, or corrupt file cleanly returns `.None`.
+@overflow(wrap)
+pub fn Snap.open_checked(path: str, expected_fp: u64) -> Option<Snap> needs { Os } {
+    if path.len() == 0u64 { return .None }
+    let fd = Os.open(std.bytes.of_str(path), 0i32, 0u32)
+    if fd < 0i32 { return .None }
+    let st = no_info()
+    if Os.stat_open(fd, mut st) != 0i32 || (st.mode.to_u32() & S_IFMT) != S_IFREG || st.size <= SNAP_HEADER_SIZE.to_i64() {
+        let _ = Os.close(fd)
+        return .None
+    }
+    let hdr = [0u8; 56]
+    if !read_exact_at(fd, 0u64, mut hdr[0u64..SNAP_HEADER_PREFIX_LEN]) {
+        let _ = Os.close(fd)
+        return .None
+    }
+    if !hdr[0u64..8u64].eq(b"VTEPAN01") {
+        let _ = Os.close(fd)
+        return .None
+    }
+    let version = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u32_le(8u64)
+    let reserved = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u32_le(12u64)
+    let fp = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u64_le(16u64)
+    let brk = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u64_le(24u64)
+    let payload_len = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u64_le(32u64)
+    let data_size = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u64_le(40u64)
+    let stored_cksum = hdr[0u64..SNAP_HEADER_PREFIX_LEN].load_u64_le(48u64)
+    if version != SNAP_VERSION || reserved != 0u32 || fp != expected_fp {
+        let _ = Os.close(fd)
+        return .None
+    }
+    if payload_len < SNAP_PAGE_SIZE || payload_len > HEAP_MAX || (payload_len % SNAP_PAGE_SIZE) != 0u64 {
+        let _ = Os.close(fd)
+        return .None
+    }
+    if brk <= DATA_LO.to_u64() || brk > payload_len || round_up_page(brk) != payload_len {
+        let _ = Os.close(fd)
+        return .None
+    }
+    if data_size > IMAGE_MAX_SIZE || st.size.to_u64() != SNAP_HEADER_SIZE + payload_len {
+        let _ = Os.close(fd)
+        return .None
+    }
+    let h = fnv_bytes(FNV_OFFSET, hdr[0u64..48u64])
+    let (p0, p1, p2) = sample_page_offsets(payload_len)
+    let page = Vec.filled<u8>(SNAP_PAGE_SIZE, 0u8)
+    for off in [p0, p1, p2] {
+        if !read_exact_at(fd, SNAP_HEADER_SIZE + off, mut page[0u64..SNAP_PAGE_SIZE]) {
+            let _ = Os.close(fd)
+            return .None
+        }
+        h = fnv_bytes(h, page[0u64..SNAP_PAGE_SIZE])
+    }
+    if h != stored_cksum {
+        let _ = Os.close(fd)
+        return .None
+    }
+    .Some(Snap { fd, brk, payload_len, data_size, fingerprint: fp })
+}
+
+priv fn read_snap_payload(mut c: Cx, snap: Snap) -> bool needs { Os } {
+    let at = 0u64
+    while at < snap.payload_len {
+        let end = std.num.min(at + SNAP_CHUNK_SIZE, snap.payload_len)
+        let n = Os.read_at(snap.fd, mut c.m[at..end], (SNAP_HEADER_SIZE + at).to_i64())
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn finish_snap_restore(mut c: Cx, brk: u64) needs { Os } {
+    c.brk = brk
+    c.sp = STACK_LO
+    c.fault = false
+    c.exc_group = 0u32
+    c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    c.cleanups = []
+    c.restored = true
+    wake_libc(mut c)
+}
+
+/// Restores a machine from `snap`, mapping its payload Copy-on-Write (falling back to `pread` copy
+/// if `mmap` fails) and waking per-process libc state, WITHOUT closing `snap.fd` (neither on
+/// success nor on failure; caller retains ownership of `snap.close()`). Safe to call concurrently
+/// from multiple OS threads sharing one `Snap`.
+pub fn Cx.try_machine_from_snap_keep(snap: Snap) -> Option<Cx> needs { Os } {
+    if snap.fd < 0i32 || snap.payload_len < SNAP_PAGE_SIZE || snap.payload_len > HEAP_MAX || snap.brk > snap.payload_len {
+        return .None
+    }
+    let c = empty_machine()
+    let ok = Os.lay_over_at(snap.fd, SNAP_HEADER_SIZE.to_i64(), mut c.m[0u64..snap.payload_len])
+    if !ok {
+        ok = read_snap_payload(mut c, snap)
+    }
+    if !ok { return .None }
+    finish_snap_restore(mut c, snap.brk)
+    .Some(move c)
+}
+
+/// Restores a machine from `snap`, mapping its payload Copy-on-Write (falling back to `pread` copy
+/// if `mmap` fails), closing `snap.fd`, and waking per-process libc state. Returns `.None` if the
+/// payload cannot be mapped or read.
+pub fn Cx.try_machine_from_snap(snap: Snap) -> Option<Cx> needs { Os } {
+    let r = Cx.try_machine_from_snap_keep(snap)
+    snap.close()
+    r
+}
+
+/// Restores a machine from `snap` via `Os.lay_over_at` (with `pread` copy fallback), closes `snap.fd`,
+/// resets transient registers/cleanups, marks `c.restored = true`, and runs [[wake_libc]].
+pub fn Cx.machine_from_snap(snap: Snap) -> Cx needs { Os } {
+    match Cx.try_machine_from_snap(snap) {
+        .Some(c) => c
+        .None => {
+            let c = empty_machine()
+            c.fault = true
+            c
+        }
+    }
+}
+
+/// Builds a machine from `snap` when present and loadable (closing `image.fd`), or silently falls
+/// back to `Cx.machine_of(image)` (closing `snap.fd` if it failed). Never leaks either fd.
+pub fn Cx.machine_from_snap_or_image(snap: Option<Snap>, image: Image) -> Cx needs { Os } {
+    if snap is .Some(s) {
+        if Cx.try_machine_from_snap(s) is .Some(c) {
+            image.close()
+            return c
+        }
+    }
+    Cx.machine_of(image)
+}
+
+/// Writes `c.m[0..round_up(c.brk, 16384)]` with a 16 KiB validated header to `path + ".part"`,
+/// then atomically renames to `path`. Requires outer stack (`c.sp == STACK_LO`), empty `cleanups`,
+/// no active cooperative threads, and valid `c.brk`.
+@overflow(wrap)
+pub fn Cx.write_snap(c: Cx, path: str, fp: u64, data_size: u64) -> bool needs { Os } {
+    if path.len() == 0u64 { return false }
+    if c.sp != STACK_LO || !c.cleanups.is_empty() || c.fault || c.has_active_threads() { return false }
+    if c.brk <= DATA_LO.to_u64() || c.brk > HEAP_MAX || data_size > IMAGE_MAX_SIZE { return false }
+    let payload_len = round_up_page(c.brk)
+    if payload_len < SNAP_PAGE_SIZE || payload_len > HEAP_MAX { return false }
+
+    let hdr = Vec.filled<u8>(SNAP_HEADER_SIZE, 0u8)
+    hdr.copy_from_slice(0u64, b"VTEPAN01", 0u64, 8u64)
+    std.bytes.store_u32_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 8u64, SNAP_VERSION)
+    std.bytes.store_u32_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 12u64, 0u32)
+    std.bytes.store_u64_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 16u64, fp)
+    std.bytes.store_u64_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 24u64, c.brk)
+    std.bytes.store_u64_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 32u64, payload_len)
+    std.bytes.store_u64_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 40u64, data_size)
+
+    let h = fnv_bytes(FNV_OFFSET, hdr[0u64..48u64])
+    let (p0, p1, p2) = sample_page_offsets(payload_len)
+    h = fnv_bytes(h, c.m[p0..p0 + SNAP_PAGE_SIZE])
+    h = fnv_bytes(h, c.m[p1..p1 + SNAP_PAGE_SIZE])
+    h = fnv_bytes(h, c.m[p2..p2 + SNAP_PAGE_SIZE])
+    std.bytes.store_u64_le_slice(mut hdr[0u64..SNAP_HEADER_PREFIX_LEN], 48u64, h)
+
+    let part = "$path.part"
+    let part_b = std.bytes.of_str(part)
+    let path_b = std.bytes.of_str(path)
+    // O_WRONLY (1) | O_CREAT (0x200) | O_TRUNC (0x400) = 0x601, mode 0644 (420).
+    let fd = Os.open(part_b, 0x601i32, 420u32)
+    if fd < 0i32 { return false }
+    let ok = write_all_fd(fd, hdr[0u64..SNAP_HEADER_SIZE]) && write_all_fd(fd, c.m[0u64..payload_len])
+    let closed = Os.close(fd) == 0i32
+    if !ok || !closed {
+        let _ = Os.unlink(part_b)
+        return false
+    }
+    if Os.rename(part_b, path_b) != 0i32 {
+        let _ = Os.unlink(part_b)
+        return false
+    }
+    true
+}

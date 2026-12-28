@@ -1,0 +1,168 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Sequence numbers of a 3GPP RLC channel
+// ============================================================================
+//
+//     rlc-3gpp,graph,RAT,UEID,ID,TYPE,DIRECTION,MODE       numbers as in packet-rlc-3gpp-common.h: RAT 1 is NR, DIRECTION 1 is down
+//     rlc-3gpp,graph,frame:N                               the channel of packet N
+//     rlc-3gpp,graph                                       the first channel of the capture
+//
+// Parts: the four lines; a form with `title`, `from` (the channel in words), `at` (its row in the next part), `frame` (what is wrong with
+// the packet it was opened for) and `off` (the time of day of zero, in ns, and the zone); all channels of the capture; the PDUs of this one.
+//
+//     channel, `value` as above     another channel
+//     turn                          the other direction
+//
+// The points are made in rlc_graph_lines.blood. Wireshark can only draw a packet's channel if it has just one, and says so; ours takes the
+// first, and lists the others. Screen: src/gui/screen/rlc_graph.blood. Ledger: D-TEL-46 to 63.
+
+/// A PDU or a NACK: time, packet, number, length, terminal, channel, then bytes: kind of channel, mode, RAT, direction, what it is, bits.
+priv const RG_SIZE: u32 = 32
+
+/// Which channel is drawn, in the tape's own place: whether one was named, the packet it is taken from, and the channel.
+priv const RG_NAMED: u32 = 0
+priv const RG_FRAME: u32 = 4
+priv const RG_OF: u32 = 8
+
+fn rlc_graph_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    r.data = tape_new(mut c, RG_SIZE)?
+    let own = c.g_malloc0(32)?
+    c.set_u32(r.data + TAPE_OWN, own)
+    // `args` begins with the word `graph`.
+    let (_, rest) = cut_at_comma(args)
+    if rest.starts_with("frame:") { c.set_u32(own + RG_FRAME, std.num.parse_u32(rest[6..rest.len()]) ?? 0u32) } else { let _ = rlc_choose(mut c, own, rest) }
+    let tap = give_text(mut c, "rlc-3gpp")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, ws.f.cb_rlc_graph_packet)?
+    c.free(tap)
+    e
+}
+
+fn rlc_graph_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    c.g_free(c.u32(r.data + TAPE_OWN))?
+    tape_free(mut c, r.data)?
+}
+
+@overflow(wrap)
+priv fn rlc_choose(mut c: rt.Cx, own: u32, words: str) -> bool {
+    let n: Vec<u32> = []
+    for w in words.split(",") { n.push(std.num.parse_u32(w) ?? 0u32) }
+    if n.len() != 6 { return false }
+    c.set_u32(own + RG_NAMED, 1)
+    for k in 0..6u32 { c.set_u32(own + RG_OF + k * 4, n[k.to_u64()]) }
+    true
+}
+@overflow(wrap)
+priv fn rlc_chosen(c: rt.Cx, own: u32) -> RlcBearer {
+    let p = own + RG_OF
+    RlcBearer { nr: c.u32(p) != 0, ueid: c.u32(p + 4), id: c.u32(p + 8), kind: c.u32(p + 12), down: c.u32(p + 16) != 0, mode: c.u32(p + 20) }
+}
+priv fn rlc_words(g: RlcBearer) -> str { "${if g.nr { 1u32 } else { 0u32 }},${g.ueid},${g.id},${g.kind},${if g.down { 1u32 } else { 0u32 }},${g.mode}" }
+
+@overflow(wrap)
+pub fn rt.Cx.cb_rlc_graph_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let status = c.u8(info + ws.at_of.rlc_3gpp_tap_info_isControlPDU) != 0
+    // Without a number there is nothing to draw.
+    if !status && c.u8(info + ws.at_of.rlc_3gpp_tap_info_sequenceNumberGiven) == 0 { return 0 }
+    let n = if status { c.u32(info + ws.at_of.rlc_3gpp_tap_info_ACKNo) } else { c.u32(info + ws.at_of.rlc_3gpp_tap_info_sequenceNumber) }
+    let again = c.u8(info + ws.at_of.rlc_3gpp_tap_info_isResegmented) != 0
+    rlc_graph_note(mut c, tape, pinfo, info, if status { 2 } else if again { 1 } else { 0 }, n)?
+    if status {
+        for k in 0..std.num.min(c.u16(info + ws.at_of.rlc_3gpp_tap_info_noOfNACKs).to_u32(), 512u32) { rlc_graph_note(mut c, tape, pinfo, info, 3, c.u32(info + ws.at_of.rlc_3gpp_tap_info_NACKs + k * 4))? }
+    }
+    1
+}
+@overflow(wrap)
+priv fn rlc_graph_note(mut c: rt.Cx, tape: u32, pinfo: u32, info: u32, what: u8, n: u32) needs { rt.World } fails { rt.Thrown } {
+    let p = tape_add(mut c, tape)?
+    let rel = pinfo + ws.at_of.packet_info_rel_ts
+    c.set_f64(p, c.i64(rel).to_f64() + c.i32(rel + 8).to_f64() / 1000000000.0)
+    c.set_u32(p + 8, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u32(p + 12, n)
+    c.set_u16(p + 16, c.u16(info + ws.at_of.rlc_3gpp_tap_info_pduLength))
+    c.set_u16(p + 18, c.u16(info + ws.at_of.rlc_3gpp_tap_info_ueid))
+    c.set_u16(p + 20, c.u16(info + ws.at_of.rlc_3gpp_tap_info_channelId))
+    c.set_u8(p + 22, c.u16(info + ws.at_of.rlc_3gpp_tap_info_channelType).to_u8())
+    c.set_u8(p + 23, c.u8(info + ws.at_of.rlc_3gpp_tap_info_rlcMode))
+    c.set_u8(p + 24, c.u8(info + ws.at_of.rlc_3gpp_tap_info_rat))
+    c.set_u8(p + 25, c.u8(info + ws.at_of.rlc_3gpp_tap_info_direction))
+    c.set_u8(p + 26, what)
+    c.set_u8(p + 27, c.u8(info + ws.at_of.rlc_3gpp_tap_info_sequenceNumberLength))
+}
+
+@overflow(wrap)
+fn rlc_graph_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let own = c.u32(r.data + TAPE_OWN)
+    let wanted = c.u32(own + RG_FRAME)
+    let seen: Vec<RlcSeen> = []
+    // All bearers, by the direction of their data, in the order in which they appeared; and how many data and status PDUs each has.
+    let list: Vec<(RlcBearer, u32, u32)> = []
+    let places: std.Map<str, u64> = std.Map.new()
+    let mine: Vec<RlcBearer> = []
+    let (rows, n) = tape_rows(c, r.data)
+    for i in 0..n {
+        let p = rows + i * RG_SIZE
+        let of = RlcBearer { nr: c.u8(p + 24) != 0, ueid: c.u16(p + 18).to_u32(), kind: c.u8(p + 22).to_u32(), id: c.u16(p + 20).to_u32(), mode: c.u8(p + 23).to_u32(), down: c.u8(p + 25) != 0 }
+        let one = RlcSeen { of, is: match c.u8(p + 26) { 0 => .Data, 1 => .Again, 2 => .Status, _ => .Nack }, frame: c.u32(p + 8), time: c.f64(p), n: c.u32(p + 12), len: c.u16(p + 16).to_u32(), bits: c.u8(p + 27).to_u32() }
+        let about = one.about()
+        if one.is != .Nack {
+            let name = rlc_words(about)
+            let k = places.lookup(name) ?? list.len()
+            if k == list.len() { let _ = places.insert(name, k); list.push((about, 0, 0)) }
+            if one.is == .Status { list[k].2 += 1 } else { list[k].1 += 1 }
+            if one.frame == wanted && !mine.contains(about) { mine.push(about) }
+        }
+        seen.push(move one)
+    }
+    // As long as none is named: the one of the packet, or the first of all.
+    if c.u32(own + RG_NAMED) == 0 {
+        if !mine.is_empty() { let _ = rlc_choose(mut c, own, rlc_words(mine[0])) } else if wanted == 0 && !list.is_empty() { let _ = rlc_choose(mut c, own, rlc_words(list[0].0)) }
+    }
+    let named = c.u32(own + RG_NAMED) != 0
+    let g = rlc_chosen(c, own)
+    let names = Filler.new([col("name", "Channel", .Text), col("data", "Data PDUs", .Count), col("status", "Status PDUs", .Count), col("value", "", .Text)])
+    let at: Option<u64> = .None
+    for k in 0..list.len() {
+        if named && list[k].0 == g { at = .Some(k) }
+        names.row(k + 1, 0)
+        names.text(rlc_name(list[k].0))
+        names.num(list[k].1.to_f64())
+        names.num(list[k].2.to_f64())
+        names.text(rlc_words(list[k].0))
+    }
+    let table = Filler.new([col("num", "No.", .Real { digits: 0 }), col("time", "Time", .Seconds), col("seq", "Sequence Number", .Real { digits: 0 }), col("len", "Length", .Bytes)])
+    if named {
+        for p in seen {
+            if p.is == .Nack || !g.has(p) { continue }
+            table.row(p.frame.to_u64(), p.frame)
+            for x in [p.frame.to_f64(), p.time, p.n.to_f64(), p.len.to_f64()] { table.num(x) }
+        }
+    }
+    let facts: Vec<vamptap.data.Item> = []
+    let what = if g.kind == RLC_SRB { "SRB" } else { "DRB" }
+    for (id, value) in [
+        ("title", if named { "${if g.nr { "NR" } else { "LTE" }} RLC Graph (UE=${g.ueid} chan=$what${g.id} ${if g.down { "DL" } else { "UL" }} - ${if g.mode == 2 { "UM" } else { "AM" }})" } else { "3GPP RLC Graph - no channel selected" })
+        ("at", if at is .Some(k) { "$k" } else { "" }), ("name", if named { rlc_name(g) } else { "" }), ("down", if g.down { "1" } else { "0" }), ("frame", "$wanted"), ("mine", "${mine.len()}")
+    ] { facts.push(fact_item(id, value)) }
+    [.Graph { of: if named { rlc_lines(seen, g) } else { rlc_lines([], g) } }, .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }, .Sheet { of: move names.sheet }, .Sheet { of: move table.sheet }]
+}
+/// `LTE UE 1 DRB-3 down, AM`.
+priv fn rlc_name(g: RlcBearer) -> str { "${if g.nr { "NR" } else { "LTE" }} UE ${g.ueid} ${rlc_channel(g.kind, g.id)} ${if g.down { "down" } else { "up" }}, ${rlc_mode(g.mode)}" }
+
+@overflow(wrap)
+fn rlc_graph_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let own = c.u32(r.data + TAPE_OWN)
+    match verb {
+        "channel" => if rlc_choose(mut c, own, value) { .Draw } else { .Nothing }
+        "turn" => {
+            if c.u32(own + RG_NAMED) == 0 { return .Nothing }
+            let at = own + RG_OF + 16
+            c.set_u32(at, if c.u32(at) != 0 { 0u32 } else { 1u32 })
+            .Draw
+        }
+        _ => .Nothing
+    }
+}

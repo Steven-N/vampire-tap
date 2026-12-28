@@ -1,0 +1,952 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The wording follows Wireshark's epan/dissectors/packet-{frame,eth,ethertype,vlan,null,arp,ip,ipv6,udp,data}.c:
+//   Copyright 1998 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Packet details: the frame, its link layer, IP and UDP
+// ============================================================================
+
+/// A stretch of the packet that belongs to one protocol.
+@derive(Copy)
+pub struct Span {
+    at: u64
+    /// Where the captured bytes stop, and where the packet said they would.
+    cap: u64
+    end: u64
+}
+
+/// A field lies outside its protocol's bytes: not captured, or not there at all.
+pub struct Cut { bad: bool }
+
+/// Fails unless `n` bytes at `at` were captured.
+@inline pub fn Span.need(s: Span, at: u64, n: u64) fails { Cut } {
+    if at + n > s.cap { fail Cut { bad: at + n > s.end } }
+}
+
+/// What a dissector knows about the packet around it.
+@derive(Copy)
+pub struct Ctx {
+    i: u64
+    ts: u64
+    link: u64
+    /// Inside the packet an ICMP error quotes.
+    err: bool
+    /// Inside the first fragment of a packet that was not put together.
+    frag: bool
+    net: u8
+    ttl: u64
+    /// The source address sorts after the destination.
+    high: bool
+    /// Inside IP directly inside ICMP.
+    in_icmp: bool
+    /// Where the network header starts, and for IPv6 its addresses.
+    l3: u64
+    pseudo: u64
+    /// Where the address the packet is finally bound for starts.
+    bound: u64
+}
+
+/// Fills `t` with the details of packet `i`. `prev` is the packet shown before it.
+pub fn dissect(mut t: Tree, d: [u8], cap: Capture, deep: Deep, i: u64, prev: Option<u64>) {
+    t.clear()
+    let p: Pkt = cap.pkt(i)
+    let b = bytes_of(d, p)
+    let link = cap.ifaces[p.iface.to_u64()].link
+    let list = frame_rows(mut t, cap, i, p, prev)
+    let x = Ctx {
+        i, ts: p.ts, link, err: false, frag: false, net: 0u8, ttl: 0u64, high: false, in_icmp: false, l3: 0u64, pseudo: 0u64, bound: 0u64
+    }
+    let s = Span { at: 0u64, cap: p.cap.to_u64(), end: max64(p.len.to_u64(), p.cap.to_u64()) }
+    try { link_layer(mut t, d, cap, deep, b, s, x)? } catch { Cut { bad } => cut_row(mut t, bad) }
+    t.seal()
+    t.nodes[list].from = t.o.len().to_u32()
+    t.o.push_str("Protocols in frame: ")
+    t.o.push_bytes(t.protos.view_of())
+    t.nodes[list].to = t.o.len().to_u32()
+}
+
+/// How reading packet `i` ends: 0 at its last field, 1 where the capture was cut, 2 at a mistake.
+pub fn verdict(d: [u8], cap: Capture, i: u64) -> u8 {
+    let t = Tree.new()
+    t.quick = true
+    dissect(mut t, d, cap, Deep.none(), i, .None)
+    t.cut
+}
+
+/// The line that says a dissector ran out of bytes.
+pub fn cut_row(mut t: Tree, bad: bool) {
+    t.depth = 0u64
+    let name = t.now.clone()
+    t.cut = if bad { 2u8 } else { 1u8 }
+    if !bad { t.line("_ws.short", 0u64, 0u64, "[Packet size limited during capture: $name truncated]"); return }
+    t.line("_ws.malformed", 0u64, 0u64, "[Malformed Packet: $name]")
+    t.expert("_ws.malformed.expert", SEV_ERROR, "Malformed", "Malformed Packet (Exception occurred)")
+}
+
+priv fn put_len(mut o: std.bytes.Bytes, n: u64) {
+    o.push_u64(n)
+    o.push_str(if n == 1u64 { " byte (" } else { " bytes (" })
+    o.push_u64(n * 8u64)
+    o.push_str(" bits)")
+}
+
+/// The frame section. Returns the line that lists the protocols, which is filled in at the end.
+priv fn frame_rows(mut t: Tree, cap: Capture, i: u64, p: Pkt, prev: Option<u64>) -> u64 {
+    t.layer("frame")
+    t.protos.clear()
+    t.now = "Frame"
+    let ng = cap.format == "pcapng"
+    t.begin("frame", 0u64, p.cap.to_u64())
+    t.o.push_str("Frame ")
+    t.o.push_u64(i + 1u64)
+    t.o.push_str(": Packet, ")
+    put_wire(mut t.o, p.len.to_u64(), "on wire")
+    t.o.push_str(", ")
+    put_wire(mut t.o, p.cap.to_u64(), "captured")
+    let iface = cap.ifaces[p.iface.to_u64()].name.clone()
+    if iface.len() == 0u64 { iface = "unknown" }
+    if ng { t.o.push_str(" on interface $iface, id ${p.iface.to_u64()}") }
+    t.down()
+    if ng {
+        t.num("frame.section_number", 0u64, 0u64, "Section number", 1u64)
+        t.num("frame.interface_id", 0u64, 0u64, "Interface id", p.iface.to_u64())
+        t.o.push_str(" ($iface)")
+        t.down()
+        t.say("frame.interface_name", 0u64, 0u64, "Interface name", iface)
+        t.up()
+    }
+    let link = cap.ifaces[p.iface.to_u64()].link
+    let (word, code) = encap_name(link)
+    t.item("frame.encap_type", 0u64, 0u64, "Encapsulation type")
+    t.o.push_str(word)
+    t.val(code)
+    t.o.push_str(" (")
+    t.o.push_u64(code)
+    t.o.push_byte(41u8)
+    t.item("frame.time", 0u64, 0u64, "Arrival Time")
+    t.val(p.ts)
+    put_date(mut t.o, p.ts)
+    t.item("frame.time_utc", 0u64, 0u64, "UTC Arrival Time")
+    t.val(p.ts)
+    put_date(mut t.o, p.ts)
+    t.item("frame.time_epoch", 0u64, 0u64, "Epoch Arrival Time")
+    t.val(p.ts)
+    put_secs(mut t.o, p.ts, 9u64)
+    t.say("frame.offset_shift", 0u64, 0u64, "Time shift for this packet", "0.000000000 seconds")
+    t.gen()
+    if i > 0u64 {
+        t.ago("frame.time_delta", 0u64, 0u64, "Time delta from previous captured frame", p.ts.to_i64() - cap.pkt(i - 1u64).ts.to_i64())
+        t.gen()
+    }
+    if prev is .Some(k) {
+        t.ago("frame.time_delta_displayed", 0u64, 0u64, "Time delta from previous displayed frame", p.ts.to_i64() - cap.pkt(k).ts.to_i64())
+        t.gen()
+    }
+    t.ago("frame.time_relative", 0u64, 0u64, "Time since reference or first frame", p.ts.to_i64() - cap.pkt(0u64).ts.to_i64())
+    t.gen()
+    t.num("frame.number", 0u64, 0u64, "Frame Number", i + 1u64)
+    t.item("frame.len", 0u64, 0u64, "Frame Length")
+    put_len(mut t.o, p.len.to_u64())
+    if p.len < p.cap { t.expert("frame.len_lt_caplen", SEV_ERROR, "Malformed", "Frame length is less than captured length") }
+    t.item("frame.cap_len", 0u64, 0u64, "Capture Length")
+    put_len(mut t.o, p.cap.to_u64())
+    t.say("frame.marked", 0u64, 0u64, "Frame is marked", "False")
+    t.gen()
+    t.say("frame.ignored", 0u64, 0u64, "Frame is ignored", "False")
+    t.gen()
+    t.line("frame.protocols", 0u64, 0u64, "")
+    t.nodes[t.nodes.len() - 1u64].name = 18u32
+    t.gen()
+    let list = t.nodes.len() - 1u64
+    // An empty line must still look finished to `seal`.
+    t.nodes[list].to = 1u32
+    t.say("frame.encoding", 0u64, 0u64, "Character encoding", "ASCII (0)")
+    t.up()
+    list
+}
+
+priv fn put_wire(mut o: std.bytes.Bytes, n: u64, what: str) {
+    o.push_u64(n)
+    o.push_str(if n == 1u64 { " byte " } else { " bytes " })
+    o.push_str(what)
+    o.push_str(" (")
+    o.push_u64(n * 8u64)
+    o.push_str(" bits)")
+}
+
+/// Wireshark's name and number for a link type.
+pub fn encap_name(link: u64) -> (str, u64) {
+    if link == LINK_ETHER { return ("Ethernet", 1u64) }
+    if link == LINK_NULL { return ("NULL/Loopback", 15u64) }
+    if link == LINK_LOOP { return ("OpenBSD loopback", 174u64) }
+    if link == LINK_SLL { return ("Linux cooked-mode capture v1", 25u64) }
+    if link == LINK_SLL2 { return ("Linux cooked-mode capture v2", 210u64) }
+    if link == LINK_IPV4 { return ("Raw IPv4", 129u64) }
+    if link == LINK_IPV6 { return ("Raw IPv6", 130u64) }
+    if link == 12u64 || link == 14u64 || link == 101u64 { return ("Raw IP", 7u64) }
+    ("Unknown", 0u64)
+}
+
+pub const MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+/// `Jan  5, 2011 18:52:22.484409000 UTC`
+pub fn put_date(mut o: std.bytes.Bytes, ns: u64) {
+    let secs = ns / 1000000000u64
+    let (year, month, day) = civil(secs / 86400u64)
+    o.push_str(MONTHS[(month * 3u64 - 3u64)..(month * 3u64)])
+    o.push_str(if day < 10u64 { "  " } else { " " })
+    o.push_u64(day)
+    o.push_str(", ")
+    o.push_u64(year)
+    o.push_byte(32u8)
+    put_pad(mut o, (secs / 3600u64) % 24u64, 2u64)
+    o.push_byte(58u8)
+    put_pad(mut o, (secs / 60u64) % 60u64, 2u64)
+    o.push_byte(58u8)
+    put_pad(mut o, secs % 60u64, 2u64)
+    o.push_byte(46u8)
+    put_pad(mut o, ns % 1000000000u64, 9u64)
+    o.push_str(" UTC")
+}
+
+/// Year, month and day of a day counted from 1 January 1970.
+pub fn civil(days: u64) -> (u64, u64, u64) {
+    // Days since 1 March of year 0, so that a leap day ends its year.
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    (yoe + era * 400u64 + (if month < 3u64 { 1u64 } else { 0u64 }), month, day)
+}
+
+/// Bytes no dissector took.
+pub fn data_rows(mut t: Tree, b: [u8], s: Span) {
+    if s.cap <= s.at { return }
+    let n = s.cap - s.at
+    t.layer("data")
+    t.line("data", s.at, n, "Data ($n byte${plural(n)})")
+    let k = t.nodes.len() - 1u64
+    t.nodes[k].raw = true
+    t.down()
+    t.bytes("data.data", b, s.at, n, "Data")
+    t.num("data.len", s.at, 0u64, "Length", n)
+    t.gen()
+    t.up()
+}
+
+// ---------------------------------------------------------------------------
+// Link layer
+// ---------------------------------------------------------------------------
+
+priv fn mac_rows(mut t: Tree, b: [u8], at: u64, side: str, label: str) {
+    t.item("eth.$side", at, 6u64, label)
+    put_mac(mut t.o, b, at)
+    t.down()
+    let v = r24(b, at)
+    t.flag("eth.$side.lg", at, 3u64, v, 0x020000u64, 24u64, "LG bit", "Locally administered address (this is NOT the factory default)", "Globally unique address (factory default)")
+    t.flag("eth.$side.ig", at, 3u64, v, 0x010000u64, 24u64, "IG bit", "Group address (multicast/broadcast)", "Individual address (unicast)")
+    t.up()
+}
+
+priv fn link_layer(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx) fails { Cut } {
+    if x.link == LINK_ETHER { ether_rows(mut t, d, cap, deep, b, s, x)?; return }
+    if x.link == LINK_NULL || x.link == LINK_LOOP {
+        t.now = "Null"
+        t.proto("null", 0u64, 4u64, "Null/Loopback")
+        s.need(0u64, 4u64)?
+        let v = loop_kind(b, x.link)
+        let word = or_unknown(family_name(v))
+        t.down()
+        if v > 1500u64 && x.link == LINK_NULL { t.say("null.type", 0u64, 4u64, "Type", "${etype_or_unknown(v & 0xffffu64)} (0x${hx(v & 0xffffu64, 4u64)})") }
+        else { t.say("null.family", 0u64, 4u64, "Family", "$word ($v)") }
+        t.val(v & 0xffffffffu64)
+        t.up()
+        let (et, _) = find_l3(b, x.link)
+        net_layer(mut t, d, cap, deep, b, Span { at: 4u64, cap: s.cap, end: s.end }, x, if v == 2u64 { 0x0800u64 } else { et })?
+        return
+    }
+    if is_cooked(x.link) {
+        t.now = "SLL"
+        let c = cooked(x.link)
+        t.proto("sll", 0u64, c.size, if x.link == LINK_SLL { "Linux cooked capture v1" } else { "Linux cooked capture v2" })
+        s.need(0u64, c.size)?
+        t.down()
+        let et = r16(b, c.proto)
+        let hw = r16(b, c.hw)
+        let hw_name = arp_hw_name(hw)
+        if x.link == LINK_SLL2 {
+            cooked_proto(mut t, c.proto, et, hw)
+            t.bytes("sll.reserved", b, 2u64, 2u64, "Reserved")
+            t.num("sll.ifindex", 4u64, 4u64, "Interface index", r32(b, 4u64))
+            t.say("sll.hatype", c.hw, 2u64, "Link-layer address type", "${or_unknown(hw_name)} ($hw)")
+        }
+        let kind = if c.kind_len == 1u64 { r8(b, c.kind) } else { r16(b, c.kind) }
+        t.say("sll.pkttype", c.kind, c.kind_len, "Packet type", "${or_unknown(cooked_name(kind))} ($kind)")
+        if x.link == LINK_SLL { t.say("sll.hatype", c.hw, 2u64, "Link-layer address type", "${or_unknown(hw_name)} ($hw)") }
+        let n = if x.link == LINK_SLL { r16(b, c.addr_len) } else { r8(b, c.addr_len) }
+        t.num("sll.halen", c.addr_len, c.addr - c.addr_len, "Link-layer address length", n)
+        if n == 4u64 { t.ip4("sll.src.ipv4", c.addr, "Source", r32(b, c.addr)) }
+        else if n == 6u64 { t.item("sll.src.eth", c.addr, 6u64, "Source"); put_mac(mut t.o, b, c.addr) }
+        else if n > 0u64 { t.bytes("sll.src.other", b, c.addr, min64(n, 8u64), "Source") }
+        if n < 8u64 { t.bytes("sll.unused", b, c.addr + n, 8u64 - n, "Unused") }
+        if x.link == LINK_SLL { cooked_proto(mut t, c.proto, et, hw) }
+        t.up()
+        let rest = Span { at: c.size, cap: s.cap, end: s.end }
+        if et <= 1536u64 { data_rows(mut t, b, rest) } else if is_gre(hw) { net_layer(mut t, d, cap, deep, b, rest, x, et)? } else { tagged(mut t, d, cap, deep, b, rest, x, et, "sll", 0)? }
+        return
+    }
+    if is_raw(x.link) {
+        t.proto("raw", 0u64, 0u64, "Raw packet data")
+        s.need(0u64, 1u64)?
+        let (et, _) = find_l3(b, x.link)
+        net_layer(mut t, d, cap, deep, b, s, x, et)?
+        return
+    }
+    data_rows(mut t, b, s)
+}
+
+/// Addresses that belong to a GRE tunnel.
+priv fn is_gre(hw: u64) -> bool { hw == 778u64 || hw == 823u64 }
+
+priv fn cooked_proto(mut t: Tree, at: u64, et: u64, hw: u64) {
+    if et > 1536u64 {
+        let word = if is_gre(hw) && et == 0x0800u64 { "IP" } else { etype_or_unknown(et) }
+        t.say(if is_gre(hw) { "sll.gretype" } else { "sll.etype" }, at, 2u64, "Protocol", "$word (0x${hx(et, 4u64)})")
+        return
+    }
+    t.say("sll.ltype", at, 2u64, "Protocol", "${or_unknown(linux_type_name(et))} (0x${hx(et, 4u64)})")
+}
+
+pub fn or_unknown(name: str) -> str { if name.len() > 0u64 { name.clone() } else { "Unknown" } }
+
+pub fn etype_or_unknown(et: u64) -> str { or_unknown(etype_name(et)) }
+
+priv fn ether_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx) fails { Cut } {
+    t.now = "Ethernet"
+    s.need(0u64, 14u64)?
+    let et = r16(b, 12u64)
+    if et < 1536u64 && et > 0u64 {
+        t.proto("eth", 0u64, 14u64, if et <= 1500u64 { "IEEE 802.3 Ethernet " } else { "Ethernet Unknown, Src: ${mac_str(b, 6u64)}, Dst: ${mac_str(b, 0u64)}" })
+        t.down()
+        mac_rows(mut t, b, 0u64, "dst", "Destination")
+        mac_rows(mut t, b, 6u64, "src", "Source")
+        if et > 1500u64 {
+            t.hexed("eth.invalid_lentype", 12u64, 2u64, "Invalid length/type", et, 4u64)
+            t.o.push_str(" ($et)")
+            t.expert("eth.invalid_lentype.expert", SEV_WARN, "Protocol", "Invalid length/type: 0x${hx(et, 4u64)} ($et)")
+            t.up()
+            data_rows(mut t, b, Span { at: 14u64, cap: s.cap, end: s.end })
+            return
+        }
+        t.num("eth.len", 12u64, 2u64, "Length", et)
+        let end = min64(s.end, 14u64 + et)
+        if 14u64 + et > s.end { t.expert("eth.len.past_end", SEV_ERROR, "Malformed", "Length field value goes past the end of the payload") }
+        t.up()
+        t.seal()
+        let place = t.nodes.len()
+        data_rows(mut t, b, Span { at: 14u64, cap: min64(s.cap, end), end })
+        t.seal()
+        let after = t.nodes.len()
+        t.depth = 1u64
+        let short = false
+        let bad = false
+        if end < s.end {
+            try { trailer_rows(mut t, b, end, Span { at: 14u64, cap: s.cap, end: s.end }, "eth", -1)? } catch { Cut { bad: how } => { short = true; bad = how } }
+        }
+        if !short { eth_stream(mut t, cap, b) }
+        t.depth = 0u64
+        t.seal()
+        t.rotate(place, after)
+        if short { t.now = "Ethernet"; fail Cut { bad } }
+        return
+    }
+    t.layer("eth")
+    t.begin("eth", 0u64, 14u64)
+    t.o.push_str("Ethernet II, Src: ")
+    put_mac(mut t.o, b, 6u64)
+    t.o.push_str(", Dst: ")
+    put_mac(mut t.o, b, 0u64)
+    t.down()
+    mac_rows(mut t, b, 0u64, "dst", "Destination")
+    mac_rows(mut t, b, 6u64, "src", "Source")
+    if (b[6] & 1u8) != 0u8 {
+        t.expert_on("eth.src_not_group", SEV_WARN, "Protocol", "Source MAC must not be a group address: IEEE 802.3-2002, Section 3.2.3(b)", 6u64, 6u64)
+    }
+    t.say("eth.type", 12u64, 2u64, "Type", "${etype_or_unknown(et)} (0x${hx(et, 4u64)})")
+    eth_stream(mut t, cap, b)
+    t.up()
+    tagged(mut t, d, cap, deep, b, Span { at: 14u64, cap: s.cap, end: s.end }, x, et, "eth", -1)?
+}
+
+priv fn eth_stream(mut t: Tree, cap: Capture, b: [u8]) {
+    if cap.eths.find(eth_key(b)) is .Some(id) {
+        t.num("eth.stream", 0u64, 0u64, "Stream index", id)
+        t.gen()
+    }
+}
+
+/// Whatever follows an EtherType, and then the padding the frame has left over. The padding belongs
+/// to the header above, so its lines are put back there.
+priv fn tagged(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, et: u64, owner: str, fcs: i64) fails { Cut } {
+    t.layer("ethertype")
+    t.seal()
+    let place = t.nodes.len()
+    t.end = s.end
+    let bad = false
+    let failed = false
+    try {
+        if et == 0x8100u64 || et == 0x9100u64 || et == 0x88a8u64 {
+            vlan_rows(mut t, d, cap, deep, b, s, x, et == 0x88a8u64)?
+            // The tag shows what is left over, so the header above it does not.
+            t.end = s.end
+        } else { net_layer(mut t, d, cap, deep, b, s, x, et)? }
+    } catch { Cut { bad: how } => { failed = true; bad = how } }
+    let end = t.end
+    if failed { cut_row(mut t, bad) }
+    if end >= s.end || end > s.cap { return }
+    t.seal()
+    let after = t.nodes.len()
+    t.depth = 1u64
+    let short = false
+    try { trailer_rows(mut t, b, end, s, owner, fcs)? } catch { Cut { bad: how } => { short = true; bad = how } }
+    t.depth = 0u64
+    t.seal()
+    t.rotate(place, after)
+    if short { t.now = "Ethertype"; fail Cut { bad } }
+}
+
+priv fn trailer_rows(mut t: Tree, b: [u8], from: u64, s: Span, owner: str, fcs: i64) fails { Cut } {
+    let wire = s.end + 14u64 - s.at
+    let at = from
+    let size = s.end - from
+    let maybe = wire >= 60u64 && wire - size < 60u64
+    if maybe {
+        let pad = 60u64 - (wire - size)
+        for i in 0u64..pad {
+            s.need(from + i, 1u64)?
+            if b[from + i] != 0u8 { pad = i; break }
+        }
+        if pad > 0u64 {
+            t.bytes("eth.padding", b, from, pad, "Padding")
+            at += pad
+        }
+    }
+    let end = s.end
+    let has_fcs = fcs < 0 && wire >= 64u64 && s.end - at >= 4u64
+    if has_fcs { end = s.end - 4u64 }
+    let have = min64(s.cap, end)
+    if have > at {
+        t.bytes("$owner.trailer", b, at, have - at, "Trailer")
+        if maybe && at == from {
+            t.expert("eth.padding_bad", SEV_NOTE, "Protocol", "Didn't find padding of zeros, and an undecoded trailer exists. There may be padding of non-zeros.")
+        }
+    }
+    if has_fcs {
+        s.need(end, 4u64)?
+        t.hexed("eth.fcs", end, 4u64, "Frame check sequence", r32(b, end), 8u64)
+        t.o.push_str(" [unverified]")
+        t.verdict("eth.fcs.status", end, 0u64, "FCS Status", "Unverified")
+        t.gen()
+    }
+}
+
+/// Moves the lines from `after` on back to `place`.
+fn Tree.rotate(mut t: Tree, place: u64, after: u64) {
+    let tail: Vec<Node> = Vec.new()
+    for k in after..t.nodes.len() { tail.push(t.nodes[k]) }
+    let n = tail.len()
+    if n == 0u64 { return }
+    let k = after
+    while k > place { k -= 1u64; t.nodes[k + n] = t.nodes[k] }
+    for j in 0u64..n { t.nodes[place + j] = tail[j] }
+}
+
+priv fn vlan_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, provider: bool) fails { Cut } {
+    t.now = if provider { "IEEE 802.1ad" } else { "VLAN" }
+    s.need(s.at, 2u64)?
+    let v = r16(b, s.at)
+    let id = v & 4095u64
+    let pri = v >> 13u64
+    let rest = Span { at: s.at + 4u64, cap: s.cap, end: s.end }
+    if provider {
+        t.proto("ieee8021ad", s.at, 4u64, "IEEE 802.1ad, ID: $id")
+        t.down()
+        t.bits("ieee8021ad.priority", s.at, 2u64, v, 0xe000u64, 16u64, "Priority")
+        t.o.push_u64(pri)
+        t.bits("ieee8021ad.dei", s.at, 2u64, v, 0x1000u64, 16u64, "DEI")
+        t.o.push_u64((v >> 12u64) & 1u64)
+        t.bits("ieee8021ad.id", s.at, 2u64, v, 4095u64, 16u64, "ID")
+        t.o.push_u64(id)
+        s.need(s.at + 2u64, 2u64)?
+        let et = r16(b, s.at + 2u64)
+        t.say("ieee8021ad.etype", s.at + 2u64, 2u64, "Type", "${etype_or_unknown(et)} (0x${hx(et, 4u64)})")
+        t.up()
+        tagged(mut t, d, cap, deep, b, rest, x, et, "ieee8021ad", 0)?
+        return
+    }
+    t.proto("vlan", s.at, 4u64, "802.1Q Virtual LAN, PRI: $pri, DEI: ${(v >> 12u64) & 1u64}, ID: $id")
+    t.down()
+    let word: str = match pri {
+        0u64 => "Best Effort (default)", 1u64 => "Background", 2u64 => "Excellent Effort", 3u64 => "Critical Applications"
+        4u64 => "Video, < 100ms latency and jitter", 5u64 => "Voice, < 10ms latency and jitter", 6u64 => "Internetwork Control", _ => "Network Control"
+    }
+    t.bits("vlan.priority", s.at, 2u64, v, 0xe000u64, 16u64, "Priority")
+    t.o.push_str("$word ($pri)")
+    t.flag("vlan.dei", s.at, 2u64, v, 0x1000u64, 16u64, "DEI", "Eligible", "Ineligible")
+    t.bits("vlan.id", s.at, 2u64, v, 4095u64, 16u64, "ID")
+    t.o.push_u64(id)
+    s.need(s.at + 2u64, 2u64)?
+    let et = r16(b, s.at + 2u64)
+    t.say("vlan.etype", s.at + 2u64, 2u64, "Type", "${etype_or_unknown(et)} (0x${hx(et, 4u64)})")
+    t.up()
+    tagged(mut t, d, cap, deep, b, rest, x, et, "vlan", 0)?
+}
+
+priv fn net_layer(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, et: u64) fails { Cut } {
+    if et == 0x0800u64 {
+        if x.link != LINK_IPV4 && s.at < s.cap && (r8(b, s.at) >> 4u64) == 6u64 {
+            t.layer("ip")
+            ip6_rows(mut t, d, cap, deep, b, s, x)?
+        } else { ip4_rows(mut t, d, cap, deep, b, s, x)? }
+    } else if et == 0x86ddu64 { ip6_rows(mut t, d, cap, deep, b, s, x)? }
+    else if et == 0x0806u64 { arp_rows(mut t, b, s)?; twin_rows(mut t, cap, x.i) }
+    else { data_rows(mut t, b, s) }
+}
+
+// ---------------------------------------------------------------------------
+// ARP
+// ---------------------------------------------------------------------------
+
+priv fn arp_rows(mut t: Tree, b: [u8], s: Span) fails { Cut } {
+    t.now = "ARP"
+    let a = s.at
+    t.now = "ARP/RARP"
+    s.need(a, 2u64)?
+    t.layer("arp")
+    t.line("arp", a, min64(s.cap, a + 28u64) - a, "Address Resolution Protocol")
+    let top = t.nodes.len() - 1u64
+    t.down()
+    let hrd = r16(b, a)
+    let hw = arp_hw_name(hrd)
+    t.say("arp.hw.type", a, 2u64, "Hardware type", if hw.len() > 0u64 { "$hw ($hrd)" } else { "Unknown ($hrd)" })
+    s.need(a + 2u64, 2u64)?
+    let pro = r16(b, a + 2u64)
+    t.say("arp.proto.type", a + 2u64, 2u64, "Protocol type", "${etype_or_unknown(pro)} (0x${hx(pro, 4u64)})")
+    s.need(a + 4u64, 1u64)?
+    let hln = r8(b, a + 4u64)
+    t.num("arp.hw.size", a + 4u64, 1u64, "Hardware size", hln)
+    s.need(a + 5u64, 1u64)?
+    let pln = r8(b, a + 5u64)
+    t.num("arp.proto.size", a + 5u64, 1u64, "Protocol size", pln)
+    s.need(a + 6u64, 2u64)?
+    let op = r16(b, a + 6u64)
+    let known = arp_op_name(op)
+    t.say("arp.opcode", a + 6u64, 2u64, "Opcode", if known.len() > 0u64 { "$known ($op)" } else { "Unknown ($op)" })
+    let end = a + 8u64 + 2u64 * (hln + pln)
+    t.end = min64(t.end, end)
+    let sha = a + 8u64
+    let spa = sha + hln
+    let tha = spa + pln
+    let tpa = tha + hln
+    let ip = pro == 0x0800u64 && pln == 4u64
+    let mac = hrd == 1u64 && hln == 6u64
+    let asks = op == 1u64 || op == 2u64
+    let all = Span { at: a, cap: s.cap, end: min64(s.end, end) }
+    all.need(tpa, pln)?
+    let grat = false
+    let zero = true
+    if asks {
+        grat = std.bytes.eq(b[spa..(spa + pln)], b[tpa..(tpa + pln)])
+        for k in 0u64..min64(hln, 6u64) { if b[tha + k] != 0u8 { zero = false } }
+    }
+    let ann = grat && op == 1u64 && zero
+    let probe = !grat && op == 1u64 && ip && r32(b, spa) == 0u64
+    let word: str = if ann { "ARP Announcement" } else if probe { "ARP Probe" } else if grat && op == 1u64 { "request/gratuitous ARP" }
+        else if grat { "reply/gratuitous ARP" } else if known.len() > 0u64 { known } else { "opcode 0x${hx(op, 4u64)}" }
+    t.append(top, " ($word)")
+    if grat { t.yes("arp.isgratuitous", "Is gratuitous") }
+    if probe { t.yes("arp.isprobe", "Is probe") }
+    if ann { t.yes("arp.isannouncement", "Is announcement") }
+    if hln != 0u64 { all.need(sha, hln)?; hw_row(mut t, b, sha, hln, mac, if mac { "arp.src.hw_mac" } else { "arp.src.hw" }, if mac { "Sender MAC address" } else { "Sender hardware address" }) }
+    if pln != 0u64 { all.need(spa, pln)?; proto_row(mut t, b, spa, pln, ip, if ip { "arp.src.proto_ipv4" } else { "arp.src.proto" }, if ip { "Sender IP address" } else { "Sender protocol address" }) }
+    if hln != 0u64 {
+        all.need(tha, hln)?
+        hw_row(mut t, b, tha, hln, mac, if mac { "arp.dst.hw_mac" } else { "arp.dst.hw" }, if mac { "Target MAC address" } else { "Target hardware address" })
+        if probe && !zero { t.expert("arp.dst.nonzero.probe", SEV_WARN, "Protocol", "Target Hardware Address field SHOULD be set to all zeroes in an ARP Probe (RFC 5227)") }
+    }
+    if pln != 0u64 { all.need(tpa, pln)?; proto_row(mut t, b, tpa, pln, ip, if ip { "arp.dst.proto_ipv4" } else { "arp.dst.proto" }, if ip { "Target IP address" } else { "Target protocol address" }) }
+    t.up()
+}
+
+priv fn hw_row(mut t: Tree, b: [u8], at: u64, n: u64, mac: bool, field: str, label: str) {
+    if !mac { t.bytes(field, b, at, n, label); return }
+    t.item(field, at, n, label)
+    put_mac(mut t.o, b, at)
+}
+
+priv fn proto_row(mut t: Tree, b: [u8], at: u64, n: u64, ip: bool, field: str, label: str) {
+    if ip { t.ip4(field, at, label, r32(b, at)) } else { t.bytes(field, b, at, n, label) }
+}
+
+// ---------------------------------------------------------------------------
+// IPv4
+// ---------------------------------------------------------------------------
+
+pub fn ds_rows(mut t: Tree, tos: u64, at: u64) {
+    let short = dscp_short(tos >> 2u64)
+    let name = dscp_name(tos >> 2u64)
+    t.hexed("ip.dsfield", at, 1u64, "Differentiated Services Field", tos, 2u64)
+    t.o.push_str(" (DSCP: ${if short.len() > 0u64 { short } else { "Unknown" }}, ECN: ${ecn_short(tos & 3u64)})")
+    t.down()
+    t.bits("ip.dsfield.dscp", at, 1u64, tos, 0xfcu64, 8u64, "Differentiated Services Codepoint")
+    t.o.push_str("${if name.len() > 0u64 { name } else { "Unknown" }} (${tos >> 2u64})")
+    t.bits("ip.dsfield.ecn", at, 1u64, tos, 3u64, 8u64, "Explicit Congestion Notification")
+    t.o.push_str("${ecn_name(tos & 3u64)} (${tos & 3u64})")
+    t.up()
+}
+
+fn ip4_rows(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s0: Span, x0: Ctx) fails { Cut } {
+    let s: Span = s0
+    let x: Ctx = x0
+    let a = s.at
+    t.now = "IPv4"
+    t.layer("ip")
+    s.need(a, 1u64)?
+    let first = r8(b, a)
+    let hlen = (first & 15u64) * 4u64
+    let whole = a + 20u64 <= s.cap
+    let any = any_ip(x.link)
+    t.line("ip", a, min64(hlen, s.cap - a), if any && (first >> 4u64) != 4u64 { "Internet Protocol, bogus version (${first >> 4u64})" } else { "Internet Protocol Version 4" })
+    let top = t.nodes.len() - 1u64
+    t.down()
+    t.bits("ip.version", a, 1u64, first, 0xf0u64, 8u64, "Version")
+    t.o.push_u64(first >> 4u64)
+    if (first >> 4u64) != 4u64 {
+        t.expert("ip.bogus_ip_version", SEV_ERROR, "Protocol", if any { "Bogus IP version" } else { "Bogus IPv4 version" })
+        t.up()
+        return
+    }
+    t.bits("ip.hdr_len", a, 1u64, first, 15u64, 8u64, "Header Length")
+    t.val((first & 15u64) * 4u64)
+    t.o.push_str("$hlen bytes (${hlen / 4u64})")
+    if hlen < 20u64 {
+        t.expert("ip.bogus_header_length", SEV_ERROR, "Protocol", "Bogus IP header length ($hlen, must be at least 20)")
+        t.up()
+        return
+    }
+    s.need(a + 1u64, 1u64)?
+    ds_rows(mut t, r8(b, a + 1u64), a + 1u64)
+    s.need(a + 2u64, 2u64)?
+    let total = r16(b, a + 2u64)
+    let room = s.end - a
+    if total == 0u64 {
+        total = room
+        t.say("ip.len", a + 2u64, 2u64, "Total Length", "$total bytes (reported as 0, presumed to be because of \"TCP segmentation offload\" (TSO))")
+        t.gen()
+    } else if total < hlen {
+        t.say("ip.len", a + 2u64, 2u64, "Total Length", "$total bytes (bogus, less than header length $hlen)")
+        t.expert("ip.bogus_ip_length", SEV_ERROR, "Protocol", "Bogus IP length")
+        t.up()
+        return
+    } else {
+        t.num("ip.len", a + 2u64, 2u64, "Total Length", total)
+        if total > room {
+            if !x.err { t.expert("ip.bogus_ip_length", SEV_ERROR, "Protocol", "IPv4 total length exceeds packet length ($room bytes)") }
+        } else {
+            if total == hlen { t.expert("ip.zero_data_length", SEV_NOTE, "Protocol", "Empty data packet") }
+            s.end = a + total
+            s.cap = min64(s.cap, s.end)
+            if !x.err { t.end = min64(t.end, s.end) }
+        }
+    }
+    s.need(a + 4u64, 2u64)?
+    let id = r16(b, a + 4u64)
+    t.hexed("ip.id", a + 4u64, 2u64, "Identification", id, 4u64)
+    t.o.push_str(" ($id)")
+    s.need(a + 6u64, 2u64)?
+    let off = r16(b, a + 6u64)
+    let bits = off >> 13u64
+    t.bits("ip.flags", a + 6u64, 1u64, off >> 8u64, 0xe0u64, 8u64, "Flags")
+    t.o.push_str("0x${hx(bits, 1u64)}")
+    if (bits & 4u64) != 0u64 { t.o.push_str(", Reserved bit") }
+    if (bits & 2u64) != 0u64 { t.o.push_str(", Don't fragment") }
+    if (bits & 1u64) != 0u64 { t.o.push_str(", More fragments") }
+    t.down()
+    t.bit("ip.flags.rb", a + 6u64, 1u64, off >> 8u64, 0x80u64, 8u64, "Reserved bit")
+    t.bit("ip.flags.df", a + 6u64, 1u64, off >> 8u64, 0x40u64, 8u64, "Don't fragment")
+    t.bit("ip.flags.mf", a + 6u64, 1u64, off >> 8u64, 0x20u64, 8u64, "More fragments")
+    t.up()
+    if (bits & 4u64) != 0u64 { t.expert_on("ip.flags.rb.set", SEV_WARN, "Protocol", "Reserved bit is set (must be zero)", a + 6u64, 1u64) }
+    let from = (off & 0x1fffu64) * 8u64
+    t.bits("ip.frag_offset", a + 6u64, 2u64, off, 0x1fffu64, 16u64, "Fragment Offset")
+    t.o.push_u64(from)
+    s.need(a + 8u64, 1u64)?
+    let ttl = r8(b, a + 8u64)
+    t.num("ip.ttl", a + 8u64, 1u64, "Time to Live", ttl)
+    // Remarks on the TTL need the destination, so everything they rest on must be there.
+    let proto: u64 = if a + 10u64 <= s.cap { r8(b, a + 9u64) } else { 0u64 }
+    if whole { ttl_remark(mut t, ttl, proto, ip4_dst(b, a, if a + hlen <= s.cap { hlen } else { 20u64 })) }
+    s.need(a + 9u64, 1u64)?
+    t.say("ip.proto", a + 9u64, 1u64, "Protocol", "${proto_name(proto)} ($proto)")
+    s.need(a + 10u64, 2u64)?
+    t.hexed("ip.checksum", a + 10u64, 2u64, "Header Checksum", r16(b, a + 10u64), 4u64)
+    t.o.push_str(" [validation disabled]")
+    t.verdict("ip.checksum.status", a + 10u64, 0u64, "Header checksum status", "Unverified")
+    t.gen()
+    s.need(a + 12u64, 4u64)?
+    t.append(top, ", Src: ${ip4_str(r32(b, a + 12u64))}")
+    t.ip4("ip.src", a + 12u64, "Source Address", r32(b, a + 12u64))
+    if hlen > 20u64 { s.need(a + 20u64, hlen - 20u64)? }
+    s.need(a + 16u64, 4u64)?
+    let seen = r32(b, a + 16u64)
+    let dst = ip4_dst(b, a, hlen)
+    if dst != seen {
+        t.append(top, ", Dst: ${ip4_str(dst)}, Via: ${ip4_str(seen)}")
+        t.ip4("ip.cur_rt", a + 16u64, "Current Route", seen)
+    } else {
+        t.append(top, ", Dst: ${ip4_str(dst)}")
+        t.ip4("ip.dst", a + 16u64, "Destination Address", dst)
+    }
+    if hlen > 20u64 { ip4_options(mut t, b, a + 20u64, hlen - 20u64) }
+    let e = ends_at(b, a, 4u8)
+    if cap.ip4s.find(ip_key(e, 4u8)) is .Some(k) {
+        t.num("ip.stream", a, 0u64, "Stream index", k)
+        t.gen()
+    }
+    t.up()
+    let rest = Span { at: min64(a + hlen, s.cap), cap: s.cap, end: max64(s.end, a + hlen) }
+    if from != 0u64 { data_rows(mut t, b, rest); return }
+    x.net = 4u8
+    x.l3 = a
+    x.ttl = ttl
+    x.frag = (bits & 1u64) != 0u64
+    x.high = src_is_high(e, 0u64, 0u64)
+    if rest.end <= rest.at { return }
+    if x.frag && rest.cap == rest.end { data_rows(mut t, b, rest); return }
+    transport(mut t, d, cap, deep, b, rest, x, proto)?
+}
+
+priv fn ttl_remark(mut t: Tree, ttl: u64, proto: u64, dst: u64) {
+    if (dst >> 8u64) == 0xe00000u64 {
+        let want: u64 = if proto == 2u64 { 1u64 } else {
+            match dst { 0xe0000012u64 => 255u64, 0xe0000066u64 => 255u64, 0xe00000fbu64 => 255u64, 0xe00000fcu64 => 1000u64, _ => 1u64 }
+        }
+        if want < 1000u64 && ttl != want {
+            t.expert("ip.ttl.lncb", SEV_NOTE, "Sequence", "\"Time To Live\" != $want for a packet sent to the Local Network Control Block (see RFC 3171)")
+        }
+    } else if ttl < 5u64 && (dst >> 28u64) != 14u64 && proto != 103u64 && proto != 89u64 {
+        t.expert("ip.ttl.too_small", SEV_NOTE, "Sequence", "\"Time To Live\" only $ttl")
+    }
+}
+
+/// The names of an IPv4 option: in the list of options, and for its number.
+priv fn ip4_option_name(k: u64) -> str {
+    match k {
+        0u64 => "End of Options List (EOL)", 1u64 => "No-Operation (NOP)", 7u64 => "Record Route", 11u64 => "MTU Probe", 12u64 => "MTU Reply"
+        68u64 => "Time Stamp", 82u64 => "Traceroute", 130u64 => "Security", 131u64 => "Loose Source Route", 133u64 => "Extended Security"
+        134u64 => "Commercial Security", 136u64 => "Stream ID", 137u64 => "Strict Source Route", 148u64 => "Router Alert"
+        149u64 => "Selective Directed Broadcast", 25u64 => "Quick-Start", _ => ""
+    }
+}
+
+priv fn ip4_option_number(k: u64) -> str {
+    match k & 31u64 {
+        0u64 => "End of Option List (EOL)", 1u64 => "No-Operation (NOP)", 2u64 => "Security", 3u64 => "Loose source route", 4u64 => "Time stamp"
+        5u64 => "Extended security", 6u64 => "Commercial IP security option", 7u64 => "Record route", 8u64 => "Stream identifier", 9u64 => "Strict source route"
+        10u64 => "Experimental Measurement", 11u64 => "MTU probe", 12u64 => "MTU reply", 13u64 => "Experimental flow control", 14u64 => "Experimental access control"
+        15u64 => "Encode", 16u64 => "IMI Traffic Descriptor", 17u64 => "Extended Inter. Protocol", 18u64 => "Traceroute", 19u64 => "Address Extension"
+        20u64 => "Router Alert", 21u64 => "Selective Directed Broadcast", 23u64 => "Dynamic Packet State", 24u64 => "Upstream Multicast Packet"
+        25u64 => "Quick-Start", 30u64 => "RFC 3692-style experiment", _ => "Unknown"
+    }
+}
+
+priv fn ip4_option_kind(mut t: Tree, i: u64, k: u64) {
+    t.num("ip.opt.type", i, 1u64, "Type", k)
+    t.down()
+    t.flag("ip.opt.type.copy", i, 1u64, k, 0x80u64, 8u64, "Copy on fragmentation", "Yes", "No")
+    let c = (k >> 5u64) & 3u64
+    let class: str = match c { 0u64 => "Control", 2u64 => "Debugging and measurement", _ => "Reserved for future use" }
+    t.bits("ip.opt.type.class", i, 1u64, k, 0x60u64, 8u64, "Class")
+    t.o.push_str("$class ($c)")
+    t.bits("ip.opt.type.number", i, 1u64, k, 0x1fu64, 8u64, "Number")
+    t.o.push_str("${ip4_option_number(k)} (${k & 31u64})")
+    t.up()
+}
+
+priv fn ip4_options(mut t: Tree, b: [u8], from: u64, size: u64) {
+    let end = from + size
+    t.line("", from, size, "Options: ($size bytes)")
+    let top = t.nodes.len() - 1u64
+    t.down()
+    let i = from
+    while i < end {
+        let k = r8(b, i)
+        let known = ip4_option_name(k)
+        if k <= 1u64 {
+            t.line(if k == 0u64 { "ip.options.eol" } else { "ip.options.nop" }, i, 1u64, "IP Option - $known")
+            t.down()
+            ip4_option_kind(mut t, i, k)
+            t.up()
+            if k == 0u64 { break }
+            i += 1u64
+            continue
+        }
+        let name = if known.len() > 0u64 { known } else { "Unknown (0x${hx(k, 2u64)})" }
+        let n: u64 = if i + 1u64 < end { r8(b, i + 1u64) } else { 0u64 }
+        let wrong: str = if i + 1u64 >= end { "$name (length byte past end of options)" }
+            else if n < 2u64 { "$name (with too-short option length = $n byte${plural(n)})" }
+            else if i + n > end { "$name (option length = $n byte${plural(n)} says option goes past end of options)" } else { "" }
+        if wrong.len() > 0u64 {
+            t.remark("ip.opt.len.invalid", SEV_WARN, "Protocol", wrong, wrong, i, end - i)
+            break
+        }
+        let v = r16(b, i + 2u64)
+        let alert: str = if v == 0u64 { "Router shall examine packet (0)" } else { "Reserved ($v)" }
+        let title = if known.len() > 0u64 { "IP Option - $name ($n bytes)" } else { "$name ($n bytes)" }
+        if k == 148u64 { title = "$title: $alert" }
+        t.line("ip.options", i, n, title)
+        t.down()
+        ip4_option_kind(mut t, i, k)
+        t.num("ip.opt.len", i + 1u64, 1u64, "Length", n)
+        if k == 148u64 && n == 4u64 { t.say("ip.opt.ra", i + 2u64, 2u64, "Router Alert", alert) }
+        else if (k == 7u64 || k == 131u64 || k == 137u64) && n >= 3u64 { route_rows(mut t, b, i, n, k == 7u64) }
+        else if n > 2u64 { t.bytes("ip.opt.data", b, i + 2u64, n - 2u64, "Data") }
+        t.up()
+        if known.len() > 0u64 { t.append(top, ", $name") }
+        i += n
+    }
+    t.up()
+}
+
+/// The addresses in a route option. The pointer tells which are already used.
+priv fn route_rows(mut t: Tree, b: [u8], i: u64, n: u64, record: bool) {
+    let ptr = r8(b, i + 2u64)
+    t.num("ip.opt.ptr", i + 2u64, 1u64, "Pointer", ptr)
+    if ptr < 4u64 || (ptr & 3u64) != 0u64 {
+        t.expert(if ptr < 4u64 { "ip.opt.ptr.before_address" } else { "ip.opt.ptr.middle_address" }, SEV_WARN, "Protocol", if ptr < 4u64 { "Pointer points before first address" } else { "Pointer points to middle of address" })
+        return
+    }
+    let j: u64 = 3u64
+    while j + 4u64 <= n {
+        let v = r32(b, i + j)
+        if ptr > n || (j + 1u64 < ptr && (record || j + 4u64 != n)) { t.ip4("ip.rec_rt", i + j, "Recorded Route", v) }
+        else if !record && j + 4u64 == n { t.ip4("ip.dst", i + j, "Destination Address", v) }
+        else {
+            t.ip4(if record { "ip.empty_rt" } else { "ip.src_rt" }, i + j, if record { "Empty Route" } else { "Source Route" }, v)
+            if j + 1u64 == ptr { t.o.push_str(" <- (next)") }
+        }
+        j += 4u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP
+// ---------------------------------------------------------------------------
+
+fn transport(mut t: Tree, d: [u8], cap: Capture, deep: Deep, b: [u8], s: Span, x: Ctx, proto: u64) fails { Cut } {
+    if proto == 6u64 { t.layer("tcp") } else if proto == 17u64 { t.layer("udp") }
+    match proto {
+        6u64 => { tcp_rows(mut t, d, cap, deep, b, s, x)? }
+        17u64 => { udp_rows(mut t, cap, b, s, x)? }
+        1u64 => { icmp_rows(mut t, d, cap, deep, b, s, x)? }
+        4u64 => { ip4_rows(mut t, d, cap, deep, b, s, x)? }
+        41u64 => { ip6_rows(mut t, d, cap, deep, b, s, x)? }
+        58u64 => { if x.net == 6u8 { icmp6_rows(mut t, d, cap, deep, b, s, x)? } else { data_rows(mut t, b, s) } }
+        _ => { data_rows(mut t, b, s) }
+    }
+}
+
+priv fn trace_remark(mut t: Tree, port: u64) {
+    if port > 33434u64 && port <= 33464u64 {
+        let k = port - 33435u64
+        t.expert("udp.possible_traceroute", SEV_CHAT, "Sequence", "Possible traceroute: hop #${k / 3u64 + 1u64}, attempt #${k % 3u64 + 1u64}")
+    }
+}
+
+fn udp_rows(mut t: Tree, cap: Capture, b: [u8], s: Span, x: Ctx) fails { Cut } {
+    let a = s.at
+    t.now = "UDP"
+    s.need(a, 4u64)?
+    let sport = r16(b, a)
+    let dport = r16(b, a + 2u64)
+    t.line("udp", a, 8u64, "User Datagram Protocol, Src Port: $sport, Dst Port: $dport")
+    t.down()
+    t.num("udp.srcport", a, 2u64, "Source Port", sport)
+    trace_remark(mut t, sport)
+    t.num("udp.dstport", a + 2u64, 2u64, "Destination Port", dport)
+    trace_remark(mut t, dport)
+    s.need(a + 4u64, 2u64)?
+    let said = r16(b, a + 4u64)
+    let room = s.end - a
+    let len = said
+    let jumbo = said == 0u64 && x.net == 6u8
+    if jumbo { len = room }
+    t.num("udp.length", a + 4u64, 2u64, "Length", said)
+    if len < 8u64 {
+        t.o.push_str(" (bogus, must be >= 8)")
+        t.expert("udp.length.bad", SEV_ERROR, "Malformed", "Bad length value $len < 8")
+        t.up()
+        return
+    }
+    if len > room && !x.frag && !x.err {
+        t.o.push_str(" (bogus, payload length $room)")
+        t.expert("udp.length.bad", SEV_ERROR, "Malformed", "Bad length value $len > IP payload length")
+    }
+    if jumbo && len < 65536u64 { t.expert("udp.length.bad_zero", SEV_WARN, "Protocol", "Length is zero but payload < 65536") }
+    s.need(a + 6u64, 2u64)?
+    let sum = r16(b, a + 6u64)
+    t.hexed("udp.checksum", a + 6u64, 2u64, "Checksum", sum, 4u64)
+    if sum == 0u64 {
+        let fine = x.net == 4u8 || x.err
+        t.o.push_str(if fine { " [zero-value ignored]" } else { " [zero-value illegal]" })
+        if !fine { t.expert("udp.checksum.zero", SEV_ERROR, "Checksum", "Illegal checksum value (0)") }
+        t.down()
+        t.verdict("udp.checksum.status", a + 6u64, 2u64, "Checksum Status", if fine { "Not present" } else { "Illegal" })
+        t.gen()
+        t.up()
+    } else {
+        t.o.push_str(" [unverified]")
+        t.verdict("udp.checksum.status", a + 6u64, 0u64, "Checksum Status", "Unverified")
+        t.gen()
+    }
+    let p: Pkt = cap.pkt(x.i)
+    if p.conv != NO_CONV && (p.dir & D_UDP) != 0u8 {
+        let c = cap.udp[p.conv.to_u64()]
+        t.num("udp.stream", a + 8u64, 0u64, "Stream index", p.conv.to_u64())
+        t.gen()
+        if !x.err {
+            let at = cap.place(c, x.i)
+            t.num("udp.stream.pnum", a, 0u64, "Stream Packet Number", at - c.lo + 1u64 - cap.quoted(c.lo, at))
+            t.gen()
+            t.line("", a, 0u64, "Timestamps")
+            t.gen()
+            t.down()
+            t.ago("udp.time_relative", a, 0u64, "Time since first frame", x.ts.to_i64() - cap.pkt(c.first).ts.to_i64())
+            t.gen()
+            let k = at
+            while k > c.lo && (k == at || (cap.pkt(cap.nth(k)).dir & D_ERR) != 0u8) { k -= 1u64 }
+            let before = cap.pkt(cap.nth(k)).ts
+            t.ago("udp.time_delta", a, 0u64, "Time since previous frame", x.ts.to_i64() - before.to_i64())
+            t.gen()
+            t.up()
+        }
+    }
+    if len == 8u64 || (x.err && s.cap <= a + 8u64) { t.up(); return }
+    let end = min64(s.end, a + len)
+    let body = Span { at: min64(a + 8u64, s.cap), cap: min64(s.cap, end), end: max64(end, a + 8u64) }
+    if body.cap <= body.at && !x.err { fail Cut { bad: s.cap >= s.end } }
+    let n = body.cap - body.at
+    t.line("udp.payload", body.at, n, "UDP payload ($n byte${plural(n)})")
+    t.up()
+    let app = udp_app(b[body.at..body.cap], body.end - body.at, sport, dport)
+    if app == APP_NONE { data_rows(mut t, b, body); return }
+    dns_rows(mut t, cap, b, body, x, app)?
+}

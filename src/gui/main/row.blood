@@ -1,0 +1,184 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// One row of the packet list. Several colours in one row are from ui/qt/models/multi_color_packet_delegate.cpp
+// in Wireshark, Copyright 1998 Gerald Combs.
+
+namespace vamptap
+
+/// How wide the edge is that shows the colouring rule.
+priv const EDGE_W: f32 = 4.0
+
+/// The colours of the row of packet `i`.
+pub fn App.dress(s: App, i: u64, on: bool, now: bool, rules: Vec<Rule>) -> Dress {
+    let l = s.look
+    if on {
+        if s.pane == PANE_LIST || s.pane == PANE_FILTER {
+            // Among several, the one whose packet is shown below is the brightest.
+            return Dress { ground: if now { l.red } else { ui.Color.mix_srgb(l.red, l.page, 0.22) }, text: l.on_red, dim: ui.Color.with_alpha(l.on_red, 0.8), proto: l.on_red, whole: true }
+        }
+        return Dress { ground: l.red_soft, text: l.on_soft, dim: ui.Color.with_alpha(l.on_soft, 0.78), proto: l.on_soft, whole: true }
+    }
+    if s.ignored.has(i) { return Dress { ground: l.ignored, text: l.on_ignored, dim: l.on_ignored, proto: l.on_ignored, whole: true } }
+    let flag = s.marked.has(i)
+    if flag && s.view.row_colours is .Full { return Dress { ground: l.marked, text: l.on_marked, dim: l.on_marked, proto: l.on_marked, whole: true } }
+    let faint = s.line_at_pick(i) is .Some(x) && (x.flags & vamptap.desk.LINE_NEEDED) != 0u16
+    let ground = if flag { l.marked } else { l.page }
+    let text = if flag { l.on_marked } else if faint { l.hidden } else { l.text }
+    let dim = if flag { ui.Color.with_alpha(l.on_marked, 0.72) } else if faint { l.hidden } else { l.soft }
+    if rules.len() == 0u64 { return Dress { ground, text, dim, proto: text, whole: false } }
+    let x = s.sign(rules[0u64])
+    match s.view.row_colours {
+        .Full => {
+            let r = rules[0u64]
+            let ink = ui.Color.from_rgb(r.fg, 1.0)
+            Dress { ground: ui.Color.from_rgb(r.bg, 1.0), text: ink, dim: ink, proto: ink, whole: true }
+        }
+        .Soft => Dress { ground: if flag { ground } else { x.ground }, text: if x.loud && !flag { x.ink } else { text }, dim: if x.loud && !flag { x.ink } else { dim }, proto: x.ink, whole: false }
+        .Edge => Dress { ground: if x.loud && !flag { x.ground } else { ground }, text: if x.loud && !flag { x.ink } else { text }, dim: if x.loud && !flag { x.ink } else { dim }, proto: x.ink, whole: false }
+    }
+}
+
+/// `k` is the row, or its place among the pinned ones.
+priv fn draw_row(s: App, l: Look, d: [u8], k: u64, i: u64, spots: Vec<ColumnAt>, wide: f32, pinned: bool, mut v: ui.View<Act>) {
+    let now = s.pick_at(s.row) is .Some(x) && x == i
+    let on = if pinned { now } else { s.picked.has(k) }
+    let rules = if s.view.colourize { s.rules(d, i) } else { [] }
+    let dress = s.dress(i, on, now, rules)
+    let over = !pinned && !on && s.over is .Some(o) && o == k
+    let ground = if over { ui.Color.mix_srgb(dress.ground, l.text, 0.055) } else { dress.ground }
+    let h = l.row_h
+    v.row_ix(k, ui.Box { h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v =>
+        let full = s.view.row_colours is .Full
+        let striped = full && !on && rules.len() > 1u64 && s.opt.multi >= MULTI_STRIPES && !s.marked.has(i) && !s.ignored.has(i)
+        if striped { draw_stripes(s, rules, wide, h, mut v) }
+        let behind: Vec<Rule> = if striped { rules.clone() } else { [] }
+        if !full && !s.ignored.has(i) {
+            // One part for each rule, the first on top.
+            let n = min64(rules.len(), 4u64)
+            for j in 0u64..n { fill(mut v, 0.0, h * pt(j) / pt(n), EDGE_W, h / pt(n), s.sign(rules[j]).ink, 0.0) }
+        }
+        if s.refs.has(i) { fill(mut v, 0.0, 0.0, wide, 1.0, if on { dress.dim } else { l.soft }, 0.0) }
+        if s.opt.lines { fill(mut v, 0.0, h - 1.0, wide, 1.0, l.line, 0.0) }
+        let still = s.still_w()
+        if still > 0.0 {
+            v.row("still", ui.Box { w: .Fixed(still), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => draw_cells(s, l, d, i, spots, true, 0.0, still, on, dress, behind, mut v) }
+            v.row("rest", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                draw_cells(s, l, d, i, spots, false, still, wide - still, on, dress, behind, mut v)
+                fill(mut v, 0.0, 0.0, 1.0, h, l.line, 0.0)
+            }
+        } else { draw_cells(s, l, d, i, spots, false, 0.0, wide, on, dress, behind, mut v) }
+    }
+    v.describe(if on { ui.SELECTED } else { 0u8 }, "Packet ${i + 1u64}")
+}
+
+/// The cells that stand still, or the others. The box begins at `from` and is `wide`.
+priv fn draw_cells(s: App, l: Look, d: [u8], i: u64, spots: Vec<ColumnAt>, still: bool, from: f32, wide: f32, on: bool, dress: Dress, rules: Vec<Rule>, mut v: ui.View<Act>) {
+    let ends = if rules.len() > 1u64 { stripe_ends(rules.len(), from + wide, s.opt.multi, s.opt.share) } else { [] }
+    for n in 0u64..spots.len() {
+        let c = spots[n]
+        let x = c.x - from
+        if c.still != still || x > wide || x + c.w < 0.0 { continue }
+        let col = s.cols[c.k]
+        let left = x + (if n == 0u64 { SIGNS_W } else { 10.0 })
+        let room = x + c.w - 7.0 - left
+        if n + 1u64 == spots.len() {
+            let end = if rules.len() > 1u64 { ui.Color.from_rgb(rules[rules.len() - 1u64].fg, 1.0) } else { dress.text }
+            room -= draw_tags(s, l, i, left + room, room * 0.5, on, Dress { text: end, ..dress }, mut v)
+        }
+        let face = if col.own == OWN_PROTO { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+        let font = ui.Font.aligned(half(12.5 * l.zoom), face, match col.align { .Left => .Left, .Center => .Center, .Right => .Right })
+        // On stripes, the text has the colour that belongs to the ground behind it.
+        let here: u64 = 0u64
+        while here < ends.len() && ends[here] < c.x + fmin(c.w / 2.0, 60.0) { here += 1u64 }
+        let ink = if here < ends.len() { ui.Color.from_rgb(rules[here].fg, 1.0) } else if col.own == OWN_PROTO { dress.proto } else if col.own == OWN_NUMBER || col.own == OWN_TIME || col.own == OWN_LENGTH { dress.dim } else { dress.text }
+        write_cell(mut v, s.cell(d, i, col), left, room, l.row_h - 6.0, font, ink, s.opt.elide)
+    }
+    // A node of its own, so it comes last: what a row paints after one is lost.
+    if spots.len() > 0u64 && spots[0u64].still == still { draw_signs(s, l, i, spots[0u64].x - from, on, if on { dress.dim } else if dress.whole { dress.text } else { l.soft }, mut v) }
+}
+
+priv fn write_cell(mut v: ui.View<Act>, text: str, x: f32, w: f32, h: f32, font: ui.Font, ink: ui.Color, elide: u8) {
+    // The toolkit itself puts "…" at the end.
+    if elide == ELIDE_RIGHT || w <= 0.0 || v.measure_text(text, font) <= w { write(mut v, text, x, w, h, font, ink); return }
+    let n = letters(text).len()
+    let lo: u64 = 0u64
+    let hi = n
+    // How many letters fit beside the "…".
+    while lo < hi { let mid = (lo + hi + 1u64) / 2u64; if v.measure_text(shortened(text, n, mid, elide), font) <= w { lo = mid } else { hi = mid - 1u64 } }
+    write(mut v, shortened(text, n, lo, elide), x, w + 2.0, h, font, ink)
+}
+
+/// Where each letter of a text begins.
+priv fn letters(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0u64..text.len() { if (text.byte(k) & 0xC0u8) != 0x80u8 { out.push(k) } }
+    out
+}
+
+/// Leaves `keep` of the `n` letters of a text.
+pub fn shortened(text: str, n: u64, keep: u64, elide: u8) -> str {
+    if keep >= n { return text.clone() }
+    let at = letters(text)
+    let head = if elide == ELIDE_LEFT { 0u64 } else if elide == ELIDE_MIDDLE { (keep + 1u64) / 2u64 } else { keep }
+    let tail = n - (keep - head)
+    let end = if tail < n { at[tail] } else { text.len() }
+    "${text[0u64..at[head]]}${if elide == ELIDE_NONE { "" } else { "…" }}${text[end..text.len()]}"
+}
+
+/// The tags of a packet, right to left from `end`. Gives back how much room they take.
+priv fn draw_tags(s: App, l: Look, i: u64, end: f32, room: f32, on: bool, dress: Dress, mut v: ui.View<Act>) -> f32 {
+    let used: f32 = 0.0
+    if s.line_at_pick(i) is .Some(x) {
+        let font = l.body(10.5, ui.FACE_MEDIUM)
+        for k in 0u64..x.tags.len() {
+            let t = x.tags[x.tags.len() - 1u64 - k].text
+            let w = v.measure_text(t, font) + 13.0
+            if used + w > room { break }
+            let high = fmin(16.0 * l.zoom, l.row_h - 4.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: end - used - w, y: (l.row_h - high) / 2.0, w, h: high }, fill: if dress.whole { ui.Color.with_alpha(dress.text, 0.14) } else { l.head }, radius: high / 2.0, border_w: 1.0, border_color: if dress.whole { ui.Color.with_alpha(dress.text, 0.3) } else { l.line } })
+            write(mut v, t, end - used - w + 6.5, w, l.row_h - 6.0, font, if on || dress.whole { dress.text } else { l.soft })
+            used += w + 4.0
+        }
+    }
+    if used > 0.0 { used + 4.0 } else { 0.0 }
+}
+
+/// Wireshark's row in the colours of several rules: equal stripes, or the first with its share and the others behind it.
+priv fn draw_stripes(s: App, rules: Vec<Rule>, wide: f32, h: f32, mut v: ui.View<Act>) {
+    let n = rules.len()
+    let ends = stripe_ends(n, wide, s.opt.multi, s.opt.share)
+    // From the right, so that each one lies over the slanted or round end of the next.
+    for k in 0u64..n {
+        let j = n - 1u64 - k
+        let from = if j == 0u64 { 0.0 } else { ends[j - 1u64] }
+        let ink = ui.Color.from_rgb(rules[j].bg, 1.0)
+        let last = j + 1u64 == n
+        fill(mut v, from, 0.0, ends[j] - from, h, ink, 0.0)
+        if last { continue }
+        if s.opt.border == BORDER_DIAGONAL { v.tris([tri(ends[j], 0.0, ends[j] + h, 0.0, ends[j], h, ink)]) }
+        if s.opt.border == BORDER_BUBBLE { fill(mut v, ends[j] - h, 0.0, h * 1.5, h, ink, h / 2.0) }
+    }
+}
+
+/// Where each stripe ends.
+pub fn stripe_ends(n: u64, wide: f32, mode: u8, share: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let head = if mode == MULTI_SHIFT { wide * fclamp(share.to_f64().to_f32(), 1.0, 99.0) / 100.0 } else { wide / pt(n) }
+    for j in 0u64..n { out.push(if j + 1u64 == n { wide } else { head + (wide - head) * pt(j) / pt(n - 1u64) }) }
+    out
+}
+
+test "text is shortened where the setting says" {
+    assert shortened("abcdefgh", 8u64, 4u64, ELIDE_LEFT) == "…efgh"
+    assert shortened("abcdefgh", 8u64, 4u64, ELIDE_MIDDLE) == "ab…gh"
+    assert shortened("abcdefgh", 8u64, 5u64, ELIDE_MIDDLE) == "abc…gh"
+    assert shortened("abcdefgh", 8u64, 4u64, ELIDE_NONE) == "abcd"
+}
+
+test "stripes fill the row" {
+    let a = stripe_ends(4u64, 400.0, MULTI_STRIPES, 85u32)
+    assert (a[0u64] - 100.0).abs() < 0.01 && (a[1u64] - 200.0).abs() < 0.01 && a[3u64] == 400.0
+    let b = stripe_ends(3u64, 400.0, MULTI_SHIFT, 85u32)
+    assert (b[0u64] - 340.0).abs() < 0.01 && (b[1u64] - 370.0).abs() < 0.01 && b[2u64] == 400.0
+}

@@ -1,0 +1,326 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The three SCTP graphs. Ledger: D-TEL-160 to 178. Made of: Graph.
+// What it does is that of Wireshark's ui/qt/sctp_graph_dialog.cpp, sctp_graph_byte_dialog.cpp and sctp_graph_arwnd_dialog.cpp,
+//   Copyright 2010-2013 Irene Ruengeler.
+// The desk makes the dots (src/gui/desk/sctp_graphs.blood).
+//
+// `about` is KIND,ID,END: tsn, bytes or arwnd, the number of the association, and the end that sends the data, 1 or 2.
+
+namespace vamptap.screen.sctp_graphs
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "SCTPGraphDialog"
+
+pub struct State {
+    graph: vamptap.graph.State
+    menu: vamptap.menu.State
+    /// The menu is that of the button Save As, not that of the graph.
+    saving: bool
+    kind: Kind
+    id: str
+    /// The end that sends is the second one.
+    back: bool
+    /// The place in `SHOWN`.
+    shown: u64
+    relative: bool
+    /// What the desk says: `PORT1 PORT2`, or why there is nothing.
+    note: str
+    drawn: bool
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Kind { Tsn, Bytes, Window }
+
+pub enum Act {
+    Graph { act: vamptap.graph.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Shown { id: str }
+}
+
+/// What the graph of the TSNs shows: Wireshark's three buttons.
+const SHOWN: [(str, str); 3] = [("both", "TSNs and SACKs"), ("tsns", "Only TSNs"), ("sacks", "Only SACKs")]
+/// The key of the dots that are data. The others are acknowledgements.
+const DATA: u64 = 1
+const STRIP_H: f32 = 40.0
+const M_SAVE: u32 = 10
+const M_GRAPH: u32 = 100
+const FORMS: [(str, str); 4] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg")]
+
+fn words(kind: Kind) -> (str, str) {
+    match kind { .Tsn => ("SCTP TSNs and SACKs over Time", "tsn"), .Bytes => ("SCTP Data over Time", "bytes"), .Window => ("SCTP Advertised Receiver Window over Time", "arwnd") }
+}
+
+pub fn open(about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let w = about.split(",")
+    let kind: Kind = match w[0] { "bytes" => .Bytes, "arwnd" => .Window, _ => .Tsn }
+    let id = if w.len() > 1 { w[1].clone() } else { "0" }
+    let back = w.len() > 2 && w[2] == "2"
+    let g = vamptap.graph.State.new(.Sctp)
+    g.legend = kind == .Tsn
+    let end = if back { "2" } else { "1" }
+    vamptap.windows.Opened {
+        state: State { graph: move g, menu: vamptap.menu.State.new(), saving: false, kind, id: id.clone(), back, shown: 0, relative: false, note: "", drawn: false, trouble: "" }
+        title: words(kind).0, w: 1000.0, h: 620.0, report: "sctp,graph,${words(kind).1},$id,$end"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+fn high(s: State, here: vamptap.windows.Here) -> f32 { vamptap.fmax(vamptap.window.room(here, if s.kind == .Tsn { 1u32 } else { 0u32 }).h, 0.0) }
+/// Where the graph takes its keys.
+fn plot() -> ui.Id { vamptap.graph.focus_id(vamptap.window.inside().child("top").child("graph"), "graph") }
+fn dots(s: State, every: bool) -> bool {
+    for p in s.graph.panes { for c in p.curves { if (every || c.shown) && !c.line.x.is_empty() { return true } } }
+    false
+}
+
+/// Why there is no dot, if there is none: a sentence, and what can be done.
+fn nothing(s: State, here: vamptap.windows.Here) -> (str, str) {
+    if here.file.is_empty() || here.count == 0u32 { return (vamptap.window.none(here, "packets", false), "") }
+    if !s.drawn { return ("Reading the association …", "") }
+    if s.note.starts_with("Could not") { return ("There is no such SCTP association in this capture.", "") }
+    if !dots(s, true) { return if s.kind == .Window { ("Nothing was acknowledged in this direction.", "") } else { ("No data chunks were sent in this direction.", "") } }
+    if !dots(s, false) { return (if s.shown == 1 { "This end sent no data." } else { "Nothing was acknowledged." }, "“TSNs and SACKs” shows what there is.") }
+    ("", "")
+}
+
+/// What the dot at the pointer is.
+fn dot(s: State) -> str {
+    if s.graph.grab is .Box { .. } { return s.graph.hint() }
+    let .Some(f) = s.graph.found() else { return "" }
+    let c = s.graph.panes[f.pane].curves[f.curve]
+    let y = vamptap.commas(c.line.y[f.point].to_u64())
+    let t = vamptap.graph.trimmed(f.x, 6)
+    let what = match s.kind { .Tsn => "${c.name} $y", .Bytes => "$y bytes received", .Window => "a_rwnd = $y bytes" }
+    if f.frame == 0u32 { return "$what at $t s" }
+    "$what at $t s. Click to select packet ${vamptap.commas(f.frame.to_u64())}."
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let some = nothing(s, here).0.is_empty()
+    let word = if some { dot(s) } else { "" }
+    if some && word.is_empty() { word = if s.graph.zooms { "Drag to zoom in" } else { "Point at the graph for its packets" } }
+    let facts: Vec<str> = if word.is_empty() { [] } else { [move word] }
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: [vamptap.window.press("reset", "Reset", some), vamptap.window.menu("save", "Save As", some)] }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let h = high(s, here)
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if s.kind == .Tsn {
+            let pills: Vec<vamptap.window.Pill> = [vamptap.window.Pill { id: SHOWN[k].0.clone(), words: SHOWN[k].1.clone() } for k in 0u64..SHOWN.len()]
+            vamptap.window.pills(mut v, "shown", l, here.w, pills, SHOWN[s.shown].0, 160.0, |id, _at| -> Act { .Shown { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+                vamptap.window.action(mut v, vamptap.window.switch("relative", "Relative TSNs", s.relative, dots(s, true)), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            })
+        }
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+            if s.kind == .Tsn { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line }) }
+            let (why, more) = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why, more) }
+            else { v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, here.w, h) }) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+fn entries(s: State) -> Vec<vamptap.menu.Entry> {
+    if s.saving { [vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32()) for k in 0u64..FORMS.len()] } else { s.graph.menu(M_GRAPH) }
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+/// Shows the dots that were chosen, and all the graph.
+fn choose(mut s: State) {
+    let keys: Vec<u64> = []
+    for p in s.graph.panes { for c in p.curves { keys.push(c.key) } }
+    for key in keys { s.graph.show(key, s.shown == 0 || (key == DATA) == (s.shown == 1)) }
+}
+
+fn wants(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, .. } | .Double { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Menu { x, y, .. } => { s.saving = false; s.menu.open_at(x, y) }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Graph { act } => { s.graph.hear(move act); wants(mut s) }
+        .Shown { id } => {
+            for k in 0u64..SHOWN.len() { if SHOWN[k].0 == id { s.shown = k } }
+            choose(mut s)
+            s.graph.run(.Reset)
+            [.Focus { id: plot() }]
+        }
+        .Foot { id, at } => match id {
+            "save" => { s.saving = true; s.menu.open_under(at); [] }
+            "relative" => {
+                s.relative = !s.relative
+                s.graph.run(.Reset)
+                [.Ask { ask: .Do { win: here.win, verb: "relative", keys: [], value: if s.relative { "1" } else { "0" } } }]
+            }
+            _ => { s.graph.run(.Reset); [] }
+        }
+        .Menu { act } => {
+            let all = entries(s)
+            let .Some(what) = s.menu.hear(all, act) else { return [] }
+            if what >= M_GRAPH { return if s.graph.chosen(what, M_GRAPH) is .Some(d) { s.graph.run(d); wants(mut s) } else { [] } }
+            let form = FORMS[(what - M_SAVE).to_u64()].1
+            let name = "sctp-${s.id}-${words(s.kind).1}.$form"
+            if form == "pdf" { return [.Save { verb: "saved", name, bytes: s.graph.pdf("${words(s.kind).0}: ${ports(s)}", here.w, high(s, here)) }] }
+            [.Picture { verb: "saved", name, of: .Graph { s: s.graph.clone() }, w: here.w, h: high(s, here) }]
+        }
+    }
+}
+
+/// Who sends to whom.
+fn ports(s: State) -> str {
+    let w = s.note.split(" ")
+    if w.len() != 2 { return "" }
+    if s.back { "Port ${w[1]} → ${w[0]}" } else { "Port ${w[0]} → ${w[1]}" }
+}
+
+// ----------------------------------------------------------------------------
+// What the desk says
+// ----------------------------------------------------------------------------
+
+pub fn told(mut s: State, _here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => { if move body is .Graph { of } {
+            let first = !s.drawn
+            s.drawn = true
+            s.trouble = ""
+            let of = move of
+            s.note = of.note.clone()
+            of.note = ""
+            s.graph.put(0u64, move of)
+            choose(mut s)
+            let title: vamptap.windows.Effect = .Title { title: words(s.kind).0, about: ports(s) }
+            return if first { [move title, .Focus { id: plot() }] } else { [move title] }
+        } }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+fn line(key: u64, name: str, n: u8) -> vamptap.data.Series { vamptap.data.Series { key, name: name.clone(), mark: .Circle, ink: .Series { n }, x: [], y: [], to: [], frame: [] } }
+/// Data that is sent every 50 ms and acknowledged a little later; every tenth piece comes too late, so what follows it is a gap.
+fn made_up(b: vamptap.windows.Bench, kind: Kind, relative: bool = false) -> vamptap.desk.Told {
+    let g = vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: "TSN", unit: .Real { digits: 0 } }, series: [], note: "5001 2905" }
+    let from = if relative { 0.0 } else { 1724401000.0 }
+    let (sent, acked, gaps) = (line(1, match kind { .Tsn => "TSN", .Bytes => "Bytes", .Window => "Advertised Window" }, 0), line(2, "Cumulative Ack", 1), line(3, "Gap Ack", 2))
+    for k in 0u32..160u32 {
+        let x = 0.4 + k.to_f64() * 0.05
+        let late = k % 20u32 > 11u32 && k % 20u32 < 18u32
+        sent.x.push(x)
+        sent.y.push(match kind { .Tsn => from + k.to_f64(), .Bytes => (k + 1u32).to_f64() * 1200.0, .Window => 106496.0 - (k % 20u32).to_f64() * 1200.0 })
+        sent.frame.push(k * 2u32 + 5u32)
+        acked.x.push(x + 0.02)
+        acked.y.push(from + (if late { k - k % 20u32 + 11u32 } else { k }).to_f64())
+        acked.frame.push(k * 2u32 + 6u32)
+        if late { for j in k - k % 20u32 + 13u32..k + 1u32 { gaps.x.push(x + 0.02); gaps.y.push(from + j.to_f64()); gaps.frame.push(k * 2u32 + 6u32) } }
+    }
+    if kind == .Tsn { g.series = [move sent, move acked, move gaps] } else { g.up.unit = .Bytes; g.up.title = if kind == .Bytes { "Received Bytes" } else { "Advertised Receiver Window" }; g.series = [move sent] }
+    .Body { win: b.id, rev: 1u64, part: 0u16, body: .Graph { of: move g } }
+}
+fn ready(about: str, kind: Kind) -> vamptap.windows.Bench { let b = vamptap.windows.Bench.open(.SctpGraphs, about); b.told(made_up(b, kind)); b }
+/// For the pictures.
+pub fn bench_of(kind: u32) -> vamptap.windows.Bench { match kind { 0 => ready("tsn,0,1", .Tsn), 1 => ready("bytes,0,1", .Bytes), _ => ready("arwnd,0,2", .Window) } }
+fn curves(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for w in b.wins.list { if w.screen is .SctpGraphs { s } { for p in s.graph.panes { for c in p.curves { if c.shown { out.push("${c.key}") } } } } }
+    out
+}
+
+test "the TSNs, the acknowledgements, or both" {
+    let b = ready("tsn,3,2", .Tsn)
+    assert b.asked("sctp,graph,tsn,3,2")
+    assert b.shows("SCTP TSNs and SACKs over Time") && b.shows("Port 2905 → 5001")
+    assert curves(b) == "123"
+    let pills = vamptap.window.inside().child("shown")
+    assert b.hit(pills.child("pill-tsns")) && curves(b) == "1"
+    assert b.hit(pills.child("pill-sacks")) && curves(b) == "23"
+    assert b.hit(pills.child("pill-both")) && curves(b) == "123"
+}
+
+test "TSNs are counted from the lowest one" {
+    let b = ready("tsn,0,1", .Tsn)
+    assert b.shows("Port 5001 → 2905")
+    assert b.hit(vamptap.window.inside().child("shown").child("act-relative"))
+    let said = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { said = "$verb $value" } }
+    assert said == "relative 1"
+    b.told(made_up(b, .Tsn, true))
+    assert b.shows("Relative TSNs")
+}
+
+test "a click goes to the packet" {
+    let b = ready("bytes,0,1", .Bytes)
+    assert b.shows("SCTP Data over Time") && !b.shows("Relative TSNs")
+    b.click(500.0, 300.0)
+    assert b.went_to() is .Some(frame) && frame > 100u32 && frame < 250u32
+    assert b.shows("bytes received at") && b.shows("Click to select packet")
+}
+
+test "it is saved as a page, with the association in its name" {
+    let b = ready("arwnd,7,1", .Window)
+    assert b.shows("SCTP Advertised Receiver Window over Time")
+    assert b.act("save")
+    b.press(.Down)
+    b.press(.Enter)
+    let name = ""
+    for e in b.did { if e is .Save { name: n, bytes, .. } { name = n.clone(); assert bytes.len() > 1000u64 } }
+    assert name == "sctp-7-arwnd.pdf"
+}
+
+test "why there is nothing is said in a sentence" {
+    let b = vamptap.windows.Bench.open(.SctpGraphs, "tsn,0,1")
+    assert b.shows("Reading the association …")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Graph { of: vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: "TSN", unit: .Real { digits: 0 } }, series: [], note: "No Data Chunks sent" } } })
+    assert b.shows("No data chunks were sent in this direction.")
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .SctpGraphs, "bytes,0,1")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+}
+
+fn whole(b: vamptap.windows.Bench) -> bool { for w in b.wins.list { if w.screen is .SctpGraphs { s } { return !s.graph.free } }; false }
+
+test "a part of it is seen, and all of it again" {
+    for (about, kind) in [("tsn,0,1", Kind.Tsn), ("bytes,0,1", Kind.Bytes), ("arwnd,0,1", Kind.Window)] {
+        let b = ready(about, kind)
+        b.click(500.0, 300.0)
+        assert b.went_to() is .Some(_) && whole(b)
+        b.press(.Char { ch: '+' })
+        assert !whole(b)
+        assert b.act("reset") && whole(b)
+        assert b.act("save")
+        b.press(.Down)
+        b.press(.Down)
+        b.press(.Enter)
+        let name = ""
+        for e in b.did { if e is .Picture { name: n, .. } { name = n.clone() } }
+        assert name.starts_with("sctp-0-") && name.ends_with(".png")
+    }
+}

@@ -1,0 +1,292 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/wireshark_main_window_slots.cpp, protocol_preferences_menu.cpp, address_editor_frame.cpp
+// Copyright 1998 Gerald Combs
+
+namespace vamptap.desk
+
+// ============================================================================
+// What the menus of the main window want done
+// ============================================================================
+//
+//     filters.remove       value: a filter; it leaves the saved ones
+//     filters.buttons      value: all buttons, a line each: TRUE or FALSE, label, filter, comment, with tabs between them
+//     filter.as            value: a language, a line end, a filter. Answered with Text
+//     colours.temporary    value: a number from 1 to 10, a line end, a filter. The same one again takes the colour away
+//     colours.reset
+//     colours.toggle       value: the name of a rule
+//     list.redissect
+//     list.show-as         key: a column; value: U values, R strings, D details
+//     names.edit           value: an address, a line end, a name
+//     enabled.off          value: a protocol
+//     file-set.next, file-set.previous    answered with Text: the path, or nothing
+//     recent.forget        value: a path
+//     scripts.reload
+//     list.copy, copy.value               see copies.blood
+//     go.…                                see steps.blood
+//     find.…                              see find_count.blood
+//     column.…                            see column_edit.blood
+//     setting.…, names.known              see proto_settings.blood
+//     rights               answered with Text: the user and the group, if the program runs as root
+
+fn main_act(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    if step_act(mut c, out, verb, keys, value)? || find_act(mut c, mut s, out, verb, keys, value)? || column_act(mut c, mut s, out, verb, keys, value)? || proto_act(mut c, mut s, out, verb, keys, value)? { return }
+    let cut = std.bytes.find(std.bytes.of_str(value), 0, value.len(), b"\n")
+    let first = value[0..std.num.min(cut, value.len())].clone()
+    let rest = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+    match verb {
+        "filters.remove" => remove_filter(mut c, out, value)?
+        "filters.buttons" => keep_buttons(mut c, out, value)?
+        "filter.as" => {
+            let name = give_text(mut c, first)
+            let text = give_text(mut c, rest)
+            let p = c.translate_dfilter(name, text)?
+            c.free(name)
+            c.free(text)
+            if p == 0 { tell(mut c, out, .Trouble { win: 0, title: "", text: "This filter can’t be written as a $first." }); return }
+            tell(mut c, out, .Text { win: 0, verb: "filter.as", text: take_text(mut c, p) })
+        }
+        "colours.temporary" => {
+            let n = std.num.parse_u64(first) ?? 0u64
+            if n < 1 || n > 10 || rest.is_empty() { return }
+            let was = c.color_filters_get_tmp(n.to_u32().to_u8())?
+            let same = was != 0 && text_at(c, was) == rest
+            c.g_free(was)?
+            let text = give_text(mut c, rest)
+            c.set_u32(s.room, 0)
+            let ok = c.color_filters_set_tmp(n.to_u32().to_u8(), text, !same, s.room)?
+            c.free(text)
+            if !ok { tell(mut c, out, .Trouble { win: 0, title: "", text: take_text(mut c, c.u32(s.room)) }) }
+            tell(mut c, out, .Settings { of: [colours_for_a_time(mut c)?] })
+            list_anew(mut c, mut s, out)?
+        }
+        "colours.reset" => {
+            c.set_u32(s.room, 0)
+            if !c.color_filters_reset_tmp(s.room)? { tell(mut c, out, .Trouble { win: 0, title: "", text: take_text(mut c, c.u32(s.room)) }) }
+            tell(mut c, out, .Settings { of: [colours_for_a_time(mut c)?] })
+            list_anew(mut c, mut s, out)?
+        }
+        "colours.toggle" => { toggle_rule(mut c, mut s, out, value)?; list_anew(mut c, mut s, out)? }
+        "list.redissect" => look_again(mut c, mut s, out)?
+        "list.copy" => copy_rows(mut c, mut s, out, keys, value)?
+        "copy.value" => copy_value(mut c, s, out, keys)?
+        "list.show-as" => {
+            if keys.is_empty() || value.is_empty() { return }
+            c.set_column_display_format(keys[0].to_i32(), value.byte(0).to_i8())?
+            settle(mut c, mut s, out, EFFECT_COLUMNS)?
+            list_anew(mut c, mut s, out)?
+        }
+        "names.edit" => {
+            let at = give_text(mut c, first)
+            let name = give_text(mut c, rest)
+            let ok = c.cf_add_ip_name_from_string(CF, at, name)?
+            c.free(at)
+            c.free(name)
+            if !ok { tell(mut c, out, .Trouble { win: 0, title: "", text: "Can’t assign $rest to $first." }); return }
+            // Without names in the packets nothing in them changes; the name is known all the same.
+            if c.bool(ws.g.gbl_resolv_flags + ws.at_of.e_addr_resolve_network_name) { look_again(mut c, mut s, out)? }
+            tell_facts(mut c, s, out)?
+        }
+        "enabled.off" => {
+            let name = give_text(mut c, value)
+            let id = c.proto_get_id_by_filter_name(name)?
+            c.free(name)
+            if id < 0 || !c.proto_can_toggle_protocol(id)? { tell(mut c, out, .Trouble { win: 0, title: "", text: "$value can’t be turned off." }); return }
+            c.proto_set_decoding(id, false)?
+            c.save_enabled_and_disabled_lists(c.application_configuration_environment_prefix()?)?
+            look_again(mut c, mut s, out)?
+        }
+        "file-set.next" | "file-set.previous" => {
+            if state_of(c) == ws.at_of.FILE_CLOSED { return }
+            c.fileset_delete()?
+            c.fileset_add_dir(c.u32(CF + ws.at_of.capture_file_filename), 0)?
+            let e = if verb == "file-set.next" { c.fileset_get_next()? } else { c.fileset_get_previous()? }
+            tell(mut c, out, .Text { win: 0, verb: verb.clone(), text: if e == 0 { "" } else { text_at(c, c.u32(e + ws.at_of.fileset_entry_fullname)) } })
+        }
+        "recent.forget" => {
+            for p in list_at(c, c.u32(vamptap.over.FILES_USED)) {
+                if text_at(c, p) != value { continue }
+                c.set_u32(vamptap.over.FILES_USED, c.g_list_remove(c.u32(vamptap.over.FILES_USED), p)?)
+                c.g_free(p)?
+                break
+            }
+            remember(mut c, mut s, out)?
+        }
+        "rights" => {
+            if c.running_with_special_privs()? { tell(mut c, out, .Text { win: 0, verb: verb.clone(), text: "${take_text(mut c, c.get_cur_username()?)}\n${take_text(mut c, c.get_cur_groupname()?)}" }) }
+        }
+        "scripts.reload" => {
+            if !c.wslua_reload_plugins(0, 0, c.application_configuration_environment_prefix()?)? { return }
+            // A script may have added fields, settings and columns, and what was read before knows nothing of them.
+            let _ = c.epan_load_settings()?
+            c.commandline_options_reapply()?
+            settle(mut c, mut s, out, EFFECT_COLUMNS | EFFECT_FIELDS)?
+            c.proto_free_deregistered_fields()?
+            tell_settings(mut c, mut s, out)?
+            begin_names(mut c, mut s)?
+        }
+        _ => {}
+    }
+}
+
+priv fn remove_filter(mut c: rt.Cx, out: Post, text: str) needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let l = c.ws_filter_list_read_own(ws.at_of.DFILTER_LIST, prefix)?
+    if l == 0 { return }
+    // The library reads the last one first, and writes the first one first: a new list turns them round again.
+    let all: Vec<(str, str)> = []
+    let at: Option<u64> = .None
+    for f in list_at(c, c.u32(l.wrapping_add(4))) {
+        let own = text_at(c, c.u32(f.wrapping_add(ws.at_of.filter_def_strval)))
+        if own == text { at = .Some(all.len()) }
+        all.push((text_at(c, c.u32(f.wrapping_add(ws.at_of.filter_def_name))), own))
+    }
+    c.ws_filter_list_free(l)?
+    let new = c.g_malloc0(8)?
+    c.set_u32(new, ws.at_of.DFILTER_LIST)
+    for i in 0..all.len() {
+        if at == .Some(i) { continue }
+        let name = give_text(mut c, all[i].0)
+        let its = give_text(mut c, all[i].1)
+        c.ws_filter_list_add(new, name, its)?
+        c.free(name)
+        c.free(its)
+    }
+    if at is .Some(_) { c.ws_filter_list_write(new, prefix)? }
+    c.ws_filter_list_free(new)?
+    tell_filters(mut c, out)?
+}
+
+/// The buttons beside the filter are a table of the settings.
+priv fn keep_buttons(mut c: rt.Cx, out: Post, text: str) needs { rt.World } fails { rt.Thrown } {
+    let name = give_text(mut c, "Display expressions")
+    let at = c.uat_get_table_by_name(name)?
+    c.free(name)
+    if at == 0 { return }
+    c.uat_clear(at)?
+    // Those of a parent profile are not among them: they come back by themselves below, and are never written.
+    for line in text.split("\n") {
+        let w = line.split("\t")
+        if w.len() < 3 || w[1].is_empty() { continue }
+        let label = give_text(mut c, w[1])
+        let filter = give_text(mut c, w[2])
+        let about = give_text(mut c, if w.len() > 3 { w[3] } else { "" })
+        let _ = c.filter_expression_new(label, filter, about, w[0] == "TRUE")?
+        c.free(label)
+        c.free(filter)
+        c.free(about)
+    }
+    let prefix = c.application_configuration_environment_prefix()?
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    c.uat_own_records_edited(at)?
+    c.set_bool(at.wrapping_add(ws.at_of.epan_uat_changed), true)
+    let ok = c.uat_save(at, prefix, fp)?
+    let why = c.u32(fp)
+    c.set_u32(fp, 0)
+    if c.uat_get_include_parent(at)? && !c.uat_add_inherited_records(at, prefix, fp)? { c.g_free(c.u32(fp))? }
+    c.leave(fp)
+    if !ok { tell(mut c, out, .Trouble { win: 0, title: "The buttons could not be saved.", text: take_text(mut c, why) }) }
+    tell_filters(mut c, out)?
+}
+
+/// The profile that a filter button comes from, "" if it is one of this profile's own.
+@overflow(wrap)
+fn button_home(mut c: rt.Cx, label: u32, filter: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = give_text(mut c, "Display expressions")
+    let at = c.uat_get_table_by_name(name)?
+    c.free(name)
+    if at == 0 { return "" }
+    let raw = c.u32(at + ws.at_of.epan_uat_raw_data)
+    for i in 0..c.u32(raw + 4) {
+        let r = c.u32(raw) + i * c.u32(at + ws.at_of.epan_uat_record_size)
+        if c.strcmp(c.u32(r + ws.at_of.filter_expression_label), label) != 0 || c.strcmp(c.u32(r + ws.at_of.filter_expression_expression), filter) != 0 { continue }
+        return if c.uat_record_is_inherited(at, i)? { text_at(c, c.uat_record_source(at, i)?) } else { "" }
+    }
+    ""
+}
+
+priv fn toggle_rule(mut c: rt.Cx, mut s: Lib, out: Post, name: str) needs { rt.World } fails { rt.Thrown } {
+    let fp = s.room
+    c.set_u32(fp, 0)
+    c.color_filters_clone(fp, ws.f.cb_note_rule)?
+    let lasting = 0u32
+    let rules = 0u32
+    for f in list_at(c, c.u32(fp)) {
+        let its = text_at(c, c.u32(f.wrapping_add(ws.at_of.color_filter_t_filter_name)))
+        if its.starts_with("___conversation_color_filter___") { lasting = c.g_slist_append(lasting, f)?; continue }
+        if its == name { c.set_bool(f.wrapping_add(ws.at_of.color_filter_t_enabled), !c.bool(f.wrapping_add(ws.at_of.color_filter_t_enabled))) }
+        rules = c.g_slist_append(rules, f)?
+    }
+    c.g_slist_free(c.u32(fp))?
+    c.set_u32(fp, 0)
+    if !c.color_filters_apply(lasting, rules, fp)? { tell(mut c, out, .Trouble { win: 0, title: "", text: take_text(mut c, c.u32(fp)) }) }
+    c.set_u32(fp, 0)
+    if !c.color_filters_write(rules, c.application_flavor_name_proper()?, c.application_configuration_environment_prefix()?, fp)? { tell(mut c, out, .Trouble { win: 0, title: "", text: take_text(mut c, c.u32(fp)) }) }
+    for l in [lasting, rules] { for f in list_at(c, l) { c.color_filter_delete(f)? }; c.g_slist_free(l)? }
+}
+
+/// How the program looks is kept for all profiles together, in `recent_common`, and `recent_set_arg` does not know it.
+fn keep_look(mut c: rt.Cx, name: str, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let of = ws.g.recent
+    match name {
+        "gui.color_scheme" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_color_scheme, match value { "light" => 1, "dark" => 2, _ => 0 }) }
+        "gui.contrast" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_contrast, match value { "standard" => 1, "high" => 2, _ => 0 }) }
+        "gui.geometry_leftalign_actions" => { c.set_bool(of + ws.at_of.recent_settings_tag_gui_geometry_leftalign_actions, value == "TRUE") }
+        "gui.geometry_main_x" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_geometry_main_x, signed_number(value)) }
+        "gui.geometry_main_y" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_geometry_main_y, signed_number(value)) }
+        "gui.geometry_main_width" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_geometry_main_width, signed_number(value)) }
+        "gui.geometry_main_height" => { c.set_i32(of + ws.at_of.recent_settings_tag_gui_geometry_main_height, signed_number(value)) }
+        "gui.geometry_main_maximized" => { c.set_bool(of + ws.at_of.recent_settings_tag_gui_geometry_main_maximized, value == "TRUE") }
+        "privs.warn_if_elevated" => { c.set_bool(of + ws.at_of.recent_settings_tag_privs_warn_if_elevated, value == "TRUE") }
+        "sys.warn_if_no_capture" => { c.set_bool(of + ws.at_of.recent_settings_tag_sys_warn_if_no_capture, value == "TRUE") }
+        "gui.search_in" => { c.set_u32(of + ws.at_of.recent_settings_tag_gui_search_in, match value { "PACKET_DETAILS" => ws.at_of.SEARCH_IN_PACKET_DETAILS, "PACKET_BYTES" => ws.at_of.SEARCH_IN_PACKET_BYTES, _ => ws.at_of.SEARCH_IN_PACKET_LIST }) }
+        "gui.search_char_set" => { c.set_u32(of + ws.at_of.recent_settings_tag_gui_search_char_set, match value { "NARROW" => ws.at_of.SEARCH_CHAR_SET_NARROW, "WIDE" => ws.at_of.SEARCH_CHAR_SET_WIDE, _ => ws.at_of.SEARCH_CHAR_SET_NARROW_AND_WIDE }) }
+        "gui.search_case_sensitive" => { c.set_bool(of + ws.at_of.recent_settings_tag_gui_search_case_sensitive, value == "TRUE" || value == "true") }
+        "gui.search_reverse_dir" => { c.set_bool(of + ws.at_of.recent_settings_tag_gui_search_reverse_dir, value == "TRUE" || value == "true") }
+        "gui.search_multiple_occurs" => { c.set_bool(of + ws.at_of.recent_settings_tag_gui_search_multiple_occurs, value == "TRUE" || value == "true") }
+        "gui.search_type" => { c.set_u32(of + ws.at_of.recent_settings_tag_gui_search_type, match value { "HEX_VALUE" => ws.at_of.SEARCH_TYPE_HEX_VALUE, "STRING" => ws.at_of.SEARCH_TYPE_STRING, "REGEX" => ws.at_of.SEARCH_TYPE_REGEX, _ => ws.at_of.SEARCH_TYPE_DISPLAY_FILTER }) }
+        "gui.theme_name" => {
+            let at = of + ws.at_of.recent_settings_tag_gui_theme_name
+            c.g_free(c.u32(at))?
+            let p = give_text(mut c, value)
+            c.set_u32(at, c.g_strdup(p)?)
+            c.free(p)
+        }
+        "gui.interface_toolbar_show" => {
+            let at = of + ws.at_of.recent_settings_tag_interface_toolbars
+            c.prefs_clear_string_list(c.u32(at))?
+            let p = give_text(mut c, value)
+            c.set_u32(at, if value.is_empty() { 0 } else { c.prefs_get_string_list(p)? })
+            c.free(p)
+        }
+        _ => { if !name.starts_with("gui.geom.") { return false }; keep_size(mut c, name[9..name.len()], value)? }
+    }
+    true
+}
+
+priv fn signed_number(text: str) -> i32 { if text.starts_with("-") { 0 - (std.num.parse_u64(text[1..text.len()]) ?? 0u64).to_i32() } else { (std.num.parse_u64(text) ?? 0u64).to_i32() } }
+
+/// `value`: width, height, and perhaps x and y. What Wireshark keeps of the same window besides stays.
+priv fn keep_size(mut c: rt.Cx, name: str, value: str) needs { rt.World } fails { rt.Thrown } {
+    let w = value.split(" ")
+    if w.len() < 2 { return }
+    let fp = c.enter(48)?
+    for k in 0..12u32 { c.set_u32(fp + 4 * k, 0) }
+    let p = give_text(mut c, name)
+    let _ = c.window_geom_load(p, fp)?
+    c.set_u32(fp + ws.at_of.window_geometry_t_key, 0)
+    c.set_bool(fp + ws.at_of.window_geometry_t_set_size, true)
+    c.set_i32(fp + ws.at_of.window_geometry_t_width, signed_number(w[0]))
+    c.set_i32(fp + ws.at_of.window_geometry_t_height, signed_number(w[1]))
+    if w.len() > 3 {
+        c.set_bool(fp + ws.at_of.window_geometry_t_set_pos, true)
+        c.set_i32(fp + ws.at_of.window_geometry_t_x, signed_number(w[2]))
+        c.set_i32(fp + ws.at_of.window_geometry_t_y, signed_number(w[3]))
+    }
+    c.window_geom_save(p, fp)?
+    c.free(p)
+    c.leave(fp)
+}

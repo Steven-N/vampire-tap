@@ -1,0 +1,142 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The headings of the packet list: click sorts, drag moves, the edge resizes.
+
+namespace vamptap
+
+priv const GRIP: f32 = 7.0
+
+/// The foot says how wide a column is as long as the button is down.
+pub const WIDTH: str = "Width: "
+priv fn App.say_width(mut s: App, k: u64) { if k < s.cols.len() { s.say("$WIDTH${std.f32.round(s.cols[k].width).to_u64()}") } }
+
+pub enum HeadAct {
+    /// A heading was pressed, moved or let go. `x` counts in the list.
+    Press { k: u64, x: f32 }
+    Drag { x: f32 }
+    Drop
+    /// The edge of a column.
+    Edge { k: u64 }
+    Width { k: u64, w: f32 }
+    /// As wide as the text on the screen.
+    Fit { k: u64 }
+    Menu { k: u64, x: f32, y: f32 }
+}
+
+pub fn App.head(mut s: App, d: [u8], move act: HeadAct) {
+    match move act {
+        .Press { k, x } => { s.grab = GRAB_HEAD; s.carried = .Some(Carried { k, from: x, x, moved: false }); s.say_width(k) }
+        .Drag { x } => { if s.carried is .Some(c) { s.carried = .Some(Carried { k: c.k, from: c.from, x, moved: c.moved || (x - c.from).abs() > 5.0 }) } }
+        .Drop => {
+            if s.carried is .Some(c) { if c.moved { s.drop_column(s.panes().list_w, c.k, c.x) } else { s.sort_by(d, c.k) } }
+            s.carried = .None
+            s.grab = GRAB_NONE
+            if s.word.starts_with(WIDTH) { s.word = "" }
+            s.cursor = .Default
+        }
+        .Edge { k } => { s.grab = GRAB_COLUMN; s.sizing = .Some(k); s.say_width(k) }
+        .Width { k, w } => { s.cols[k].width = fclamp(w / s.look.zoom, COL_MIN, 2000.0); s.cols[k].by_hand = true; s.settle(); s.say_width(k) }
+        .Fit { k } => { s.want_fit.push(k); s.grab = GRAB_NONE; s.sizing = .None }
+        .Menu { k, x, y } => { s.want_menu = .Some((.Header { k }, x, y)) }
+    }
+}
+
+/// Sorts by a column, and every other time the other way round. As in the file: by the number.
+pub fn App.sort_by(mut s: App, d: [u8], k: u64) {
+    if !s.opt.sortable { return }
+    let id = s.cols[k].id.clone()
+    let cell = s.cols[k].cell.to_u16()
+    let own = s.cols[k].own
+    let next: Option<(str, bool)> = if s.order is .Some(o) && o.0 == id { .Some((id, !o.1)) } else { .Some((id, false)) }
+    let down = if next is .Some(n) { n.1 } else { false }
+    if s.lib {
+        s.order = next
+        s.asks.push(.Order { column: if s.order is .None { .None } else { .Some(cell) }, down })
+        return
+    }
+    // Without the library: what is in memory anyway.
+    if !(own == OWN_NUMBER || own == OWN_TIME || own == OWN_LENGTH) { s.say("Sorting by ${s.cols[k].title} needs Wireshark's library, which is still starting."); return }
+    s.order = next
+    let keys: Vec<(u64, u32)> = []
+    if s.cap is .Some(c) {
+        for i in s.picks { let p = c.pkt(i.to_u64()); keys.push((if s.order is .None || own == OWN_NUMBER { i.to_u64() } else if own == OWN_TIME { p.ts } else { p.len.to_u64() }, i)) }
+    }
+    if s.order is .None { down = false }
+    std.sort.sort_by_key(mut keys, |x| -> u64 { if down { 0xFFFFFFFFFFFFFFFFu64 - x.0 } else { x.0 } })
+    let picks: Vec<u32> = Vec.with_capacity(keys.len())
+    for x in keys { picks.push(x.1) }
+    s.show_picks(d, move picks, true)
+}
+
+priv fn draw_heads(s: App, l: Look, p: Panes, mut v: ui.View<Act>) {
+    let spots = s.spots(p.list_w)
+    v.row("heads", ui.Box { w: .Fixed(p.list_w + p.strip_w), h: .Fixed(HEAD_H), style: v.style(ui.Style { bg: .Some(l.head), clip_children: true }) }) { mut v =>
+        fill(mut v, 0.0, HEAD_H - 1.0, p.list_w + p.strip_w, 1.0, l.line, 0.0)
+        // Columns that stand still are in a box of their own, so that the others pass below them.
+        let still = s.still_w()
+        if still > 0.0 {
+            v.row("still", ui.Box { w: .Fixed(still), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => draw_titles(s, l, spots, true, 0.0, mut v) }
+        }
+        v.row("rest", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => draw_titles(s, l, spots, false, still, mut v) }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        // Which column, and whether its right edge.
+        let over: Option<ColumnAt> = .None
+        let edge: Option<ColumnAt> = .None
+        for c in spots {
+            if !c.still && e.x < s.still_w() { continue }
+            if e.x >= c.x && e.x < c.x + c.w { over = .Some(c) }
+            if (e.x - (c.x + c.w)).abs() < GRIP / 2.0 + 0.5 && edge is .None { edge = .Some(c) }
+        }
+        match e.kind {
+            .Down { button, clicks } => {
+                if button is .Right { return if over is .Some(c) { .Send(.Head { act: .Menu { k: c.k, x: e.rect.x + e.x, y: e.rect.y + e.y } }) } else { .Take } }
+                if !(button is .Left) { return .Pass }
+                if edge is .Some(c) { return .Send(.Head { act: if clicks == 2u32 { HeadAct.Fit { k: c.k } } else { HeadAct.Edge { k: c.k } } }) }
+                if over is .Some(c) { .Send(.Head { act: .Press { k: c.k, x: e.x } }) } else { .Take }
+            }
+            .Move => {
+                if s.grab == GRAB_HEAD { return .Send(.Head { act: .Drag { x: e.x } }) }
+                if s.grab == GRAB_COLUMN && s.sizing is .Some(k) { for c in spots { if c.k == k { return .Send(.Head { act: .Width { k, w: e.x - c.x } }) } }; return .Take }
+                let want: ui.PointerCursor = if edge is .Some(_) { .ResizeEW } else { .Default }
+                if s.grab == GRAB_NONE && s.cursor != want { .Send(.Point { cursor: want }) } else { .Pass }
+            }
+            .Up { .. } | .Cancel => if s.grab == GRAB_HEAD { .Send(.Head { act: .Drop }) } else { .Send(.Grab { what: GRAB_NONE }) }
+            .Leave => if s.grab == GRAB_NONE && s.cursor != .Default { .Send(.Point { cursor: .Default }) } else { .Pass }
+            .Wheel { dx, precise, .. } => if dx != 0.0 { .Send(.Slide { by: if precise { dx } else { dx * 40.0 } }) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_titles(s: App, l: Look, spots: Vec<ColumnAt>, still: bool, from: f32, mut v: ui.View<Act>) {
+    let font = face(11.5, ui.FACE_SEMIBOLD)
+    for c in spots {
+        if c.still != still { continue }
+        let x = c.x - from
+        let col = s.cols[c.k]
+        let held = if s.carried is .Some(m) { m.moved && m.k == c.k } else { false }
+        let ink = if held { l.accent } else { l.soft }
+        let sorted: Option<bool> = if s.order is .Some(o) && o.0 == col.id { .Some(o.1) } else { .None }
+        let lead: f32 = if sorted is .Some(_) && !(col.align is .Left) { 4.0 } else { 10.0 }
+        let room = c.w - lead - 7.0 - (if sorted is .Some(_) { 12.0 } else { 0.0 })
+        let shape = ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, match col.align { .Left => .Left, .Center => .Center, .Right => .Right })
+        write(mut v, col.title, x + lead, room, 16.0, shape, if sorted is .Some(_) { l.text } else { ink })
+        if sorted is .Some(down) {
+            // Right behind the title, as the eye looks for it there.
+            let wide = fmin(v.measure_text(col.title, font), room)
+            let at = if col.align is .Left { x + 10.0 + wide + 5.0 } else { x + c.w - 15.0 }
+            let up: f32 = if down { 1.0 } else { -1.0 }
+            v.tris([tri(at, 13.0 - 2.5 * up, at + 7.0, 13.0 - 2.5 * up, at + 3.5, 13.0 + 2.5 * up, l.accent)])
+        }
+        fill(mut v, x + c.w - 4.0, 7.0, 1.0, HEAD_H - 14.0, if s.sizing is .Some(k) && k == c.k { l.accent } else { l.line }, 0.0)
+    }
+    // Where a heading would go, and a sign that it is on its way.
+    if s.carried is .Some(m) && m.moved && s.cols[m.k].frozen == still {
+        let at: f32 = 0.0
+        let end = true
+        for c in spots { if c.still == still { if m.x < c.x + c.w / 2.0 { at = c.x; end = false; break }; at = c.x + c.w } }
+        fill(mut v, at - from - (if end { 3.0 } else { 1.0 }), 0.0, 2.0, HEAD_H, l.accent, 1.0)
+    }
+}

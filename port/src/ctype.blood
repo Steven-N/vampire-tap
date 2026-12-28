@@ -1,0 +1,545 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// C types: read from the way clang writes them, and laid out for 32-bit pointers
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum Shape { Void, Bool, Int, Float, Ptr, Arr, Rec, Fun, Bad }
+
+@derive(Copy)
+pub struct Ty {
+    shape: Shape
+    size: u32
+    align: u32
+    signed: bool
+    /// What a pointer points at, an array holds, a function returns; the number of a record.
+    of: u32
+    count: u32
+    /// The parameters of a function, in `Types.params`.
+    first: u32
+    variadic: bool
+}
+
+@derive(Copy)
+pub struct Member { id: u64, name: Span, ty: u32, off: u32, bit: u32, width: u32, is_bits: bool, anon: bool }
+
+pub struct Rec { name: str, id: u64, node: u32, is_union: bool, done: bool, busy: bool, size: u32, align: u32, members: Vec<Member> }
+
+pub struct Types {
+    all: Vec<Ty>
+    params: Vec<u32>
+    recs: Vec<Rec>
+    known: Map<str, u32>
+    typedefs: Map<str, u32>
+    tags: Map<str, u32>
+    rec_of: Map<u64, u32>
+    enum_of: Map<u64, u32>
+    field_of: Map<u64, (u32, u32)>
+    /// The unnamed record written just before the declaration that is being read. Its place is not
+    /// always how clang names it: a file made by another tool may claim lines of its source.
+    spare: u32
+    /// Places in the source with more than one unnamed record: a macro wrote them.
+    shared: Set<str>
+    /// Names that a function gave another meaning: whether a typedef, the name, and what it was.
+    hidden: Vec<(bool, str, u32)>
+    /// What was read and cannot be translated.
+    odd: Vec<str>
+}
+
+pub const T_VOID: u32 = 0u32
+pub const T_BOOL: u32 = 1u32
+pub const T_I8: u32 = 2u32
+pub const T_U8: u32 = 3u32
+pub const T_I16: u32 = 4u32
+pub const T_U16: u32 = 5u32
+pub const T_I32: u32 = 6u32
+pub const T_U32: u32 = 7u32
+pub const T_I64: u32 = 8u32
+pub const T_U64: u32 = 9u32
+pub const T_F32: u32 = 10u32
+pub const T_F64: u32 = 11u32
+pub const T_BAD: u32 = 12u32
+
+priv fn plain(shape: Shape, size: u32, signed: bool) -> Ty {
+    Ty { shape, size, align: if size == 0u32 { 1u32 } else { size }, signed, of: 0u32, count: 0u32, first: 0u32, variadic: false }
+}
+
+pub fn Types.new() -> Types {
+    let all: Vec<Ty> = [
+        plain(.Void, 1u32, false), plain(.Bool, 1u32, false), plain(.Int, 1u32, true), plain(.Int, 1u32, false),
+        plain(.Int, 2u32, true), plain(.Int, 2u32, false), plain(.Int, 4u32, true), plain(.Int, 4u32, false),
+        plain(.Int, 8u32, true), plain(.Int, 8u32, false), plain(.Float, 4u32, true), plain(.Float, 8u32, true), plain(.Bad, 0u32, false),
+    ]
+    Types {
+        all: move all, params: Vec.new<u32>(), recs: Vec.new<Rec>(), known: Map.new<str, u32>(), typedefs: Map.new<str, u32>(),
+        tags: Map.new<str, u32>(), rec_of: Map.new<u64, u32>(), enum_of: Map.new<u64, u32>(), field_of: Map.new<u64, (u32, u32)>(), spare: T_BAD, shared: Set.new<str>(), hidden: [], odd: [],
+    }
+}
+
+@inline pub fn Types.at(t: Types, i: u32) -> Ty { t.all[i.to_u64()] }
+
+pub fn Types.add(mut t: Types, x: Ty) -> u32 { t.all.push(x); (t.all.len() - 1u64).to_u32() }
+
+pub fn Types.ptr_to(mut t: Types, of: u32) -> u32 {
+    t.add(Ty { shape: .Ptr, size: 4u32, align: 4u32, signed: false, of, count: 0u32, first: 0u32, variadic: false })
+}
+
+priv fn Types.array_of(mut t: Types, of: u32, count: u32) -> u32 {
+    t.add(Ty { shape: .Arr, size: 0u32, align: 1u32, signed: false, of, count, first: 0u32, variadic: false })
+}
+
+/// The name of the Blood type that holds a value of this C type.
+pub fn Types.blood(t: Types, i: u32) -> str {
+    let x = t.at(i)
+    match x.shape {
+        .Bool => "bool"
+        .Int => {
+            if x.size == 1u32 { if x.signed { "i8" } else { "u8" } }
+            else if x.size == 2u32 { if x.signed { "i16" } else { "u16" } }
+            else if x.size == 8u32 { if x.signed { "i64" } else { "u64" } }
+            else if x.signed { "i32" } else { "u32" }
+        }
+        .Float => if x.size == 4u32 { "f32" } else { "f64" }
+        .Void => "()"
+        _ => "u32"
+    }
+}
+
+pub fn Types.is_scalar(t: Types, i: u32) -> bool {
+    match t.at(i).shape { .Bool | .Int | .Float | .Ptr => true, _ => false }
+}
+
+// ---------------------------------------------------------------------------
+// Reading types
+// ---------------------------------------------------------------------------
+
+/// Where the reader of a type stands.
+priv struct Rd { s: Vec<u8>, p: u64 }
+
+priv fn Rd.ws(mut r: Rd) { while r.p < r.s.len() && r.s[r.p] == ' ' { r.p += 1u64 } }
+priv fn Rd.peek(r: Rd) -> u8 { if r.p < r.s.len() { r.s[r.p] } else { 0u8 } }
+pub fn is_word(ch: u8) -> bool { ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '$' }
+
+/// The next word, or an empty one before anything else.
+priv fn Rd.word(mut r: Rd) -> str {
+    r.ws()
+    let from = r.p
+    while r.p < r.s.len() && is_word(r.s[r.p]) { r.p += 1u64 }
+    std.text.from_utf8_lossy(r.s.view_of()[from..r.p])
+}
+
+priv fn Rd.eat(mut r: Rd, ch: u8) -> bool {
+    r.ws()
+    if r.peek() != ch { return false }
+    r.p += 1u64
+    true
+}
+
+/// The type that clang writes as `s`.
+pub fn Types.read(mut t: Types, s: str) -> u32 {
+    if t.known.lookup(s) is .Some(v) { return v }
+    let r = Rd { s: std.bytes.of_str(s), p: 0u64 }
+    let v = t.read_type(mut r)
+    if v != T_BAD && !(t.shared.len() > 0u64 && s.contains(" at ")) { t.known.insert(s.clone(), v) }
+    v
+}
+
+/// An unnamed record or enum is known by where it stands.
+pub fn Types.found_at(mut t: Types, place: str, ty: u32) {
+    if (t.tags.lookup("@$place") ?? ty) != ty { t.shared.insert(place.clone()); t.known = Map.new<str, u32>() }
+    t.tags.insert("@$place", ty)
+}
+
+priv fn is_qualifier(w: str) -> bool {
+    w == "const" || w == "volatile" || w == "restrict" || w == "__restrict" || w == "_Nonnull" || w == "_Nullable" || w == "register" || w == "static" || w == "_Noreturn"
+}
+
+priv fn Types.read_type(mut t: Types, mut r: Rd) -> u32 {
+    let base = t.read_base(mut r)
+    t.read_declarator(mut r, base)
+}
+
+/// Past a part in parentheses.
+priv fn Rd.skip(mut r: Rd) {
+    let depth: u64 = 0u64
+    while r.p < r.s.len() {
+        if r.s[r.p] == '(' { depth += 1u64 }
+        if r.s[r.p] == ')' { depth -= 1u64 }
+        r.p += 1u64
+        if depth == 0u64 { break }
+    }
+}
+
+/// `(unnamed struct at FILE:LINE:COL)`, after `struct `: the place names the record.
+priv fn Rd.unnamed(mut r: Rd) -> str {
+    let from = r.p
+    let depth: u64 = 0u64
+    while r.p < r.s.len() {
+        let ch = r.s[r.p]
+        r.p += 1u64
+        if ch == '(' { depth += 1u64 }
+        if ch == ')' { depth -= 1u64; if depth == 0u64 { break } }
+    }
+    let all = std.text.from_utf8_lossy(r.s.view_of()[from..r.p])
+    let at = all.find(" at ") catch { NotFound => { return all } }
+    all[at + 4u64..all.len() - 1u64].clone()
+}
+
+priv fn Types.read_base(mut t: Types, mut r: Rd) -> u32 {
+    let longs: u32 = 0u32
+    let short = false
+    let sign: u32 = 0u32
+    let is_char = false
+    let is_int = false
+    let got = T_BAD
+    while true {
+        r.ws()
+        let mark = r.p
+        let w = r.word()
+        if w.is_empty() { break }
+        if is_qualifier(w) { continue }
+        if w == "unsigned" { sign = 1u32; continue }
+        if w == "signed" { sign = 2u32; continue }
+        if w == "long" { longs += 1u32; continue }
+        if w == "short" { short = true; continue }
+        if w == "int" { is_int = true; continue }
+        if w == "char" { is_char = true; continue }
+        if w == "void" { got = T_VOID; continue }
+        if w == "_Bool" || w == "bool" { got = T_BOOL; continue }
+        if w == "float" { got = T_F32; continue }
+        if w == "double" { got = T_F64; continue }
+        // Nothing here can count with 128 bits.
+        if w == "__int128" { t.odd.push("integer of 128 bits"); return T_BAD }
+        if w == "nullptr_t" { got = t.ptr_to(T_VOID); continue }
+        if w == "struct" || w == "union" || w == "enum" {
+            r.ws()
+            // clang may name the record around it: `union outer::(anonymous at ..)`
+            let mark = r.p
+            let _ = r.word()
+            while r.p + 1u64 < r.s.len() && r.s[r.p] == ':' && r.s[r.p + 1u64] == ':' { r.p += 2u64; mark = r.p; let _ = r.word() }
+            r.p = mark
+            if r.peek() == '(' {
+                let place = r.unnamed()
+                got = t.tags.lookup("@$place") ?? T_BAD
+                if t.shared.contains(place) && t.spare != T_BAD { got = t.spare }
+                if got == T_BAD && t.spare != T_BAD { got = t.spare; t.tags.insert("@$place", got) }
+            } else {
+                let name = r.word()
+                got = t.tag(w == "enum", name)
+            }
+            continue
+        }
+        if got != T_BAD || longs > 0u32 || short || sign != 0u32 || is_char || is_int { r.p = mark; break }
+        if w == "__attribute__" { r.ws(); r.skip(); continue }
+        if w == "_Atomic" { if r.eat('(') { got = t.read_type(mut r); let _ = r.eat(')') }; continue }
+        if w == "typeof" || w == "__typeof__" {
+            if r.eat('(') { got = t.read_type(mut r); let _ = r.eat(')') }
+            continue
+        }
+        got = t.typedefs.lookup(w) ?? builtin_type(w)
+        if got == T_BAD { return T_BAD }
+    }
+    if longs > 0u32 && got == T_F64 { return T_F64 }
+    if longs >= 2u32 { return if sign == 1u32 { T_U64 } else { T_I64 } }
+    if short { return if sign == 1u32 { T_U16 } else { T_I16 } }
+    if is_char { return if sign == 1u32 { T_U8 } else { T_I8 } }
+    if longs == 1u32 || is_int || sign != 0u32 { return if sign == 1u32 { T_U32 } else { T_I32 } }
+    got
+}
+
+priv fn builtin_type(w: str) -> u32 {
+    if w == "__builtin_va_list" || w == "__va_list_tag" { return T_U32 }
+    if w == "wchar_t" || w == "char32_t" { return T_I32 }
+    if w == "char16_t" { return T_U16 }
+    T_BAD
+}
+
+/// A record or enum by its tag; a record that has not been defined yet gets a place for later.
+pub fn Types.tag(mut t: Types, is_enum: bool, name: str) -> u32 {
+    if t.tags.lookup(name) is .Some(v) { return v }
+    if is_enum { return T_U32 }
+    let v = t.new_record(name)
+    t.tags.insert(name.clone(), v)
+    v
+}
+
+/// Gives a typedef's name or a tag its meaning. An older one comes back with `forget`.
+pub fn Types.mean(mut t: Types, is_typedef: bool, name: str, ty: u32) {
+    let old = (if is_typedef { t.typedefs.lookup(name) } else { t.tags.lookup(name) }) ?? T_BAD
+    if old == ty { return }
+    if is_typedef { t.typedefs.insert(name.clone(), ty) } else { t.tags.insert(name.clone(), ty) }
+    if old == T_BAD { return }
+    t.hidden.push((is_typedef, name.clone(), old))
+    // the types read so far may contain the name
+    t.known = Map.new<str, u32>()
+}
+
+/// Leaves a block or function: what its names hid since `hidden` had length `mark` is seen again.
+pub fn Types.forget(mut t: Types, mark: u64) {
+    if t.hidden.len() <= mark { return }
+    while t.hidden.len() > mark {
+        let (is_typedef, name, old) = t.hidden.pop() catch { NotFound => { break } }
+        if is_typedef { t.typedefs.insert(name, old) } else { t.tags.insert(name, old) }
+    }
+    t.known = Map.new<str, u32>()
+}
+
+pub fn Types.new_record(mut t: Types, name: str) -> u32 {
+    t.recs.push(Rec { name: name.clone(), id: 0u64, node: 0u32, is_union: false, done: false, busy: false, size: 0u32, align: 1u32, members: Vec.new<Member>() })
+    let k = (t.recs.len() - 1u64).to_u32()
+    t.add(Ty { shape: .Rec, size: 0u32, align: 1u32, signed: false, of: k, count: 0u32, first: 0u32, variadic: false })
+}
+
+/// What follows the base type: pointers, arrays, parameter lists, and parentheses around a part.
+priv fn Types.read_declarator(mut t: Types, mut r: Rd, base: u32) -> u32 {
+    let ty = base
+    while true {
+        r.ws()
+        let ch = r.peek()
+        if ch == '*' || ch == '^' { r.p += 1u64; ty = t.ptr_to(ty); continue }
+        if is_word(ch) {
+            let mark = r.p
+            let w = r.word()
+            if is_qualifier(w) { continue }
+            r.p = mark
+            break
+        }
+        break
+    }
+    r.ws()
+    if r.peek() == '(' {
+        // either `(*)(params)`, a declarator in parentheses, or `(params)` of a function
+        let q = r.p + 1u64
+        while q < r.s.len() && r.s[q] == ' ' { q += 1u64 }
+        let n = if q < r.s.len() { r.s[q] } else { 0u8 }
+        if n == '*' || n == '^' || n == '[' || n == '(' {
+            // skip the inner part, read the suffix first, then the inner part around it
+            let inner = r.p + 1u64
+            let depth: u64 = 0u64
+            while r.p < r.s.len() {
+                if r.s[r.p] == '(' { depth += 1u64 }
+                if r.s[r.p] == ')' { depth -= 1u64; if depth == 0u64 { break } }
+                r.p += 1u64
+            }
+            r.p += 1u64
+            let whole = t.read_suffix(mut r, ty)
+            let after = r.p
+            r.p = inner
+            let out = t.read_declarator(mut r, whole)
+            r.p = after
+            return out
+        }
+    }
+    t.read_suffix(mut r, ty)
+}
+
+priv fn Types.read_suffix(mut t: Types, mut r: Rd, ty: u32) -> u32 {
+    r.ws()
+    if r.peek() == '[' {
+        r.p += 1u64
+        let n: u32 = 0u32
+        let from = r.p
+        let known = true
+        while r.p < r.s.len() && r.s[r.p] != ']' {
+            let ch = r.s[r.p]
+            if ch >= '0' && ch <= '9' { n = n * 10u32 + (ch - '0').to_u32() } else if ch != ' ' { known = false }
+            r.p += 1u64
+        }
+        // A size that is only known when the program runs.
+        let size = std.text.from_utf8_lossy(r.s.view_of()[from..r.p])
+        if !known && !size.starts_with("static ") { t.odd.push("array of a size that is no number: [$size]") }
+        r.p += 1u64
+        let of = t.read_suffix(mut r, ty)
+        return t.array_of(of, n)
+    }
+    if r.peek() == '(' {
+        r.p += 1u64
+        let list: Vec<u32> = []
+        let variadic = false
+        while true {
+            r.ws()
+            if r.eat(')') { break }
+            if r.peek() == '.' { variadic = true; r.p += 3u64; continue }
+            if r.eat(',') { continue }
+            let from = r.p
+            let p = t.read_type(mut r)
+            if r.p == from { return T_BAD }
+            if p == T_BAD { return T_BAD }
+            if t.at(p).shape != .Void || t.at(p).size != 1u32 { list.push(p) } else if p != T_VOID { list.push(p) }
+        }
+        // attributes and qualifiers after the list
+        while true {
+            r.ws()
+            let mark = r.p
+            let w = r.word()
+            if w == "__attribute__" {
+                r.ws()
+                r.skip()
+                continue
+            }
+            if is_qualifier(w) { continue }
+            r.p = mark
+            break
+        }
+        let first = t.params.len().to_u32()
+        let count = list.len().to_u32()
+        for x in list { t.params.push(x) }
+        return t.add(Ty { shape: .Fun, size: 1u32, align: 1u32, signed: false, of: ty, count, first, variadic })
+    }
+    ty
+}
+
+// ---------------------------------------------------------------------------
+// Sizes
+// ---------------------------------------------------------------------------
+
+pub fn Types.size(mut t: Types, g: Tree, i: u32) -> u32 {
+    let x = t.at(i)
+    match x.shape {
+        .Arr => t.size(g, x.of) * x.count
+        .Rec => { t.lay_out(g, x.of); t.recs[x.of.to_u64()].size }
+        _ => x.size
+    }
+}
+
+pub fn Types.alignment(mut t: Types, g: Tree, i: u32) -> u32 {
+    let x = t.at(i)
+    match x.shape {
+        .Arr => t.alignment(g, x.of)
+        .Rec => { t.lay_out(g, x.of); t.recs[x.of.to_u64()].align }
+        _ => x.align
+    }
+}
+
+pub fn round_up(n: u32, a: u32) -> u32 { if a <= 1u32 { n } else { (n + a - 1u32) / a * a } }
+
+/// Works out where each member of a record is, as the Itanium C++ ABI does for 32-bit targets.
+pub fn Types.lay_out(mut t: Types, g: Tree, rec: u32) {
+    let k = rec.to_u64()
+    if t.recs[k].done || t.recs[k].busy || t.recs[k].node == 0u32 { return }
+    t.recs[k].busy = true
+    let node = g.at(t.recs[k].node)
+    let is_union = t.recs[k].is_union
+    let packed = false
+    let forced: u32 = 1u32
+    let limit: u32 = 0u32
+    let ch = node.child
+    while ch != 0u32 {
+        let x = g.at(ch)
+        if x.kind == .Packed { packed = true }
+        if x.kind == .Aligned { let a = attribute_value(g, ch); if a > forced { forced = a } }
+        if x.kind == .MaxAlign { limit = 1u32 }
+        ch = x.next
+    }
+    let align: u32 = 1u32
+    let bits: u64 = 0u64
+    let size: u64 = 0u64
+    let out: Vec<Member> = []
+    ch = node.child
+    let pending: u32 = 0u32
+    while ch != 0u32 {
+        let x = g.at(ch)
+        let here = ch
+        ch = x.next
+        if x.kind == .Record && x.has(F_COMPLETE) { pending = t.rec_of.lookup(x.id) ?? 0u32; continue }
+        if x.kind != .Field { continue }
+        let spare = t.spare
+        t.spare = if pending != 0u32 { pending } else { T_BAD }
+        let ty = t.read_of(g, x.ty, x.dty)
+        t.spare = spare
+        // the type of an unnamed struct or union is the record written just before it
+        if ty == T_BAD && pending != 0u32 { ty = pending }
+        let fsize = t.size(g, ty)
+        let falign = t.alignment(g, ty)
+        let own = false
+        let a = x.child
+        while a != 0u32 {
+            let q = g.at(a)
+            if q.kind == .Packed { own = true }
+            a = q.next
+        }
+        if packed || own { falign = 1u32 }
+        a = x.child
+        while a != 0u32 {
+            let q = g.at(a)
+            if q.kind == .Aligned { let v = attribute_value(g, a); if v > falign { falign = v } }
+            a = q.next
+        }
+        if limit != 0u32 && falign > limit { falign = limit }
+        let _ = here
+        if x.has(F_BITFIELD) {
+            let width = first_number(g, x.child).to_u32()
+            let unit = fsize * 8u32
+            if is_union { bits = 0u64 }
+            if width == 0u32 {
+                bits = (bits + unit.to_u64() - 1u64) / unit.to_u64() * unit.to_u64()
+                if !is_union { size = bits / 8u64 }
+                continue
+            }
+            if !(packed || own) {
+                let start = bits / unit.to_u64()
+                let end = (bits + width.to_u64() - 1u64) / unit.to_u64()
+                if start != end { bits = end * unit.to_u64() }
+                if falign > align { align = falign }
+            }
+            // the unit that is read and written holds the whole field
+            let off = (bits / unit.to_u64() * fsize.to_u64()).to_u32()
+            let bit = (bits % unit.to_u64()).to_u32()
+            if bit + width > unit { off = (bits / 8u64).to_u32(); bit = (bits % 8u64).to_u32() }
+            out.push(Member { id: x.id, name: x.name, ty, off, bit, width, is_bits: true, anon: false })
+            bits += width.to_u64()
+            let top = (bits + 7u64) / 8u64
+            if is_union { if top > size { size = top } } else { size = top }
+            continue
+        }
+        if falign > align { align = falign }
+        let off = if is_union { 0u64 } else { round_up(((bits + 7u64) / 8u64).to_u32(), falign).to_u64() }
+        out.push(Member { id: x.id, name: x.name, ty, off: off.to_u32(), bit: 0u32, width: 0u32, is_bits: false, anon: x.name.len == 0u32 })
+        if is_union { if fsize.to_u64() > size { size = fsize.to_u64() } } else { size = off + fsize.to_u64(); bits = size * 8u64 }
+    }
+    if forced > align { align = forced }
+    for i in 0u64..out.len() { t.field_of.insert(out[i].id, (rec, i.to_u32())) }
+    t.recs[k].align = align
+    t.recs[k].size = round_up(size.to_u32(), align)
+    t.recs[k].members = move out
+    t.recs[k].done = true
+    t.recs[k].busy = false
+}
+
+/// The type as written, or when its typedef is unknown, as clang resolved it.
+pub fn Types.read_of(mut t: Types, g: Tree, ty: Span, dty: Span) -> u32 {
+    if ty.len == 0u32 { return T_BAD }
+    let a = t.read(g.text(ty))
+    if a != T_BAD || dty.len == 0u32 { return a }
+    t.read(g.text(dty))
+}
+
+/// The number in the first constant below a node.
+pub fn first_number(g: Tree, n: u32) -> i64 {
+    let k = n
+    while k != 0u32 {
+        let x = g.at(k)
+        if (x.kind == .Const || x.kind == .Int) && x.val.len > 0u32 { return number_in(g.raw(x.val)) }
+        if x.child != 0u32 { let v = first_number(g, x.child); if v != 0i64 { return v } }
+        k = x.next
+    }
+    0i64
+}
+
+priv fn attribute_value(g: Tree, n: u32) -> u32 {
+    let v = first_number(g, g.at(n).child).to_u32()
+    if v == 0u32 { 8u32 } else { v }
+}
+
+pub fn number_in(s: [u8]) -> i64 {
+    let i: u64 = 0u64
+    let minus = s.len() > 0u64 && s[0] == '-'
+    if minus { i = 1u64 }
+    let v: u64 = 0u64
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { v = v.wrapping_mul(10u64).wrapping_add((s[i] - '0').to_u64()); i += 1u64 }
+    if minus { 0i64.wrapping_sub(v.to_i64()) } else { v.to_i64() }
+}

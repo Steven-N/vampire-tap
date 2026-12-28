@@ -1,0 +1,283 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// string.h: text that ends with a zero byte
+// ============================================================================
+//
+// A text that runs into the end of the memory ends there.
+
+priv const STRTOK_AT: u32 = 0x1010u32
+priv const ONES: u64 = 0x0101010101010101u64
+priv const HIGHS: u64 = 0x8080808080808080u64
+
+/// The address of the zero that ends the text at `p`. First 8-byte word inline, remainder out-of-line.
+@inline @overflow(wrap) priv fn text_end(c: Cx, p: u32) -> u32 {
+    let m = c.all()
+    let v = m.load_u64_le(p.to_u64())
+    let zero = (v - ONES) & ~v & HIGHS
+    if zero != 0u64 { return p + (zero.trailing_zeros() >> 3u64).to_u32() }
+    text_end_slow(m, p + 8u32)
+}
+@inline(never) @overflow(wrap) priv fn text_end_slow(m: [u8], at0: u32) -> u32 {
+    let at = at0
+    while at - at0 < 56u32 {
+        let v = m.load_u64_le(at.to_u64())
+        let zero = (v - ONES) & ~v & HIGHS
+        if zero != 0u64 { return at + (zero.trailing_zeros() >> 3u64).to_u32() }
+        at = at + 8u32
+    }
+    std.bytes.find_byte(m, at.to_u64(), MEMORY, 0u8).to_u32()
+}
+@inline @overflow(wrap) priv fn text_len(c: Cx, p: u32) -> u32 { text_end(c, p) - p }
+
+/// The text at `p`, to give to something outside.
+@overflow(wrap) priv fn text(c: Cx, p: u32) -> [u8] from { c } {
+    let from = p.to_u64()
+    if from >= c.m.len() { return c.m[0u64..0u64] }
+    c.m[from..text_end(c, p).to_u64()]
+}
+
+@inline pub fn Cx.strlen(mut c: Cx, s: u32) -> u32 { text_len(c, s) }
+
+@overflow(wrap)
+pub fn Cx.strnlen(mut c: Cx, s: u32, n: u32) -> u32 {
+    let end = c.memchr(s, 0i32, n)
+    if end == 0u32 { n } else { end - s }
+}
+
+@overflow(wrap)
+pub fn Cx.strcpy(mut c: Cx, to: u32, from: u32) -> u32 { c.stpcpy(to, from); to }
+
+@overflow(wrap)
+pub fn Cx.stpcpy(mut c: Cx, to: u32, from: u32) -> u32 {
+    let n = text_len(c, from)
+    copy(mut c, to, from, n)
+    c.set_u8(to + n, 0u8)
+    to + n
+}
+
+@overflow(wrap)
+pub fn Cx.stpncpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
+    let len = c.strnlen(from, n)
+    copy(mut c, to, from, len)
+    fill(mut c, to + len, 0u8, n - len)
+    to + len
+}
+pub fn Cx.strncpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { c.stpncpy(to, from, n); to }
+
+@overflow(wrap)
+pub fn Cx.strlcpy(mut c: Cx, to: u32, from: u32, room: u32) -> u32 {
+    let n = text_len(c, from)
+    if room != 0u32 {
+        let k = std.num.min(n, room - 1u32)
+        copy(mut c, to, from, k)
+        c.set_u8(to + k, 0u8)
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn Cx.strlcat(mut c: Cx, to: u32, from: u32, room: u32) -> u32 {
+    let had = c.strnlen(to, room)
+    if had == room { return room + text_len(c, from) }
+    had + c.strlcpy(to + had, from, room - had)
+}
+
+pub fn Cx.strcat(mut c: Cx, to: u32, from: u32) -> u32 { c.stpcpy(text_end(c, to), from); to }
+
+@overflow(wrap)
+pub fn Cx.strncat(mut c: Cx, to: u32, from: u32, n: u32) -> u32 {
+    let end = text_end(c, to)
+    let len = c.strnlen(from, n)
+    copy(mut c, end, from, len)
+    c.set_u8(end + len, 0u8)
+    to
+}
+
+/// The difference of the first bytes that differ, as macOS gives it.
+@inline @overflow(wrap) priv fn compare_text(c: Cx, a: u32, b: u32, n: u64) -> i32 {
+    if n == 0u64 { return 0i32 }
+    let m = c.all()
+    let v = m.load_u64_le(a.to_u64())
+    let w = m.load_u64_le(b.to_u64())
+    // The lowest set bit is in the first byte that is zero in `v` or differs.
+    let stop = ((v - ONES) & ~v & HIGHS) | (v ^ w)
+    if stop != 0u64 {
+        let k = stop.trailing_zeros() & 56u64
+        if (k >> 3u64) >= n { return 0i32 }
+        return ((v >> k) & 255u64).to_i32() - ((w >> k) & 255u64).to_i32()
+    }
+    if n <= 8u64 { return 0i32 }
+    compare_text_rest(m, a, b, n)
+}
+@inline(never) @overflow(wrap) priv fn compare_text_rest(m: [u8], a0: u32, b0: u32, n: u64) -> i32 {
+    let i = 8u64
+    while i < n {
+        let at = (a0 + i.to_u32()).to_u64()
+        let bt = (b0 + i.to_u32()).to_u64()
+        let x = std.simd.u8x16.load(m, at)
+        let y = std.simd.u8x16.load(m, bt)
+        let stop = (x != y) | x.in_range(0u8, 0u8)
+        let mask = stop.bitmask()
+        if mask != 0u32 {
+            let k = mask.trailing_zeros().to_u64()
+            if i + k >= n { return 0i32 }
+            let pos = i + k
+            return m[(a0 + pos.to_u32()).to_u64()].to_i32() - m[(b0 + pos.to_u32()).to_u64()].to_i32()
+        }
+        i = i + 16u64
+    }
+    0i32
+}
+
+@inline pub fn Cx.strcmp(mut c: Cx, a: u32, b: u32) -> i32 { compare_text(c, a, b, 0xffffffffu64) }
+@inline pub fn Cx.strncmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 { compare_text(c, a, b, n.to_u64()) }
+
+/// The first `ch` at or after `s`, or the text's end.
+@overflow(wrap)
+pub fn Cx.strchrnul(mut c: Cx, s: u32, ch: i32) -> u32 {
+    let n = c.m.len()
+    let i = s.to_u64()
+    if i >= n { return s }
+    std.bytes.find_byte2(c.m, i, n, 0u8, ch.to_u8()).to_u32()
+}
+
+pub fn Cx.strchr(mut c: Cx, s: u32, ch: i32) -> u32 {
+    let at = c.strchrnul(s, ch)
+    if c.u8(at) == ch.to_u8() && at.to_u64() < c.m.len() { at } else { 0u32 }
+}
+
+@overflow(wrap)
+pub fn Cx.strrchr(mut c: Cx, s: u32, ch: i32) -> u32 { c.memrchr(s, ch, text_len(c, s) + 1u32) }
+
+@overflow(wrap)
+pub fn Cx.strstr(mut c: Cx, s: u32, what: u32) -> u32 {
+    let n = text_len(c, what)
+    if n == 0u32 { return s }
+    c.memmem(s, text_len(c, s), what, n)
+}
+
+@overflow(wrap)
+pub fn Cx.strnstr(mut c: Cx, s: u32, what: u32, max: u32) -> u32 {
+    let n = text_len(c, what)
+    if n == 0u32 { return s }
+    c.memmem(s, c.strnlen(s, max), what, n)
+}
+
+/// 256 bits, one for each byte that is in the text at `p`.
+@overflow(wrap) priv fn byte_set(c: Cx, p: u32) -> [u64; 4] {
+    let m = c.all()
+    let set: [u64; 4] = [0u64; 4]
+    let at = p
+    while true {
+        let ch = m[at.to_u64()].to_u64()
+        if ch == 0u64 { return set }
+        set[ch >> 6u64] = set[ch >> 6u64] | (1u64 << (ch & 63u64))
+        at = at + 1u32
+    }
+    set
+}
+@inline priv fn in_set(set: [u64; 4], ch: u8) -> bool {
+    let i = ch.to_u64()
+    ((set[(i >> 6u64) & 3u64] >> (i & 63u64)) & 1u64) != 0u64
+}
+
+@overflow(wrap)
+pub fn Cx.strspn(mut c: Cx, s: u32, accept: u32) -> u32 {
+    let m = c.all()
+    let a0 = m[accept.to_u64()]
+    if a0 == 0u8 { return 0u32 }
+    if m[(accept + 1u32).to_u64()] == 0u8 {
+        let p = s
+        while m[p.to_u64()] == a0 { p = p + 1u32 }
+        return p - s
+    }
+    let set = byte_set(c, accept)
+    let found = std.bytes.ByteSet.from_bitmap(set).find_first_not(m, s.to_u64())
+    (found ?? MEMORY).to_u32() - s
+}
+
+@overflow(wrap)
+pub fn Cx.strcspn(mut c: Cx, s: u32, reject: u32) -> u32 {
+    let m = c.all()
+    let r0 = m[reject.to_u64()]
+    if r0 == 0u8 { return text_len(c, s) }
+    let r1 = m[(reject + 1u32).to_u64()]
+    if r1 == 0u8 {
+        let at = std.bytes.find_byte2(m, s.to_u64(), MEMORY, 0u8, r0)
+        return at.to_u32() - s
+    }
+    let r2 = m[(reject + 2u32).to_u64()]
+    if r2 == 0u8 {
+        let at = if r0 == r1 {
+            std.bytes.find_byte2(m, s.to_u64(), MEMORY, 0u8, r0)
+        } else {
+            std.bytes.find_byte3(m, s.to_u64(), MEMORY, 0u8, r0, r1)
+        }
+        return at.to_u32() - s
+    }
+    let set = byte_set(c, reject)
+    set[0u64] = set[0u64] | 1u64
+    let found = std.bytes.ByteSet.from_bitmap(set).find_first(m, s.to_u64())
+    (found ?? MEMORY).to_u32() - s
+}
+
+@overflow(wrap)
+pub fn Cx.strpbrk(mut c: Cx, s: u32, accept: u32) -> u32 {
+    let at = s + c.strcspn(s, accept)
+    if c.u8(at) == 0u8 { 0u32 } else { at }
+}
+
+@overflow(wrap)
+pub fn Cx.strtok_r(mut c: Cx, s: u32, between: u32, state: u32) -> u32 {
+    let p = if s != 0u32 { s } else { c.u32(state) }
+    if p == 0u32 { return 0u32 }
+    p = p + c.strspn(p, between)
+    if c.u8(p) == 0u8 { c.set_u32(state, 0u32); return 0u32 }
+    let end = p + c.strcspn(p, between)
+    if c.u8(end) == 0u8 {
+        c.set_u32(state, 0u32)
+    } else {
+        c.set_u8(end, 0u8)
+        c.set_u32(state, end + 1u32)
+    }
+    p
+}
+pub fn Cx.strtok(mut c: Cx, s: u32, between: u32) -> u32 { c.strtok_r(s, between, STRTOK_AT) }
+
+@overflow(wrap)
+pub fn Cx.strsep(mut c: Cx, at: u32, between: u32) -> u32 {
+    let s = c.u32(at)
+    if s == 0u32 { return 0u32 }
+    let end = s + c.strcspn(s, between)
+    if c.u8(end) == 0u8 {
+        c.set_u32(at, 0u32)
+    } else {
+        c.set_u8(end, 0u8)
+        c.set_u32(at, end + 1u32)
+    }
+    s
+}
+
+@overflow(wrap)
+pub fn Cx.strdup(mut c: Cx, s: u32) -> u32 {
+    let n = text_len(c, s)
+    let p = c.malloc(n + 1u32)
+    if p == 0u32 { return 0u32 }
+    copy(mut c, p, s, n)
+    c.set_u8(p + n, 0u8)
+    p
+}
+
+@overflow(wrap)
+pub fn Cx.strndup(mut c: Cx, s: u32, max: u32) -> u32 {
+    let n = c.strnlen(s, max)
+    let p = c.malloc(n + 1u32)
+    if p == 0u32 { return 0u32 }
+    copy(mut c, p, s, n)
+    c.set_u8(p + n, 0u8)
+    p
+}

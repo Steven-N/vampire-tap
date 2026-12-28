@@ -1,0 +1,413 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Choosing a file: places at the left, the folder in the middle, and at the right what is known of the capture that is marked
+// (D-FILE-01 to 05, 07, 10). Linux has no window of its own for this; on a Mac the system's can be used, and this one where a
+// preview or a filter for reading is wanted.
+//
+//     let c = vamptap.files.Chooser.new(.Open, "/home/anna/Captures", "/home/anna")
+//     c.types = [vamptap.files.Type { words: "All Capture Files", ends: ["pcapng", "pcap", …] }, vamptap.files.Type { words: "All Files", ends: [] }]
+//     c.places.push(vamptap.files.Place { words: "Lab", path: "/srv/lab" })      after the usual ones
+//     c.start()                          the first wants
+//     c.sized(w, h)                      its room, before `hear` and `draw`
+//     vamptap.files.draw(mut v, "files", c, here.look)             in a scope; `draw_over` in the same scope, above everything
+//     for w in move c.hear(act) { … }
+//
+//     .List { dir }        read this folder (`vamptap.files.look_in`, never on the window's thread), then `c.listed(dir, result)`
+//     .Look { path }       what is known of this file, then `c.looked(path, facts, trouble)`; the last question counts
+//     .Check { text }      the filter for reading was typed: `c.judged(text, why)`, `why` empty when it is right
+//     .Done { paths, filter }     chosen. For Save that is one path, and the question whether to replace a file was already asked
+//     .Cancel
+//     .Focus { id }        give this the keyboard: `Effect.Focus { id: vamptap.files.id_of(parent, "files", id) }`
+//
+//   It asks for nothing itself and reads nothing: everything comes in as data.
+//   The foot of the window: `c.foot()`; its actions come back with `c.hear(.Foot { id })`.
+
+namespace vamptap.files
+
+@derive(Copy, Eq, Show)
+pub enum Job { Open, Several, Folder, Save }
+
+/// A place at the left.
+pub struct Place { words: str, path: str }
+
+@derive(Copy, Eq, Show)
+pub enum Part { List, Find, Name, Filter }
+
+pub struct Chooser {
+    job: Job
+    /// What the main button says.
+    verb: str
+    home: str
+    places: Vec<Place>
+    types: Vec<Type> = []
+    kind: u64 = 0u64
+    /// Save adds this when the name has no end of its own: `pcapng`.
+    ending: str = ""
+    /// Open: a display filter for reading, below the files.
+    has_filter: bool = false
+    filter: ui.TextField = ui.TextField {}
+    filter_fault: str = ""
+    name: ui.TextField = ui.TextField {}
+    find: ui.TextField = ui.TextField {}
+    /// Now, and what the clock here is ahead of UTC, in seconds: for the words `Today 18:03`.
+    now: i64 = 0i64
+    zone: i64 = 0i64
+
+    dir: str
+    files: Vec<File> = []
+    /// Which of them are shown, in order.
+    shown: Vec<u32> = []
+    marked: Vec<u32> = []
+    /// The line the arrows start from, and the one ⇧ counts from.
+    at: u64 = 0u64
+    from: u64 = 0u64
+    by: Sort = .Name
+    down: bool = false
+    hidden: bool = false
+    busy: bool = false
+    trouble: str = ""
+    /// The last folder one came from: it is marked again after going up.
+    came: str = ""
+    top: f32 = 0.0
+    w: f32 = 860.0
+    h: f32 = 460.0
+    letters: str = ""
+    letters_ns: u64 = 0u64
+    live: bool = false
+
+    seen: str = ""
+    facts: Vec<(str, str)> = []
+    facts_trouble: str = ""
+    menu: vamptap.menu.State
+    ask: Option<vamptap.window.Question> = .None
+}
+
+pub enum Want {
+    List { dir: str }
+    Look { path: str }
+    Check { text: str }
+    Done { paths: Vec<str>, filter: str }
+    Cancel
+    Focus { id: Part }
+}
+
+pub enum Act {
+    Go { dir: str }
+    Up
+    /// A line was pressed.
+    Press { row: u64, clicks: u32, more: bool, range: bool }
+    Move { by: i64, range: bool }
+    Letters { text: str, ns: u64 }
+    Scroll { by: f32 }
+    Live { on: bool }
+    Sort { by: Sort }
+    Hidden
+    Find { change: ui.FieldChange }
+    FindReturn
+    Name { change: ui.FieldChange }
+    Filter { change: ui.FieldChange }
+    Types { under: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Ask { act: vamptap.window.Asked }
+    Foot { id: str }
+    Choose
+    Escape
+}
+
+pub const PLACES_W: f32 = 168.0
+pub const FACTS_W: f32 = 236.0
+pub const HEAD_H: f32 = 26.0
+pub const ROW: f32 = 24.0
+pub const LINE: f32 = 44.0
+
+pub fn Chooser.new(job: Job, dir: str, home: str) -> Chooser {
+    let places: Vec<Place> = [Place { words: "Home", path: home.clone() }]
+    for p in ["Desktop", "Documents", "Downloads"] { places.push(Place { words: p.clone(), path: under(home, p) }) }
+    places.push(Place { words: if std.os.target() is .MacOs { "This Mac" } else { "Computer" }, path: "/" })
+    Chooser { job, verb: match job { .Save => "Save", .Folder => "Choose", _ => "Open" }, home: home.clone(), places, dir: dir.clone(), menu: vamptap.menu.State.new() }
+}
+
+pub fn Chooser.start(mut c: Chooser) -> Vec<Want> {
+    c.busy = true
+    [.List { dir: c.dir.clone() }, .Focus { id: if c.job is .Save { .Name } else { .List } }]
+}
+
+pub fn Chooser.sized(mut c: Chooser, w: f32, h: f32) { c.w = w; c.h = h; c.keep_top() }
+
+/// The id of a part, where `draw` was called under `parent` with `key`.
+pub fn id_of(parent: ui.Id, key: str, part: Part) -> ui.Id {
+    let own = parent.child(key)
+    match part {
+        .List => own.child("across").child("middle").child("list")
+        .Find => own.child("across").child("middle").child("way").child("find")
+        .Name => own.child("name").child("name")
+        .Filter => own.child("reading").child("filter")
+    }
+}
+
+// ============================================================================
+// Answers
+// ============================================================================
+
+pub fn Chooser.listed(mut c: Chooser, dir: str, move got: Result<Vec<File>, str>) {
+    if dir != c.dir { return }
+    c.busy = false
+    c.marked = []
+    c.top = 0.0
+    c.at = 0u64
+    c.from = 0u64
+    match move got {
+        .Ok(files) => { c.files = move files; c.trouble = "" }
+        .Err(why) => { c.files = []; c.trouble = why }
+    }
+    c.arrange()
+    if c.came.len() > 0u64 {
+        for k in 0u64..c.shown.len() { if c.files[c.shown[k].to_u64()].name == c.came { c.at = k; c.from = k; c.marked = [c.shown[k]]; c.show_at() } }
+        c.came = ""
+    }
+}
+
+pub fn Chooser.looked(mut c: Chooser, path: str, move facts: Vec<(str, str)>, trouble: str) {
+    if path == c.seen { c.facts = move facts; c.facts_trouble = trouble.clone() }
+}
+
+pub fn Chooser.judged(mut c: Chooser, text: str, why: str) { if text == c.filter.value { c.filter_fault = why.clone() } }
+
+priv fn Chooser.arrange(mut c: Chooser) {
+    let word = if c.find.value.starts_with("/") || c.find.value.starts_with("~") { "" } else { c.find.value.trim() }
+    let kind: Option<Type> = if c.kind < c.types.len() { .Some(c.types[c.kind].clone()) } else { .None }
+    c.shown = order(c.files.view_of(), word, kind, c.hidden, c.job is .Folder, c.by, c.down)
+    if c.at >= c.shown.len() { c.at = if c.shown.len() > 0u64 { c.shown.len() - 1u64 } else { 0u64 } }
+    c.keep_top()
+}
+
+// ============================================================================
+// Doing
+// ============================================================================
+
+pub fn Chooser.path(c: Chooser, k: u32) -> str { under(c.dir, c.files[k.to_u64()].name) }
+
+/// What the main button would choose now.
+pub fn Chooser.chosen(c: Chooser) -> Vec<str> {
+    if c.job is .Save {
+        let name = c.name.value.trim()
+        if name.len() == 0u64 || name.ends_with("/") { return [] }
+        let p = full(name, c.dir, c.home)
+        let l = leaf(p)
+        let dotted = false
+        for k in 1u64..l.len() { if l.byte(k) == 46u8 { dotted = true } }
+        return [if dotted || c.ending.len() == 0u64 { p } else { "$p.${c.ending}" }]
+    }
+    let out: Vec<str> = Vec.new()
+    for k in c.marked { if c.files[k.to_u64()].folder == (c.job is .Folder) { out.push(c.path(k)) } }
+    if c.job is .Folder && out.len() == 0u64 { out.push(c.dir.clone()) }
+    out
+}
+
+pub fn Chooser.foot(c: Chooser) -> vamptap.window.Foot {
+    let n = c.shown.len()
+    let what = if c.job is .Folder { if n == 1u64 { "1 folder" } else { "${vamptap.commas(n)} folders" } } else if n == 1u64 { "1 item" } else { "${vamptap.commas(n)} items" }
+    let facts: Vec<str> = if c.busy { ["Reading…"] } else { [what] }
+    if c.marked.len() > 1u64 { facts.push("${c.marked.len()} selected") }
+    vamptap.window.Foot { facts, trouble: c.trouble.clone(), actions: [
+        vamptap.window.switch("hidden", "Hidden files", c.hidden), vamptap.window.press("cancel", "Cancel")
+        vamptap.window.main("choose", c.verb, c.can())
+    ] }
+}
+
+/// Whether the main button does something: it chooses, or goes into the folder that is marked.
+/// Save waits until it is known what is in the folder: it must not write over a file without asking.
+pub fn Chooser.can(c: Chooser) -> bool {
+    if c.job is .Save { return !c.busy && c.trouble.len() == 0u64 && c.chosen().len() > 0u64 }
+    c.filter_fault.len() == 0u64 && (c.chosen().len() > 0u64 || c.marked.len() == 1u64)
+}
+
+priv fn Chooser.go(mut c: Chooser, dir: str) -> Vec<Want> {
+    c.came = if above(c.dir) == dir { leaf(c.dir) } else { "" }
+    c.dir = dir.clone()
+    c.busy = true
+    c.trouble = ""
+    c.files = []
+    c.shown = []
+    c.marked = []
+    c.find.set("")
+    c.top = 0.0
+    c.seen = ""
+    c.facts = []
+    c.facts_trouble = ""
+    [.List { dir: dir.clone() }]
+}
+
+/// After the marks have changed: asks for the facts of the one file that is marked, and writes its name into the field of Save.
+priv fn Chooser.look(mut c: Chooser) -> Vec<Want> {
+    let one = if c.marked.len() == 1u64 && !c.files[c.marked[0u64].to_u64()].folder { c.path(c.marked[0u64]) } else { "" }
+    if one == c.seen { return [] }
+    c.seen = one.clone()
+    c.facts = []
+    c.facts_trouble = ""
+    if one.len() == 0u64 { return [] }
+    if c.job is .Save { c.name.set(leaf(one)); return [] }
+    if c.job is .Folder { return [] }
+    [.Look { path: one }]
+}
+
+priv fn Chooser.choose(mut c: Chooser) -> Vec<Want> {
+    if !c.can() { return [] }
+    let got = c.chosen()
+    // A folder that is marked is opened, not chosen.
+    if c.job != .Folder && c.job != .Save && got.len() == 0u64 { let dir = c.path(c.marked[0u64]); return c.go(dir) }
+    if c.job is .Save {
+        // A path into another folder: goes there first, so that one sees what is in it. The next press saves.
+        let there = above(got[0u64])
+        if there != c.dir { c.name.set(leaf(got[0u64])); c.name.select_all(); return c.go(there) }
+        for f in c.files {
+            if !same_name(f.name, leaf(got[0u64])) { continue }
+            if f.folder { let dir = under(c.dir, f.name); c.name.set(""); return c.go(dir) }
+            c.ask = .Some(vamptap.window.Question { title: "“${f.name}” already exists. Do you want to replace it?", text: "A file with this name is already in “${leaf(c.dir)}”. What is in it now will be lost."
+                answers: [vamptap.window.cancel(), vamptap.window.Answer { id: "replace", words: "Replace", weight: .Danger }] })
+            return []
+        }
+    }
+    [.Done { paths: got, filter: c.filter.value.trim() }]
+}
+
+pub fn Chooser.hear(mut c: Chooser, move act: Act) -> Vec<Want> {
+    match move act {
+        .Go { dir } => c.go(dir)
+        .Up => { let up = above(c.dir); if up == c.dir { [] } else { c.go(up) } }
+        .Press { row, clicks, more, range } => {
+            if row >= c.shown.len() { c.marked = []; return c.look() }
+            let k = c.shown[row]
+            if clicks >= 2u32 {
+                c.marked = [k]
+                if c.files[k.to_u64()].folder { let dir = c.path(k); return c.go(dir) }
+                let first = c.look()
+                first.append_move(c.choose())
+                return first
+            }
+            c.at = row
+            if range && c.job is .Several { c.mark_to(row) }
+            else if more && c.job is .Several {
+                let had = false
+                let rest: Vec<u32> = Vec.new()
+                for m in c.marked { if m == k { had = true } else { rest.push(m) } }
+                if !had { rest.push(k) }
+                c.marked = rest
+                c.from = row
+            } else { c.marked = [k]; c.from = row }
+            c.look()
+        }
+        .Move { by, range } => {
+            if c.shown.len() == 0u64 { return [] }
+            let last = c.shown.len().to_i64() - 1i64
+            // The first arrow marks the line one is at; after that it moves.
+            let to = if c.marked.len() == 0u64 && by * by == 1i64 { c.at.to_i64() } else { c.at.to_i64() + by }
+            let to = if to < 0i64 { 0i64 } else if to > last { last } else { to }
+            c.at = to.to_u64()
+            if range && c.job is .Several { c.mark_to(c.at) } else { c.marked = [c.shown[c.at]]; c.from = c.at }
+            c.show_at()
+            c.look()
+        }
+        .Letters { text, ns } => {
+            if ns > c.letters_ns + 1000000000u64 { c.letters = "" }
+            c.letters_ns = ns
+            c.letters = "${c.letters}${vamptap.lower_case(text)}"
+            for k in 0u64..c.shown.len() {
+                if vamptap.menu.begins(c.files[c.shown[k].to_u64()].name, c.letters, false) { c.at = k; c.from = k; c.marked = [c.shown[k]]; c.show_at(); return c.look() }
+            }
+            []
+        }
+        .Scroll { by } => { c.top += by; c.keep_top(); [] }
+        .Live { on } => { c.live = on; [] }
+        .Sort { by } => {
+            // Largest and newest first; names from A.
+            if c.by == by { c.down = !c.down } else { c.by = by; c.down = by != .Name }
+            let mark = if c.shown.len() > 0u64 { c.shown[c.at] } else { 0u32 }
+            c.arrange()
+            for k in 0u64..c.shown.len() { if c.shown[k] == mark { c.at = k; c.from = k } }
+            c.show_at()
+            []
+        }
+        .Hidden => { c.hidden = !c.hidden; c.arrange(); c.drop_unseen(); c.look() }
+        .Find { change } => { let _ = c.find.apply_change(change); c.top = 0.0; c.arrange(); c.drop_unseen(); c.look() }
+        .FindReturn => {
+            let t = c.find.value.trim()
+            if t.starts_with("/") || t.starts_with("~") { let dir = full(t, c.dir, c.home); return c.go(dir) }
+            if c.shown.len() == 0u64 { return [] }
+            c.at = 0u64
+            c.from = 0u64
+            c.marked = [c.shown[0u64]]
+            let out = c.look()
+            out.push(.Focus { id: .List })
+            out
+        }
+        .Name { change } => { let _ = c.name.apply_change(change); c.marked = []; c.seen = ""; [] }
+        .Filter { change } => {
+            let before = c.filter.value.clone()
+            let _ = c.filter.apply_change(change)
+            if c.filter.value == before { return [] }
+            c.filter_fault = ""
+            [.Check { text: c.filter.value.clone() }]
+        }
+        .Types { under: at } => { c.menu.open_under(at); [] }
+        .Menu { act } => {
+            let list = c.type_menu()
+            if c.menu.hear(list.view_of(), act) is .Some(k) { c.kind = k.to_u64(); c.arrange(); c.drop_unseen(); return c.look() }
+            []
+        }
+        .Ask { act } => {
+            let q = std.mem.replace(mut c.ask, Option<vamptap.window.Question>.None)
+            let .Some(q) = move q else { return [] }
+            let given = q.hear(move act)
+            let .Some(g) = given else { c.ask = .Some(move q); return [] }
+            if g.id == "replace" { [.Done { paths: c.chosen(), filter: "" }] } else { [.Focus { id: .Name }] }
+        }
+        .Foot { id } => match id { "hidden" => c.hear(.Hidden), "cancel" => [.Cancel], "choose" => c.choose(), _ => [] }
+        .Choose => c.choose()
+        // Escape first empties the field, then leaves.
+        .Escape => { if c.find.value.len() > 0u64 { c.find.set(""); c.arrange(); return [.Focus { id: .List }] }; [.Cancel] }
+    }
+}
+
+priv fn Chooser.mark_to(mut c: Chooser, row: u64) {
+    let a = if c.from < row { c.from } else { row }
+    let b = if c.from < row { row } else { c.from }
+    c.marked = []
+    for k in a..b + 1u64 { if k < c.shown.len() { c.marked.push(c.shown[k]) } }
+}
+
+/// What is no longer shown is no longer marked.
+priv fn Chooser.drop_unseen(mut c: Chooser) {
+    let keep: Vec<u32> = Vec.new()
+    for m in c.marked { for s in c.shown { if s == m { keep.push(m) } } }
+    c.marked = keep
+}
+
+pub fn Chooser.type_menu(c: Chooser) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = Vec.new()
+    for k in 0u64..c.types.len() { out.push(vamptap.menu.Entry { words: c.types[k].words.clone(), what: k.to_u32(), mark: .Dot, on: k == c.kind }) }
+    out
+}
+
+// ============================================================================
+// Where everything is
+// ============================================================================
+
+pub fn Chooser.has_facts(c: Chooser) -> bool { c.job != .Save && c.job != .Folder && c.w >= 660.0 }
+pub fn Chooser.has_reading(c: Chooser) -> bool { c.has_filter || c.types.len() > 1u64 }
+pub fn Chooser.middle_w(c: Chooser) -> f32 { c.w - PLACES_W - if c.has_facts() { FACTS_W } else { 0.0 } }
+/// The height of the list itself.
+pub fn Chooser.list_h(c: Chooser) -> f32 { vamptap.fmax(c.h - LINE - HEAD_H - if c.job is .Save { LINE } else { 0.0 } - if c.has_reading() { LINE } else { 0.0 }, ROW) }
+
+priv fn Chooser.keep_top(mut c: Chooser) {
+    let most = vamptap.fmax(c.shown.len().to_f64().to_f32() * ROW + 6.0 - c.list_h(), 0.0)
+    c.top = vamptap.fclamp(c.top, 0.0, most)
+}
+
+/// Scrolls until the line one is at can be seen.
+priv fn Chooser.show_at(mut c: Chooser) {
+    let y = c.at.to_f64().to_f32() * ROW
+    if y < c.top { c.top = y } else if y + ROW + 6.0 > c.top + c.list_h() { c.top = y + ROW + 6.0 - c.list_h() }
+    c.keep_top()
+}

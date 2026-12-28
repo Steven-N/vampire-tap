@@ -1,0 +1,410 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From ui/qt/distribution_dialog.cpp, ui/qt/models/distribution_model.cpp and ui/qt/widgets/field_filter_edit.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// How often each value of a field is there: `distribution,FIELD[,FIELD…]`
+// ============================================================================
+//
+// With several fields a row stands for a combination of their values. Only packets that have all fields count, and the filter of the
+// report limits them further. Without a field nothing is counted. Parts:
+//
+//     0   the rows, in the order in which the values were met: a column `value0`… for each field, `count` and `percent`. The number behind a
+//         value is only its place among the sorted ones, so that a table sorts addresses and texts as Wireshark does
+//     1   a form that nobody sees: `fields`, `distinct`, `packets`, `observations`, `entropy`
+//
+// What can be done:
+//
+//     check     value: fields; answers with what is wrong with them, or nothing
+//     resolve   value: 1 for names instead of numbers
+//     filter    keys: rows; answers with their filter
+//     graphs    keys: rows; answers with blocks for `io,table`: a graph for each, ten at the most
+
+const COUNT_FIELDS: u64 = 4
+priv const COUNT_GRAPHS: u64 = 10
+/// `r.flags`: names instead of numbers.
+priv const COUNT_NAMES: u32 = 32
+
+/// What the tap counts in. The table finds a row by the hash of its values.
+priv const CD_ROWS: u32 = 0
+priv const CD_COUNT: u32 = 4
+priv const CD_ROOM: u32 = 8
+priv const CD_TABLE: u32 = 12
+priv const CD_SPACE: u32 = 16
+/// `field number of the column, id of the field` for each field, all with one name counted together.
+priv const CD_IDS: u32 = 20
+priv const CD_ID_COUNT: u32 = 24
+priv const CD_FIELDS: u32 = 28
+priv const CD_PACKETS: u32 = 32
+priv const CD_SEEN: u32 = 40
+priv const CD_SIZE: u32 = 48
+/// A row: hash, how often, and for each field its literal, its text, its name (0 for none), whether the text sorts it, and the key to sort by.
+priv const CR_HASH: u32 = 0
+priv const CR_TIMES: u32 = 8
+priv const CR_VALUES: u32 = 16
+priv const CV_LITERAL: u32 = 0
+priv const CV_SHOWN: u32 = 4
+priv const CV_NAME: u32 = 8
+priv const CV_TEXTUAL: u32 = 12
+priv const CV_KEY: u32 = 16
+priv const CV_SIZE: u32 = 32
+
+/// `DistributionModel::SortKind`
+@derive(Copy, Eq)
+priv enum CountSort { Signed, Unsigned, Real, Ip4, Ip6, Text }
+
+priv fn count_sort(t: u32) -> CountSort {
+    if (t >= ws.at_of.FT_INT8 && t <= ws.at_of.FT_INT64) { return .Signed }
+    if t == ws.at_of.FT_CHAR || (t >= ws.at_of.FT_UINT8 && t <= ws.at_of.FT_UINT64) || t == ws.at_of.FT_FRAMENUM || t == ws.at_of.FT_BOOLEAN || t == ws.at_of.FT_IPXNET { return .Unsigned }
+    if t == ws.at_of.FT_FLOAT || t == ws.at_of.FT_DOUBLE || t == ws.at_of.FT_ABSOLUTE_TIME || t == ws.at_of.FT_RELATIVE_TIME { return .Real }
+    if t == ws.at_of.FT_IPv4 { return .Ip4 }
+    if t == ws.at_of.FT_IPv6 { return .Ip6 }
+    .Text
+}
+
+priv struct CountField { name: str, ids: Vec<i32> }
+
+/// The fields in a list with commas, or what is wrong with it: `FieldFilterEdit::checkFieldList` and `DistributionModel::parseFields`.
+@overflow(wrap)
+priv fn count_fields(mut c: rt.Cx, list: str) -> (Vec<CountField>, str) needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<CountField> = []
+    if list.trim().is_empty() { return (out, "") }
+    let words: Vec<str> = [w.trim() for w in list.split(",")]
+    let some = 0u64
+    for w in words { if !w.is_empty() { some = some + 1 } }
+    if some > COUNT_FIELDS { return (out, "Up to $COUNT_FIELDS fields can be combined ($some entered).") }
+    for i in 0..words.len() { if words[i].is_empty() { return (out, "Field ${i + 1} is empty.") } }
+    for w in words {
+        let p = give_text(mut c, w)
+        let hf = c.proto_registrar_get_byname(p)?
+        if hf == 0 { hf = c.proto_registrar_get_byalias(p)? }
+        c.free(p)
+        if hf == 0 { return ([], "“$w” is neither a field nor a protocol name.") }
+        let t = c.u32(hf + ws.at_of.header_field_info_type)
+        if t == ws.at_of.FT_PROTOCOL {
+            let at = c.enter(16)?
+            c.set_u32(at, 0)
+            let first = c.proto_get_first_protocol_field(c.i32(hf + ws.at_of.header_field_info_id), at)?
+            c.leave(at)
+            return ([], if first == 0 { "“$w” is a protocol and has no values to count." } else { "“$w” is a protocol and has no values to count. Enter one of its fields, for example ${text_at(c, c.u32(first + ws.at_of.header_field_info_abbrev))}." })
+        }
+        if t == ws.at_of.FT_NONE { return ([], "“$w” is a label without a value and cannot be counted.") }
+        while c.i32(hf + ws.at_of.header_field_info_same_name_prev_id) != -1 { hf = c.proto_registrar_get_nth(c.u32(hf + ws.at_of.header_field_info_same_name_prev_id))? }
+        let kind = count_sort(c.u32(hf + ws.at_of.header_field_info_type))
+        let f = CountField { name: text_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev)), ids: [] }
+        while hf != 0 {
+            let t = c.u32(hf + ws.at_of.header_field_info_type)
+            if t == ws.at_of.FT_NONE || t == ws.at_of.FT_PROTOCOL || count_sort(t) != kind { return ([], "“$w” has variants of different types and cannot be counted.") }
+            f.ids.push(c.i32(hf + ws.at_of.header_field_info_id))
+            hf = c.u32(hf + ws.at_of.header_field_info_same_name_next)
+        }
+        out.push(move f)
+    }
+    (out, "")
+}
+
+@overflow(wrap)
+fn counts_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    r.flags = PLOT_COUNTS
+    let (fields, wrong) = count_fields(mut c, args)?
+    if !wrong.is_empty() { return wrong }
+    let p = c.g_malloc0(CD_SIZE)?
+    r.data = p
+    r.heed = .Packets
+    if fields.is_empty() { return "" }
+    let n = 0u32
+    for f in fields { n = n + f.ids.len().to_u32() }
+    let ids = c.malloc(n * 8)
+    let at = ids
+    for i in 0..fields.len() { for id in fields[i].ids { c.set_u32(at, i.to_u32()); c.set_i32(at + 4, id); at = at + 8 } }
+    c.set_u32(p + CD_IDS, ids)
+    c.set_u32(p + CD_ID_COUNT, n)
+    c.set_u32(p + CD_FIELDS, fields.len().to_u32())
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    let filter = std.text.join(names, " && ")
+    // The report keeps the filter that was asked for: the graphs of the rows need it again.
+    let limit = r.filter.clone()
+    if !limit.trim().is_empty() { r.filter = "($filter) && (${limit.trim()})" } else { r.filter = filter }
+    let tap = give_text(mut c, "frame")
+    let e = listen(mut c, mut r, tap, 1, ws.f.cb_counts_reset, ws.f.cb_counts_packet)?
+    c.free(tap)
+    r.filter = limit
+    e
+}
+
+@overflow(wrap)
+fn counts_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if r.data == 0 { return }
+    c.cb_counts_reset(r.data)?
+    c.free(c.u32(r.data + CD_IDS))
+    c.g_free(r.data)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_counts_reset(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } {
+    let fields = c.u32(p + CD_FIELDS)
+    let size = CR_VALUES + fields * CV_SIZE
+    for i in 0..c.u32(p + CD_COUNT) {
+        let row = c.u32(p + CD_ROWS) + i * size
+        for k in 0..fields { let v = row + CR_VALUES + k * CV_SIZE; c.free(c.u32(v + CV_LITERAL)); c.free(c.u32(v + CV_SHOWN)); c.free(c.u32(v + CV_NAME)) }
+    }
+    c.free(c.u32(p + CD_ROWS))
+    c.free(c.u32(p + CD_TABLE))
+    for at in [CD_ROWS, CD_COUNT, CD_ROOM, CD_TABLE, CD_SPACE, CD_PACKETS] { c.set_u32(p + at, 0) }
+    c.set_i64(p + CD_SEEN, 0)
+}
+
+/// A value of one field in a packet: its literal, that literal's hash, and where it stands.
+priv struct CountValue { literal: str, info: u32 }
+
+/// `DistributionModel::addPacket`
+@overflow(wrap)
+pub fn rt.Cx.cb_counts_packet(mut c: rt.Cx, p: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if edt == 0 { return 0 }
+    let tree = c.u32(edt + ws.at_of.epan_dissect_t_tree)
+    let fields = c.u32(p + CD_FIELDS)
+    let found: Vec<Vec<CountValue>> = []
+    for _ in 0..fields { found.push([]) }
+    for i in 0..c.u32(p + CD_ID_COUNT) {
+        let at = c.u32(p + CD_IDS) + i * 8
+        let list = c.proto_get_finfo_ptr_array(tree, c.i32(at + 4))?
+        if list == 0 { continue }
+        let k = c.u32(at).to_u64()
+        for j in 0..c.u32(list + 4) {
+            let info = c.u32(c.u32(list) + j * 4)
+            let hf = c.u32(info + ws.at_of.field_info_hfinfo)
+            let s = c.fvalue_to_string_repr(0, c.u32(info + ws.at_of.field_info_value), ws.at_of.FTREPR_DFILTER, c.i32(hf + ws.at_of.header_field_info_display))?
+            if s == 0 { continue }
+            let literal = text_at(c, s)
+            c.wmem_free(0, s)?
+            let known = false
+            for v in found[k] { if v.literal == literal { known = true; break } }
+            if !known { found[k].push(CountValue { literal, info }) }
+        }
+    }
+    for f in found { if f.is_empty() { return 0 } }
+    // Every combination is one observation.
+    let at: Vec<u64> = Vec.filled(found.len(), 0)
+    while true {
+        count_one(mut c, p, found, at)?
+        c.set_i64(p + CD_SEEN, c.i64(p + CD_SEEN) + 1)
+        let k = found.len()
+        while k > 0 {
+            k = k - 1
+            at[k] = at[k] + 1
+            if at[k] < found[k].len() { break }
+            at[k] = 0
+            if k == 0 { c.set_u32(p + CD_PACKETS, c.u32(p + CD_PACKETS) + 1); return 1 }
+        }
+    }
+    1
+}
+
+@overflow(wrap)
+priv fn count_one(mut c: rt.Cx, p: u32, found: Vec<Vec<CountValue>>, at: Vec<u64>) needs { rt.World } fails { rt.Thrown } {
+    let hash = 2166136261u32
+    for k in 0..found.len() {
+        for b in std.bytes.of_str(found[k][at[k]].literal) { hash = (hash ^ b.to_u32()) * 16777619 }
+        hash = (hash ^ 255) * 16777619
+    }
+    let size = CR_VALUES + found.len().to_u32() * CV_SIZE
+    let n = c.u32(p + CD_COUNT)
+    let space = c.u32(p + CD_SPACE)
+    if space != 0 {
+        let spot = hash & (space - 1)
+        while c.u32(c.u32(p + CD_TABLE) + spot * 4) != 0 {
+            let row = c.u32(p + CD_ROWS) + (c.u32(c.u32(p + CD_TABLE) + spot * 4) - 1) * size
+            if c.u32(row + CR_HASH) == hash {
+                let same = true
+                for k in 0..found.len() { if same && raw_at(c, c.u32(row + CR_VALUES + k.to_u32() * CV_SIZE + CV_LITERAL)) != std.bytes.of_str(found[k][at[k]].literal) { same = false } }
+                if same { c.set_i64(row + CR_TIMES, c.i64(row + CR_TIMES) + 1); return }
+            }
+            spot = (spot + 1) & (space - 1)
+        }
+    }
+    if n == c.u32(p + CD_ROOM) {
+        let room = if n == 0 { 64u32 } else { n * 2 }
+        let rows = c.realloc(c.u32(p + CD_ROWS), room * size)
+        if rows == 0 { return }
+        c.set_u32(p + CD_ROWS, rows)
+        c.set_u32(p + CD_ROOM, room)
+        // Half of the table stays empty.
+        let table = c.calloc(room * 2, 4)
+        if table == 0 { return }
+        for i in 0..n { count_place(mut c, table, room * 2, c.u32(rows + i * size + CR_HASH), i + 1) }
+        c.free(c.u32(p + CD_TABLE))
+        c.set_u32(p + CD_TABLE, table)
+        c.set_u32(p + CD_SPACE, room * 2)
+    }
+    let row = c.u32(p + CD_ROWS) + n * size
+    c.set_u32(row + CR_HASH, hash)
+    c.set_i64(row + CR_TIMES, 1)
+    for k in 0..found.len() { count_keep(mut c, row + CR_VALUES + k.to_u32() * CV_SIZE, found[k][at[k]])? }
+    count_place(mut c, c.u32(p + CD_TABLE), c.u32(p + CD_SPACE), hash, n + 1)
+    c.set_u32(p + CD_COUNT, n + 1)
+}
+@overflow(wrap)
+priv fn count_place(mut c: rt.Cx, table: u32, space: u32, hash: u32, value: u32) {
+    let spot = hash & (space - 1)
+    while c.u32(table + spot * 4) != 0 { spot = (spot + 1) & (space - 1) }
+    c.set_u32(table + spot * 4, value)
+}
+
+/// Writes down a value that was not there before.
+@overflow(wrap)
+priv fn count_keep(mut c: rt.Cx, to: u32, v: CountValue) needs { rt.World } fails { rt.Thrown } {
+    let value = c.u32(v.info + ws.at_of.field_info_value)
+    let hf = c.u32(v.info + ws.at_of.field_info_hfinfo)
+    let s = c.fvalue_to_string_repr(0, value, ws.at_of.FTREPR_DISPLAY, c.i32(hf + ws.at_of.header_field_info_display))?
+    let shown = if s == 0 { v.literal.clone() } else { text_at(c, s) }
+    if s != 0 { c.wmem_free(0, s)? }
+    // ITEM_LABEL_LENGTH
+    let room = c.enter(256)?
+    c.set_u8(room, 0)
+    let _ = c.proto_item_fill_display_label(v.info, room, 240)?
+    let name = text_at(c, room)
+    c.set_u32(to + CV_LITERAL, give_text(mut c, v.literal))
+    c.set_u32(to + CV_SHOWN, give_text(mut c, shown))
+    c.set_u32(to + CV_NAME, if name == shown { 0u32 } else { give_text(mut c, name) })
+    c.set_u32(to + CV_TEXTUAL, 0)
+    c.set_i64(to + CV_KEY, 0)
+    c.set_i64(to + CV_KEY + 8, 0)
+    // The key is unsigned and grows as the value does.
+    let t = c.u32(hf + ws.at_of.header_field_info_type)
+    let ok = ws.at_of.FT_OK
+    let top = 0x8000000000000000u64
+    match count_sort(t) {
+        .Signed => if c.fvalue_to_sinteger64(value, room)? == ok { c.set_i64(to + CV_KEY, (c.i64(room).to_u64() ^ top).to_i64()) } else { c.set_u32(to + CV_TEXTUAL, 1) }
+        .Unsigned => if c.fvalue_to_uinteger64(value, room)? == ok { c.set_i64(to + CV_KEY, c.i64(room)) } else { c.set_u32(to + CV_TEXTUAL, 1) }
+        .Real => if c.fvalue_to_double(value, room)? == ok {
+            let bits = c.i64(room).to_u64()
+            c.set_i64(to + CV_KEY, (if (bits & top) != 0 { bits ^ 0xFFFFFFFFFFFFFFFFu64 } else { bits ^ top }).to_i64())
+        } else { c.set_u32(to + CV_TEXTUAL, 1) }
+        .Ip4 => { c.set_i64(to + CV_KEY, c.u32(c.fvalue_get_ipv4(value)?).to_i64()) }
+        .Ip6 => {
+            let from = c.fvalue_get_ipv6(value)?
+            for i in 0u32..8u32 { c.set_u8(to + CV_KEY + 7 - i, c.u8(from + i)); c.set_u8(to + CV_KEY + 15 - i, c.u8(from + 8 + i)) }
+        }
+        .Text => { c.set_u32(to + CV_TEXTUAL, 1) }
+    }
+    c.leave(room)
+}
+
+/// The place of each row when they are sorted by a field.
+@overflow(wrap)
+priv fn count_places(c: rt.Cx, rows: u32, size: u32, n: u32, field: u32) -> Vec<u32> {
+    let keys: Vec<(u64, u64, str, u32)> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let v = rows + i * size + CR_VALUES + field * CV_SIZE
+        // Texts stand behind the numbers.
+        if c.u32(v + CV_TEXTUAL) != 0 { keys.push((0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, text_at(c, c.u32(v + CV_SHOWN)), i)) } else { keys.push((c.i64(v + CV_KEY).to_u64(), c.i64(v + CV_KEY + 8).to_u64(), "", i)) }
+    }
+    keys.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) })
+    let out: Vec<u32> = Vec.filled(n.to_u64(), 0)
+    let place = 0u32
+    for i in 0..keys.len() {
+        if i > 0 && (keys[i].0 != keys[i - 1].0 || keys[i].1 != keys[i - 1].1 || keys[i].2 != keys[i - 1].2) { place = place + 1 }
+        out[keys[i].3.to_u64()] = place
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn count_text(c: rt.Cx, r: Report, v: u32) -> str { if (r.flags & COUNT_NAMES) != 0 && c.u32(v + CV_NAME) != 0 { text_at(c, c.u32(v + CV_NAME)) } else { text_at(c, c.u32(v + CV_SHOWN)) } }
+
+@overflow(wrap)
+fn counts_body(mut c: rt.Cx, r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let p = r.data
+    let names = counted_names(mut c, r)?
+    let columns: Vec<vamptap.data.Column> = []
+    for i in 0..names.len() { columns.push(vamptap.data.Column { id: "value$i", title: names[i].clone() }) }
+    columns.push(vamptap.data.Column { id: "count", title: "Count", unit: .Count, width: 110.0 })
+    columns.push(vamptap.data.Column { id: "percent", title: "Percent", unit: .Share, width: 120.0 })
+    let f = Filler.new(columns)
+    let fields = c.u32(p + CD_FIELDS)
+    let size = CR_VALUES + fields * CV_SIZE
+    let (rows, n, packets) = (c.u32(p + CD_ROWS), c.u32(p + CD_COUNT), c.u32(p + CD_PACKETS))
+    let seen = c.i64(p + CD_SEEN)
+    let places: Vec<Vec<u32>> = []
+    for k in 0..fields { places.push(count_places(c, rows, size, n, k)) }
+    let chaos = 0.0
+    for i in 0..n {
+        let row = rows + i * size
+        f.row(i.to_u64(), 0)
+        for k in 0..fields { f.both(count_text(c, r, row + CR_VALUES + k * CV_SIZE), places[k.to_u64()][i.to_u64()].to_f64()) }
+        let times = c.i64(row + CR_TIMES).to_f64()
+        f.num(times)
+        f.num(if packets == 0 { 0.0 } else { times * 100.0 / packets.to_f64() })
+        let share = times / seen.to_f64()
+        chaos = chaos - share * std.f64.log2(share)
+    }
+    if n > 1 { chaos = chaos / std.f64.log2(n.to_f64()) } else { chaos = 0.0 }
+    let facts: Vec<vamptap.data.Item> = [
+        fact_item("fields", std.text.join(names, ", ")), fact_item("distinct", "$n"), fact_item("packets", "$packets"), fact_item("observations", "$seen"), fact_item("entropy", fixed_words(chaos, 3))
+    ]
+    [.Sheet { of: move f.sheet }, .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }]
+}
+
+/// The names of the fields that are counted, as Wireshark writes them now.
+@overflow(wrap)
+priv fn counted_names(mut c: rt.Cx, r: Report) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<str> = []
+    let last = 0xFFFFFFFFu32
+    for i in 0..c.u32(r.data + CD_ID_COUNT) {
+        let at = c.u32(r.data + CD_IDS) + i * 8
+        if c.u32(at) == last { continue }
+        last = c.u32(at)
+        out.push(text_at(c, c.u32(c.proto_registrar_get_nth(c.u32(at + 4))? + ws.at_of.header_field_info_abbrev)))
+    }
+    out
+}
+
+/// `DistributionModel::filterExpression`: the literals are what a filter needs, strings with their quotes.
+@overflow(wrap)
+priv fn count_filter(c: rt.Cx, r: Report, names: Vec<str>, key: u64) -> str {
+    if key >= c.u32(r.data + CD_COUNT).to_u64() { return "" }
+    let row = c.u32(r.data + CD_ROWS) + key.to_u32() * (CR_VALUES + names.len().to_u32() * CV_SIZE) + CR_VALUES
+    let words: Vec<str> = []
+    for k in 0..names.len() { words.push("${names[k]} == ${text_at(c, c.u32(row + k.to_u32() * CV_SIZE + CV_LITERAL))}") }
+    std.text.join(words, " && ")
+}
+
+@overflow(wrap)
+fn counts_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "check" => {
+            let (fields, wrong) = count_fields(mut c, value)?
+            // An old name is fine, but there is a new one.
+            if wrong.is_empty() { for i in 0..fields.len() { let w = value.split(",")[i].trim(); if w != fields[i].name && wrong.is_empty() { let p = give_text(mut c, w); if c.proto_registrar_get_byname(p)? == 0 { wrong = "~“$w” is deprecated. Use “${fields[i].name}” instead." }; c.free(p) } } }
+            .Text { text: wrong }
+        }
+        "resolve" => { r.flags = if value == "1" { r.flags | COUNT_NAMES } else { r.flags & (0xFFFFFFFF ^ COUNT_NAMES) }; .Draw }
+        "again" => .Again
+        "filter" => {
+            let names = counted_names(mut c, r)?
+            let words: Vec<str> = []
+            for k in keys { let t = count_filter(c, r, names, k); if !t.is_empty() { words.push(if keys.len() > 1 { "($t)" } else { t }) } }
+            .Text { text: std.text.join(words, " || ") }
+        }
+        "graphs" => {
+            let names = counted_names(mut c, r)?
+            let limit = r.filter.trim()
+            let blocks: Vec<str> = []
+            for k in keys {
+                let t = count_filter(c, r, names, k)
+                if t.is_empty() || blocks.len() >= COUNT_GRAPHS + (if limit.is_empty() { 0u64 } else { 1u64 }) { continue }
+                let words: Vec<str> = []
+                let row = c.u32(r.data + CD_ROWS) + k.to_u32() * (CR_VALUES + names.len().to_u32() * CV_SIZE) + CR_VALUES
+                for i in 0..names.len() { words.push(count_text(c, r, row + i.to_u32() * CV_SIZE)) }
+                if blocks.is_empty() && !limit.is_empty() { blocks.push("name: Filtered packets\nfilter: $limit\nunit: Packets") }
+                blocks.push("name: ${std.text.join(words, ", ")}\nfilter: ${if limit.is_empty() { t } else { "($limit) && ($t)" }}\nunit: Packets")
+            }
+            .Text { text: std.text.join(blocks, "\n\n") }
+        }
+        _ => .Nothing
+    }
+}

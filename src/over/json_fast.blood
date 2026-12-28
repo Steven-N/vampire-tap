@@ -1,0 +1,1661 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 1C (E1.6) hot-path overrides for JSON/XML/label escaping, json_dumper, and wsutil_to_str.
+// All override signatures stay on one line with `fails { rt.Thrown }` for port/src/main.blood:read_natives.
+
+namespace vamptap.over
+
+// ---------------------------------------------------------------------------
+// Shared lookup tables & SWAR bit-predicates
+// ---------------------------------------------------------------------------
+
+priv const HEX_LOWER_NIBBLE: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8
+]
+
+priv const HEX_UPPER_NIBBLE: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8
+]
+
+/// Little-endian 2-byte lowercase hex pairs: low byte = high nibble char, high byte = low nibble char.
+priv const HEX_LOWER_PAIRS: [u16; 256] = [
+    0x3030u16, 0x3130u16, 0x3230u16, 0x3330u16, 0x3430u16, 0x3530u16, 0x3630u16, 0x3730u16, 0x3830u16, 0x3930u16, 0x6130u16, 0x6230u16, 0x6330u16, 0x6430u16, 0x6530u16, 0x6630u16,
+    0x3031u16, 0x3131u16, 0x3231u16, 0x3331u16, 0x3431u16, 0x3531u16, 0x3631u16, 0x3731u16, 0x3831u16, 0x3931u16, 0x6131u16, 0x6231u16, 0x6331u16, 0x6431u16, 0x6531u16, 0x6631u16,
+    0x3032u16, 0x3132u16, 0x3232u16, 0x3332u16, 0x3432u16, 0x3532u16, 0x3632u16, 0x3732u16, 0x3832u16, 0x3932u16, 0x6132u16, 0x6232u16, 0x6332u16, 0x6432u16, 0x6532u16, 0x6632u16,
+    0x3033u16, 0x3133u16, 0x3233u16, 0x3333u16, 0x3433u16, 0x3533u16, 0x3633u16, 0x3733u16, 0x3833u16, 0x3933u16, 0x6133u16, 0x6233u16, 0x6333u16, 0x6433u16, 0x6533u16, 0x6633u16,
+    0x3034u16, 0x3134u16, 0x3234u16, 0x3334u16, 0x3434u16, 0x3534u16, 0x3634u16, 0x3734u16, 0x3834u16, 0x3934u16, 0x6134u16, 0x6234u16, 0x6334u16, 0x6434u16, 0x6534u16, 0x6634u16,
+    0x3035u16, 0x3135u16, 0x3235u16, 0x3335u16, 0x3435u16, 0x3535u16, 0x3635u16, 0x3735u16, 0x3835u16, 0x3935u16, 0x6135u16, 0x6235u16, 0x6335u16, 0x6435u16, 0x6535u16, 0x6635u16,
+    0x3036u16, 0x3136u16, 0x3236u16, 0x3336u16, 0x3436u16, 0x3536u16, 0x3636u16, 0x3736u16, 0x3836u16, 0x3936u16, 0x6136u16, 0x6236u16, 0x6336u16, 0x6436u16, 0x6536u16, 0x6636u16,
+    0x3037u16, 0x3137u16, 0x3237u16, 0x3337u16, 0x3437u16, 0x3537u16, 0x3637u16, 0x3737u16, 0x3837u16, 0x3937u16, 0x6137u16, 0x6237u16, 0x6337u16, 0x6437u16, 0x6537u16, 0x6637u16,
+    0x3038u16, 0x3138u16, 0x3238u16, 0x3338u16, 0x3438u16, 0x3538u16, 0x3638u16, 0x3738u16, 0x3838u16, 0x3938u16, 0x6138u16, 0x6238u16, 0x6338u16, 0x6438u16, 0x6538u16, 0x6638u16,
+    0x3039u16, 0x3139u16, 0x3239u16, 0x3339u16, 0x3439u16, 0x3539u16, 0x3639u16, 0x3739u16, 0x3839u16, 0x3939u16, 0x6139u16, 0x6239u16, 0x6339u16, 0x6439u16, 0x6539u16, 0x6639u16,
+    0x3061u16, 0x3161u16, 0x3261u16, 0x3361u16, 0x3461u16, 0x3561u16, 0x3661u16, 0x3761u16, 0x3861u16, 0x3961u16, 0x6161u16, 0x6261u16, 0x6361u16, 0x6461u16, 0x6561u16, 0x6661u16,
+    0x3062u16, 0x3162u16, 0x3262u16, 0x3362u16, 0x3462u16, 0x3562u16, 0x3662u16, 0x3762u16, 0x3862u16, 0x3962u16, 0x6162u16, 0x6262u16, 0x6362u16, 0x6462u16, 0x6562u16, 0x6662u16,
+    0x3063u16, 0x3163u16, 0x3263u16, 0x3363u16, 0x3463u16, 0x3563u16, 0x3663u16, 0x3763u16, 0x3863u16, 0x3963u16, 0x6163u16, 0x6263u16, 0x6363u16, 0x6463u16, 0x6563u16, 0x6663u16,
+    0x3064u16, 0x3164u16, 0x3264u16, 0x3364u16, 0x3464u16, 0x3564u16, 0x3664u16, 0x3764u16, 0x3864u16, 0x3964u16, 0x6164u16, 0x6264u16, 0x6364u16, 0x6464u16, 0x6564u16, 0x6664u16,
+    0x3065u16, 0x3165u16, 0x3265u16, 0x3365u16, 0x3465u16, 0x3565u16, 0x3665u16, 0x3765u16, 0x3865u16, 0x3965u16, 0x6165u16, 0x6265u16, 0x6365u16, 0x6465u16, 0x6565u16, 0x6665u16,
+    0x3066u16, 0x3166u16, 0x3266u16, 0x3366u16, 0x3466u16, 0x3566u16, 0x3666u16, 0x3766u16, 0x3866u16, 0x3966u16, 0x6166u16, 0x6266u16, 0x6366u16, 0x6466u16, 0x6566u16, 0x6666u16
+]
+
+/// Little-endian 2-byte decimal digit pairs for 00..99.
+priv const DEC_PAIRS: [u16; 100] = [
+    0x3030u16, 0x3130u16, 0x3230u16, 0x3330u16, 0x3430u16, 0x3530u16, 0x3630u16, 0x3730u16, 0x3830u16, 0x3930u16,
+    0x3031u16, 0x3131u16, 0x3231u16, 0x3331u16, 0x3431u16, 0x3531u16, 0x3631u16, 0x3731u16, 0x3831u16, 0x3931u16,
+    0x3032u16, 0x3132u16, 0x3232u16, 0x3332u16, 0x3432u16, 0x3532u16, 0x3632u16, 0x3732u16, 0x3832u16, 0x3932u16,
+    0x3033u16, 0x3133u16, 0x3233u16, 0x3333u16, 0x3433u16, 0x3533u16, 0x3633u16, 0x3733u16, 0x3833u16, 0x3933u16,
+    0x3034u16, 0x3134u16, 0x3234u16, 0x3334u16, 0x3434u16, 0x3534u16, 0x3634u16, 0x3734u16, 0x3834u16, 0x3934u16,
+    0x3035u16, 0x3135u16, 0x3235u16, 0x3335u16, 0x3435u16, 0x3535u16, 0x3635u16, 0x3735u16, 0x3835u16, 0x3935u16,
+    0x3036u16, 0x3136u16, 0x3236u16, 0x3336u16, 0x3436u16, 0x3536u16, 0x3636u16, 0x3736u16, 0x3836u16, 0x3936u16,
+    0x3037u16, 0x3137u16, 0x3237u16, 0x3337u16, 0x3437u16, 0x3537u16, 0x3637u16, 0x3737u16, 0x3837u16, 0x3937u16,
+    0x3038u16, 0x3138u16, 0x3238u16, 0x3338u16, 0x3438u16, 0x3538u16, 0x3638u16, 0x3738u16, 0x3838u16, 0x3938u16,
+    0x3039u16, 0x3139u16, 0x3239u16, 0x3339u16, 0x3439u16, 0x3539u16, 0x3639u16, 0x3739u16, 0x3839u16, 0x3939u16
+]
+
+/// Exact copy of wsutil/unicode-utils.c:ws_utf8_seqlen[256].
+priv const UTF8_SEQLEN: [i8; 256] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+@inline @overflow(wrap)
+priv fn swar_has_zero(w: u64) -> bool {
+    ((w - 0x0101010101010101u64) & ~w & 0x8080808080808080u64) != 0u64
+}
+
+@inline @overflow(wrap)
+priv fn swar_has_lt_0x20(w: u64) -> bool {
+    ((w - 0x2020202020202020u64) & ~w & 0x8080808080808080u64) != 0u64
+}
+
+@inline @overflow(wrap)
+priv fn swar_all_printable_ascii(w: u64) -> bool {
+    ((w | (w - 0x2020202020202020u64) | (w + 0x0101010101010101u64)) & 0x8080808080808080u64) == 0u64
+}
+
+@inline @overflow(wrap)
+priv fn alloc_heap_or_g(mut c: rt.Cx, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = c.malloc(size)
+    if p != 0u32 { return p }
+    c.g_malloc(size)?
+}
+
+@inline @overflow(wrap)
+priv fn alloc_wmem_or_heap(mut c: rt.Cx, alloc: u32, size: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if alloc == 0u32 { return alloc_heap_or_g(mut c, size)? }
+    c.wmem_alloc(alloc, size)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. SWAR ws_escape_null (eliminates per-byte c.call + wmem_strbuf_append_c)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rt.Cx.ws_escape_null(mut c: rt.Cx, alloc: u32, string: u32, len: u32, add_quotes: bool) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let abs_len = if len.to_i32() < 0i32 { c.strlen(string) } else { len }
+    if !add_quotes {
+        // Only NUL bytes are escaped as "\0"; all other bytes (including '"' and '\') pass through verbatim.
+        let m = c.all()
+        let i = 0u32
+        let first_esc = abs_len
+        while i + 8u32 <= abs_len {
+            let w = std.bytes.load_u64_le(m, (string + i).to_u64())
+            if swar_has_zero(w) { break }
+            i += 8u32
+        }
+        while i < abs_len {
+            if m[(string + i).to_u64()] == 0u8 { first_esc = i; break }
+            i += 1u32
+        }
+        if first_esc == abs_len {
+            let out = alloc_wmem_or_heap(mut c, alloc, abs_len + 1u32)?
+            if abs_len != 0u32 { let _ = c.memcpy(out, string, abs_len) }
+            c.set_u8(out + abs_len, 0u8)
+            return out
+        }
+        // Count total NULs starting at first_esc to allocate exact size once.
+        let n_esc = 1u32
+        let j = first_esc + 1u32
+        while j < abs_len {
+            if m[(string + j).to_u64()] == 0u8 { n_esc += 1u32 }
+            j += 1u32
+        }
+        let out = alloc_wmem_or_heap(mut c, alloc, abs_len + n_esc + 1u32)?
+        if first_esc != 0u32 { let _ = c.memcpy(out, string, first_esc) }
+        let wm = c.m.slice_mut(0u64, rt.MEMORY)
+        let src = string + first_esc
+        let end = string + abs_len
+        let dst = out + first_esc
+        while src < end {
+            let b = wm[src.to_u64()]
+            src += 1u32
+            if b == 0u8 {
+                std.bytes.store_u16_le_slice(mut wm, dst.to_u64(), 0x305cu16) // "\0"
+                dst += 2u32
+            } else {
+                wm[dst.to_u64()] = b
+                dst += 1u32
+            }
+        }
+        wm[dst.to_u64()] = 0u8
+        return out
+    }
+    // add_quotes == true: wrap in '"' and escape NUL -> "\0", '"' -> '\"', '\' -> '\\'.
+    let m = c.all()
+    let i = 0u32
+    let first_esc = abs_len
+    while i + 8u32 <= abs_len {
+        let w = std.bytes.load_u64_le(m, (string + i).to_u64())
+        if swar_has_zero(w) || swar_has_zero(w ^ 0x2222222222222222u64) || swar_has_zero(w ^ 0x5c5c5c5c5c5c5c5cu64) { break }
+        i += 8u32
+    }
+    while i < abs_len {
+        let b = m[(string + i).to_u64()]
+        if b == 0u8 || b == 34u8 || b == 92u8 { first_esc = i; break }
+        i += 1u32
+    }
+    if first_esc == abs_len {
+        let out = alloc_wmem_or_heap(mut c, alloc, abs_len + 3u32)?
+        if abs_len != 0u32 { let _ = c.memcpy(out + 1u32, string, abs_len) }
+        let wm = c.m.slice_mut(0u64, rt.MEMORY)
+        wm[out.to_u64()] = 34u8
+        wm[(out + 1u32 + abs_len).to_u64()] = 34u8
+        wm[(out + 2u32 + abs_len).to_u64()] = 0u8
+        return out
+    }
+    let n_esc = 1u32
+    let j = first_esc + 1u32
+    while j < abs_len {
+        let b = m[(string + j).to_u64()]
+        if b == 0u8 || b == 34u8 || b == 92u8 { n_esc += 1u32 }
+        j += 1u32
+    }
+    let out = alloc_wmem_or_heap(mut c, alloc, abs_len + n_esc + 3u32)?
+    if first_esc != 0u32 { let _ = c.memcpy(out + 1u32, string, first_esc) }
+    let wm = c.m.slice_mut(0u64, rt.MEMORY)
+    wm[out.to_u64()] = 34u8
+    let src = string + first_esc
+    let end = string + abs_len
+    let dst = out + 1u32 + first_esc
+    while src < end {
+        let b = wm[src.to_u64()]
+        src += 1u32
+        if b == 0u8 {
+            std.bytes.store_u16_le_slice(mut wm, dst.to_u64(), 0x305cu16) // "\0"
+            dst += 2u32
+        } else if b == 34u8 {
+            std.bytes.store_u16_le_slice(mut wm, dst.to_u64(), 0x225cu16) // '\"'
+            dst += 2u32
+        } else if b == 92u8 {
+            std.bytes.store_u16_le_slice(mut wm, dst.to_u64(), 0x5c5cu16) // '\\'
+            dst += 2u32
+        } else {
+            wm[dst.to_u64()] = b
+            dst += 1u32
+        }
+    }
+    wm[dst.to_u64()] = 34u8
+    wm[(dst + 1u32).to_u64()] = 0u8
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. json_dumper fast public API (exact offsets +0..+9316, local pos + SWAR)
+// ---------------------------------------------------------------------------
+
+priv const JD_S: u32 = ws.at.wsutil_json_dumper_ro
+priv const JD_BUF_OFF: u32 = 1124u32
+priv const JD_POS_OFF: u32 = 9316u32
+priv const JD_BUF_SIZE: u32 = 8192u32
+priv const JD_MAX_DEPTH: u32 = 1100u32
+
+priv const JD_TYPE_NONE: u8 = 0u8
+priv const JD_TYPE_VALUE: u8 = 1u8
+priv const JD_TYPE_OBJECT: u8 = 2u8
+priv const JD_TYPE_ARRAY: u8 = 3u8
+priv const JD_TYPE_BASE64: u8 = 4u8
+priv const JD_HAS_NAME: u8 = 8u8
+
+priv const JD_FLAG_PRETTY: i32 = 1i32
+priv const JD_FLAG_DOT_TO_UNDER: i32 = 2i32
+priv const JD_FLAG_ERROR: i32 = 65536i32
+priv const JD_FLAG_NO_DEBUG: i32 = 131072i32
+
+@inline @overflow(wrap)
+priv fn jd_word_special(w: u64) -> bool {
+    swar_has_lt_0x20(w)
+        || swar_has_zero(w ^ 0x2222222222222222u64)
+        || swar_has_zero(w ^ 0x5c5c5c5c5c5c5c5cu64)
+        || swar_has_zero(w ^ 0x2f2f2f2f2f2f2f2fu64)
+}
+
+@inline @overflow(wrap)
+priv fn jd_word_special_dot(w: u64) -> bool {
+    jd_word_special(w) || swar_has_zero(w ^ 0x2e2e2e2e2e2e2e2eu64)
+}
+
+@overflow(wrap)
+priv fn jd_gstring_append_len(mut c: rt.Cx, gstring: u32, val: u32, len: u32) needs { rt.World } fails { rt.Thrown } {
+    if gstring == 0u32 {
+        let _ = c.g_string_append_len(gstring, val, len.to_i32())?
+        return
+    }
+    let m = c.all()
+    let cur_len = std.bytes.load_u32_le(m, (gstring + 4u32).to_u64())
+    let alloc_len = std.bytes.load_u32_le(m, (gstring + 8u32).to_u64())
+    if len < alloc_len - cur_len {
+        let base = std.bytes.load_u32_le(m, gstring.to_u64())
+        let end = base + cur_len
+        if val + len <= end || val >= end + len {
+            let _ = c.memcpy(end, val, len)
+        } else {
+            let _ = c.memmove(end, val, len)
+        }
+        let next_len = cur_len + len
+        let wm = c.m.slice_mut(0u64, rt.MEMORY)
+        std.bytes.store_u32_le_slice(mut wm, (gstring + 4u32).to_u64(), next_len)
+        wm[(base + next_len).to_u64()] = 0u8
+        return
+    }
+    let _ = c.g_string_insert_len(gstring, -1i32, val, len.to_i32())?
+}
+
+@overflow(wrap)
+priv fn jd_flush_pos(mut c: rt.Cx, dumper: u32, pos: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if pos > 0u32 {
+        let out_file = c.u32(dumper)
+        if out_file != 0u32 {
+            let _ = c.fwrite(dumper + JD_BUF_OFF, 1u32, pos, out_file)
+        }
+        let out_str = c.u32(dumper + 4u32)
+        if out_str != 0u32 {
+            jd_gstring_append_len(mut c, out_str, dumper + JD_BUF_OFF, pos)?
+        }
+        c.set_u32(dumper + JD_POS_OFF, 0u32)
+    }
+    0u32
+}
+
+@cold @overflow(wrap)
+priv fn jd_bad(mut c: rt.Cx, dumper: u32, what: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(23u32)?
+    let unk_curr = fp
+    let unk_prev = fp + 12u32
+    let flags = c.i32(dumper + 8u32) | JD_FLAG_ERROR
+    c.set_i32(dumper + 8u32, flags)
+    if (flags & JD_FLAG_NO_DEBUG) != 0i32 {
+        c.leave(fp)
+        return
+    }
+    let out_file = c.u32(dumper)
+    if out_file != 0u32 {
+        let _ = jd_flush_pos(mut c, dumper, c.u32(dumper + JD_POS_OFF))?
+        let _ = c.fflush(out_file)
+    }
+    let depth = c.u32(dumper + 12u32)
+    let curr_type = (c.u8(dumper + 24u32 + depth) & 7u8).to_u32()
+    let curr_name = if curr_type < 5u32 {
+        c.u32(JD_S + 236u32 + curr_type * 4u32)
+    } else {
+        let _ = c.snprintf(unk_curr, 11u32, JD_S + 287u32, c.va([curr_type.to_u64()]))
+        unk_curr
+    }
+    let prev_name = if depth != 0u32 {
+        let prev_type = (c.u8(dumper + 24u32 + depth - 1u32) & 7u8).to_u32()
+        if prev_type < 5u32 {
+            c.u32(JD_S + 236u32 + prev_type * 4u32)
+        } else {
+            let _ = c.snprintf(unk_prev, 11u32, JD_S + 287u32, c.va([prev_type.to_u64()]))
+            unk_prev
+        }
+    } else {
+        JD_S + 290u32
+    }
+    c.ws_log_fatal_full(JD_S + 297u32, 7u32, JD_S + 304u32, 302i64, JD_S + 325u32, JD_S + 341u32, c.va([what.to_u64(), depth.to_u64(), curr_name.to_u64(), prev_name.to_u64()]))?
+    c.leave(fp)
+}
+
+@inline @overflow(wrap)
+priv fn jd_check_prev_err(mut c: rt.Cx, dumper: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if (c.i32(dumper + 8u32) & JD_FLAG_ERROR) != 0i32 {
+        jd_bad(mut c, dumper, JD_S + 206u32)?
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn jd_setting_value_ok(mut c: rt.Cx, dumper: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let depth = c.u32(dumper + 12u32)
+    let prev = if depth != 0u32 { c.u8(dumper + 24u32 + depth - 1u32) } else { 0u8 }
+    let pt = prev & 7u8
+    if pt == JD_TYPE_OBJECT {
+        if (prev & JD_HAS_NAME) == 0u8 {
+            jd_bad(mut c, dumper, JD_S + 844u32)?
+            return false
+        }
+        return true
+    }
+    if pt == JD_TYPE_ARRAY { return true }
+    if pt == JD_TYPE_BASE64 {
+        jd_bad(mut c, dumper, JD_S + 890u32)?
+        return false
+    }
+    if pt == JD_TYPE_NONE || pt == JD_TYPE_VALUE {
+        let ct = c.u8(dumper + 24u32 + depth) & 7u8
+        if ct == JD_TYPE_NONE { return true }
+        if ct == JD_TYPE_VALUE {
+            jd_bad(mut c, dumper, JD_S + 958u32)?
+            return false
+        }
+        if ct == JD_TYPE_OBJECT || ct == JD_TYPE_ARRAY || ct == JD_TYPE_BASE64 {
+            jd_bad(mut c, dumper, JD_S + 1021u32)?
+            return false
+        }
+        jd_bad(mut c, dumper, JD_S + 1070u32)?
+        return false
+    }
+    jd_bad(mut c, dumper, JD_S + 1138u32)?
+    false
+}
+
+/// Writes `\n` + `depth * 2` spaces into `dumper`'s buffer, updating and returning `pos`.
+@overflow(wrap)
+priv fn jd_write_newline_indent(mut c: rt.Cx, dumper: u32, pos_in: u32, depth: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pos = pos_in
+    let spaces = depth * 2u32
+    let need = 1u32 + spaces
+    if pos + need <= JD_BUF_SIZE {
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        let dst = dumper + JD_BUF_OFF + pos
+        m[dst.to_u64()] = 10u8
+        let i = 0u32
+        let p = dst + 1u32
+        while i + 8u32 <= spaces {
+            std.bytes.store_u64_le_slice(mut m, (p + i).to_u64(), 0x2020202020202020u64)
+            i += 8u32
+        }
+        while i < spaces {
+            m[(p + i).to_u64()] = 32u8
+            i += 1u32
+        }
+        return pos + need
+    }
+    // Large or wrapping indent: flush and chunk cleanly.
+    pos = jd_flush_pos(mut c, dumper, pos)?
+    c.set_u8(dumper + JD_BUF_OFF, 10u8)
+    pos = 1u32
+    let rem = spaces
+    while rem > 0u32 {
+        let avail = JD_BUF_SIZE - pos
+        let chunk = if rem < avail { rem } else { avail }
+        let _ = c.memset(dumper + JD_BUF_OFF + pos, 32i32, chunk)
+        pos += chunk
+        rem -= chunk
+        if pos == JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    }
+    pos
+}
+
+/// Inlined `prepare_token` operating on local `pos`, returning updated `pos`.
+@inline @overflow(wrap)
+priv fn jd_prepare_token(mut c: rt.Cx, dumper: u32, pos_in: u32, flags: i32, depth: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if depth == 0u32 { return pos_in }
+    let prev_addr = dumper + 24u32 + depth - 1u32
+    let prev = c.u8(prev_addr)
+    c.set_u8(prev_addr, prev & 247u8)
+    let pt = prev & 7u8
+    if pt == JD_TYPE_OBJECT {
+        if (prev & JD_HAS_NAME) != 0u8 { return pos_in }
+    } else if pt != JD_TYPE_ARRAY {
+        return pos_in
+    }
+    let pos = pos_in
+    if c.u8(dumper + 24u32 + depth) != 0u8 {
+        if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+        c.set_u8(dumper + JD_BUF_OFF + pos, 44u8)
+        pos += 1u32
+    }
+    if (flags & JD_FLAG_PRETTY) != 0i32 {
+        pos = jd_write_newline_indent(mut c, dumper, pos, depth)?
+    }
+    pos
+}
+
+/// Appends raw bytes `s[0..len]` into `dumper`'s buffer, updating and returning `pos`.
+@inline @overflow(wrap)
+priv fn jd_append_raw(mut c: rt.Cx, dumper: u32, pos_in: u32, s: u32, len: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pos = pos_in
+    if pos + len <= JD_BUF_SIZE {
+        if len != 0u32 { let _ = c.memcpy(dumper + JD_BUF_OFF + pos, s, len) }
+        return pos + len
+    }
+    let src = s
+    let rem = len
+    while rem > 0u32 {
+        let avail = JD_BUF_SIZE - pos
+        if rem <= avail {
+            let _ = c.memcpy(dumper + JD_BUF_OFF + pos, src, rem)
+            return pos + rem
+        }
+        if avail != 0u32 { let _ = c.memcpy(dumper + JD_BUF_OFF + pos, src, avail) }
+        pos = jd_flush_pos(mut c, dumper, JD_BUF_SIZE)?
+        src += avail
+        rem -= avail
+    }
+    pos
+}
+
+/// Writes a JSON-escaped C string with SWAR 8-byte single-pass copying directly into `dumper`'s buffer.
+@overflow(wrap)
+priv fn jd_write_escaped_string(mut c: rt.Cx, dumper: u32, pos_in: u32, str_: u32, dot_to_under: bool) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pos = pos_in
+    let buf = dumper + JD_BUF_OFF
+    if str_ == 0u32 {
+        if pos + 4u32 > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        std.bytes.store_u32_le_slice(mut m, (buf + pos).to_u64(), 0x6c6c756eu32) // "null"
+        return pos + 4u32
+    }
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    m[(buf + pos).to_u64()] = 34u8
+    pos += 1u32
+    let p = str_
+    while true {
+        // Fast single-pass SWAR 8-byte copy directly into dumper buffer.
+        while pos + 8u32 <= JD_BUF_SIZE {
+            let w = std.bytes.load_u64_le(m, p.to_u64())
+            let spec = if dot_to_under { jd_word_special_dot(w) } else { jd_word_special(w) }
+            if spec { break }
+            std.bytes.store_u64_le_slice(mut m, (buf + pos).to_u64(), w)
+            p += 8u32
+            pos += 8u32
+        }
+        // Flush if less than 8 bytes remain in buffer (an escape takes up to 6 bytes + closing quote).
+        if pos + 8u32 > JD_BUF_SIZE {
+            pos = jd_flush_pos(mut c, dumper, pos)?
+            m = c.m.slice_mut(0u64, rt.MEMORY)
+        }
+        // Scalar step until next safe 8-byte opportunity or NUL (process up to 8 bytes or until special).
+        let b = m[p.to_u64()]
+        if b == 0u8 { break }
+        if b >= 32u8 && b != 92u8 && b != 34u8 && !(dot_to_under && b == 46u8) && !(b == 47u8 && p > str_ && m[(p - 1u32).to_u64()] == 60u8) {
+            // Advance scalar through the suspect word until special/NUL or buffer needs flush.
+            m[(buf + pos).to_u64()] = b
+            p += 1u32
+            pos += 1u32
+            let step = 1u32
+            while step < 8u32 && pos < JD_BUF_SIZE {
+                let b2 = m[p.to_u64()]
+                if b2 < 32u8 || b2 == 92u8 || b2 == 34u8 || (dot_to_under && b2 == 46u8) || (b2 == 47u8 && m[(p - 1u32).to_u64()] == 60u8) {
+                    break
+                }
+                m[(buf + pos).to_u64()] = b2
+                p += 1u32
+                pos += 1u32
+                step += 1u32
+            }
+            continue
+        }
+        // Handle the special byte at `p` (guaranteed pos + 8 <= JD_BUF_SIZE).
+        if b < 32u8 {
+            if b == 8u8 {
+                std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x625cu16) // \b
+                pos += 2u32
+            } else if b == 9u8 {
+                std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x745cu16) // \t
+                pos += 2u32
+            } else if b == 10u8 {
+                std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x6e5cu16) // \n
+                pos += 2u32
+            } else if b == 12u8 {
+                std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x665cu16) // \f
+                pos += 2u32
+            } else if b == 13u8 {
+                std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x725cu16) // \r
+                pos += 2u32
+            } else {
+                std.bytes.store_u32_le_slice(mut m, (buf + pos).to_u64(), 0x3030755cu32) // \u00
+                std.bytes.store_u16_le_slice(mut m, (buf + pos + 4u32).to_u64(), HEX_LOWER_PAIRS[b.to_u64()])
+                pos += 6u32
+            }
+        } else if b == 47u8 {
+            std.bytes.store_u16_le_slice(mut m, (buf + pos).to_u64(), 0x2f5cu16) // \/
+            pos += 2u32
+        } else if b == 92u8 || b == 34u8 {
+            m[(buf + pos).to_u64()] = 92u8
+            m[(buf + pos + 1u32).to_u64()] = b
+            pos += 2u32
+        } else {
+            // dot_to_under && b == '.'
+            m[(buf + pos).to_u64()] = 95u8
+            pos += 1u32
+        }
+        p += 1u32
+    }
+    if pos >= JD_BUF_SIZE {
+        pos = jd_flush_pos(mut c, dumper, pos)?
+        m = c.m.slice_mut(0u64, rt.MEMORY)
+    }
+    m[(buf + pos).to_u64()] = 34u8
+    pos + 1u32
+}
+
+@overflow(wrap)
+priv fn jd_begin_nested(mut c: rt.Cx, dumper: u32, ty: u8, open_ch: u8) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    if depth + 1u32 >= JD_MAX_DEPTH {
+        jd_bad(mut c, dumper, JD_S + 1207u32)?
+        return
+    }
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    if ty == JD_TYPE_BASE64 {
+        std.bytes.store_u32_le_slice(mut m, (dumper + 16u32).to_u64(), 0u32)
+        std.bytes.store_u32_le_slice(mut m, (dumper + 20u32).to_u64(), 0u32)
+    }
+    m[(dumper + JD_BUF_OFF + pos).to_u64()] = open_ch
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + 1u32)
+    m[(dumper + 24u32 + depth).to_u64()] = ty
+    std.bytes.store_u32_le_slice(mut m, (dumper + 12u32).to_u64(), depth + 1u32)
+    m[(dumper + 25u32 + depth).to_u64()] = JD_TYPE_NONE
+}
+
+@overflow(wrap)
+priv fn jd_end_nested(mut c: rt.Cx, dumper: u32, ty: u8, close_ch: u8, bad_type_off: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let prev = if depth != 0u32 { c.u8(dumper + 24u32 + depth - 1u32) } else { 0u8 }
+    if (prev & 7u8) != ty {
+        jd_bad(mut c, dumper, JD_S + bad_type_off)?
+        return
+    }
+    if (prev & JD_HAS_NAME) != 0u8 {
+        jd_bad(mut c, dumper, JD_S + 787u32)?
+        return
+    }
+    if depth == 0u32 {
+        jd_bad(mut c, dumper, JD_S + 1497u32)?
+        return
+    }
+    let pos = c.u32(dumper + JD_POS_OFF)
+    if c.u8(dumper + 24u32 + depth) != 0u8 && (c.i32(dumper + 8u32) & JD_FLAG_PRETTY) != 0i32 {
+        pos = jd_write_newline_indent(mut c, dumper, pos, depth - 1u32)?
+    }
+    if ty == JD_TYPE_BASE64 {
+        let fp = c.enter(4u32)?
+        let wrote = c.g_base64_encode_close(0i32, fp, dumper + 16u32, dumper + 20u32)?
+        pos = jd_append_raw(mut c, dumper, pos, fp, wrote)?
+        c.leave(fp)
+    }
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    m[(dumper + JD_BUF_OFF + pos).to_u64()] = close_ch
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + 1u32)
+    std.bytes.store_u32_le_slice(mut m, (dumper + 12u32).to_u64(), depth - 1u32)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_begin_object(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_begin_nested(mut c, dumper, JD_TYPE_OBJECT, 123u8)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_end_object(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_end_nested(mut c, dumper, JD_TYPE_OBJECT, 125u8, 619u32)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_begin_array(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_begin_nested(mut c, dumper, JD_TYPE_ARRAY, 91u8)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_end_array(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_end_nested(mut c, dumper, JD_TYPE_ARRAY, 93u8, 664u32)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_begin_base64(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_begin_nested(mut c, dumper, JD_TYPE_BASE64, 34u8)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_end_base64(mut c: rt.Cx, dumper: u32) needs { rt.World } fails { rt.Thrown } {
+    jd_end_nested(mut c, dumper, JD_TYPE_BASE64, 34u8, 707u32)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_set_member_name(mut c: rt.Cx, dumper: u32, name: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let prev = if depth != 0u32 { c.u8(dumper + 24u32 + depth - 1u32) } else { 0u8 }
+    if (prev & 7u8) != JD_TYPE_OBJECT {
+        jd_bad(mut c, dumper, JD_S)?
+        return
+    }
+    if (prev & JD_HAS_NAME) != 0u8 {
+        jd_bad(mut c, dumper, JD_S + 44u32)?
+        return
+    }
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    pos = jd_write_escaped_string(mut c, dumper, pos, name, (flags & JD_FLAG_DOT_TO_UNDER) != 0i32)?
+    let pretty = (flags & JD_FLAG_PRETTY) != 0i32
+    let need = if pretty { 2u32 } else { 1u32 }
+    if pos + need > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let dst = dumper + JD_BUF_OFF + pos
+    if pretty {
+        std.bytes.store_u16_le_slice(mut m, dst.to_u64(), 0x203au16) // ": "
+    } else {
+        m[dst.to_u64()] = 58u8
+    }
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + need)
+    let prev_addr = (dumper + 24u32 + depth - 1u32).to_u64()
+    m[prev_addr] = m[prev_addr] | JD_HAS_NAME
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_set_member_name_noesc(mut c: rt.Cx, dumper: u32, name: u32, len: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let prev = if depth != 0u32 { c.u8(dumper + 24u32 + depth - 1u32) } else { 0u8 }
+    if (prev & 7u8) != JD_TYPE_OBJECT {
+        jd_bad(mut c, dumper, JD_S)?
+        return
+    }
+    if (prev & JD_HAS_NAME) != 0u8 {
+        jd_bad(mut c, dumper, JD_S + 44u32)?
+        return
+    }
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    let pretty = (flags & JD_FLAG_PRETTY) != 0i32
+    let suffix = if pretty { 3u32 } else { 2u32 }
+    if pos + 1u32 + len + suffix <= JD_BUF_SIZE {
+        let buf = dumper + JD_BUF_OFF
+        if len != 0u32 { let _ = c.memcpy(buf + pos + 1u32, name, len) }
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        m[(buf + pos).to_u64()] = 34u8
+        let after = buf + pos + 1u32 + len
+        m[after.to_u64()] = 34u8
+        m[(after + 1u32).to_u64()] = 58u8
+        if pretty { m[(after + 2u32).to_u64()] = 32u8 }
+        std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + 1u32 + len + suffix)
+        let prev_addr = (dumper + 24u32 + depth - 1u32).to_u64()
+        m[prev_addr] = m[prev_addr] | JD_HAS_NAME
+        return
+    }
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    c.set_u8(dumper + JD_BUF_OFF + pos, 34u8)
+    pos = jd_append_raw(mut c, dumper, pos + 1u32, name, len)?
+    if pos + suffix > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let after = dumper + JD_BUF_OFF + pos
+    m[after.to_u64()] = 34u8
+    m[(after + 1u32).to_u64()] = 58u8
+    if pretty { m[(after + 2u32).to_u64()] = 32u8 }
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + suffix)
+    let prev_addr = (dumper + 24u32 + depth - 1u32).to_u64()
+    m[prev_addr] = m[prev_addr] | JD_HAS_NAME
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_string(mut c: rt.Cx, dumper: u32, value: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    pos = jd_write_escaped_string(mut c, dumper, pos, value, false)?
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_string_noesc(mut c: rt.Cx, dumper: u32, value: u32, len: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    if pos + len + 2u32 <= JD_BUF_SIZE {
+        let buf = dumper + JD_BUF_OFF
+        if len != 0u32 { let _ = c.memcpy(buf + pos + 1u32, value, len) }
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        m[(buf + pos).to_u64()] = 34u8
+        m[(buf + pos + 1u32 + len).to_u64()] = 34u8
+        std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + len + 2u32)
+        m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+        return
+    }
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    c.set_u8(dumper + JD_BUF_OFF + pos, 34u8)
+    pos = jd_append_raw(mut c, dumper, pos + 1u32, value, len)?
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    m[(dumper + JD_BUF_OFF + pos).to_u64()] = 34u8
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + 1u32)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_literal(mut c: rt.Cx, dumper: u32, literal: u32, len: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    pos = jd_append_raw(mut c, dumper, pos, literal, len)?
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_int(mut c: rt.Cx, dumper: u32, value: i64) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    let tmp = [0u8; 24]
+    let p = fmt_i64_back_local(mut tmp[0..24], 24u64, value)
+    let n = (24u64 - p).to_u32()
+    if pos + n > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let dst = dumper + JD_BUF_OFF + pos
+    for i in 0u32..n { m[(dst + i).to_u64()] = tmp[p + i.to_u64()] }
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + n)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_uint(mut c: rt.Cx, dumper: u32, value: u64) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    let tmp = [0u8; 24]
+    let p = fmt_u64_back_local(mut tmp[0..24], 24u64, value)
+    let n = (24u64 - p).to_u32()
+    if pos + n > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let dst = dumper + JD_BUF_OFF + pos
+    for i in 0u32..n { m[(dst + i).to_u64()] = tmp[p + i.to_u64()] }
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos + n)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_double(mut c: rt.Cx, dumper: u32, value: f64) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(39u32)?
+    if !jd_check_prev_err(mut c, dumper)? { c.leave(fp); return }
+    if !jd_setting_value_ok(mut c, dumper)? { c.leave(fp); return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    c.zero(fp, 39u32)
+    if c.__isfinited(value) != 0i32 && c.g_ascii_dtostr(fp, 39i32, value)? != 0u32 && c.i8(fp) != 0i8 {
+        pos = jd_append_raw(mut c, dumper, pos, fp, c.strlen(fp))?
+    } else {
+        if pos + 4u32 > JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+        let m = c.m.slice_mut(0u64, rt.MEMORY)
+        std.bytes.store_u32_le_slice(mut m, (dumper + JD_BUF_OFF + pos).to_u64(), 0x6c6c756eu32)
+        pos += 4u32
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+    c.leave(fp)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_anyf(mut c: rt.Cx, dumper: u32, format: u32, va: u32) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.enter_va(va, 0u32)?
+    c.json_dumper_value_va_list(dumper, format, va)?
+    c.leave(va - 16u32)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_value_va_list(mut c: rt.Cx, dumper: u32, format: u32, ap: u32) needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return }
+    if !jd_setting_value_ok(mut c, dumper)? { return }
+    let depth = c.u32(dumper + 12u32)
+    let flags = c.i32(dumper + 8u32)
+    let pos = jd_prepare_token(mut c, dumper, c.u32(dumper + JD_POS_OFF), flags, depth)?
+    let avail = JD_BUF_SIZE - pos
+    let n = c.vsnprintf(dumper + JD_BUF_OFF + pos, avail, format, ap)
+    if n >= 0i32 {
+        let nu = n.to_u32()
+        if nu < avail {
+            pos += nu
+        } else {
+            pos = jd_flush_pos(mut c, dumper, pos)?
+            if nu < JD_BUF_SIZE {
+                let _ = c.vsnprintf(dumper + JD_BUF_OFF, JD_BUF_SIZE, format, ap)
+                pos = nu
+            } else {
+                let tmp = alloc_heap_or_g(mut c, nu + 1u32)?
+                let _ = c.vsnprintf(tmp, nu + 1u32, format, ap)
+                let out_file = c.u32(dumper)
+                if out_file != 0u32 { let _ = c.fwrite(tmp, 1u32, nu, out_file) }
+                let out_str = c.u32(dumper + 4u32)
+                if out_str != 0u32 { jd_gstring_append_len(mut c, out_str, tmp, nu)? }
+                c.free(tmp)
+            }
+        }
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_VALUE
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_write_base64(mut c: rt.Cx, dumper: u32, data: u32, len: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(1372u32)?
+    if !jd_check_prev_err(mut c, dumper)? { c.leave(fp); return }
+    let depth = c.u32(dumper + 12u32)
+    let prev = if depth != 0u32 { c.u8(dumper + 24u32 + depth - 1u32) } else { 0u8 }
+    if (prev & 7u8) != JD_TYPE_BASE64 {
+        jd_bad(mut c, dumper, JD_S + 88u32)?
+        c.leave(fp)
+        return
+    }
+    let pos = c.u32(dumper + JD_POS_OFF)
+    let src = data
+    let rem = len
+    while rem > 0u32 {
+        let chunk = if rem < 1024u32 { rem } else { 1024u32 }
+        let out_sz = c.g_base64_encode_step(src, chunk, 0i32, fp, dumper + 16u32, dumper + 20u32)?
+        pos = jd_append_raw(mut c, dumper, pos, fp, out_sz)?
+        src += chunk
+        rem -= chunk
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (dumper + JD_POS_OFF).to_u64(), pos)
+    m[(dumper + 24u32 + depth).to_u64()] = JD_TYPE_BASE64
+    c.leave(fp)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.json_dumper_finish(mut c: rt.Cx, dumper: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if !jd_check_prev_err(mut c, dumper)? { return false }
+    if c.u32(dumper + 12u32) != 0u32 {
+        jd_bad(mut c, dumper, JD_S + 130u32)?
+        return false
+    }
+    let pos = c.u32(dumper + JD_POS_OFF)
+    if pos >= JD_BUF_SIZE { pos = jd_flush_pos(mut c, dumper, pos)? }
+    c.set_u8(dumper + JD_BUF_OFF + pos, 10u8)
+    let _ = jd_flush_pos(mut c, dumper, pos + 1u32)?
+    c.set_u8(dumper + 24u32, JD_TYPE_NONE)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 3. wsutil_to_str: 256-entry u16 hex/dec pair tables + fast IPv4 formatting
+// ---------------------------------------------------------------------------
+
+priv const TO_STR_S: u32 = ws.at.wsutil_to_str_ro
+
+@inline @overflow(wrap)
+priv fn fmt_u64_back_local(mut buf: [u8], end: u64, value: u64) -> u64 {
+    let p = end
+    let v = value
+    if v == 0u64 {
+        p -= 1u64
+        buf[p] = 48u8
+        return p
+    }
+    while v > 0xffffffffu64 {
+        let q = v / 100u64
+        let r = v - q * 100u64
+        v = q
+        p -= 2u64
+        std.bytes.store_u16_le_slice(mut buf, p, DEC_PAIRS[r])
+    }
+    let v32 = v.to_u32()
+    while v32 >= 100u32 {
+        let q = v32 / 100u32
+        let r = v32 - q * 100u32
+        v32 = q
+        p -= 2u64
+        std.bytes.store_u16_le_slice(mut buf, p, DEC_PAIRS[r.to_u64()])
+    }
+    if v32 >= 10u32 {
+        p -= 2u64
+        std.bytes.store_u16_le_slice(mut buf, p, DEC_PAIRS[v32.to_u64()])
+    } else if v32 != 0u32 {
+        p -= 1u64
+        buf[p] = (v32 + 48u32).to_u8()
+    }
+    p
+}
+
+@inline @overflow(wrap)
+priv fn fmt_i64_back_local(mut buf: [u8], end: u64, value: i64) -> u64 {
+    if value < 0i64 {
+        let p = fmt_u64_back_local(mut buf, end, (0i64 - value).to_u64())
+        p -= 1u64
+        buf[p] = 45u8
+        return p
+    }
+    fmt_u64_back_local(mut buf, end, value.to_u64())
+}
+
+@inline @overflow(wrap)
+priv fn u32_back_in_slice(mut m: [u8], ptr: u32, value: u32) -> u32 {
+    let p = ptr
+    let v = value
+    if v == 0u32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+        return p
+    }
+    while v >= 100u32 {
+        let q = v / 100u32
+        let r = v - q * 100u32
+        v = q
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), DEC_PAIRS[r.to_u64()])
+    }
+    if v >= 10u32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), DEC_PAIRS[v.to_u64()])
+    } else {
+        p -= 1u32
+        m[p.to_u64()] = (v + 48u32).to_u8()
+    }
+    p
+}
+
+@inline @overflow(wrap)
+priv fn u64_back_in_slice(mut m: [u8], ptr: u32, value: u64) -> u32 {
+    let p = ptr
+    let v = value
+    if v == 0u64 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+        return p
+    }
+    while v > 0xffffffffu64 {
+        let q = v / 100u64
+        let r = v - q * 100u64
+        v = q
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), DEC_PAIRS[r])
+    }
+    let v32 = v.to_u32()
+    while v32 >= 100u32 {
+        let q = v32 / 100u32
+        let r = v32 - q * 100u32
+        v32 = q
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), DEC_PAIRS[r.to_u64()])
+    }
+    if v32 >= 10u32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), DEC_PAIRS[v32.to_u64()])
+    } else if v32 != 0u32 {
+        p -= 1u32
+        m[p.to_u64()] = (v32 + 48u32).to_u8()
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint8_to_hex(mut c: rt.Cx, out: u32, val: u8) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u16_le_slice(mut m, out.to_u64(), HEX_LOWER_PAIRS[val.to_u64()])
+    out + 2u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.word_to_hex(mut c: rt.Cx, out: u32, word: u16) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p0 = HEX_LOWER_PAIRS[(word >> 8u16).to_u64()].to_u32()
+    let p1 = HEX_LOWER_PAIRS[(word & 255u16).to_u64()].to_u32()
+    std.bytes.store_u32_le_slice(mut m, out.to_u64(), p0 | (p1 << 16u32))
+    out + 4u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.word_to_hex_punct(mut c: rt.Cx, out: u32, word: u16, punct: i8) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    std.bytes.store_u16_le_slice(mut m, out.to_u64(), HEX_LOWER_PAIRS[(word >> 8u16).to_u64()])
+    m[(out + 2u32).to_u64()] = punct.to_u8()
+    std.bytes.store_u16_le_slice(mut m, (out + 3u32).to_u64(), HEX_LOWER_PAIRS[(word & 255u16).to_u64()])
+    out + 5u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.word_to_hex_npad(mut c: rt.Cx, out: u32, word: u16) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = out
+    let w = word.to_u32()
+    if w >= 4096u32 { m[p.to_u64()] = HEX_LOWER_NIBBLE[(w >> 12u32).to_u64()]; p += 1u32 }
+    if w >= 256u32 { m[p.to_u64()] = HEX_LOWER_NIBBLE[((w >> 8u32) & 15u32).to_u64()]; p += 1u32 }
+    if w >= 16u32 { m[p.to_u64()] = HEX_LOWER_NIBBLE[((w >> 4u32) & 15u32).to_u64()]; p += 1u32 }
+    m[p.to_u64()] = HEX_LOWER_NIBBLE[(w & 15u32).to_u64()]
+    p + 1u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.dword_to_hex(mut c: rt.Cx, out: u32, dword: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let w = HEX_LOWER_PAIRS[((dword >> 24u32) & 255u32).to_u64()].to_u64()
+        | (HEX_LOWER_PAIRS[((dword >> 16u32) & 255u32).to_u64()].to_u64() << 16u64)
+        | (HEX_LOWER_PAIRS[((dword >> 8u32) & 255u32).to_u64()].to_u64() << 32u64)
+        | (HEX_LOWER_PAIRS[(dword & 255u32).to_u64()].to_u64() << 48u64)
+    std.bytes.store_u64_le_slice(mut m, out.to_u64(), w)
+    out + 8u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.dword_to_hex_punct(mut c: rt.Cx, out: u32, dword: u32, punct: i8) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let pu = punct.to_u8()
+    std.bytes.store_u16_le_slice(mut m, out.to_u64(), HEX_LOWER_PAIRS[((dword >> 24u32) & 255u32).to_u64()])
+    m[(out + 2u32).to_u64()] = pu
+    std.bytes.store_u16_le_slice(mut m, (out + 3u32).to_u64(), HEX_LOWER_PAIRS[((dword >> 16u32) & 255u32).to_u64()])
+    m[(out + 5u32).to_u64()] = pu
+    std.bytes.store_u16_le_slice(mut m, (out + 6u32).to_u64(), HEX_LOWER_PAIRS[((dword >> 8u32) & 255u32).to_u64()])
+    m[(out + 8u32).to_u64()] = pu
+    std.bytes.store_u16_le_slice(mut m, (out + 9u32).to_u64(), HEX_LOWER_PAIRS[(dword & 255u32).to_u64()])
+    out + 11u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.qword_to_hex(mut c: rt.Cx, out: u32, qword: u64) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let hi = (qword >> 32u64).to_u32()
+    let lo = qword.to_u32()
+    let w0 = HEX_LOWER_PAIRS[((hi >> 24u32) & 255u32).to_u64()].to_u64()
+        | (HEX_LOWER_PAIRS[((hi >> 16u32) & 255u32).to_u64()].to_u64() << 16u64)
+        | (HEX_LOWER_PAIRS[((hi >> 8u32) & 255u32).to_u64()].to_u64() << 32u64)
+        | (HEX_LOWER_PAIRS[(hi & 255u32).to_u64()].to_u64() << 48u64)
+    let w1 = HEX_LOWER_PAIRS[((lo >> 24u32) & 255u32).to_u64()].to_u64()
+        | (HEX_LOWER_PAIRS[((lo >> 16u32) & 255u32).to_u64()].to_u64() << 16u64)
+        | (HEX_LOWER_PAIRS[((lo >> 8u32) & 255u32).to_u64()].to_u64() << 32u64)
+        | (HEX_LOWER_PAIRS[(lo & 255u32).to_u64()].to_u64() << 48u64)
+    std.bytes.store_u64_le_slice(mut m, out.to_u64(), w0)
+    std.bytes.store_u64_le_slice(mut m, (out + 8u32).to_u64(), w1)
+    out + 16u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.qword_to_hex_punct(mut c: rt.Cx, out: u32, qword: u64, punct: i8) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = c.dword_to_hex_punct(out, (qword >> 32u64).to_u32(), punct)?
+    c.set_i8(p, punct)
+    c.dword_to_hex_punct(p + 1u32, qword.to_u32(), punct)?
+}
+
+@overflow(wrap)
+pub fn rt.Cx.bytes_to_hexstr(mut c: rt.Cx, out: u32, ad: u32, len: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = out
+    let i = 0u32
+    while i + 4u32 <= len {
+        let b0 = m[(ad + i).to_u64()].to_u64()
+        let b1 = m[(ad + i + 1u32).to_u64()].to_u64()
+        let b2 = m[(ad + i + 2u32).to_u64()].to_u64()
+        let b3 = m[(ad + i + 3u32).to_u64()].to_u64()
+        let w = HEX_LOWER_PAIRS[b0].to_u64()
+            | (HEX_LOWER_PAIRS[b1].to_u64() << 16u64)
+            | (HEX_LOWER_PAIRS[b2].to_u64() << 32u64)
+            | (HEX_LOWER_PAIRS[b3].to_u64() << 48u64)
+        std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
+        p += 8u32
+        i += 4u32
+    }
+    while i < len {
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), HEX_LOWER_PAIRS[m[(ad + i).to_u64()].to_u64()])
+        p += 2u32
+        i += 1u32
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.bytes_to_hexstr_punct(mut c: rt.Cx, out: u32, ad: u32, len: u32, punct: i8) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let pu = punct.to_u8()
+    std.bytes.store_u16_le_slice(mut m, out.to_u64(), HEX_LOWER_PAIRS[m[ad.to_u64()].to_u64()])
+    let p = out + 2u32
+    let i = 1u32
+    while i < len {
+        m[p.to_u64()] = pu
+        std.bytes.store_u16_le_slice(mut m, (p + 1u32).to_u64(), HEX_LOWER_PAIRS[m[(ad + i).to_u64()].to_u64()])
+        p += 3u32
+        i += 1u32
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.hex_to_str_back_len(mut c: rt.Cx, ptr: u32, value: u32, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = ptr
+    let v = value
+    let rem = len
+    if v == 0u32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+        rem -= 1i32
+    } else {
+        while v >= 16u32 {
+            p -= 2u32
+            std.bytes.store_u16_le_slice(mut m, p.to_u64(), HEX_LOWER_PAIRS[(v & 255u32).to_u64()])
+            v >>= 8u32
+            rem -= 2i32
+        }
+        if v != 0u32 {
+            p -= 1u32
+            m[p.to_u64()] = HEX_LOWER_NIBBLE[v.to_u64()]
+            rem -= 1i32
+        }
+    }
+    while rem >= 2i32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x3030u16)
+        rem -= 2i32
+    }
+    if rem > 0i32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+    }
+    p -= 2u32
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x7830u16) // "0x"
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.hex64_to_str_back_len(mut c: rt.Cx, ptr: u32, value: u64, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = ptr
+    let v = value
+    let rem = len
+    if v == 0u64 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+        rem -= 1i32
+    } else {
+        while v >= 16u64 {
+            p -= 2u32
+            std.bytes.store_u16_le_slice(mut m, p.to_u64(), HEX_LOWER_PAIRS[v & 255u64])
+            v >>= 8u64
+            rem -= 2i32
+        }
+        if v != 0u64 {
+            p -= 1u32
+            m[p.to_u64()] = HEX_LOWER_NIBBLE[v]
+            rem -= 1i32
+        }
+    }
+    while rem >= 2i32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x3030u16)
+        rem -= 2i32
+    }
+    if rem > 0i32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+    }
+    p -= 2u32
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x7830u16) // "0x"
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint_to_str_back(mut c: rt.Cx, ptr: u32, value: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    u32_back_in_slice(mut m, ptr, value)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint64_to_str_back(mut c: rt.Cx, ptr: u32, value: u64) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    u64_back_in_slice(mut m, ptr, value)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint_to_str_back_len(mut c: rt.Cx, ptr: u32, value: u32, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = u32_back_in_slice(mut m, ptr, value)
+    let rem = len - (ptr - p).to_i32()
+    while rem >= 2i32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x3030u16)
+        rem -= 2i32
+    }
+    if rem > 0i32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint64_to_str_back_len(mut c: rt.Cx, ptr: u32, value: u64, len: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = u64_back_in_slice(mut m, ptr, value)
+    let rem = len - (ptr - p).to_i32()
+    while rem >= 2i32 {
+        p -= 2u32
+        std.bytes.store_u16_le_slice(mut m, p.to_u64(), 0x3030u16)
+        rem -= 2i32
+    }
+    if rem > 0i32 {
+        p -= 1u32
+        m[p.to_u64()] = 48u8
+    }
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.int_to_str_back(mut c: rt.Cx, ptr: u32, value: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    if value < 0i32 {
+        let p = u32_back_in_slice(mut m, ptr, (0i32 - value).to_u32())
+        p -= 1u32
+        m[p.to_u64()] = 45u8
+        return p
+    }
+    u32_back_in_slice(mut m, ptr, value.to_u32())
+}
+
+@overflow(wrap)
+pub fn rt.Cx.int64_to_str_back(mut c: rt.Cx, ptr: u32, value: i64) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    if value < 0i64 {
+        let p = u64_back_in_slice(mut m, ptr, (0i64 - value).to_u64())
+        p -= 1u32
+        m[p.to_u64()] = 45u8
+        return p
+    }
+    u64_back_in_slice(mut m, ptr, value.to_u64())
+}
+
+@inline @overflow(wrap)
+priv fn u32_dec_len(u: u32) -> u32 {
+    if u < 10000u32 {
+        if u < 100u32 { return if u < 10u32 { 1u32 } else { 2u32 } }
+        return if u < 1000u32 { 3u32 } else { 4u32 }
+    }
+    if u < 10000000u32 {
+        if u < 100000u32 { return 5u32 }
+        return if u < 1000000u32 { 6u32 } else { 7u32 }
+    }
+    if u < 100000000u32 { return 8u32 }
+    if u < 1000000000u32 { 9u32 } else { 10u32 }
+}
+
+priv const POW10_64: [u64; 20] = [
+    1u64, 10u64, 100u64, 1000u64, 10000u64,
+    100000u64, 1000000u64, 10000000u64, 100000000u64, 1000000000u64,
+    10000000000u64, 100000000000u64, 1000000000000u64, 10000000000000u64, 100000000000000u64,
+    1000000000000000u64, 10000000000000000u64, 100000000000000000u64, 1000000000000000000u64, 10000000000000000000u64
+]
+
+@inline @overflow(wrap)
+priv fn u64_dec_len(u: u64) -> u32 {
+    if u <= 0xffffffffu64 { return u32_dec_len(u.to_u32()) }
+    // Floor(log10(u)) + 1 via leading_zeros approximation + single table check.
+    let approx = ((64u64 - u.leading_zeros()) * 1233u64) >> 12u64
+    let d = approx.to_u32()
+    if d < 19u32 && u >= POW10_64[(d + 1u32).to_u64()] { d + 2u32 } else if u >= POW10_64[d.to_u64()] { d + 1u32 } else { d }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint32_to_str_buf(mut c: rt.Cx, u: u32, buf: u32, buf_len: u32) needs { rt.World } fails { rt.Thrown } {
+    let str_len = u32_dec_len(u) + 1u32
+    if str_len > buf_len {
+        let _ = c.g_strlcpy(buf, TO_STR_S + 1032u32, buf_len)?
+        return
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let bp = buf + str_len - 1u32
+    m[bp.to_u64()] = 0u8
+    let _ = u32_back_in_slice(mut m, bp, u)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.uint64_to_str_buf(mut c: rt.Cx, u: u64, buf: u32, buf_len: u32) needs { rt.World } fails { rt.Thrown } {
+    let str_len = u64_dec_len(u) + 1u32
+    if str_len > buf_len {
+        let _ = c.g_strlcpy(buf, TO_STR_S + 1032u32, buf_len)?
+        return
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let bp = buf + str_len - 1u32
+    m[bp.to_u64()] = 0u8
+    let _ = u64_back_in_slice(mut m, bp, u)
+}
+
+@inline @overflow(wrap)
+priv fn put_ipv4_octet(mut m: [u8], pos: u32, v: u32, tail: u8) -> u32 {
+    if v >= 100u32 {
+        let q = if v >= 200u32 { 2u32 } else { 1u32 }
+        let r = v - q * 100u32
+        let w = (q + 48u32) | (DEC_PAIRS[r.to_u64()].to_u32() << 8u32) | (tail.to_u32() << 24u32)
+        std.bytes.store_u32_le_slice(mut m, pos.to_u64(), w)
+        return pos + 4u32
+    }
+    if v >= 10u32 {
+        std.bytes.store_u32_le_slice(mut m, pos.to_u64(), DEC_PAIRS[v.to_u64()].to_u32() | (tail.to_u32() << 16u32))
+        return pos + 3u32
+    }
+    std.bytes.store_u16_le_slice(mut m, pos.to_u64(), (v + 48u32).to_u16() | (tail.to_u16() << 8u16))
+    pos + 2u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.ip_addr_to_str_buf(mut c: rt.Cx, _ad: u32, buf: u32, buf_len: i32) needs { rt.World } fails { rt.Thrown } {
+    if 16i32 > buf_len {
+        let _ = c.g_strlcpy(buf, TO_STR_S + 1032u32, buf_len.to_u32())?
+        return
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let b0 = m[_ad.to_u64()].to_u32()
+    let b1 = m[(_ad + 1u32).to_u64()].to_u32()
+    let b2 = m[(_ad + 2u32).to_u64()].to_u32()
+    let b3 = m[(_ad + 3u32).to_u64()].to_u32()
+    let p = put_ipv4_octet(mut m, buf, b0, 46u8)
+    p = put_ipv4_octet(mut m, p, b1, 46u8)
+    p = put_ipv4_octet(mut m, p, b2, 46u8)
+    let _ = put_ipv4_octet(mut m, p, b3, 0u8)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.ip_num_to_str_buf(mut c: rt.Cx, ad: u32, buf: u32, buf_len: i32) needs { rt.World } fails { rt.Thrown } {
+    if 16i32 > buf_len {
+        let _ = c.g_strlcpy(buf, TO_STR_S + 1032u32, buf_len.to_u32())?
+        return
+    }
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    let p = put_ipv4_octet(mut m, buf, (ad >> 24u32) & 255u32, 46u8)
+    p = put_ipv4_octet(mut m, p, (ad >> 16u32) & 255u32, 46u8)
+    p = put_ipv4_octet(mut m, p, (ad >> 8u32) & 255u32, 46u8)
+    let _ = put_ipv4_octet(mut m, p, ad & 255u32, 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// 4. 8-byte SWAR ws_label_strcpy (exact printable/escape/UTF-8 rules)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn label_ctrl_escape(b: u8) -> u8 {
+    match b {
+        7u8 => 97u8   // \a
+        8u8 => 98u8   // \b
+        9u8 => 116u8  // \t
+        10u8 => 110u8 // \n
+        11u8 => 118u8 // \v
+        12u8 => 102u8 // \f
+        13u8 => 114u8 // \r
+        _ => 0u8
+    }
+}
+
+@overflow(wrap)
+pub fn rt.Cx.ws_label_strcpy(mut c: rt.Cx, label_str: u32, buf_size: u32, pos_in: u32, str_: u32, flags: i32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pos = pos_in
+    if pos >= buf_size { return pos }
+    let src_len = c.strlen(str_).to_i32()
+    let free_len = (buf_size - pos - 1u32).to_i32()
+    let replace_space = (flags & 1i32) != 0i32
+    let m = c.m.slice_mut(0u64, rt.MEMORY)
+    m[(label_str + pos).to_u64()] = 0u8
+    let idx = 0i32
+    while idx < src_len {
+        // Printable ASCII (0x20..0x7E) is copied verbatim in BOTH normal and FORMAT_LABEL_REPLACE_SPACE modes
+        // (since 0x20 ' ' maps to ' ' and 0x21..0x7E are non-space printables).
+        let run_start = idx
+        while idx + 8i32 <= src_len {
+            let w = std.bytes.load_u64_le(m, (str_ + idx.to_u32()).to_u64())
+            if !swar_all_printable_ascii(w) { break }
+            idx += 8i32
+        }
+        while idx < src_len {
+            let b = m[(str_ + idx.to_u32()).to_u64()]
+            if b < 32u8 || b > 126u8 { break }
+            idx += 1i32
+        }
+        let run_len = idx - run_start
+        if run_len > 0i32 {
+            let copy_len = if free_len >= run_len { run_len } else { free_len }
+            if copy_len > 0i32 {
+                let s = str_ + run_start.to_u32()
+                let d = label_str + pos
+                let k = 0u32
+                let n = copy_len.to_u32()
+                while k + 8u32 <= n {
+                    std.bytes.store_u64_le_slice(mut m, (d + k).to_u64(), std.bytes.load_u64_le(m, (s + k).to_u64()))
+                    k += 8u32
+                }
+                while k < n {
+                    m[(d + k).to_u64()] = m[(s + k).to_u64()]
+                    k += 1u32
+                }
+                m[(d + n).to_u64()] = 0u8
+            }
+            pos += run_len.to_u32()
+            free_len -= run_len
+            continue
+        }
+        let b0 = m[(str_ + idx.to_u32()).to_u64()]
+        let chlen = UTF8_SEQLEN[b0.to_u64()].to_i32()
+        if chlen <= 0i32 { return pos }
+        if chlen == 1i32 {
+            // In GLib ascii_table_data, G_ASCII_SPACE is set for \t(9), \n(10), \f(12), \r(13), ' '(32) — NOT \v(11).
+            if replace_space && (b0 == 9u8 || b0 == 10u8 || b0 == 12u8 || b0 == 13u8) {
+                if free_len >= 1i32 {
+                    m[(label_str + pos).to_u64()] = 32u8
+                    m[(label_str + pos + 1u32).to_u64()] = 0u8
+                }
+                pos += 1u32
+                idx += 1i32
+                free_len -= 1i32
+                continue
+            }
+            let esc = label_ctrl_escape(b0)
+            if esc != 0u8 {
+                if free_len >= 2i32 {
+                    m[(label_str + pos).to_u64()] = 92u8
+                    m[(label_str + pos + 1u32).to_u64()] = esc
+                    m[(label_str + pos + 2u32).to_u64()] = 0u8
+                }
+                pos += 2u32
+                idx += 1i32
+                free_len -= 2i32
+                continue
+            }
+            // Non-printable ASCII (0x01..0x06, 0x0E..0x1F, 0x7F): \xHH uppercase hex.
+            if free_len >= 4i32 {
+                let d = label_str + pos
+                m[d.to_u64()] = 92u8
+                m[(d + 1u32).to_u64()] = 120u8
+                m[(d + 2u32).to_u64()] = HEX_UPPER_NIBBLE[(b0 >> 4u8).to_u64()]
+                m[(d + 3u32).to_u64()] = HEX_UPPER_NIBBLE[(b0 & 15u8).to_u64()]
+                m[(d + 4u32).to_u64()] = 0u8
+            }
+            pos += 4u32
+            idx += 1i32
+            free_len -= 4i32
+            continue
+        }
+        // UTF-8 C1 control codes U+0080..U+009F (0xC2 0x80..0x9F) -> \u00HH uppercase hex.
+        if chlen == 2i32 && b0 == 194u8 {
+            let b1 = m[(str_ + (idx + 1i32).to_u32()).to_u64()]
+            if b1 >= 128u8 && b1 <= 159u8 {
+                if free_len >= 6i32 {
+                    let d = label_str + pos
+                    std.bytes.store_u32_le_slice(mut m, d.to_u64(), 0x3030755cu32) // "\u00"
+                    m[(d + 4u32).to_u64()] = HEX_UPPER_NIBBLE[(b1 >> 4u8).to_u64()]
+                    m[(d + 5u32).to_u64()] = HEX_UPPER_NIBBLE[(b1 & 15u8).to_u64()]
+                    m[(d + 6u32).to_u64()] = 0u8
+                }
+                pos += 6u32
+                idx += 2i32
+                free_len -= 6i32
+                continue
+            }
+        }
+        // Multibyte UTF-8 pass-through.
+        if free_len >= chlen {
+            let d = label_str + pos
+            let s = str_ + idx.to_u32()
+            let j = 0u32
+            let cu = chlen.to_u32()
+            while j < cu {
+                m[(d + j).to_u64()] = m[(s + j).to_u64()]
+                j += 1u32
+            }
+            m[(d + cu).to_u64()] = 0u8
+        }
+        pos += chlen.to_u32()
+        idx += chlen
+        free_len -= chlen
+    }
+    pos
+}
+
+// ---------------------------------------------------------------------------
+// 5. SWAR run-copy xml_escape (unpadded lowercase \x%x for control bytes)
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+priv fn xml_word_special(w: u64) -> bool {
+    swar_has_lt_0x20(w)
+        || swar_has_zero(w ^ 0x7f7f7f7f7f7f7f7fu64)
+        || swar_has_zero(w ^ 0x3c3c3c3c3c3c3c3cu64)
+        || swar_has_zero(w ^ 0x3e3e3e3e3e3e3e3eu64)
+        || swar_has_zero(w ^ 0x2626262626262626u64)
+        || swar_has_zero(w ^ 0x2727272727272727u64)
+        || swar_has_zero(w ^ 0x2222222222222222u64)
+}
+
+@inline @overflow(wrap)
+priv fn xml_extra_for_byte(b: u8) -> u32 {
+    if b == 60u8 || b == 62u8 { return 3u32 } // &lt; &gt; (4 - 1)
+    if b == 38u8 { return 4u32 }              // &amp; (5 - 1)
+    if b == 39u8 || b == 34u8 { return 5u32 } // &#x27; &quot; (6 - 1)
+    if b < 32u8 {
+        if b == 9u8 || b == 10u8 || b == 13u8 { return 0u32 }
+        return if b < 16u8 { 2u32 } else { 3u32 } // \x%x: 3 bytes (b<16) or 4 bytes (b>=16)
+    }
+    if b == 127u8 { return 3u32 } // \x7f (4 - 1)
+    0u32
+}
+
+@overflow(wrap)
+pub fn rt.Cx.xml_escape(mut c: rt.Cx, unescaped: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    // Pass 1: SWAR scan to compute exact input length and extra escaped bytes.
+    let m = c.all()
+    let p = unescaped
+    let extra = 0u32
+    while true {
+        while true {
+            let w = std.bytes.load_u64_le(m, p.to_u64())
+            if xml_word_special(w) { break }
+            p += 8u32
+        }
+        let step = 0u32
+        let done = false
+        while step < 8u32 {
+            let b = m[p.to_u64()]
+            if b == 0u8 { done = true; break }
+            extra += xml_extra_for_byte(b)
+            p += 1u32
+            step += 1u32
+        }
+        if done { break }
+    }
+    let slen = p - unescaped
+    let out = alloc_heap_or_g(mut c, slen + extra + 1u32)?
+    if extra == 0u32 {
+        if slen != 0u32 { let _ = c.memcpy(out, unescaped, slen) }
+        c.set_u8(out + slen, 0u8)
+        return out
+    }
+    // Pass 2: SWAR run-copy directly into exact-sized buffer.
+    let wm = c.m.slice_mut(0u64, rt.MEMORY)
+    let src = unescaped
+    let dst = out
+    while true {
+        while true {
+            let w = std.bytes.load_u64_le(wm, src.to_u64())
+            if xml_word_special(w) { break }
+            std.bytes.store_u64_le_slice(mut wm, dst.to_u64(), w)
+            src += 8u32
+            dst += 8u32
+        }
+        let step = 0u32
+        let done = false
+        while step < 8u32 {
+            let b = wm[src.to_u64()]
+            if b == 0u8 { done = true; break }
+            src += 1u32
+            if b == 60u8 {
+                std.bytes.store_u32_le_slice(mut wm, dst.to_u64(), 0x3b746c26u32) // "&lt;"
+                dst += 4u32
+            } else if b == 62u8 {
+                std.bytes.store_u32_le_slice(mut wm, dst.to_u64(), 0x3b746726u32) // "&gt;"
+                dst += 4u32
+            } else if b == 38u8 {
+                std.bytes.store_u32_le_slice(mut wm, dst.to_u64(), 0x706d6126u32) // "&amp"
+                wm[(dst + 4u32).to_u64()] = 59u8 // ';'
+                dst += 5u32
+            } else if b == 39u8 {
+                std.bytes.store_u32_le_slice(mut wm, dst.to_u64(), 0x32782326u32) // "&#x2"
+                std.bytes.store_u16_le_slice(mut wm, (dst + 4u32).to_u64(), 0x3b37u16) // "7;"
+                dst += 6u32
+            } else if b == 34u8 {
+                std.bytes.store_u32_le_slice(mut wm, dst.to_u64(), 0x6f757126u32) // "&quo"
+                std.bytes.store_u16_le_slice(mut wm, (dst + 4u32).to_u64(), 0x3b74u16) // "t;"
+                dst += 6u32
+            } else if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+                // Control bytes emit unpadded lowercase \x%x (matches epan/strutil.c:xml_escape).
+                std.bytes.store_u16_le_slice(mut wm, dst.to_u64(), 0x785cu16) // "\x"
+                if b < 16u8 {
+                    wm[(dst + 2u32).to_u64()] = HEX_LOWER_NIBBLE[b.to_u64()]
+                    dst += 3u32
+                } else {
+                    std.bytes.store_u16_le_slice(mut wm, (dst + 2u32).to_u64(), HEX_LOWER_PAIRS[b.to_u64()])
+                    dst += 4u32
+                }
+            } else {
+                wm[dst.to_u64()] = b
+                dst += 1u32
+            }
+            step += 1u32
+        }
+        if done { break }
+    }
+    wm[dst.to_u64()] = 0u8
+    out
+}

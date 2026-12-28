@@ -1,0 +1,320 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// 3GPP MAC and RLC statistics
+// ============================================================================
+//
+//     mac-3gpp,stat                 by terminal, and below it the logical channels that were used
+//     rlc-3gpp,stat                 by terminal, and its channels below it
+//
+// The second part is one row: MAC: the most terminals at once up and down, MIBs, SIBs and their bytes, RAR frames and answers, paging
+// frames, bytes and terminals, all frames. RLC: whether frames of MAC frames are counted, the frames counted, the frames left out.
+//
+//     set.sr, set.rach, set.side, `value` 0 or 1 (side: 0 both, 1 up, 2 down)     what the filter of a row lets through
+//     set.from_mac, `value` 0 or 1  RLC: count the frames found in MAC frames, instead of the others. Kept with the recent settings.
+//     filter                        the filter of the first key
+//     graph.0, graph.1              what the graph of a channel up or down is about: RAT,UEID,CHANNEL,TYPE,DIRECTION,MODE
+//
+// Columns and counting are from ui/qt/lte_mac_statistics_dialog.cpp and lte_rlc_statistics_dialog.cpp, both
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>. Wireshark writes `MB/s` over what are Mbit/s; ours are bits/s and say so.
+// Screen: src/gui/screen/lte.blood. Ledger: D-TEL-42 to 45.
+
+/// All that a MAC frame tells; and what is counted of an RLC frame: 40 bytes.
+priv const MAC_SIZE: u32 = ws.at_of.size_mac_3gpp_tap_info
+priv const RLC_SIZE: u32 = 40
+
+/// Whom a MAC frame is for: `NO_RNTI` and so on in packet-mac-lte.h, and the same numbers in packet-mac-nr.h.
+priv const NO_RNTI: u32 = 0
+priv const PAGING_RNTI: u32 = 1
+priv const ACCESS_RNTI: u32 = 2
+priv const CELL_RNTI: u32 = 3
+priv const SYSTEM_RNTI: u32 = 4
+priv const STEADY_RNTI: u32 = 5
+
+priv fn is_rlc(r: Report) -> bool { r.name.starts_with("rlc") }
+
+fn lte_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let rlc = is_rlc(r)
+    r.data = tape_new(mut c, if rlc { RLC_SIZE } else { MAC_SIZE })?
+    // `mac-3gpp,stat,FILTER` is how Wireshark's command line has it.
+    let (_, rest) = cut_at_comma(args)
+    if r.filter.is_empty() { r.filter = rest }
+    let tap = give_text(mut c, if rlc { "rlc-3gpp" } else { "mac-3gpp" })
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, if rlc { ws.f.cb_rlc_packet } else { ws.f.cb_mac_packet })?
+    c.free(tap)
+    e
+}
+
+fn lte_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { tape_free(mut c, r.data)? }
+
+@overflow(wrap)
+pub fn rt.Cx.cb_mac_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = tape_add(mut c, tape)?
+    let _ = c.memcpy(p, info, MAC_SIZE)
+    1
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_rlc_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, info: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = tape_add(mut c, tape)?
+    // RAT, mode, direction, priority; terminal and kind of channel; channel and length; time: as they stand there.
+    let _ = c.memcpy(p, info, 28)
+    c.set_u8(p + 28, c.u8(info + ws.at_of.rlc_3gpp_tap_info_loggedInMACFrame))
+    c.set_u8(p + 29, c.u8(info + ws.at_of.rlc_3gpp_tap_info_isControlPDU))
+    c.set_u16(p + 30, c.u16(info + ws.at_of.rlc_3gpp_tap_info_noOfNACKs))
+    c.set_u16(p + 32, c.u16(info + ws.at_of.rlc_3gpp_tap_info_missingSNs))
+    1
+}
+
+@overflow(wrap)
+priv fn lte_time(c: rt.Cx, p: u32) -> i64 { c.i64(p) * 1000000000 + c.i32(p + 8).to_i64() }
+
+fn lte_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } { if is_rlc(r) { rlc_body(c, r) } else { mac_body(c, r) } }
+
+// ----------------------------------------------------------------------------
+// MAC
+// ----------------------------------------------------------------------------
+
+/// A terminal: RAT, RNTI, its kind (3 C-RNTI, 5 SPS-RNTI), UE id; up and down; SDUs and bytes of each channel, up and down.
+priv struct MacUe { nr: bool, rnti: u32, kind: u32, ueid: u32, sides: [LteSide; 2], sdus: [Vec<u64>; 2], octets: [Vec<u64>; 2] }
+
+priv fn lte_zeros() -> Vec<u64> { let v: Vec<u64> = Vec.with_capacity(LTE_CHANNELS); for _ in 0..LTE_CHANNELS { v.push(0) }; v }
+
+/// The terminals in the order in which they appeared, and the ten numbers about the cell.
+@overflow(wrap)
+priv fn mac_counted(c: rt.Cx, tape: u32) -> (Vec<MacUe>, Vec<u64>) {
+    let list: Vec<MacUe> = []
+    let common: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let places: std.Map<(u32, u32, u32), u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * MAC_SIZE
+        let kind = c.u8(p + ws.at_of.mac_3gpp_tap_info_rntiType).to_u32()
+        let single = c.u32(p + ws.at_of.mac_3gpp_tap_info_single_number_of_bytes).to_u64()
+        common[10] += 1
+        match kind {
+            PAGING_RNTI => { common[7] += 1; common[8] += single; common[9] += c.u8(p + ws.at_of.mac_3gpp_tap_info_number_of_paging_ids).to_u64() }
+            SYSTEM_RNTI => { common[3] += 1; common[4] += single }
+            NO_RNTI => { common[2] += 1 }
+            ACCESS_RNTI => { common[5] += 1; common[6] += c.u8(p + ws.at_of.mac_3gpp_tap_info_number_of_rars).to_u64() }
+            CELL_RNTI | STEADY_RNTI => {}
+            _ => { continue }
+        }
+        let down = c.u8(p + ws.at_of.mac_3gpp_tap_info_direction) != 0
+        let side: u64 = if down { 1 } else { 0 }
+        let at_once = c.u16(p + ws.at_of.mac_3gpp_tap_info_ueInTTI).to_u64()
+        if at_once > common[side] { common[side] = at_once }
+        if kind != CELL_RNTI && kind != STEADY_RNTI { continue }
+        let rat = c.u8(p + ws.at_of.mac_3gpp_tap_info_rat).to_u32()
+        let rnti = c.u16(p + ws.at_of.mac_3gpp_tap_info_rnti).to_u32()
+        let ueid = c.u16(p + ws.at_of.mac_3gpp_tap_info_ueid).to_u32()
+        let name = (rat * 256 + kind, rnti, ueid)
+        let k = places.lookup(name) ?? list.len()
+        if k == list.len() {
+            let _ = places.insert(name, k)
+            list.push(MacUe { nr: rat != 0, rnti, kind, ueid, sides: [LteSide {}, LteSide {}], sdus: [lte_zeros(), lte_zeros()], octets: [lte_zeros(), lte_zeros()] })
+        }
+        if c.u8(p + ws.at_of.mac_3gpp_tap_info_isPHYRetx) != 0 { list[k].sides[side].again += 1; continue }
+        let sum = c.i32(p + ws.at_of.mac_3gpp_tap_info_crcStatus)
+        if c.u8(p + ws.at_of.mac_3gpp_tap_info_crcStatusValid) != 0 && sum != 1 { if sum == 0 { list[k].sides[side].broken += 1 }; continue }
+        list[k].sides[side].seen(lte_time(c, p + ws.at_of.mac_3gpp_tap_info_mac_time))
+        list[k].sides[side].raw += c.u32(p + ws.at_of.mac_3gpp_tap_info_raw_length).to_u64()
+        list[k].sides[side].padding += c.u16(p + ws.at_of.mac_3gpp_tap_info_padding_bytes).to_u64()
+        if c.u8(p + ws.at_of.mac_3gpp_tap_info_isPredefinedData) != 0 { continue }
+        for x in 0..LTE_CHANNELS {
+            let sdus = c.u32(p + ws.at_of.mac_3gpp_tap_info_sdus_for_lcid + x.to_u32() * 4).to_u64()
+            let octets = c.u32(p + ws.at_of.mac_3gpp_tap_info_bytes_for_lcid + x.to_u32() * 4).to_u64()
+            if sdus + octets == 0 { continue }
+            list[k].sdus[side][x] += sdus
+            list[k].octets[side][x] += octets
+            list[k].sides[side].bytes += octets
+        }
+    }
+    (move list, move common)
+}
+
+priv fn mac_body(c: rt.Cx, r: Report) -> Vec<vamptap.data.Body> {
+    let (list, common) = mac_counted(c, r.data)
+    let f = Filler.new([
+        col("rnti", "RNTI", .Text), col("rat", "RAT", .Text), col("type", "Type", .Text), col("ueid", "UEId", .Real { digits: 0 })
+        col("ul_frames", "UL Frames", .Count), col("ul_bytes", "UL Bytes", .Count), col("ul_rate", "UL Rate", .BitsPerSecond), col("ul_padding", "UL Padding %", .Share), col("ul_again", "UL ReTX", .Count), col("ul_broken", "UL CRC Failed", .Count)
+        col("dl_frames", "DL Frames", .Count), col("dl_bytes", "DL Bytes", .Count), col("dl_rate", "DL Rate", .BitsPerSecond), col("dl_padding", "DL Padding %", .Share), col("dl_again", "DL ReTX", .Count), col("dl_broken", "DL CRC Failed", .Count)
+    ])
+    for k in 0..list.len() {
+        let u = list[k]
+        f.leaf((k + 1) << 8, 0, 0)
+        f.both("${u.rnti}", u.rnti.to_f64())
+        f.text(if u.nr { "NR" } else { "LTE" })
+        f.text(if u.kind == CELL_RNTI { "C-RNTI" } else { "SPS-RNTI" })
+        f.num(u.ueid.to_f64())
+        for s in u.sides {
+            f.num(s.frames.to_f64())
+            f.num(s.bytes.to_f64())
+            f.num(s.rate())
+            f.num(s.padded())
+            f.num(s.again.to_f64())
+            f.num(s.broken.to_f64())
+        }
+        // Wireshark lists all channels, in four rows; ours are only those with something in them, each in its own row.
+        for x in 0..LTE_CHANNELS {
+            if u.sdus[0][x] + u.sdus[1][x] + u.octets[0][x] + u.octets[1][x] == 0 { continue }
+            f.leaf(((k + 1) << 8) + x + 1, 0, 1)
+            f.both(lte_channel(u.nr, x), x.to_f64())
+            f.text("")
+            f.text("")
+            f.none()
+            for side in 0..2u64 {
+                f.num(u.sdus[side][x].to_f64())
+                f.num(u.octets[side][x].to_f64())
+                for _ in 0..4 { f.none() }
+            }
+        }
+    }
+    [.Sheet { of: f.sheet }, .Sheet { of: lte_line(common) }]
+}
+priv fn lte_line(numbers: [u64]) -> vamptap.data.Sheet {
+    let columns: Vec<vamptap.data.Column> = []
+    for k in 0..numbers.len() { columns.push(col("n$k", "", .Count)) }
+    let f = Filler.new(move columns)
+    f.row(1, 0)
+    for n in numbers { f.num(n.to_f64()) }
+    f.sheet
+}
+
+// ----------------------------------------------------------------------------
+// RLC
+// ----------------------------------------------------------------------------
+
+priv struct RlcChannel { kind: u32, id: u32, mode: u32, priority: u32, sides: [LteSide; 2] }
+priv struct RlcUe { nr: bool, ueid: u32, sides: [LteSide; 2], under: Vec<RlcChannel> }
+
+priv fn rlc_from_mac(c: rt.Cx) -> bool { c.bool(ws.g.recent.wrapping_add(ws.at_of.recent_settings_t_gui_rlc_use_pdus_from_mac)) }
+
+/// The terminals in the order in which they appeared, how many frames were counted, how many were not.
+@overflow(wrap)
+priv fn rlc_counted(c: rt.Cx, tape: u32) -> (Vec<RlcUe>, u64, u64) {
+    let from_mac = rlc_from_mac(c)
+    let list: Vec<RlcUe> = []
+    let (counted, left): (u64, u64) = (0, 0)
+    let places: std.Map<u32, u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * RLC_SIZE
+        if (c.u8(p + 28) != 0) != from_mac { left += 1; continue }
+        counted += 1
+        let rat = c.u8(p).to_u32()
+        let ueid = c.u16(p + 4).to_u32()
+        let name = rat * 65536 + ueid
+        let k = places.lookup(name) ?? list.len()
+        if k == list.len() { let _ = places.insert(name, k); list.push(RlcUe { nr: rat != 0, ueid, sides: [LteSide {}, LteSide {}], under: [] }) }
+        let kind = c.u16(p + 6).to_u32()
+        // What all terminals hear: BCCH and PCCH.
+        if kind == 2 || kind == 3 || kind == 6 { continue }
+        let side: u64 = if c.u8(p + 2) != 0 { 1 } else { 0 }
+        let time = lte_time(c, p + 16)
+        let bytes = c.u16(p + 10).to_u64()
+        let status = c.u8(p + 29) != 0
+        let nacks = c.u16(p + 30).to_u32()
+        let missing = c.u16(p + 32).to_u32()
+        rlc_add(mut list[k].sides[side], time, bytes, status, if status { nacks } else { 0 }, missing)
+        if kind != RLC_CCCH && kind != RLC_SRB && kind != RLC_DRB { continue }
+        // There is one CCCH, whatever its number.
+        let id = if kind == RLC_CCCH { 0 } else { c.u16(p + 8).to_u32() }
+        let at = list[k].under.len()
+        for j in 0..at { if list[k].under[j].kind == kind && list[k].under[j].id == id { at = j; break } }
+        if at == list[k].under.len() { list[k].under.push(RlcChannel { kind, id, mode: match kind { RLC_CCCH => 1, RLC_SRB => 4, _ => c.u8(p + 1).to_u32() }, priority: 0, sides: [LteSide {}, LteSide {}] }) }
+        if c.u8(p + 3) != 0 { list[k].under[at].priority = c.u8(p + 3).to_u32() }
+        rlc_add(mut list[k].under[at].sides[side], time, bytes, status, nacks, missing)
+    }
+    (move list, counted, left)
+}
+priv fn rlc_add(mut s: LteSide, time: i64, bytes: u64, status: bool, nacks: u32, missing: u32) {
+    s.seen(time)
+    s.bytes += bytes
+    if status { s.acks += 1 }
+    s.nacks += nacks
+    s.missing += missing
+}
+
+priv fn rlc_body(c: rt.Cx, r: Report) -> Vec<vamptap.data.Body> {
+    let (list, counted, left) = rlc_counted(c, r.data)
+    let f = Filler.new([
+        col("ueid", "UE Id", .Text), col("rat", "RAT", .Text), col("mode", "Mode", .Text), col("priority", "Priority", .Real { digits: 0 })
+        col("ul_frames", "UL Frames", .Count), col("ul_bytes", "UL Bytes", .Count), col("ul_rate", "UL Rate", .BitsPerSecond), col("ul_acks", "UL ACKs", .Count), col("ul_nacks", "UL NACKs", .Count), col("ul_missing", "UL Missing", .Count)
+        col("dl_frames", "DL Frames", .Count), col("dl_bytes", "DL Bytes", .Count), col("dl_rate", "DL Rate", .BitsPerSecond), col("dl_acks", "DL ACKs", .Count), col("dl_nacks", "DL NACKs", .Count), col("dl_missing", "DL Missing", .Count)
+    ])
+    for k in 0..list.len() {
+        let u = list[k]
+        f.leaf((k + 1) << 24, 0, 0)
+        f.both("${u.ueid}", u.ueid.to_f64())
+        f.text(if u.nr { "NR" } else { "LTE" })
+        f.text("")
+        f.none()
+        rlc_cells(mut f, u.sides)
+        for x in u.under {
+            f.leaf(((k + 1) << 24) + (x.kind.to_u64() << 16) + x.id.to_u64(), 0, 1)
+            // CCCH, then SRB, then DRB.
+            f.both(rlc_channel(x.kind, x.id), (x.kind * 65536 + x.id).to_f64())
+            f.text("")
+            f.text(rlc_mode(x.mode))
+            f.num(x.priority.to_f64())
+            rlc_cells(mut f, x.sides)
+        }
+    }
+    [.Sheet { of: f.sheet }, .Sheet { of: lte_line([if rlc_from_mac(c) { 1u64 } else { 0u64 }, counted, left]) }]
+}
+priv fn rlc_cells(mut f: Filler, sides: [LteSide; 2]) {
+    for s in sides {
+        f.num(s.frames.to_f64())
+        f.num(s.bytes.to_f64())
+        f.num(s.rate())
+        f.num(s.acks.to_f64())
+        f.num(s.nacks.to_f64())
+        f.num(s.missing.to_f64())
+    }
+}
+
+// ----------------------------------------------------------------------------
+
+fn lte_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let n = std.num.parse_u32(value) ?? 0u32
+    match verb {
+        "set.sr" => { r.more = (r.more & 0xE) | (n & 1) }
+        "set.rach" => { r.more = (r.more & 0xD) | ((n & 1) << 1) }
+        "set.side" => { r.more = (r.more & 0x3) | ((n & 3) << 2) }
+        "set.from_mac" => {
+            if !is_rlc(r) || rlc_from_mac(c) == (n != 0) { return .Nothing }
+            c.set_bool(ws.g.recent.wrapping_add(ws.at_of.recent_settings_t_gui_rlc_use_pdus_from_mac), n != 0)
+            return .Draw
+        }
+        "filter" => {
+            if keys.is_empty() { return .Nothing }
+            let side = r.more >> 2
+            let o = LteOptions { sr: r.more & 1 != 0, rach: r.more & 2 != 0, side: if side == 0 { .None } else { .Some(side - 1) }, from_mac: rlc_from_mac(c) }
+            if is_rlc(r) {
+                let (list, _, _) = rlc_counted(c, r.data)
+                let at = keys[0] >> 24
+                if at == 0 || at > list.len() { return .Nothing }
+                return .Text { text: rlc_filter(list[at - 1].nr, list[at - 1].ueid, ((keys[0] >> 16) & 0xFF).to_u32(), (keys[0] & 0xFFFF).to_u32(), o) }
+            }
+            let (list, _) = mac_counted(c, r.data)
+            let at = keys[0] >> 8
+            if at == 0 || at > list.len() { return .Nothing }
+            return .Text { text: mac_filter(list[at - 1].nr, list[at - 1].ueid, list[at - 1].rnti, o) }
+        }
+        "graph.0" | "graph.1" => {
+            if keys.is_empty() || !is_rlc(r) { return .Nothing }
+            let (list, _, _) = rlc_counted(c, r.data)
+            let at = keys[0] >> 24
+            let kind = (keys[0] >> 16) & 0xFF
+            if at == 0 || at > list.len() || kind == 0 { return .Nothing }
+            let (id, mode) = ((keys[0] & 0xFFFF).to_u32(), 0u32)
+            for x in list[at - 1].under { if x.kind.to_u64() == kind && x.id == id { mode = x.mode } }
+            return .Text { text: "${if list[at - 1].nr { 1u32 } else { 0u32 }},${list[at - 1].ueid},$id,$kind,${if verb == "graph.1" { 1u32 } else { 0u32 }},$mode" }
+        }
+        _ => {}
+    }
+    .Nothing
+}

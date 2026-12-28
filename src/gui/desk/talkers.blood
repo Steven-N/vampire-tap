@@ -1,0 +1,439 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Columns as in Wireshark's ui/qt/models/atap_data_model.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Who talks: `conv,TYPE[,FILTER]` and `endpoints,TYPE[,FILTER]`
+// ============================================================================
+//
+// TYPE is the filter name of a protocol: eth, ip, ipv6, tcp, udp, …. Several, as eth+ip+tcp, are counted in one run, and
+// each is a part of its own, in that order. Keys are the number of the part << 32, and the place in the library's array.
+//
+// `note` of a part is its TYPE, with `,long` behind it if the capture goes on for a day or more, so that a time of day alone
+// says too little, and `,subnets` if the settings want addresses joined to subnets.
+//
+//     filter     value: which direction, `A<->B`, `A->B`, `B->A`, `A<->Any` … as the menu of a table names them, or `stream`; answers
+//                with the filter of the first key
+//     names      value: 1 for names instead of addresses and ports
+//     shown      value: 1 to count only the packets shown
+//     absolute   value: 1 for the date and time of the start, in the time zone of this machine
+//     joined     value: 1 for the subnets alone, without the addresses that are in them
+//     map        value: a path, then on the next line the places as GeoJSON; writes them there, into the page `ipmap.html` unless the path
+//                ends with .json. No path: into a new folder for temporary files. Answers with the path
+
+priv const NAMES: u32 = 1
+priv const SHOWN: u32 = 2
+priv const ABSOLUTE: u32 = 4
+priv const JOINED: u32 = 8
+/// C's TL_IGNORE_DISPLAY_FILTER: packets that are not shown come too, and are counted apart. TL_LIMIT_TO_DISPLAY_FILTER. And
+/// TL_IP_AGGREGATION_ORI: next to a subnet also the addresses in it.
+priv const ALL: u32 = 0x10
+priv const LIMIT: u32 = 0x40
+priv const BOTH: u32 = 0x200
+priv const UNSET: u32 = 0xFFFFFFFF
+
+/// The kinds of a report, and what the library knows of each: 0 for one it does not know.
+priv fn types_of(r: Report) -> Vec<str> { [t.clone() for t in cut_at_comma(cut_at_comma(r.name).1).0.split("+") if t.len() > 0] }
+priv fn table_of(mut c: rt.Cx, type_: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, type_)
+    let id = c.proto_get_id_by_filter_name(p)?
+    c.free(p)
+    if id < 0 { 0 } else { c.get_conversation_by_proto_id(id)? }
+}
+
+fn talkers_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (names, filter) = cut_at_comma(args)
+    if r.filter.is_empty() { r.filter = filter }
+    let types = types_of(r)
+    if types.len() == 0 { return "“$names” has no conversations." }
+    if types.len() == 1 && table_of(mut c, types[0])? == 0 { return "“$names” has no conversations." }
+    r.more = types.len().to_u32()
+    r.data = c.g_malloc0(ws.at_of.size_conv_hash_t.wrapping_mul(r.more))?
+    talkers_listen(mut c, mut r)?
+}
+priv fn counted_in(r: Report, k: u32) -> u32 { r.data.wrapping_add(k.wrapping_mul(ws.at_of.size_conv_hash_t)) }
+
+priv fn talkers_listen(mut c: rt.Cx, mut r: Report) -> str needs { rt.World } fails { rt.Thrown } {
+    let ends = r.group is .Endpoints
+    let flags = ALL
+    if (r.flags & SHOWN) != 0 { flags = flags | LIMIT }
+    if (r.flags & JOINED) == 0 { flags = flags | BOTH }
+    let reset = if ends { ws.f.cb_reset_ends } else { ws.f.cb_reset_talks }
+    let filter = r.filter.clone()
+    let types = types_of(r)
+    // The first one that is known listens for the report, the others too.
+    let first = true
+    for k in 0..types.len() {
+        let table = table_of(mut c, types[k])?
+        if table == 0 { continue }
+        let hash = counted_in(r, k.to_u32())
+        c.set_u32(hash.wrapping_add(ws.at_of.conv_hash_t_flags), flags)
+        let packet = if ends { c.get_endpoint_packet_func(table)? } else { c.get_conversation_packet_func(table)? }
+        let tap = c.proto_get_protocol_filter_name(c.get_conversation_proto_id(table)?)?
+        let e = if k == 0 { listen(mut c, mut r, tap, flags, reset, packet)? } else { listen_too(mut c, mut r, hash, tap, filter, flags, reset, packet)? }
+        if !e.is_empty() { return e }
+        first = false
+    }
+    if first { r.heed = .File }
+    ""
+}
+
+/// C's own functions for this free the user's data as well, so ours only empty the table.
+pub fn rt.Cx.cb_reset_talks(mut c: rt.Cx, hash: u32) needs { rt.World } fails { rt.Thrown } { c.reset_conversation_table_data(hash)? }
+pub fn rt.Cx.cb_reset_ends(mut c: rt.Cx, hash: u32) needs { rt.World } fails { rt.Thrown } { c.reset_endpoint_table_data(hash)? }
+
+fn talkers_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    empty_talkers(mut c, r)?
+    c.g_free(r.data)?
+}
+
+priv fn owned(mut c: rt.Cx, p: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let s = text_at(c, p)
+    c.wmem_free(0, p)?
+    s
+}
+
+fn talkers_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<vamptap.data.Body> = []
+    let types = types_of(r)
+    let digits = fine_time(mut c)?
+    for k in 0..types.len() { out.push(.Sheet { of: talkers_part(mut c, r, k.to_u32(), types[k], digits)? }) }
+    out
+}
+
+/// Whether the file has nanoseconds: `wtap_file_tsprec` is WTAP_TSPREC_NSEC or WTAP_TSPREC_PER_PACKET.
+@overflow(wrap)
+priv fn fine_time(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let wth = c.u32(CF + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_wth)
+    if wth == 0 { return false }
+    let p = c.wtap_file_tsprec(wth)?
+    p == 9 || p == -1
+}
+
+/// Whether the settings of IPv4 join addresses to the subnets of the user's file.
+priv fn joins(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let a = give_text(mut c, "ip")
+    let b = give_text(mut c, "conv_agg_flag")
+    let pref = c.prefs_find_preference(c.prefs_find_module(a)?, b)?
+    c.free(a)
+    c.free(b)
+    if pref == 0 { false } else { c.prefs_get_bool_value(pref, ws.at_of.pref_current)? }
+}
+
+priv fn two_digits(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2024-05-01T14:03:59.123`, as it was here: `at` is an nstime_t.
+@overflow(wrap)
+priv fn date_at(mut c: rt.Cx, at: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(64)?
+    let ms = c.i32(at + 8) / 1000000
+    let out = ""
+    if c.localtime_r(at, fp) != 0 {
+        let year = c.i32(fp + ws.at_of.tm_tm_year) + 1900
+        let zeros = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+        out = "$year-${two_digits(c.i32(fp + ws.at_of.tm_tm_mon) + 1)}-${two_digits(c.i32(fp + ws.at_of.tm_tm_mday))}T${two_digits(c.i32(fp + ws.at_of.tm_tm_hour))}:${two_digits(c.i32(fp + ws.at_of.tm_tm_min))}:${two_digits(c.i32(fp + ws.at_of.tm_tm_sec))}.$zeros$ms"
+    }
+    c.leave(fp)
+    out
+}
+
+@overflow(wrap)
+priv fn talkers_part(mut c: rt.Cx, r: Report, part: u32, type_name: str, fine: bool) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let array = c.u32(counted_in(r, part) + ws.at_of.conv_hash_t_conv_array)
+    let n = if array == 0 { 0u32 } else { c.u32(array + 4) }
+    let rows = if array == 0 { 0u32 } else { c.u32(array) }
+    let names = (r.flags & NAMES) != 0
+    // The totals count what the filter of the window hides, too.
+    // A report's own filter (`-z conv,TYPE,FILTER` / `-z endpoints,TYPE,FILTER`) also limits rows and counts (X-WS-40).
+    let limited = (r.flags & SHOWN) != 0 || !r.filter.trim().is_empty()
+    let table = table_of(mut c, type_name)?
+    let ports = table != 0 && !c.get_conversation_hide_ports(table)?
+    let front = part.to_u64() << 32
+    let note = type_name.clone()
+    if r.group is .Endpoints {
+        let places = type_name == "ip" || type_name == "ipv6"
+        let columns: Vec<vamptap.data.Column> = [
+            col("address", "Address", .Text), col("port", "Port", .Text), col("packets", "Packets", .Count), col("bytes", "Bytes", .Bytes)
+            col("total", "Total Packets", .Count), col("percent", "Percent Filtered", .Share)
+            col("tx_packets", "Tx Packets", .Count), col("tx_bytes", "Tx Bytes", .Bytes), col("rx_packets", "Rx Packets", .Count), col("rx_bytes", "Rx Bytes", .Bytes)
+        ]
+        if places {
+            columns.push(col("country", "Country", .Text))
+            columns.push(col("city", "City", .Text))
+            columns.push(col("latitude", "Latitude", .Real { digits: 4 }))
+            columns.push(col("longitude", "Longitude", .Real { digits: 4 }))
+            columns.push(col("as_number", "AS Number", .Real { digits: 0 }))
+            columns.push(col("as_org", "AS Organization", .Text))
+            // For the map only: the address without its name, and how exact the place is, in km.
+            columns.push(vamptap.data.Column { shown: false, ..col("ip", "IP", .Text) })
+            columns.push(vamptap.data.Column { shown: false, ..col("radius", "Radius", .Real { digits: 0 }) })
+        }
+        let f = Filler.new(move columns)
+        f.sheet.columns[1].shown = ports
+        if places { talkers_await_places(mut c, rows, n)? }
+        for i in 0..n {
+            let p = rows + i * ws.at_of.size_endpoint_item_t
+            let q = p + ws.at_of.endpoint_item_t_rx_frames
+            if limited && c.bool(p + ws.at_of.endpoint_item_t_filtered) { continue }
+            f.row(front | i.to_u64(), 0)
+            f.text(owned(mut c, c.get_conversation_address(0, p + ws.at_of.endpoint_item_t_myaddress, names)?)?)
+            f.both(owned(mut c, c.get_endpoint_port(0, p, names)?)?, c.u32(p + ws.at_of.endpoint_item_t_port).to_f64())
+            // rx, tx, rx bytes, tx bytes; the same again for all packets
+            let k = if limited { q } else { q + 32 }
+            f.num((c.u64(k) + c.u64(k + 8)).to_f64())
+            f.num((c.u64(k + 16) + c.u64(k + 24)).to_f64())
+            totals(mut f, c.u64(q) + c.u64(q + 8), c.u64(q + 32) + c.u64(q + 40))
+            f.num(c.u64(k + 8).to_f64())
+            f.num(c.u64(k + 24).to_f64())
+            f.num(c.u64(k).to_f64())
+            f.num(c.u64(k + 16).to_f64())
+            if places { world_of(mut c, mut f, p + ws.at_of.endpoint_item_t_myaddress)? }
+        }
+        if type_name == "ip" && joins(mut c)? { note = "$note,subnets" }
+        f.sheet.note = note
+        return f.sheet
+    }
+    let absolute = (r.flags & ABSOLUTE) != 0
+    let flows = type_name == "tcp"
+    let columns: Vec<vamptap.data.Column> = [
+        col("address_a", "Address A", .Text), col("port_a", "Port A", .Text), col("address_b", "Address B", .Text), col("port_b", "Port B", .Text)
+        col("packets", "Packets", .Count), col("bytes", "Bytes", .Bytes), col("stream", "Stream ID", .Real { digits: 0 }), col("total", "Total Packets", .Count)
+        col("percent", "Percent Filtered", .Share), col("packets_ab", "Packets A → B", .Count), col("bytes_ab", "Bytes A → B", .Bytes)
+        col("packets_ba", "Packets B → A", .Count), col("bytes_ba", "Bytes B → A", .Bytes), if absolute { col("start", "Abs Start", .Text) } else { col("start", "Rel Start", .Real { digits: if fine { 9 } else { 6 } }) }
+        col("duration", "Duration", .Real { digits: if fine { 6 } else { 4 } }), col("rate_ab", "Bits/s A → B", .BitsPerSecond), col("rate_ba", "Bits/s B → A", .BitsPerSecond)
+    ]
+    if flows { columns.push(col("flows", "Flows", .Count)) }
+    let f = Filler.new(move columns)
+    f.sheet.columns[1].shown = ports
+    f.sheet.columns[3].shown = ports
+    let last = 0.0f64
+    for i in 0..n {
+        let p = rows + i * ws.at_of.size_conv_item_t
+        let q = p + ws.at_of.conv_item_t_rx_frames
+        if limited && c.bool(p + ws.at_of.conv_item_t_filtered) { continue }
+        let type_ = c.u32(p + ws.at_of.conv_item_t_ctype)
+        let begin = seconds_at(c, p + ws.at_of.conv_item_t_start_time)
+        let end = seconds_at(c, p + ws.at_of.conv_item_t_stop_time)
+        let long = end - begin
+        if end > last { last = end }
+        f.row(front | i.to_u64(), 0)
+        f.text(owned(mut c, c.get_conversation_address(0, p + ws.at_of.conv_item_t_src_address, names)?)?)
+        port_cell(mut c, mut f, c.u32(p + ws.at_of.conv_item_t_src_port), type_, names)?
+        f.text(owned(mut c, c.get_conversation_address(0, p + ws.at_of.conv_item_t_dst_address, names)?)?)
+        port_cell(mut c, mut f, c.u32(p + ws.at_of.conv_item_t_dst_port), type_, names)?
+        let k = if limited { q } else { q + 32 }
+        f.num((c.u64(k) + c.u64(k + 8)).to_f64())
+        f.num((c.u64(k + 16) + c.u64(k + 24)).to_f64())
+        let id = c.u32(p + ws.at_of.conv_item_t_conv_id)
+        f.num(if id == UNSET { std.f64.NAN } else { id.to_f64() })
+        totals(mut f, c.u64(q) + c.u64(q + 8), c.u64(q + 32) + c.u64(q + 40))
+        f.num(c.u64(k + 8).to_f64())
+        f.num(c.u64(k + 24).to_f64())
+        f.num(c.u64(k).to_f64())
+        f.num(c.u64(k + 16).to_f64())
+        if absolute { f.both(date_at(mut c, p + ws.at_of.conv_item_t_start_abs_time)?, seconds_at(c, p + ws.at_of.conv_item_t_start_abs_time)) } else { f.num(begin) }
+        f.num(long)
+        // Shorter than this, a rate says nothing: C's min_bw_calc_duration_.
+        f.num(if long > 0.005 { c.u64(q + 24).to_f64() * 8.0 / long } else { std.f64.NAN })
+        f.num(if long > 0.005 { c.u64(q + 16).to_f64() * 8.0 / long } else { std.f64.NAN })
+        if flows { f.num(c.u64(p + ws.at_of.conv_item_t_ext_tcp + ws.at_of.conv_extension_tcp_t_flows).to_f64()) }
+    }
+    if last >= 86400.0 { note = "$note,long" }
+    f.sheet.note = note
+    f.sheet
+}
+/// Whether any configured MaxMind directory has a `.mmdb` file and `mmdbresolve` exists beside the program.
+priv fn talkers_has_mmdb(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let exe = give_text(mut c, "mmdbresolve")
+    let bin = c.get_executable_path(exe)?
+    c.free(exe)
+    let has_bin = bin != 0 && is_there(mut c, text_at(c, bin))?
+    c.g_free(bin)?
+    if !has_bin { return false }
+    let paths_p = c.maxmind_db_get_paths()?
+    if paths_p == 0 { return false }
+    let paths = text_at(c, paths_p)
+    c.g_free(paths_p)?
+    for dir in paths.split(":") {
+        if dir.is_empty() { continue }
+        let p = give_text(mut c, dir)
+        let d = c.g_dir_open(p, 0, 0)?
+        c.free(p)
+        if d == 0 { continue }
+        let found = false
+        while true {
+            let name = c.g_dir_read_name(d)?
+            if name == 0 { break }
+            if text_at(c, name).ends_with(".mmdb") { found = true; break }
+        }
+        c.g_dir_close(d)?
+        if found { return true }
+    }
+    false
+}
+/// Finishes queued and unrequested MaxMind DB lookups before reading the GeoIP columns of Endpoints.
+@overflow(wrap)
+priv fn talkers_await_places(mut c: rt.Cx, rows: u32, n: u32) needs { rt.World } fails { rt.Thrown } {
+    let flag = ws.g.gbl_resolv_flags + ws.at_of.e_addr_resolve_maxmind_geoip
+    if n == 0 || !c.bool(flag) || !talkers_has_mmdb(mut c)? { return }
+    c.set_bool(flag, false)
+    let none = c.maxmind_db_lookup_ipv4(0)?
+    c.set_bool(flag, true)
+    let pending = false
+    for i in 0..n {
+        let addr = rows + i * ws.at_of.size_endpoint_item_t + ws.at_of.endpoint_item_t_myaddress
+        let data = c.u32(addr + ws.at_of.address_data)
+        let kind = c.u32(addr + ws.at_of.address_type)
+        let l = if kind == ws.at_of.AT_IPv4 { c.maxmind_db_lookup_ipv4(data)? } else if kind == ws.at_of.AT_IPv6 { c.maxmind_db_lookup_ipv6(data)? } else { 0u32 }
+        if l == none { pending = true }
+    }
+    if !pending { return }
+    c.maxmind_db_set_synchrony(true)?
+    let _ = c.sched_yield()?
+    let barrier = c.enter(16)?
+    c.memset(barrier, 0, 16)
+    c.set_u8(barrier, 1)
+    c.set_u64(barrier + 8, now())
+    let got = c.maxmind_db_lookup_ipv6(barrier)?
+    let limit = now() + 2000000000u64
+    while got == none && now() < limit {
+        let _ = c.maxmind_db_lookup_process()?
+        got = c.maxmind_db_lookup_ipv6(barrier)?
+        if got != none { break }
+        let _ = c.usleep(5000)?
+        let _ = c.maxmind_db_lookup_process()?
+        got = c.maxmind_db_lookup_ipv6(barrier)?
+    }
+    let _ = c.maxmind_db_lookup_process()?
+    c.leave(barrier)
+    c.maxmind_db_set_synchrony(false)?
+}
+/// Where in the world an address is, when there are databases for it.
+@overflow(wrap)
+priv fn world_of(mut c: rt.Cx, mut f: Filler, address: u32) needs { rt.World } fails { rt.Thrown } {
+    let data = c.u32(address + ws.at_of.address_data)
+    let kind = c.u32(address + ws.at_of.address_type)
+    let l = if kind == ws.at_of.AT_IPv4 { c.maxmind_db_lookup_ipv4(data)? } else if kind == ws.at_of.AT_IPv6 { c.maxmind_db_lookup_ipv6(data)? } else { 0u32 }
+    let found = l != 0 && c.bool(l + ws.at_of.mmdb_lookup_t_found)
+    f.text(if found { text_at(c, c.u32(l + ws.at_of.mmdb_lookup_t_country)) } else { "" })
+    f.text(if found { text_at(c, c.u32(l + ws.at_of.mmdb_lookup_t_city)) } else { "" })
+    for part in [(ws.at_of.mmdb_lookup_t_latitude, 90.0f64), (ws.at_of.mmdb_lookup_t_longitude, 180.0f64)] {
+        let at = if found { c.f64(l + part.0) } else { std.f64.NAN }
+        f.num(if at >= -part.1 && at <= part.1 { at } else { std.f64.NAN })
+    }
+    let number = if found { c.u32(l + ws.at_of.mmdb_lookup_t_as_number) } else { 0u32 }
+    f.num(if number == 0 { std.f64.NAN } else { number.to_f64() })
+    f.text(if found { text_at(c, c.u32(l + ws.at_of.mmdb_lookup_t_as_org)) } else { "" })
+    f.text(if found { owned(mut c, c.get_conversation_address(0, address, false)?)? } else { "" })
+    f.num(if found { c.u16(l + ws.at_of.mmdb_lookup_t_accuracy).to_f64() } else { 0.0 })
+}
+priv fn port_cell(mut c: rt.Cx, mut f: Filler, port: u32, type_: u32, names: bool) needs { rt.World } fails { rt.Thrown } {
+    f.both(owned(mut c, c.get_conversation_port(0, port, type_, names)?)?, port.to_f64())
+}
+priv fn totals(mut f: Filler, shown: u64, all: u64) {
+    f.num(all.to_f64())
+    f.num(if all == 0 { 0.0 } else { shown.to_f64() * 100.0 / all.to_f64() })
+}
+
+@overflow(wrap)
+fn talkers_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let on = value == "1"
+    match verb {
+        "names" => { r.flags = if on { r.flags | NAMES } else { r.flags & ~NAMES }; .Draw }
+        "absolute" => { r.flags = if on { r.flags | ABSOLUTE } else { r.flags & ~ABSOLUTE }; .Draw }
+        "shown" | "joined" => {
+            let bit = if verb == "shown" { SHOWN } else { JOINED }
+            r.flags = if on { r.flags | bit } else { r.flags & ~bit }
+            listen_no_more(mut c, mut r)?
+            empty_talkers(mut c, r)?
+            let _ = talkers_listen(mut c, mut r)?
+            .Again
+        }
+        "filter" => {
+            if keys.is_empty() || (keys[0] >> 32) >= r.more.to_u64() { return .Nothing }
+            let array = c.u32(counted_in(r, (keys[0] >> 32).to_u32()) + ws.at_of.conv_hash_t_conv_array)
+            let i = (keys[0] & 0xFFFFFFFF).to_u32()
+            if array == 0 || i >= c.u32(array + 4) { return .Nothing }
+            if value == "stream" && r.group is .Conversations { return stream_filter(c, c.u32(array) + i * ws.at_of.size_conv_item_t) }
+            let p = if r.group is .Endpoints { c.get_endpoint_filter(c.u32(array) + i * ws.at_of.size_endpoint_item_t)? } else {
+                c.get_conversation_filter(c.u32(array) + i * ws.at_of.size_conv_item_t, direction_in(value))?
+            }
+            if p == 0 { return .Nothing }
+            let t = text_at(c, p)
+            c.g_free(p)?
+            .Text { text: t }
+        }
+        "map" => save_map(mut c, value)?
+        _ => .Nothing
+    }
+}
+
+/// The end of Wireshark's TrafficTab::writeGeoIPMapFile().
+priv fn save_map(mut c: rt.Cx, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let cut = std.bytes.find_byte(std.bytes.of_str(value), 0, value.len(), '\n')
+    let path = value[0..cut].clone()
+    let places = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+    let page: Vec<u8> = []
+    if !path.ends_with(".json") {
+        let name = give_text(mut c, "ipmap.html")
+        let p = c.get_datafile_path(name, c.application_configuration_environment_prefix()?)?
+        c.free(name)
+        let from = text_at(c, p)
+        c.g_free(p)?
+        page = read_all(mut c, from)
+        if page.is_empty() { return .Wrong { text: "Could not open base file $from for reading." } }
+        page.push_bytes(b"<script id=\"ipmap-data\" type=\"application/json\">\n")
+    }
+    page.push_bytes(std.bytes.of_str(places))
+    if !path.ends_with(".json") { page.push_bytes(b"</script>\n") }
+    if path.is_empty() {
+        let dir = give_text(mut c, "${text_at(c, c.g_get_tmp_dir()?)}/vamptap.XXXXXX")
+        if c.mkdtemp(dir) != 0 { path = "${text_at(c, dir)}/ipmap.html" }
+        c.free(dir)
+        if path.is_empty() { return .Wrong { text: "Unable to create temporary file" } }
+    }
+    let p = give_text(mut c, path)
+    let how = give_text(mut c, "wb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    c.free(p)
+    if f == 0 { return .Wrong { text: "Failed to save map file $path." } }
+    let b = give_bytes(mut c, page)
+    let n = page.len().to_u32()
+    let good = c.fwrite(b, 1, n, f) == n
+    c.free(b)
+    if c.fclose(f) != 0 || !good { return .Wrong { text: "Failed to save map file $path." } }
+    .Text { text: path }
+}
+priv fn empty_talkers(mut c: rt.Cx, r: Report) needs { rt.World } fails { rt.Thrown } {
+    for k in 0..r.more {
+        if r.group is .Endpoints { c.reset_endpoint_table_data(counted_in(r, k))? } else { c.reset_conversation_table_data(counted_in(r, k))? }
+    }
+}
+
+@overflow(wrap)
+priv fn stream_filter(c: rt.Cx, p: u32) -> Done {
+    let id = c.u32(p + ws.at_of.conv_item_t_conv_id)
+    if id == UNSET { return .Nothing }
+    let kind = c.u32(p + ws.at_of.conv_item_t_ctype)
+    let name = if kind == ws.at_of.CONVERSATION_TCP { "tcp" } else if kind == ws.at_of.CONVERSATION_UDP { "udp" } else if kind == ws.at_of.CONVERSATION_IP { "ip" } else if kind == ws.at_of.CONVERSATION_IPV6 { "ipv6" } else { "eth" }
+    .Text { text: "$name.stream eq $id" }
+}
+/// C's `conv_direction_e`.
+priv fn direction_in(s: str) -> u32 {
+    match s {
+        "A->B" => 1
+        "B->A" => 2
+        "A<->Any" => 3
+        "A->Any" => 4
+        "Any->A" => 5
+        "Any<->B" => 6
+        "Any->B" => 7
+        "B->Any" => 8
+        _ => 0
+    }
+}

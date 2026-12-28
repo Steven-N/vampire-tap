@@ -1,0 +1,720 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From ui/io_graph_item.h and .c, ui/qt/io_graph.cpp, ui/qt/io_graph_dialog.cpp and ui/cli/tap-iostat.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Copyright 2002-2004, Ronnie Sahlberg
+
+namespace vamptap.desk
+
+// ============================================================================
+// Packets, bytes and values of fields over time: `io,graph,INTERVAL`
+// ============================================================================
+//
+// INTERVAL is in microseconds. The graphs are the rows of the user's table `I/O Graphs`: see io_graph_table.blood. Parts:
+//
+//     0   the table, with what is wrong in it
+//     1   the graph: each row that is on, or was on since the window opened. A series has the key of its row
+//     2   a form that nobody sees: `origin` nanoseconds since 1970 of the zero on the axis, `last` the last interval,
+//         `parent` 1 when graphs of parent profiles are included, `again` 1 when the packets have to be counted again
+//         `zone` how many seconds the clock of the reader is before UTC
+//
+// What can be done:
+//
+//     cell, copy, remove, move, clear    as in tables.blood; each change is written into the profile at once
+//     add        a new graph after the own ones
+//     graph      a graph that is on: lines `name:`, `filter:`, `unit:` and `field:`; none if there is one like it. `always: 1`
+//                adds it all the same
+//     interval   value: microseconds
+//     average    value: 1 for a moving average that counts the last ones most (EWMA), 0 for the plain one
+//     csv        value: 1 for the time of day; answers with the numbers, without any average, as Wireshark saves them
+//     profiles   answers with the profiles that have graphs: a line for each, its name, a tab, its file
+//     from       value: the file of such a profile; its graphs come behind ours
+//     parent     value: 1 to include the graphs of the parent profiles
+//     again      counts again
+//     hold       value: 1 so that a change does not count the packets again by itself; `again` is then 1 in the facts
+//
+// Rows that want the same packets counted share one counter, so that most changes need no new run through the packets.
+
+/// `r.data`: how long an interval is, whether averages are EWMA, and the first counter.
+priv const IO_EWMA: u32 = 4
+priv const IO_LIST: u32 = 8
+/// `r.flags`: the library has these rows. Not so with the two that are there when the table is empty.
+priv const IO_KEPT: u32 = 1
+priv const IO_HOLD: u32 = 2
+/// Something changed while it was held.
+priv const IO_DUE: u32 = 4
+/// The longest graph, in intervals: Wireshark's `max_io_items_`.
+priv const IO_MOST: i64 = 0x2000000
+/// From so many points on, intervals without a packet are left out where that changes nothing that can be seen.
+priv const IO_LONG: i32 = 20000
+
+/// A counter: what `frame` calls with each packet. Its items stand in pages of 16, because a short interval leaves most of
+/// them empty.
+priv const IO_C_PAGES: u32 = 0
+priv const IO_C_ROOM: u32 = 4
+priv const IO_C_INTERVAL: u32 = 8
+priv const IO_C_FIELD: u32 = 12
+priv const IO_C_KIND: u32 = 16
+priv const IO_C_LAST: u32 = 20
+priv const IO_C_KEY: u32 = 24
+priv const IO_C_NEXT: u32 = 28
+/// `nstime_t`: when the file starts.
+priv const IO_C_START: u32 = 32
+priv const IO_C_SIZE: u32 = 48
+priv const IO_PAGE: u32 = 16
+priv const IO_ITEM: u32 = ws.at_of.size_io_graph_item_t
+
+/// What a counter counts besides packets and bytes.
+priv const IO_K_PACKETS: u32 = 0
+priv const IO_K_VALUES: u32 = 1
+priv const IO_K_LOAD: u32 = 2
+
+/// Places in [[UNITS]].
+priv const IO_U_BYTES: u32 = 1
+priv const IO_U_BITS: u32 = 2
+priv const IO_U_SUM: u32 = 3
+priv const IO_U_FRAMES: u32 = 4
+priv const IO_U_FIELDS: u32 = 5
+priv const IO_U_MAX: u32 = 6
+priv const IO_U_MIN: u32 = 7
+priv const IO_U_THROUGHPUT: u32 = 9
+priv const IO_U_LOAD: u32 = 10
+
+@overflow(wrap)
+fn io_graph_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (first, rest) = cut_at_comma(args)
+    if first != "graph" { return "Only tshark prints “${r.name}”." }
+    let us = std.num.parse_u64(rest) ?? 0u64
+    if us == 0 || us > 0x7FFFFFFF { return "“$rest” is not an interval in microseconds." }
+    r.data = c.g_malloc0(16)?
+    c.set_u32(r.data, us.to_u32())
+    r.heed = .Packets
+    r.rows = graph_rows(mut c, graphs_table(mut c, .Io)?)?
+    if r.rows.is_empty() { for _ in 0..2 { let w = next_graph(r.rows, true); r.rows.push(Row { key: 0, cells: w }) } } else { r.flags = IO_KEPT }
+    for i in 0..r.rows.len() { if !r.rows[i].fixed { r.rows[i].key = i } }
+    r.next_key = r.rows.len()
+    let _ = count_rows(mut c, mut r)?
+    ""
+}
+
+@overflow(wrap)
+fn io_graph_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    for p in counters_of(c, r) { drop_counter(mut c, p)? }
+    c.g_free(r.data)?
+}
+
+/// What a new row says: by turns all packets and the errors of TCP.
+priv fn next_graph(rows: Vec<Row>, on: bool) -> Vec<str> {
+    let n = rows.len()
+    let odd = n % 2 == 1
+    [if on { "TRUE" } else { "FALSE" }, if odd { "TCP Errors" } else { "All Packets" }, if odd { "tcp.analysis.flags" } else { "" }, graph_colour(n), if odd { "Bar" } else { "Line" }, "Packets", "", "None", "1", "FALSE"]
+}
+
+// ---------------------------------------------------------------------------
+// Counting
+// ---------------------------------------------------------------------------
+
+/// What a row wants counted.
+priv struct GraphWant { filter: str, kind: u32, field: i32, unit: u32 }
+
+/// Reads a row, and says what is wrong with it: such a graph is not drawn.
+@overflow(wrap)
+priv fn wanted_by(mut c: rt.Cx, cells: Vec<str>, mut wrong: Vec<(u16, str)>) -> Option<GraphWant> needs { rt.World } fails { rt.Thrown } {
+    let unit = 0u32
+    while unit < 11 && UNITS[unit.to_u64()] != cells[G_UNIT] { unit = unit + 1 }
+    if unit == 11 { return .None }
+    let filter = cells[G_FILTER].trim()
+    if !filter.is_empty() { if fault_in(mut c, filter)? is .Some(e) { wrong.push((G_FILTER.to_u16(), e)); return .None } }
+    if unit < IO_U_SUM { return .Some(GraphWant { filter, kind: IO_K_PACKETS, field: -1, unit }) }
+    let field = cells[G_FIELD].trim()
+    let fp = c.enter(16)?
+    c.set_i32(fp, -1)
+    let name = give_text(mut c, field)
+    let first = give_text(mut c, "Packets")
+    let e = c.check_field_unit(name, fp, unit, first)?
+    let id = c.i32(fp)
+    c.free(name)
+    c.free(first)
+    c.leave(fp)
+    if e != 0 {
+        wrong.push((G_FIELD.to_u16(), gstring(c, e)))
+        let _ = c.g_string_free(e, 1)?
+        return .None
+    }
+    // The field stands in the filter, too, so that the tree of the packet has it.
+    .Some(GraphWant { filter: if filter.is_empty() { field } else { "($filter) && ($field)" }, kind: if unit == IO_U_LOAD { IO_K_LOAD } else { IO_K_VALUES }, field: id, unit })
+}
+
+@overflow(wrap)
+priv fn counters_of(c: rt.Cx, r: Report) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let p = c.u32(r.data + IO_LIST)
+    while p != 0 { v.push(p); p = c.u32(p + IO_C_NEXT) }
+    v
+}
+@overflow(wrap)
+priv fn counter_for(c: rt.Cx, r: Report, w: GraphWant) -> u32 {
+    let key = "${w.kind} ${w.field} ${w.filter}"
+    for p in counters_of(c, r) { if c.u32(p + IO_C_INTERVAL) == c.u32(r.data) && text_at(c, c.u32(p + IO_C_KEY)) == key { return p } }
+    0
+}
+
+/// Gives each row that is on its counter and stops those that nobody needs. Says whether there is a new one, for which the
+/// packets have to go by again.
+@overflow(wrap)
+priv fn count_rows(mut c: rt.Cx, mut r: Report) -> bool needs { rt.World } fails { rt.Thrown } {
+    let used: Vec<u32> = []
+    let again = false
+    for i in 0..r.rows.len() {
+        let wrong: Vec<(u16, str)> = []
+        let .Some(w) = wanted_by(mut c, r.rows[i].cells, mut wrong)? else { continue }
+        let p = counter_for(c, r, w)
+        if p == 0 && r.rows[i].cells[G_ON] == "TRUE" {
+            p = c.g_malloc0(IO_C_SIZE)?
+            c.set_u32(p + IO_C_INTERVAL, c.u32(r.data))
+            c.set_i32(p + IO_C_FIELD, w.field)
+            c.set_u32(p + IO_C_KIND, w.kind)
+            c.set_i32(p + IO_C_LAST, -1)
+            c.set_u32(p + IO_C_KEY, give_text(mut c, "${w.kind} ${w.field} ${w.filter}"))
+            let tap = give_text(mut c, "frame")
+            let e = listen_too(mut c, mut r, p, tap, w.filter, if w.kind == IO_K_PACKETS { 0u32 } else { 1u32 }, ws.f.cb_io_graph_reset, ws.f.cb_io_graph_packet)?
+            c.free(tap)
+            if !e.is_empty() { drop_counter(mut c, p)?; continue }
+            c.set_u32(p + IO_C_NEXT, c.u32(r.data + IO_LIST))
+            c.set_u32(r.data + IO_LIST, p)
+            again = true
+        }
+        if p != 0 { used.push(p) }
+    }
+    let all = counters_of(c, r)
+    c.set_u32(r.data + IO_LIST, 0)
+    for p in all {
+        if used.contains(p) { c.set_u32(p + IO_C_NEXT, c.u32(r.data + IO_LIST)); c.set_u32(r.data + IO_LIST, p); continue }
+        c.remove_tap_listener(p)?
+        r.others.retain({ o => o != p })
+        drop_counter(mut c, p)?
+    }
+    again
+}
+
+@overflow(wrap)
+priv fn empty_counter(mut c: rt.Cx, p: u32) {
+    let pages = c.u32(p + IO_C_PAGES)
+    for i in 0..c.u32(p + IO_C_ROOM) { let q = c.u32(pages + i * 4); if q != 0 { c.free(q) } }
+    c.free(pages)
+    c.set_u32(p + IO_C_PAGES, 0)
+    c.set_u32(p + IO_C_ROOM, 0)
+    c.set_i32(p + IO_C_LAST, -1)
+    c.set_i64(p + IO_C_START, 0)
+    c.set_i32(p + IO_C_START + 8, 0)
+}
+@overflow(wrap)
+priv fn drop_counter(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } {
+    empty_counter(mut c, p)
+    c.free(c.u32(p + IO_C_KEY))
+    c.g_free(p)?
+}
+
+pub fn rt.Cx.cb_io_graph_reset(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } { empty_counter(mut c, p) }
+
+/// The item of an interval, 0 if it has none. `make`: then it gets one, unless there is no more memory.
+@overflow(wrap) @inline
+priv fn interval_item(mut c: rt.Cx, p: u32, i: u32, make: bool) -> u32 {
+    let k = i / IO_PAGE
+    let room = c.u32(p + IO_C_ROOM)
+    if k >= room {
+        if !make { return 0 }
+        let more = std.num.max(std.num.max(k + 1, room + room / 2), 64)
+        let pages = c.realloc(c.u32(p + IO_C_PAGES), more * 4)
+        if pages == 0 { return 0 }
+        c.zero(pages + room * 4, (more - room) * 4)
+        c.set_u32(p + IO_C_PAGES, pages)
+        c.set_u32(p + IO_C_ROOM, more)
+    }
+    let at = c.u32(p + IO_C_PAGES) + k * 4
+    let q = c.u32(at)
+    if q == 0 {
+        if !make { return 0 }
+        q = c.calloc(IO_PAGE, IO_ITEM)
+        if q == 0 { return 0 }
+        c.set_u32(at, q)
+    }
+    q + (i % IO_PAGE) * IO_ITEM
+}
+
+/// `IOGraph::tapPacket`
+@overflow(wrap)
+pub fn rt.Cx.cb_io_graph_packet(mut c: rt.Cx, p: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let i = c.get_io_graph_index(pinfo, c.i32(p + IO_C_INTERVAL))?
+    if i < 0 || i >= IO_MOST { return 0 }
+    let item = interval_item(mut c, p, i.to_u32(), true)
+    if item == 0 { return 0 }
+    if i.to_i32() > c.i32(p + IO_C_LAST) { c.set_i32(p + IO_C_LAST, i.to_i32()) }
+    if c.i64(p + IO_C_START) == 0 && c.i32(p + IO_C_START + 8) == 0 { c.nstime_delta(p + IO_C_START, pinfo + ws.at_of.packet_info_abs_ts, pinfo + ws.at_of.packet_info_rel_ts)? }
+    let frame = c.u32(pinfo + ws.at_of.packet_info_num)
+    if c.u32(item + ws.at_of.io_graph_item_t_first_frame_in_invl) == 0 { c.set_u32(item + ws.at_of.io_graph_item_t_first_frame_in_invl, frame) }
+    c.set_u32(item + ws.at_of.io_graph_item_t_last_frame_in_invl, frame)
+    if c.u32(p + IO_C_KIND) != IO_K_PACKETS && edt != 0 {
+        let found = c.proto_get_finfo_ptr_array(c.u32(edt + ws.at_of.epan_dissect_t_tree), c.i32(p + IO_C_FIELD))?
+        if found == 0 { return 0 }
+        let type_ = c.proto_registrar_get_ftype(c.i32(p + IO_C_FIELD))?
+        for k in 0..c.u32(found + 4) { count_value(mut c, p, item, i.to_u32(), pinfo, frame, type_, c.u32(c.u32(c.u32(found) + k * 4) + ws.at_of.field_info_value))? }
+    }
+    c.set_u32(item + ws.at_of.io_graph_item_t_frames, c.u32(item + ws.at_of.io_graph_item_t_frames) + 1)
+    c.set_u64(item + ws.at_of.io_graph_item_t_bytes, c.u64(item + ws.at_of.io_graph_item_t_bytes) + c.u32(c.u32(pinfo + ws.at_of.packet_info_fd) + ws.at_of.frame_data_pkt_len).to_u64())
+    1
+}
+
+priv const IO_HIGH: u32 = ws.at_of.io_graph_item_t_time_max
+priv const IO_LOW: u32 = ws.at_of.io_graph_item_t_time_min
+priv const IO_TOTAL: u32 = ws.at_of.io_graph_item_t_time_tot
+priv const IO_HIGH_AT: u32 = ws.at_of.io_graph_item_t_max_frame_in_invl
+priv const IO_LOW_AT: u32 = ws.at_of.io_graph_item_t_min_frame_in_invl
+priv const IO_FOUND: u32 = ws.at_of.io_graph_item_t_fields
+
+/// One value of the field: `update_io_graph_item`.
+@overflow(wrap)
+priv fn count_value(mut c: rt.Cx, p: u32, item: u32, i: u32, pinfo: u32, frame: u32, type_: u32, value: u32) needs { rt.World } fails { rt.Thrown } {
+    let first = c.u64(item + IO_FOUND) == 0
+    match type_ {
+        ws.at_of.FT_UINT8 | ws.at_of.FT_UINT16 | ws.at_of.FT_UINT24 | ws.at_of.FT_UINT32 | ws.at_of.FT_UINT40 | ws.at_of.FT_UINT48 | ws.at_of.FT_UINT56 | ws.at_of.FT_UINT64 => {
+            let v = if type_ <= ws.at_of.FT_UINT32 { c.fvalue_get_uinteger(value)?.to_u64() } else { c.fvalue_get_uinteger64(value)? }
+            if first || v > c.u64(item + IO_HIGH) { c.set_u64(item + IO_HIGH, v); c.set_u32(item + IO_HIGH_AT, frame) }
+            if first || v < c.u64(item + IO_LOW) { c.set_u64(item + IO_LOW, v); c.set_u32(item + IO_LOW_AT, frame) }
+            c.set_f64(item + IO_TOTAL, c.f64(item + IO_TOTAL) + v.to_f64())
+        }
+        ws.at_of.FT_INT8 | ws.at_of.FT_INT16 | ws.at_of.FT_INT24 | ws.at_of.FT_INT32 | ws.at_of.FT_INT40 | ws.at_of.FT_INT48 | ws.at_of.FT_INT56 | ws.at_of.FT_INT64 => {
+            let v = if type_ <= ws.at_of.FT_INT32 { c.fvalue_get_sinteger(value)?.to_i64() } else { c.fvalue_get_sinteger64(value)? }
+            if first || v > c.i64(item + IO_HIGH) { c.set_i64(item + IO_HIGH, v); c.set_u32(item + IO_HIGH_AT, frame) }
+            if first || v < c.i64(item + IO_LOW) { c.set_i64(item + IO_LOW, v); c.set_u32(item + IO_LOW_AT, frame) }
+            c.set_f64(item + IO_TOTAL, c.f64(item + IO_TOTAL) + v.to_f64())
+        }
+        ws.at_of.FT_FLOAT | ws.at_of.FT_DOUBLE => {
+            let v = c.fvalue_get_floating(value)?
+            if type_ == ws.at_of.FT_FLOAT { v = v.to_f32().to_f64() }
+            if first || v > c.f64(item + IO_HIGH) { c.set_f64(item + IO_HIGH, v); c.set_u32(item + IO_HIGH_AT, frame) }
+            if first || v < c.f64(item + IO_LOW) { c.set_f64(item + IO_LOW, v); c.set_u32(item + IO_LOW_AT, frame) }
+            c.set_f64(item + IO_TOTAL, c.f64(item + IO_TOTAL) + v)
+        }
+        ws.at_of.FT_RELATIVE_TIME => {
+            let v = c.fvalue_get_time(value)?
+            if c.u32(p + IO_C_KIND) == IO_K_LOAD { count_load(mut c, p, i, pinfo, c.i64(v), c.i32(v + 8)); return }
+            if first || c.nstime_cmp(v, item + IO_HIGH)? > 0 { c.copy_to(item + IO_HIGH, v, 16); c.set_u32(item + IO_HIGH_AT, frame) }
+            if first || c.nstime_cmp(v, item + IO_LOW)? < 0 { c.copy_to(item + IO_LOW, v, 16); c.set_u32(item + IO_LOW_AT, frame) }
+            c.nstime_sum(item + IO_TOTAL, item + IO_TOTAL, v)?
+        }
+        // All others can only be counted.
+        _ => {}
+    }
+    c.set_u64(item + IO_FOUND, c.u64(item + IO_FOUND) + 1)
+}
+
+/// A call that took so long was open in this interval and in those before it: each gets its share.
+@overflow(wrap)
+priv fn count_load(mut c: rt.Cx, p: u32, i: u32, pinfo: u32, secs: i64, nsecs: i32) {
+    if secs < 0 || nsecs < 0 { return }
+    let interval = c.u32(p + IO_C_INTERVAL).to_u64()
+    let left = secs.to_u64() * 1000000 + (nsecs / 1000).to_u64()
+    let at = pinfo + ws.at_of.packet_info_rel_ts
+    let part = std.num.min((c.i64(at) * 1000000 + (c.i32(at + 8) / 1000).to_i64()).to_u64() % interval, left)
+    let j = i
+    while left != 0 {
+        let item = interval_item(mut c, p, j, true)
+        if item == 0 { return }
+        let ns = c.i32(item + IO_TOTAL + 8) + (part * 1000).to_i32()
+        if ns > 1000000000 { c.set_i64(item + IO_TOTAL, c.i64(item + IO_TOTAL) + 1); ns = ns - 1000000000 }
+        c.set_i32(item + IO_TOTAL + 8, ns)
+        c.set_u64(item + IO_FOUND, c.u64(item + IO_FOUND) + 1)
+        if j == 0 { return }
+        j = j - 1
+        left = left - part
+        part = std.num.min(left, interval)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The numbers
+// ---------------------------------------------------------------------------
+
+/// The value of an interval, without average and factor: `IOGraph::getItemValue`.
+@overflow(wrap)
+priv fn interval_value(mut c: rt.Cx, p: u32, i: i32, unit: u32, rate: bool) -> f64 needs { rt.World } fails { rt.Thrown } {
+    let item = interval_item(mut c, p, i.to_u32(), false)
+    if item == 0 { return 0.0 }
+    // The function wants the array and the place in it; the pages are no array, so it gets where one would start.
+    c.get_io_graph_item(item - i.to_u32() * IO_ITEM, unit, i, c.i32(p + IO_C_FIELD), CF, c.i32(p + IO_C_INTERVAL), c.i32(p + IO_C_LAST), rate)?
+}
+
+/// What a row draws: `IOGraph::recalcGraphData`.
+@overflow(wrap)
+priv fn points_of(mut c: rt.Cx, r: Report, p: u32, unit: u32, cells: Vec<str>, mark: vamptap.data.Mark, dots: bool, mut s: vamptap.data.Series) needs { rt.World } fails { rt.Thrown } {
+    let last = c.i32(p + IO_C_LAST)
+    let step = c.u32(p + IO_C_INTERVAL).to_f64() / 1000000.0
+    let rate = cells[G_RATE] == "TRUE"
+    let factor = std.num.parse_f64(cells[G_FACTOR].trim()) ?? 0.0
+    let period = (std.num.parse_u64(cells[G_PERIOD].split(" ")[0]) ?? 0u64).to_i32()
+    let ewma = c.u32(r.data + IO_EWMA) != 0
+    // Signs alone do not stand on zero, and what only fields can give is not there without one.
+    let line = mark is .Line | .Steps
+    let bare = !line && !(mark is .Bar | .StackedBar | .Impulse)
+    let always = unit < IO_U_SUM || unit == IO_U_FRAMES || unit == IO_U_FIELDS
+    let thin = last > (if dots { IO_LONG * 100 } else { IO_LONG })
+    let half = period / 2
+    // The plain average: the middle of a window that is cut off at both ends.
+    let (sum, count, left, gone, next): (f64, i32, i32, i32, i32) = (0.0, 0, 0, 0, 0)
+    if period > 0 && last >= 0 {
+        sum = interval_value(mut c, p, 0, unit, rate)?
+        count = 1
+        next = 1
+        while next < half && next <= last { sum = sum + interval_value(mut c, p, next, unit, rate)?; count = count + 1; next = next + 1 }
+    }
+    let alpha = 2.0 / (period + 1).to_f64()
+    let ema = if last > 0 { interval_value(mut c, p, 0, unit, rate)? } else { 0.0 }
+    let i = 0i32
+    while i <= last {
+        if thin {
+            // Over a stretch without packets a line stays where it is, once an average has nothing more to forget.
+            let n = empty_run(c, p, i, last)
+            if period > 0 && !ewma { n = if left == half && i > 0 { std.num.min(n, std.num.min(empty_run(c, p, gone, last), empty_run(c, p, next, last))) } else { 0 } }
+            if period > 0 && ewma && (ema > 0.000000000001 || ema < -0.000000000001) { n = 0 }
+            let v = if period == 0 { 0.0 } else if ewma { ema * factor } else if count > 0 { sum / count.to_f64() * factor } else { 0.0 }
+            // Bars that are not zero stand side by side.
+            if n > 2 && (line || v == 0.0) {
+                if line && always {
+                    put_point(mut s, i, step, v, 0)
+                    put_point(mut s, i + n - 1, step, v, 0)
+                }
+                i = i + n
+                if period > 0 && !ewma { gone = gone + n; next = next + n }
+                continue
+            }
+        }
+        let item = interval_item(mut c, p, i.to_u32(), false)
+        if item == 0 && period == 0 && !(line && always) {
+            // Nothing on this page draws anything.
+            i = i + IO_PAGE.to_i32() - i % IO_PAGE.to_i32()
+            continue
+        }
+        let v = interval_value(mut c, p, i, unit, rate)?
+        if period > 0 {
+            if ewma { ema = alpha * v + (1.0 - alpha) * ema; v = ema } else {
+                if i != 0 {
+                    left = left + 1
+                    if left > half { left = left - 1; count = count - 1; sum = sum - interval_value(mut c, p, gone, unit, rate)?; gone = gone + 1 }
+                    if next <= last { count = count + 1; sum = sum + interval_value(mut c, p, next, unit, rate)?; next = next + 1 }
+                }
+                if count > 0 { v = sum / count.to_f64() }
+            }
+        }
+        v = v * factor
+        let shown = if always { !(v == 0.0 && bare) } else { item != 0 && c.u64(item + IO_FOUND) != 0 }
+        let frame = if item == 0 { 0u32 } else { c.u32(item + (match unit { IO_U_MAX => IO_HIGH_AT, IO_U_MIN => IO_LOW_AT, _ => ws.at_of.io_graph_item_t_last_frame_in_invl })) }
+        if !shown || (thin && !line && v == 0.0) { i = i + 1; continue }
+        // The end of a flat stretch takes the place of what was its end.
+        let had = s.y.len()
+        if thin && line && had > 1 && frame == 0 && s.frame[had - 1] == 0 && s.frame[had - 2] == 0 && s.y[had - 1] == v && s.y[had - 2] == v { s.x[had - 1] = i.to_f64() * step } else { put_point(mut s, i, step, v, frame) }
+        i = i + 1
+    }
+}
+/// How many intervals from `i` on have no packet, as far as whole pages of them are missing.
+@overflow(wrap)
+priv fn empty_run(c: rt.Cx, p: u32, i: i32, last: i32) -> i32 {
+    let (pages, room) = (c.u32(p + IO_C_PAGES), c.u32(p + IO_C_ROOM))
+    let k = i.to_u32() / IO_PAGE
+    let end = last.to_u32() / IO_PAGE + 1
+    while k < end && (k >= room || c.u32(pages + k * 4) == 0) { k = k + 1 }
+    let to = std.num.min((k * IO_PAGE).to_i32(), last + 1)
+    if to > i { to - i } else { 0 }
+}
+@inline priv fn put_point(mut s: vamptap.data.Series, i: i32, step: f64, v: f64, frame: u32) { s.x.push(i.to_f64() * step); s.y.push(v); s.frame.push(frame) }
+
+pub fn mark_of(style: str) -> (vamptap.data.Mark, bool) {
+    match style {
+        "Dot Line" => (.Line, true)
+        "Step Line" => (.Steps, false)
+        "Dot Step Line" => (.Steps, true)
+        "Impulse" => (.Impulse, false)
+        "Bar" => (.Bar, false)
+        "Stacked Bar" => (.StackedBar, false)
+        "Dot" => (.Dot, false)
+        "Square" => (.Square, false)
+        "Diamond" => (.Diamond, false)
+        "Cross" => (.Cross, false)
+        "Circle" => (.Circle, false)
+        "Plus" => (.Plus, false)
+        _ => (.Line, false)
+    }
+}
+
+/// "100 ms", "1 sec", "10 min", as in the list of the window.
+pub fn interval_words(us: u32) -> str {
+    if us >= 60000000 && us % 60000000 == 0 { "${us / 60000000} min" } else if us >= 1000000 && us % 1000000 == 0 { "${us / 1000000} sec" } else if us >= 1000 && us % 1000 == 0 { "${us / 1000} ms" } else { "$us μs" }
+}
+
+/// How the values of a row are written: `IOGraph::formatUnits`.
+priv fn unit_of(mut c: rt.Cx, w: GraphWant, rate: bool) -> vamptap.data.Unit needs { rt.World } fails { rt.Thrown } {
+    match w.unit {
+        IO_U_BYTES => .Bytes
+        IO_U_BITS => if rate { .BitsPerSecond } else { .Count }
+        IO_U_THROUGHPUT => .BitsPerSecond
+        0 | IO_U_FRAMES | IO_U_FIELDS => .Count
+        IO_U_LOAD => .Real { digits: 3 }
+        _ => if c.proto_registrar_get_ftype(w.field)? == ws.at_of.FT_RELATIVE_TIME { .Seconds } else { .Count }
+    }
+}
+
+@overflow(wrap)
+fn io_graph_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let table = graphs_table(mut c, .Io)?
+    // Another profile, or another window that changed the graphs.
+    let again = false
+    let now = graph_rows(mut c, table)?
+    if (!now.is_empty() || (r.flags & IO_KEPT) != 0) && rows_differ(now, r.rows) {
+        for i in 0..now.len() {
+            if now[i].fixed { continue }
+            if i < r.rows.len() && !r.rows[i].fixed && r.rows[i].cells[G_NAME] == now[i].cells[G_NAME] { now[i].key = r.rows[i].key } else { now[i].key = r.next_key; r.next_key = r.next_key + 1 }
+        }
+        r.rows = now
+        r.flags = r.flags | IO_KEPT
+        again = count_rows(mut c, mut r)?
+    }
+    let f = Filler.new(graph_columns(mut c, table)?)
+    let all: Vec<vamptap.data.Series> = []
+    let words: Vec<str> = []
+    let units: Vec<vamptap.data.Unit> = []
+    let open = count_of(c) > 0
+    let (origin, last) = (0i64, -1i32)
+    for i in 0..r.rows.len() {
+        let w = r.rows[i].clone()
+        f.row(w.key, 0)
+        for t in w.cells { f.text(t) }
+        f.sheet.fixed.push(w.fixed)
+        let wrong = if w.fixed { [] } else { faults_of(mut c, .Uat { at: table }, w.cells)? }
+        let want = if wrong.is_empty() { wanted_by(mut c, w.cells, mut wrong)? } else { Option.None<GraphWant> }
+        for (at, text) in wrong { f.sheet.faults.push(vamptap.data.Fault { row: i.to_u32(), column: at, text: text.clone() }) }
+        let .Some(want) = want else { continue }
+        let p = counter_for(c, r, want)
+        let on = w.cells[G_ON] == "TRUE"
+        if on {
+            // One field in all of them has its name on the axis.
+            let word = w.cells[G_UNIT].replace("Y Field", w.cells[G_FIELD].trim())
+            if w.cells[G_RATE] == "TRUE" && want.unit < IO_U_SUM { word.push("/s") } else { word.push("/${interval_words(c.u32(r.data))}") }
+            if !words.contains(word) { words.push(word); units.push(unit_of(mut c, want, w.cells[G_RATE] == "TRUE")?) }
+        }
+        if p == 0 || !open { continue }
+        if on { last = std.num.max(last, c.i32(p + IO_C_LAST)) }
+        if c.i64(p + IO_C_START) != 0 { origin = c.i64(p + IO_C_START) * 1000000000 + c.i32(p + IO_C_START + 8).to_i64() }
+        let (mark, dots) = mark_of(w.cells[G_STYLE])
+        let s = vamptap.data.Series { key: w.key, name: w.cells[G_NAME].clone(), mark: mark.clone(), ink: graph_ink(w.cells[G_COLOUR]), shown: on, dots, x: [], y: [], to: [], frame: [] }
+        points_of(mut c, r, p, want.unit, w.cells, mark, dots, mut s)?
+        all.push(move s)
+    }
+    let up = vamptap.data.Axis { title: if words.len() == 1 { words[0].clone() } else { "" }, unit: if units.len() == 1 { units[0].clone() } else { .Count } }
+    let facts: Vec<vamptap.data.Item> = [
+        fact_item("origin", "$origin"), fact_item("last", "$last"), fact_item("interval", "${c.u32(r.data)}"), fact_item("parent", if c.uat_get_include_parent(table)? { "1" } else { "0" })
+        fact_item("child", if c.profile_has_parent(c.get_profile_name()?)? { "1" } else { "0" }), fact_item("again", if again || r.flags & IO_DUE != 0 { "1" } else { "0" }), fact_item("zone", "${zone_at(mut c, origin / 1000000000)?}")
+    ]
+    [
+        .Sheet { of: move f.sheet }
+        .Graph { of: vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up, series: move all, note: "" } }
+        .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Changing it
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn io_graph_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let table = graphs_table(mut c, .Io)?
+    match verb {
+        "interval" => {
+            let us = std.num.parse_u64(value) ?? 0u64
+            if us == 0 || us > 0x7FFFFFFF || us.to_u32() == c.u32(r.data) { return .Nothing }
+            c.set_u32(r.data, us.to_u32())
+            let _ = count_rows(mut c, mut r)?
+            return again_or_later(mut r)
+        }
+        "average" => { c.set_u32(r.data + IO_EWMA, if value == "1" { 1u32 } else { 0u32 }); return .Draw }
+        "again" => { r.flags = r.flags & (0xFFFFFFFF ^ IO_DUE); return .Again }
+        "hold" => {
+            if value == "1" { r.flags = r.flags | IO_HOLD; return .Nothing }
+            let due = r.flags & IO_DUE != 0
+            r.flags = r.flags & (0xFFFFFFFF ^ IO_HOLD ^ IO_DUE)
+            return if due { .Again } else { .Draw }
+        }
+        "csv" => { return .Text { text: graphs_csv(mut c, r, value == "1")? } }
+        "profiles" => { return .Text { text: profiles_with(mut c, "io_graphs")? } }
+        "from" => {
+            let e = add_from(mut c, mut r, .Io, value)?
+            if !e.is_empty() { return .Wrong { text: e } }
+        }
+        "parent" => {
+            let e = include_parent(mut c, .Io, value == "1")?
+            // What is there now is not what the rows say: the body sees it.
+            return if e.is_empty() { .Draw } else { .Wrong { text: e } }
+        }
+        "clear" => { r.rows.retain({ w => w.fixed }) }
+        "add" => { let w = next_graph(r.rows, false); add_row(mut r, move w) }
+        "graph" => {
+            let p = pairs_in(value)
+            let (filter, unit, field) = (value_in(p, "filter").trim(), value_in(p, "unit"), value_in(p, "field"))
+            if unit.is_empty() { unit = "Packets" }
+            if value_in(p, "always") != "1" { for w in r.rows { if w.cells[G_FILTER] == filter && w.cells[G_UNIT] == unit && w.cells[G_FIELD] == field { return .Nothing } } }
+            let name = value_in(p, "name")
+            if name.is_empty() { name = if !field.is_empty() { unit.replace("Y Field", field) } else if filter.is_empty() { "All packets" } else { "Filtered packets" } }
+            let colour = graph_colour(r.rows.len())
+            add_row(mut r, ["TRUE", move name, move filter, move colour, "Line", move unit, move field, "None", "1", "FALSE"])
+        }
+        "cell" | "copy" | "remove" | "move" => {
+            let columns = graph_columns(mut c, table)?
+            change_rows(mut r, columns, verb, keys, value)
+        }
+        _ => { return .Nothing }
+    }
+    let e = keep_rows(mut c, mut r, .Io)?
+    r.flags = r.flags | IO_KEPT
+    let again = count_rows(mut c, mut r)?
+    if !e.is_empty() { return .Wrong { text: e } }
+    if again { again_or_later(mut r) } else { .Draw }
+}
+
+priv fn again_or_later(mut r: Report) -> Done {
+    if r.flags & IO_HOLD == 0 { return .Again }
+    r.flags = r.flags | IO_DUE
+    .Draw
+}
+
+/// Behind the own rows, before those of parent profiles.
+priv fn add_row(mut r: Report, move cells: Vec<str>) {
+    let i = r.rows.len()
+    while i > 0 && r.rows[i - 1].fixed { i = i - 1 }
+    r.rows.insert(i, Row { key: r.next_key, cells: move cells }) ?? ()
+    r.next_key = r.next_key + 1
+}
+
+/// The numbers as Wireshark saves them, but with all their digits: a line for each interval, a column for each graph that is on.
+@overflow(wrap)
+priv fn graphs_csv(mut c: rt.Cx, r: Report, clock: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("\"Interval start\"")
+    let on: Vec<(u32, u32, bool)> = []
+    let last = -1i32
+    for w in r.rows {
+        if w.cells[G_ON] != "TRUE" { continue }
+        let wrong: Vec<(u16, str)> = []
+        let .Some(want) = wanted_by(mut c, w.cells, mut wrong)? else { continue }
+        let p = counter_for(c, r, want)
+        if p == 0 { continue }
+        on.push((p, want.unit, w.cells[G_RATE] == "TRUE"))
+        last = std.num.max(last, c.i32(p + IO_C_LAST))
+        o.push_str(",\"${w.cells[G_NAME].replace("\"", "\"\"")}\"")
+    }
+    o.push_str("\n")
+    let step = c.u32(r.data).to_i64()
+    let fp = c.enter(64)?
+    let point = give_text(mut c, ".")
+    for i in 0..=last {
+        let us = i.to_i64() * step
+        if clock {
+            let start = if on.is_empty() { 0u32 } else { on[0].0 + IO_C_START }
+            let ns = c.i32(start + 8).to_i64() + (us % 1000000) * 1000
+            c.set_i64(fp, c.i64(start) + us / 1000000 + ns / 1000000000)
+            c.set_i32(fp + 8, (ns % 1000000000).to_i32())
+            c.format_nstime_as_iso8601(fp + 16, 40, fp, point, true, 9)?
+            o.push_str(text_at(c, fp + 16))
+        } else { o.push_str(plain_number(us.to_f64() / 1000000.0)) }
+        for (p, unit, rate) in on {
+            o.push_str(",")
+            o.push_str(if i <= c.i32(p + IO_C_LAST) { plain_number(interval_value(mut c, p, i, unit, rate)?) } else { "0" })
+        }
+        o.push_str("\n")
+    }
+    c.free(point)
+    c.leave(fp)
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Other profiles
+// ---------------------------------------------------------------------------
+
+/// The profiles that have this file, except the one in use, and the one that came with the program.
+@overflow(wrap)
+priv fn profiles_with(mut c: rt.Cx, file: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let o = ""
+    let used = text_at(c, c.get_profile_name()?)
+    for global in [false, true] {
+        for p in list_at(c, c.profile_get_list()?) {
+            if c.bool(p + ws.at_of.profile_def_is_global) != global { continue }
+            let name = text_at(c, c.u32(p + ws.at_of.profile_def_name))
+            if name == used && !global { continue }
+            let dir = c.get_profile_dir(prefix, c.u32(p + ws.at_of.profile_def_name), global)?
+            if dir == 0 { continue }
+            let path = "${text_at(c, dir)}/$file"
+            c.g_free(dir)?
+            if has_lines(mut c, path)? { o.push("$name\t$path\n") }
+        }
+    }
+    let path = "${text_at(c, c.get_datafile_dir(prefix)?)}/$file"
+    if has_lines(mut c, path)? { o.push("System default\t$path\n") }
+    o
+}
+priv fn has_lines(mut c: rt.Cx, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    let ok = c.config_file_exists_with_entries(p, 35i8)?
+    c.free(p)
+    ok
+}
+
+/// Adds the rows of such a file behind ours.
+@overflow(wrap)
+priv fn add_from(mut c: rt.Cx, mut r: Report, which: Graphs, path: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let at = graphs_table(mut c, which)?
+    let e = keep_rows(mut c, mut r, which)?
+    if !e.is_empty() { return e }
+    let had = r.rows.clone()
+    let p = give_text(mut c, path)
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    if !c.uat_load(at, p, c.application_configuration_environment_prefix()?, fp)? && c.u32(fp) != 0 { e = text_at(c, c.u32(fp)); c.g_free(c.u32(fp))? }
+    c.free(p)
+    c.leave(fp)
+    let _ = c.uat_move_inherited_last(at)?
+    let now = graph_rows(mut c, at)?
+    let own: Vec<u64> = [w.key for w in had if !w.fixed]
+    for i in 0..now.len() {
+        if now[i].fixed { continue }
+        if i < own.len() { now[i].key = own[i] } else { now[i].key = r.next_key; r.next_key = r.next_key + 1 }
+    }
+    r.rows = now
+    e
+}
+
+/// Takes the graphs of the parent profiles in or out, and remembers it in the profile.
+@overflow(wrap)
+priv fn include_parent(mut c: rt.Cx, which: Graphs, on: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    let at = graphs_table(mut c, which)?
+    let prefix = c.application_configuration_environment_prefix()?
+    let said = ""
+    let fp = c.enter(16)?
+    c.set_u32(fp, 0)
+    if !c.uat_set_include_parent(at, on, prefix, fp)? && c.u32(fp) != 0 { said = text_at(c, c.u32(fp)); c.g_free(c.u32(fp))? }
+    c.set_u32(fp, 0)
+    if !c.profile_set_include_parent(prefix, 0, c.u32(at + ws.at_of.epan_uat_filename), on, fp)? && c.u32(fp) != 0 { said = text_at(c, c.u32(fp)); c.g_free(c.u32(fp))? }
+    c.leave(fp)
+    said
+}
+
+/// How many seconds the clock of the reader is before UTC at this time.
+pub fn zone_at(mut c: rt.Cx, secs: i64) -> i32 needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_i64(fp, secs)
+    let tm = c.localtime(fp)
+    let zone = if tm == 0 { 0i32 } else { c.i32(tm + ws.at_of.tm_tm_gmtoff) }
+    c.leave(fp)
+    zone
+}

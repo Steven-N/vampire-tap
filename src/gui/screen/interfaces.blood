@@ -1,0 +1,334 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Local, pipe and remote interfaces. Ledger: D-CAP-25 to 41. Made of: Table.
+// The shape of a screen is described in docs/ui/SCREENS.md. The desk's side: src/gui/desk/interfaces.blood.
+//
+// Ported from Wireshark: ui/qt/manage_interfaces_dialog.cpp, .ui
+//   Copyright 2013 Balint Reczey, 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.interfaces
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ManageInterfacesDialog"
+
+@derive(Copy, Eq)
+priv enum Page { Local, Pipes, Remote }
+
+pub struct State {
+    page: Page = .Local
+    /// All interfaces, and the pipes among them.
+    all: vamptap.data.Sheet
+    all_t: vamptap.table.Table
+    pipes: vamptap.data.Sheet
+    pipes_t: vamptap.table.Table
+    known: bool = false
+    /// The desk is looking for interfaces.
+    looks: bool = false
+    /// Something was changed since the window opened.
+    changed: bool = false
+    /// A cell that is still being typed in: key, column, text. The desk hears of it at the end.
+    later: Option<(u64, str, str)> = .None
+    /// A pipe was asked for, and shall be typed in as soon as it is there.
+    adding: bool = false
+    /// The pipe whose file is being chosen.
+    choosing: Option<u64> = .None
+    trouble: str = ""
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Page { id: str }
+    Foot { id: str }
+    Remove
+    Shut
+}
+
+pub fn open(_about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let all = vamptap.table.Table.new()
+    all.wide = "comment"
+    all.empty = "No interfaces have been found."
+    all.more = [
+        vamptap.table.Entry { verb: "edit", label: "Edit Comment", keys: "↩" }
+        vamptap.table.Entry {}
+        vamptap.table.Entry { verb: "shown", label: "Show in the Lists" }
+        vamptap.table.Entry { verb: "hidden", label: "Hide from the Lists" }
+    ]
+    let pipes = vamptap.table.Table.new()
+    pipes.wide = "path"
+    pipes.empty = ""
+    pipes.more = [vamptap.table.Entry { verb: "edit", label: "Edit Path", keys: "↩" }, vamptap.table.Entry { verb: "drop", label: "Remove", keys: "⌫" }]
+    let s = State { all: vamptap.data.Sheet.new([]), all_t: move all, pipes: vamptap.data.Sheet.new([]), pipes_t: move pipes, looks: true }
+    let first: Vec<vamptap.windows.Effect> = [
+        .Ask { ask: .Watch { win: here.win, report: "interfaces", filter: "" } }
+        .Ask { ask: .Do { win: here.win, verb: "interfaces.watch", keys: [], value: "" } }
+        .Focus { id: vamptap.window.inside().child("rows") }
+    ]
+    vamptap.windows.Opened { state: move s, title: "Manage Interfaces", about: "Which of them are shown, and what they are called", w: 760.0, h: 480.0, first: move first }
+}
+
+/// How many of the rows have no check mark. The one that is always captured on has none that could be set.
+priv fn State.hidden(s: State) -> u64 {
+    let n: u64 = 0
+    if s.all.columns.len() > 0u64 { for r in 0u64..s.all.len() { if s.all.words(r, 0u64, true) == "0" { n += 1u64 } } }
+    n
+}
+
+priv fn State.foot(s: State) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let actions: Vec<vamptap.window.Action> = []
+    match s.page {
+        .Local => {
+            if s.looks { facts.push("Looking for interfaces…") } else {
+                facts.push(vamptap.pane.counted(s.all.len(), "interface", "interfaces"))
+                if s.hidden() > 0u64 { facts.push("${s.hidden()} hidden") }
+            }
+            actions = [vamptap.window.press("back", "Put Back", s.changed && !s.looks), vamptap.window.press("again", "Look Again", !s.looks)]
+        }
+        .Pipes => {
+            facts.push("Pipes are forgotten when the program ends.")
+            actions = [vamptap.window.press("remove", "Remove", s.pipes_t.chosen > 0u64), vamptap.window.press("add", "Add Pipe", s.known)]
+        }
+        .Remote => {}
+    }
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: move actions }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let room = vamptap.window.room(here, 1u32)
+    let l = here.look
+    let list = [
+        vamptap.window.Pill { id: "local", words: "Local Interfaces", count: if s.known { "${s.all.len()}" } else { "" } }
+        vamptap.window.Pill { id: "pipes", words: "Pipes", count: if s.known { "${s.pipes.len()}" } else { "" } }
+        vamptap.window.Pill { id: "remote", words: "Remote Interfaces" }
+    ]
+    let on = match s.page { .Local => "local", .Pipes => "pipes", .Remote => "remote" }
+    vamptap.window.page(mut v, here, s.foot(), |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Escape, ui.Mods {}, .Shut)
+        if s.page is .Pipes { v.key(.Backspace, ui.Mods {}, .Remove); v.key(.Delete, ui.Mods {}, .Remove) }
+        vamptap.window.pills(mut v, "pages", l, here.w, list, on, 0.0, |id, _at| -> Act { .Page { id: id.clone() } }, |mut _v: ui.View<Act>| -> () {})
+        match s.page {
+            .Local => if s.known && (s.all.len() > 0u64 || !s.looks) { sheet(mut v, l, s.all, s.all_t, room, s.all.note) } else { vamptap.window.empty(mut v, "none", l, "Looking for interfaces…") }
+            .Pipes => if s.pipes.len() > 0u64 { sheet(mut v, l, s.pipes, s.pipes_t, room, "") } else {
+                vamptap.window.empty(mut v, "none", l, "No pipes.", "Another program can write packets into a named pipe, made with mkfifo, while they are captured here.")
+            }
+            .Remote => vamptap.window.empty(mut v, "none", l, "This version cannot capture on other computers over rpcap.", "The packet capture library of this system is built without it. The interface “SSH remote capture” does the same over SSH.")
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        match s.page {
+            .Local => vamptap.table.draw_menu(mut v, s.all, s.all_t, l, |move act| -> Act { .Table { act } })
+            .Pipes => vamptap.table.draw_menu(mut v, s.pipes, s.pipes_t, l, |move act| -> Act { .Table { act } })
+            .Remote => {}
+        }
+    })
+}
+
+/// A table that is laid out for the room it has now. `why` is said in place of rows.
+priv fn sheet(mut v: ui.View<Act>, l: vamptap.Look, of: vamptap.data.Sheet, t: vamptap.table.Table, room: ui.Rect, why: str) {
+    if of.len() == 0u64 && why.len() > 0u64 { vamptap.window.empty(mut v, "none", l, "No interfaces have been found.", why); return }
+    let t = t.clone()
+    t.sized(room.w, room.h)
+    vamptap.table.draw(mut v, "rows", of, t, l, |move act| -> Act { .Table { act } })
+}
+
+priv fn ask(here: vamptap.windows.Here, verb: str, move keys: Vec<u64> = [], value: str = "") -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } } }
+
+priv fn State.in_table(mut s: State, here: vamptap.windows.Here, move act: vamptap.table.Act) -> Vec<vamptap.windows.Effect> {
+    let room = vamptap.window.room(here, 1u32)
+    let out: Vec<vamptap.windows.Effect> = []
+    let pipes = s.page is .Pipes
+    if pipes { s.pipes_t.sized(room.w, room.h) } else { s.all_t.sized(room.w, room.h) }
+    let wishes = if pipes { s.pipes_t.hear(mut s.pipes, move act) } else { s.all_t.hear(mut s.all, move act) }
+    for w in move wishes {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Changed { how } => if how is .Cell { key, column, text } { s.later = .Some((key, column.clone(), text.clone())); s.trouble = "" }
+            .Browse { key, .. } => { s.choosing = .Some(key); out.push(.Choose { verb: "pipe", save: false, name: "" }) }
+            .Do { verb, keys, .. } => match verb {
+                "shown" => { s.changed = true; out.push(ask(here, "interfaces.cell", move keys, "show\t1")) }
+                "hidden" => { s.changed = true; out.push(ask(here, "interfaces.cell", move keys, "show\t0")) }
+                "drop" => out.push(ask(here, "interfaces.remove", move keys))
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    let typing = if pipes { s.pipes_t.edit is .Some(_) } else { s.all_t.edit is .Some(_) }
+    if !typing { s.finish(here, mut out) }
+    if (if pipes { s.pipes_t.focus(vamptap.window.inside(), "rows") } else { s.all_t.focus(vamptap.window.inside(), "rows") }) is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+/// Tells the desk what was typed.
+priv fn State.finish(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    if std.mem.replace(mut s.later, Option<(u64, str, str)>.None) is .Some(x) {
+        if x.1 != "path" { s.changed = true }
+        out.push(ask(here, "interfaces.cell", [x.0], "${x.1}\t${x.2}"))
+    }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => s.in_table(here, move act)
+        .Page { id } => {
+            let out: Vec<vamptap.windows.Effect> = if s.page is .Remote { [] } else { s.in_table(here, .EndEdit { keep: true }) }
+            s.page = match id { "pipes" => .Pipes, "remote" => .Remote, _ => .Local }
+            s.trouble = ""
+            out.push(.Focus { id: vamptap.window.inside().child("rows") })
+            out
+        }
+        .Foot { id } => {
+            s.trouble = ""
+            match id {
+                "again" => { s.looks = true; [ask(here, "interfaces.again")] }
+                "back" => { s.changed = false; s.later = .None; [ask(here, "interfaces.put-back")] }
+                "add" => { s.adding = true; [ask(here, "interfaces.add")] }
+                _ => s.remove(here)
+            }
+        }
+        .Remove => s.remove(here)
+        .Shut => [.Close]
+    }
+}
+
+priv fn State.remove(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let keys = s.pipes_t.selection(s.pipes)
+    s.later = .None
+    if keys.len() == 0u64 { [] } else { [ask(here, "interfaces.remove", move keys)] }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => if body is .Sheet { of } {
+            let room = vamptap.window.room(here, 1u32)
+            if part == 0u16 {
+                s.all = of.clone()
+                s.all_t.sized(room.w, room.h)
+                s.all_t.fill(s.all)
+                s.known = true
+                return []
+            }
+            s.pipes = of.clone()
+            s.pipes_t.sized(room.w, room.h)
+            s.pipes_t.fill(s.pipes)
+            if s.adding && s.page is .Pipes {
+                // The new one is the one without a path.
+                for r in 0u64..s.pipes.len() {
+                    if s.pipes.words(r, 0u64, true).len() == 0u64 {
+                        s.adding = false
+                        s.pipes_t.select(s.pipes, s.pipes.keys[r])
+                        return s.in_table(here, .Do { verb: "edit" })
+                    }
+                }
+            }
+        }
+        .Interfaces { .. } => { s.looks = false }
+        .Text { verb, text, .. } => if verb == "pipe" && std.mem.replace(mut s.choosing, Option<u64>.None) is .Some(key) {
+            let _ = s.pipes_t.write(mut s.pipes, key, "path", text)
+            s.later = .None
+            return [ask(here, "interfaces.cell", [key], "path\t$text")]
+        }
+        .Trouble { title, text, .. } => { s.looks = false; s.trouble = if title.len() > 0u64 { "$title: $text" } else { text } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+/// Interfaces as the desk tells them: key, shown, both names, comment.
+priv fn some_interfaces() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "show", title: "Show", width: 56.0, cell: .Switch }, vamptap.data.Column { id: "title", title: "Friendly Name" }
+        vamptap.data.Column { id: "name", title: "Interface Name" }, vamptap.data.Column { id: "comment", title: "Comment", cell: .Line }
+    ])
+    let list: [(str, str, str, str); 12] = [
+        ("1", "Wi-Fi", "en0", "The office network"), ("1", "Ethernet Adapter (en4)", "en4", ""), ("1", "Thunderbolt Bridge", "bridge0", "")
+        ("0", "Tunnel (System Services, VPN)", "utun0", ""), ("0", "Tunnel (System Services, VPN)", "utun1", ""), ("1", "Tunnel (System Services, VPN)", "utun2", "To the customer")
+        ("0", "Wi-Fi Access Point", "ap1", ""), ("0", "Apple Wireless Direct Link", "awdl0", ""), ("0", "Low-Latency WLAN", "llw0", ""), ("1", "Loopback", "lo0", "")
+        ("1", "SSH remote capture", "sshdump", ""), ("1", "Random packet generator", "randpkt", "")
+    ]
+    for i in 0u64..list.len() {
+        let x = list[i]
+        s.keys.push(1000000u64 + i)
+        put_words(mut s.cells[0u64], x.0)
+        put_words(mut s.cells[1u64], x.1)
+        put_words(mut s.cells[2u64], x.2)
+        put_words(mut s.cells[3u64], x.3)
+    }
+    s
+}
+priv fn put_words(mut k: vamptap.data.Cells, words: str) { for x in std.bytes.of_str(words) { k.text.push(x) }; k.ends.push(k.text.len().to_u32()) }
+priv fn some_pipes(paths: [str]) -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "path", title: "Local Pipe Path", cell: .File { save: false } }])
+    for i in 0u64..paths.len() { s.keys.push(20u64 + i); put_words(mut s.cells[0u64], paths[i]) }
+    s
+}
+priv fn with_list(paths: [str]) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Interfaces, "")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: some_interfaces() } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: some_pipes(paths) } })
+    b.told(.Interfaces { of: [], note: "" })
+    b
+}
+/// What the desk was asked to do: verb, first key, value.
+priv fn orders(b: vamptap.windows.Bench) -> Vec<(str, u64, str)> {
+    let out: Vec<(str, u64, str)> = []
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out.push((verb.clone(), if keys.len() > 0u64 { keys[0u64] } else { 0u64 }, value.clone())) } }
+    out
+}
+priv fn last_order(b: vamptap.windows.Bench) -> (str, u64, str) { let v = orders(b); if v.len() > 0u64 { v[v.len() - 1u64].clone() } else { ("", 0u64, "") } }
+
+test "interfaces are hidden and get comments" {
+    let b = with_list([])
+    assert orders(b)[0u64].0 == "interfaces.watch"
+    assert b.shows("Thunderbolt Bridge") && b.shows("12 interfaces") && b.shows("5 hidden")
+    // The check mark of the first row.
+    b.click(28.0, 125.0)
+    assert last_order(b) == ("interfaces.cell", 1000000u64, "show\t0")
+    assert b.shows("6 hidden")
+    // The comment of the second row; the desk hears of it at the end.
+    b.click(640.0, 147.0)
+    b.press(.Enter)
+    b.click(640.0, 147.0)
+    b.type("Up")
+    b.type("link")
+    assert last_order(b).2 == "show\t0"
+    b.press(.Enter)
+    assert last_order(b) == ("interfaces.cell", 1000001u64, "comment\tUplink")
+    // Put Back, and Look Again.
+    b.click(618.0, 463.0)
+    assert last_order(b).0 == "interfaces.put-back"
+    b.click(705.0, 463.0)
+    assert last_order(b).0 == "interfaces.again" && b.shows("Looking for interfaces…")
+}
+
+test "a pipe is added, typed in, chosen and removed" {
+    let b = with_list([])
+    b.click(190.0, 66.0)
+    assert b.shows("No pipes.")
+    // Add Pipe, at the right end of the foot.
+    b.click(710.0, 463.0)
+    assert last_order(b).0 == "interfaces.add"
+    b.told(.Body { win: b.id, rev: 2u64, part: 1u16, body: .Sheet { of: some_pipes([""]) } })
+    b.frame()
+    b.click(300.0, 125.0)
+    b.type("/tmp/packets")
+    b.press(.Enter)
+    assert last_order(b) == ("interfaces.cell", 20u64, "path\t/tmp/packets")
+    b.told(.Trouble { win: b.id, title: "", text: "There is an interface with this name already." })
+    assert b.shows("There is an interface with this name already.")
+    b.told(.Text { win: b.id, verb: "pipe", text: "/tmp/other" })
+    b.press(.Backspace)
+    assert last_order(b) == ("interfaces.remove", 20u64, "")
+}
+
+test "remote interfaces say why there are none" {
+    let b = with_list([])
+    b.click(300.0, 66.0)
+    assert b.shows("This version cannot capture on other computers over rpcap.")
+    b.press(.Escape)
+    assert b.did[b.did.len() - 1u64] is .Close
+}

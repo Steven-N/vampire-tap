@@ -1,0 +1,460 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Flow graphs, also of VoIP calls. Ledger: D-STAT-127 to 145, D-TEL-14. Made of: Ladder.
+// What it does is that of Wireshark's ui/qt/sequence_dialog.cpp and sequence_diagram.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// The desk finds the arrows (src/gui/desk/flow.blood).
+//
+// `about` is empty, or one of any, tcp, icmp, icmpv6, lbm_uim; or `voip,KEY[,KEY…]` with calls of VoIP Calls, or `sip,KEY[,KEY…]` with
+// those of SIP Flows.
+
+namespace vamptap.screen.flow
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "SequenceDialog"
+
+pub struct State {
+    ladder: vamptap.ladder.State
+    data: vamptap.data.Ladder
+    /// For calls: the places of arrows that are RTP streams, and their keys.
+    streams: Vec<(u64, u64)>
+    /// The place in `TYPES`; for calls that does not count.
+    kind: u64
+    /// What the report is called behind `flow,` for calls, else empty.
+    calls: str
+    network: bool
+    only: bool
+    menu: vamptap.menu.State
+    board: Board
+    /// The text of all rows is made piece by piece.
+    save: Option<vamptap.ladder.Save>
+    text: std.bytes.Bytes
+    /// The most rows of a page file: Wireshark's setting.
+    most: u64
+    /// Arrows whose address got none of the 40 lanes.
+    more: u64
+    drawn: bool
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Board { Kinds, Addresses, View, Save, Point }
+
+pub enum Act {
+    Ladder { act: vamptap.ladder.Act }
+    Foot { id: str, at: ui.Rect }
+    Kind { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+}
+
+/// C's names, and Wireshark's words for them.
+const TYPES: [(str, str, str); 5] = [("any", "All Flows", "All Flows"), ("tcp", "TCP", "TCP Flows"), ("icmp", "ICMP", "ICMP Flows"), ("icmpv6", "ICMPv6", "ICMPv6 Flows"), ("lbm_uim", "UIM", "UIM Flows")]
+const NOTHING: [str; 5] = ["packets with addresses", "TCP", "ICMP", "ICMPv6", "UIM (LBMR)"]
+const STRIP_H: f32 = 40.0
+/// The numbers of the menu entries.
+const M_KIND: u32 = 10u32
+const M_ADDRESS: u32 = 20u32
+const M_SAVE: u32 = 30u32
+const M_VIEW: u32 = 40u32
+const FORMS: [(str, str); 5] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg"), ("Text…", "txt")]
+/// The commands of the menus: words, key, what `run` does. No words: a line.
+const VIEW: [(str, str, str); 14] = [
+    ("Zoom In", "+", "in"), ("Zoom Out", "-", "out"), ("Reset Diagram", "0", "reset"), ("", "", "")
+    ("Go To Packet Under Cursor", "G", "go"), ("Go To Next Packet", "N", "next"), ("Go To Previous Packet", "P", "before"), ("", "", "")
+    ("Repeats in One Row", "", "fold"), ("Low Rows", "", "dense"), ("", "", "")
+    ("Select RTP Stream", "S", "select"), ("Deselect RTP Stream", "D", "deselect"), ("Play Stream", "", "play")
+]
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let calls = about.starts_with("voip,") || about.starts_with("sip,")
+    let kind = 0u64
+    for k in 0u64..TYPES.len() { if TYPES[k].0 == about { kind = k } }
+    let only = !here.filter.is_empty()
+    let n = 0u64
+    for part in about.split(",") { let _ = part; n += 1u64 }
+    vamptap.windows.Opened {
+        state: State {
+            ladder: vamptap.ladder.State.new(), data: vamptap.data.Ladder { lanes: [], arrows: [], note: "" }, streams: [], kind, calls: if calls { about.clone() } else { "" }, network: false, only
+            menu: vamptap.menu.State.new(), board: .View, save: .None, text: std.bytes.Bytes.new(), most: 1000u64, more: 0u64, drawn: false, trouble: ""
+        }
+        title: if about.starts_with("sip,") { "SIP Flow" } else if calls { "VoIP Flow" } else { "Flow" }, about: if calls { vamptap.pane.counted(n - 1u64, "call", "calls") } else { here.file.clone() }
+        w: 1100.0, h: 700.0, report: if calls { "flow,$about" } else { "flow,${TYPES[kind].0}" }, filter: here.filter.clone()
+    }
+}
+
+fn is_calls(s: State) -> bool { !s.calls.is_empty() }
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+fn lines(s: State) -> u32 { if is_calls(s) { 0u32 } else { 1u32 } }
+fn high(s: State, here: vamptap.windows.Here) -> f32 { vamptap.fmax(vamptap.window.room(here, lines(s)).h - STRIP_H, 0.0) }
+
+fn nothing(s: State, here: vamptap.windows.Here) -> str {
+    if here.file.is_empty() || here.count == 0u32 { return vamptap.window.none(here, "packets", false) }
+    if !s.drawn { return "Reading packets …" }
+    if s.data.arrows.len() > 0u64 { return "" }
+    vamptap.window.none(here, if is_calls(s) { "messages of these calls" } else { NOTHING[s.kind] }, s.only && !here.filter.is_empty())
+}
+
+/// Arrows whose address got none of the 40 lanes.
+fn beyond(s: State) -> u64 {
+    let n = 0u64
+    let lanes = s.data.lanes.len()
+    if lanes < 40u64 { return 0u64 }
+    for a in s.data.arrows { if a.from.to_u64() >= lanes || a.to.to_u64() >= lanes { n += 1u64 } }
+    n
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let some = nothing(s, here).is_empty()
+    if s.save is .Some(_) { facts.push("Writing the text …") }
+    else if some {
+        if s.ladder.about() is .Some(k) && k < s.data.arrows.len() {
+            let a = s.data.arrows[k]
+            facts.push("Packet ${vamptap.commas(a.frame.to_u64())}: ${if a.comment.is_empty() { a.label.clone() } else { a.comment.clone() }}")
+        } else {
+            facts.push(vamptap.pane.counted(s.data.lanes.len(), "address", "addresses"))
+            facts.push(vamptap.pane.counted(s.data.arrows.len(), if is_calls(s) { "message" } else { "packet" }, if is_calls(s) { "messages" } else { "packets" }))
+            if s.more > 0u64 { facts.push("${vamptap.commas(s.more)} go to addresses beyond the first 40") }
+        }
+    }
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: [
+        vamptap.window.switch("only", vamptap.window.ONLY, s.only, here.filter.len() > 0u64 || s.only), vamptap.window.press("reset", "Reset", some), vamptap.window.menu("save", "Save As", some && s.save is .None)
+    ] }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let h = high(s, here)
+    let none = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if !s.menu.is_open() {
+        if is_calls(s) {
+            v.key(.Char { ch: 's' }, ui.Mods {}, .Foot { id: "select", at: none })
+            v.key(.Char { ch: 'd' }, ui.Mods {}, .Foot { id: "deselect", at: none })
+        } else { for k in 0u64..TYPES.len() { v.key(.Char { ch: '1' + k.to_u32() }, ui.Mods {}, .Kind { id: TYPES[k].0.clone(), at: none }) } }
+    }
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if !is_calls(s) {
+            let pills: Vec<vamptap.window.Pill> = [vamptap.window.Pill { id: TYPES[k].0.clone(), words: TYPES[k].1.clone() } for k in 0u64..TYPES.len()]
+            vamptap.window.pills(mut v, "kinds", l, here.w, pills, TYPES[s.kind].0, 150.0, |id, at| -> Act { .Kind { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+                vamptap.window.action(mut v, vamptap.window.menu("addresses", if s.network { "Network addresses" } else { "Any addresses" }), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            })
+        }
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+            let why = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why) }
+            else { v.scope("ladder", |move act: vamptap.ladder.Act| -> Act { .Ladder { act } }, |mut v: ui.View<vamptap.ladder.Act>| -> () { vamptap.ladder.draw(mut v, "ladder", s.data, s.ladder, l) }) }
+        }
+        strip(s, here, mut v)
+    }, |mut v: ui.View<Act>| -> () {
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+/// Under the diagram: what can be done with a stream, and how the rows are shown.
+fn strip(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = s.data.arrows.len() > 0u64
+    let stream = picked_stream(s) is .Some(_)
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed(STRIP_H), align: .Center, gap: 4.0, pad: ui.Insets { left: vamptap.window.SIDE - 8.0, right: vamptap.window.SIDE - 8.0 }, style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        if is_calls(s) {
+            for a in [vamptap.window.press("play", "Play Stream", stream), vamptap.window.press("select", "Select RTP Stream", stream), vamptap.window.press("deselect", "Deselect", stream)] {
+                vamptap.window.action(mut v, a, l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            }
+        } else {
+            for a in [vamptap.window.press("before", "Previous Packet", some), vamptap.window.press("next", "Next Packet", some)] { vamptap.window.action(mut v, a, l, |id, at| -> Act { .Foot { id: id.clone(), at } }) }
+        }
+        v.space()
+        for a in [vamptap.window.switch("fold", "Repeats in one row", s.ladder.folds(), some), vamptap.window.switch("dense", "Low rows", s.ladder.is_dense(), some), vamptap.window.menu("view", "View", some)] {
+            vamptap.window.action(mut v, a, l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        }
+    }
+}
+
+fn entries(s: State) -> Vec<vamptap.menu.Entry> {
+    match s.board {
+        .Kinds => [vamptap.menu.Entry { words: TYPES[k].2.clone(), what: M_KIND + k.to_u32(), key: "${k + 1u64}", mark: .Dot, on: k == s.kind } for k in 0u64..TYPES.len()]
+        .Addresses => [vamptap.menu.Entry { words: "Any", what: M_ADDRESS, mark: .Dot, on: !s.network }, vamptap.menu.Entry { words: "Network", what: M_ADDRESS + 1u32, mark: .Dot, on: s.network }]
+        .Save => [vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32()) for k in 0u64..FORMS.len()]
+        .View | .Point => {
+            let o: Vec<vamptap.menu.Entry> = []
+            let stream = picked_stream(s) is .Some(_)
+            for k in 0u64..VIEW.len() {
+                let (words, key, id) = VIEW[k]
+                if k >= 10u64 && !is_calls(s) { break }
+                if words.is_empty() { o.push(vamptap.menu.line()); continue }
+                let e = vamptap.menu.Entry { words: words.clone(), what: M_VIEW + k.to_u32(), key: key.clone() }
+                match id {
+                    "fold" => { e.mark = .Tick; e.on = s.ladder.folds() }
+                    "dense" => { e.mark = .Tick; e.on = s.ladder.is_dense() }
+                    "select" | "deselect" | "play" => { e.enabled = stream }
+                    "go" => { e.enabled = s.ladder.about() is .Some(_) }
+                    _ => {}
+                }
+                o.push(move e)
+            }
+            o
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+/// The key of the RTP stream that is selected.
+fn picked_stream(s: State) -> Option<u64> {
+    if s.ladder.pick is .Some(k) { for (at, key) in s.streams { if at == k.to_u64() { return .Some(key) } } }
+    .None
+}
+
+/// The report as it is wanted now.
+fn watch(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.drawn = false
+    let report = if is_calls(s) { "flow,${s.calls}" } else { "flow,${TYPES[s.kind].0}${if s.network { ",network" } else { "" }}" }
+    [.Ask { ask: .Watch { win: here.win, report, filter: if s.only { here.filter.clone() } else { "" } } }]
+}
+
+fn wants(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let w = s.ladder.take_wants()
+    let out: Vec<vamptap.windows.Effect> = []
+    if w.go is .Some(frame) { out.push(.Go { frame, field: "" }) }
+    if w.menu is .Some((x, y)) { s.board = .Point; s.menu.open_at(x, y + vamptap.window.room(here, lines(s)).y) }
+    out
+}
+
+fn does(mut s: State, here: vamptap.windows.Here, move act: vamptap.ladder.Act) -> Vec<vamptap.windows.Effect> { s.ladder.hear(s.data, move act); wants(mut s, here) }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Ladder { act } => does(mut s, here, move act)
+        .Kind { id, at } => {
+            if id == "more" { s.board = .Kinds; s.menu.open_under(at); return [] }
+            for k in 0u64..TYPES.len() { if TYPES[k].0 == id && k != s.kind { s.kind = k; return watch(mut s, here) } }
+            []
+        }
+        .Menu { act } => {
+            let all = entries(s)
+            let .Some(what) = s.menu.hear(all, act) else { return [] }
+            if what >= M_VIEW { return run(mut s, here, VIEW[(what - M_VIEW).to_u64()].2) }
+            if what >= M_SAVE { return keep(mut s, here, FORMS[(what - M_SAVE).to_u64()].1) }
+            if what >= M_ADDRESS { let on = what > M_ADDRESS; if on == s.network { return [] }; s.network = on; return watch(mut s, here) }
+            s.kind = (what - M_KIND).to_u64()
+            watch(mut s, here)
+        }
+        .Foot { id, at } => {
+            let board: Option<Board> = match id { "addresses" => .Some(.Addresses), "view" => .Some(.View), "save" => .Some(.Save), _ => .None }
+            if board is .Some(b) { s.board = b; s.menu.open_under(at); return [] }
+            run(mut s, here, id)
+        }
+    }
+}
+
+fn run(mut s: State, here: vamptap.windows.Here, id: str) -> Vec<vamptap.windows.Effect> {
+    match id {
+        "in" => does(mut s, here, .Zoom { by: 1i32 })
+        "out" => does(mut s, here, .Zoom { by: -1i32 })
+        "reset" => does(mut s, here, .Reset)
+        "go" => { if s.ladder.about() is .Some(k) && k < s.data.arrows.len() { [.Go { frame: s.data.arrows[k].frame, field: "" }] } else { [] } }
+        "next" => does(mut s, here, .Step { by: 1i32 })
+        "before" => does(mut s, here, .Step { by: -1i32 })
+        "fold" => { let on = !s.ladder.folds(); does(mut s, here, .Fold { on }) }
+        "dense" => { let on = !s.ladder.is_dense(); does(mut s, here, .Dense { on }) }
+        "only" => { s.only = !s.only; watch(mut s, here) }
+        "select" | "deselect" => { if picked_stream(s) is .Some(key) { vamptap.voice.hand(.RtpStreams, id, [key]) } else { [] } }
+        "play" => { if picked_stream(s) is .Some(key) { vamptap.voice.handed("play.add", [key]) } else { [] } }
+        _ => []
+    }
+}
+
+fn name(s: State) -> str { if is_calls(s) { "voip-flow" } else { "flow-${TYPES[s.kind].0}" } }
+
+fn keep(mut s: State, here: vamptap.windows.Here, form: str) -> Vec<vamptap.windows.Effect> {
+    match form {
+        "txt" => { s.save = .Some(vamptap.ladder.Save.new(s.data)); s.text = std.bytes.Bytes.new(); [.Tick { on: true }] }
+        "pdf" => {
+            let p = vamptap.paper.Paper.sized(vamptap.paper.A4.1, vamptap.paper.A4.0, "${here.title}: ${here.file}")
+            let from = first_row(s)
+            if s.data.arrows.len() <= s.most { vamptap.ladder.pages(s.data, s.ladder, mut p) }
+            else {
+                // As in Wireshark, no more than so many rows, from the first one that is seen.
+                let d = vamptap.data.Ladder { lanes: s.data.lanes.clone(), arrows: [a.clone() for a in s.data.arrows[from..std.num.min(from + s.most, s.data.arrows.len())]], note: "" }
+                let l = vamptap.ladder.State.new()
+                l.dense = s.ladder.is_dense()
+                l.sized(d, here.w, high(s, here))
+                l.load(d)
+                vamptap.ladder.pages(d, l, mut p)
+            }
+            [.Save { verb: "saved", name: "${name(s)}.pdf", bytes: p.done() }]
+        }
+        _ => [.Picture { verb: "saved", name: "${name(s)}.$form", of: .Ladder { s: s.ladder.clone(), d: s.data.clone() }, w: here.w, h: high(s, here) }]
+    }
+}
+
+/// The arrow of the first row that is seen.
+fn first_row(s: State) -> u64 {
+    if s.data.arrows.len() == 0u64 { return 0u64 }
+    let n = std.num.min((s.ladder.top / s.ladder.row_h().to_f64()).to_u64(), s.ladder.row_count() - 1u64)
+    let from = s.ladder.row(n).at.to_u64()
+    // The end of a long diagram fills the pages too.
+    std.num.min(from, s.data.arrows.len() - std.num.min(s.most, s.data.arrows.len()))
+}
+
+// ----------------------------------------------------------------------------
+// What the desk says
+// ----------------------------------------------------------------------------
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => match move body {
+            .Ladder { of } => {
+                s.data = move of
+                s.more = beyond(s)
+                s.streams = []
+                s.ladder.sized(s.data, here.w, high(s, here))
+                s.ladder.load(s.data)
+                s.trouble = ""
+                if !s.drawn {
+                    s.drawn = true
+                    if here.frame != 0u32 { s.ladder.hear(s.data, .Packet { frame: here.frame }); let _ = s.ladder.take_wants() }
+                    return [.Focus { id: vamptap.window.inside().child("top").child("ladder").child("ladder") }]
+                }
+            }
+            .Sheet { of } => {
+                s.streams = []
+                if of.column("stream") is .Some(c) { for r in 0u64..of.len() { s.streams.push((of.keys[r], std.num.parse_u64(of.words(r, c, true)) ?? 0u64)) } }
+            }
+            _ => {}
+        }
+        .Text { verb, .. } => { if verb == "sized" { s.ladder.sized(s.data, here.w, high(s, here)) } }
+        .Settings { of } => { for one in of { if one.name == "statistics.flow_graph_max_export_items" { s.most = std.num.max(std.num.parse_u64(one.value) ?? 1000u64, 1u64) } } }
+        .Trouble { title, text, .. } => { s.drawn = true; s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+/// Another piece of the text.
+/// How long a text is written at a time, in nanoseconds: more than half of a picture's time, and the window still moves.
+const SPELL: u64 = 20000000
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let .Some(save) = std.mem.replace(mut s.save, Option<vamptap.ladder.Save>.None) else { return [.Tick { on: false }] }
+    let until = std.perf.now_ns() + SPELL
+    while save.more(s.data, mut s.text) { if std.perf.now_ns() >= until { s.save = .Some(move save); return [] } }
+    [.Tick { on: false }, .Save { verb: "saved", name: "${name(s)}.txt", bytes: std.mem.replace(mut s.text, std.bytes.Bytes.new()).into_vec() }]
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+/// Two hosts that take turns, packets 10, 12, 14 and so on; every tenth is a stream when `calls`.
+fn made_up(b: vamptap.windows.Bench, count: u64, calls: bool = false) -> Vec<vamptap.desk.Told> {
+    let d = vamptap.data.Ladder { lanes: ["10.0.0.1", "10.0.0.2", "10.0.0.3"], arrows: [], note: "" }
+    let s = vamptap.data.Sheet.new([vamptap.data.Column { id: "stream", title: "Stream" }])
+    for k in 0u64..count {
+        let there = k % 2u64 == 0u64
+        d.arrows.push(vamptap.data.Arrow {
+            frame: 10u32 + k.to_u32() * 2u32, time: vamptap.graph.trimmed(k.to_f64() * 0.25, 6), from: if there { 0u16 } else { 1u16 }, to: if there { 1u16 } else { 0u16 }, from_port: 5060u32, to_port: 5060u32
+            label: "INVITE", comment: "Message $k", ink: .Plain, wide: calls && k % 10u64 == 0u64
+        })
+        if calls && k % 10u64 == 0u64 { s.add(k); s.push_text(0u64, "${900u64 + k}") }
+    }
+    let out: Vec<vamptap.desk.Told> = [.Body { win: b.id, rev: 1u64, part: 0u16, body: .Ladder { of: move d } }]
+    if calls { out.push(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Sheet { of: move s } }) }
+    out
+}
+fn ready(about: str, count: u64) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Flow, about)
+    for t in move made_up(b, count, about.starts_with("voip")) { b.told(move t) }
+    b
+}
+/// The report that was asked for last, and its filter.
+fn watched(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Watch { report, filter, .. } { out = "$report|$filter" } }
+    out
+}
+fn opened(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Open { kind, about } { out = "${kind.name()} $about" } }
+    out
+}
+fn at_strip(name: str) -> ui.Id { vamptap.window.inside().child("strip").child("act-$name") }
+
+test "it opens with all packets, and a click goes to one" {
+    let b = ready("", 30u64)
+    assert b.asked("flow,any")
+    assert b.shows("3 addresses") && b.shows("30 packets") && b.shows("Any addresses")
+    b.click(500.0, 88.0 + 44.0 + 38.0 * 2.0 + 20.0)
+    assert b.went_to() is .Some(frame) && frame == 14u32
+    assert b.shows("Packet 14: Message 2")
+    b.type("n")
+    assert b.went_to() is .Some(next) && next == 16u32
+}
+
+test "another kind, another sort of addresses, and the filter" {
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 90u32, filter: "dns" }
+    let b = vamptap.windows.Bench.open_in(here, .Flow, "")
+    for t in move made_up(b, 5u64) { b.told(move t) }
+    b.press(.Char { ch: '2' })
+    assert watched(b) == "flow,tcp|dns"
+    for t in move made_up(b, 5u64) { b.told(move t) }
+    assert b.act("only")
+    assert watched(b) == "flow,tcp|"
+    for t in move made_up(b, 5u64) { b.told(move t) }
+    assert b.hit(vamptap.window.inside().child("kinds").child("act-addresses"))
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert watched(b) == "flow,tcp,network|"
+}
+
+test "a stream of a call is handed to the windows for streams" {
+    let b = ready("voip,65537", 25u64)
+    assert b.asked("flow,voip,65537") && b.shows("1 call") && b.shows("25 messages")
+    // The second row is no stream.
+    b.click(500.0, 44.0 + 44.0 + 38.0 + 20.0)
+    b.press(.Char { ch: 's' })
+    assert opened(b) == ""
+    b.click(500.0, 44.0 + 44.0 + 38.0 * 10.0 + 20.0)
+    b.press(.Char { ch: 's' })
+    assert opened(b).ends_with("select 910")
+    b.press(.Char { ch: 'd' })
+    assert opened(b).ends_with("deselect 910")
+    assert b.hit(at_strip("play"))
+    assert opened(b).ends_with("add 910")
+}
+
+test "the text is that of tshark, and the page file has no more rows than the setting says" {
+    let b = ready("", 2500u64)
+    assert b.act("save")
+    for _ in 0u64..5u64 { b.press(.Down) }
+    b.press(.Enter)
+    b.tick(1u64)
+    b.tick(2u64)
+    let text = ""
+    for e in b.did { if e is .Save { name, bytes, .. } { assert name == "flow-any.txt"; text = std.text.from_utf8_lossy(bytes) } }
+    assert text.starts_with("|Time ") && text.contains("Message 2499")
+    assert b.act("save")
+    b.press(.Down)
+    b.press(.Enter)
+    let pdf = 0u64
+    for e in b.did { if e is .Save { name, bytes, .. } && name == "flow-any.pdf" { pdf = bytes.len() } }
+    assert pdf > 1000u64
+}
+
+test "nothing to draw is said in a sentence" {
+    let b = ready("icmp", 0u64)
+    assert b.asked("flow,icmp") && b.shows("ICMP")
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .Flow, "")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+}

@@ -1,0 +1,433 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Real signals, sent by this program to itself.
+
+/// Sets a handler with these flags.
+fn handle(mut c: rt.Cx, s: i32, f: u32, flags: u32) needs { rt.Os } {
+    let a = c.calloc(1, 12)
+    c.set_u32(a, f)
+    c.set_u32(a + 8, flags)
+    assert c.sigaction(s, a, 0) == 0
+    c.free(a)
+}
+
+test "a handler runs when C waits, and ends the wait" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let me = c.getpid()
+        let p = c.malloc(16)
+        assert c.pipe(p) == 0
+        let (r, w) = (c.i32(p), c.i32(p + 4))
+        let b = c.malloc(64)
+        c.set_i32(b, r)
+        c.set_u32(b + 4, 1)
+        handle(mut c, 30, NOTE_TWO, 0)
+        // Nothing happens until something is waited for.
+        assert c.kill(me, 30) == 0
+        assert ran(mut c) == ""
+        assert c.poll(b, 1, -1)? == -1 && c.errno() == rt.EINTR
+        assert ran(mut c) == "2(30)"
+        assert c.poll(b, 1, 0)? == 0
+        // The same for every other way to wait.
+        assert c.kill(me, 30) == 0
+        assert c.read(r, b + 16, 4)? == -1 && c.errno() == rt.EINTR
+        assert c.kill(me, 30) == 0
+        let set = c.calloc(1, 128)
+        c.set_u32(set + r.to_u32() / 32 * 4, 1u32 << (r.to_u32() % 32))
+        assert c.select(r + 1, set, 0, 0, 0)? == -1 && c.errno() == rt.EINTR
+        assert c.kill(me, 30) == 0
+        assert c.sleep(100)? == 100
+        assert c.kill(me, 30) == 0
+        let time = c.malloc(32)
+        c.set_i64(time, 5)
+        c.set_i32(time + 8, 500)
+        assert c.nanosleep(time, time + 16)? == -1 && c.errno() == rt.EINTR
+        assert c.i64(time + 16) == 4 && c.i32(time + 24) > 0
+        assert ran(mut c) == "2(30) 2(30) 2(30) 2(30)"
+        // Several of the same are one.
+        for _ in 0u32..3 { assert c.kill(me, 30) == 0 }
+        assert c.usleep(1000)? == -1
+        assert ran(mut c) == "2(30)"
+        assert c.usleep(1000)? == 0
+        assert !c.fault
+        assert c.signal(30, 1) == NOTE_TWO
+        assert c.kill(me, 30) == 0
+        assert c.usleep(1000)? == 0
+        assert ran(mut c) == ""
+        let _ = c.close(r)
+        let _ = c.close(w)
+    }
+}
+
+test "restarting, masks and handlers for one time" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let me = c.getpid()
+        let p = c.malloc(16)
+        assert c.pipe(p) == 0
+        let (r, w) = (c.i32(p), c.i32(p + 4))
+        // SA_RESTART: a read goes on, and gets what there is.
+        handle(mut c, 31, NOTE_TWO, 2)
+        assert c.write(w, p, 4) == 4
+        assert c.kill(me, 31) == 0
+        assert c.read(r, p + 8, 4)? == 4
+        assert ran(mut c) == "2(31)"
+        // `poll` never goes on.
+        c.set_i32(p, r)
+        c.set_u32(p + 4, 1)
+        assert c.kill(me, 31) == 0
+        assert c.poll(p, 1, 1000)? == -1 && c.errno() == rt.EINTR
+        assert ran(mut c) == "2(31)"
+        // Held back: it comes when it is let go.
+        let set = c.malloc(8)
+        assert c.sigemptyset(set) == 0 && c.sigaddset(set, 31) == 0
+        assert c.sigprocmask(1, set, 0) == 0
+        assert c.kill(me, 31) == 0
+        assert c.poll(p, 1, 20)? == 0
+        assert ran(mut c) == ""
+        assert c.sigprocmask(2, set, 0) == 0
+        assert c.poll(p, 1, 1000)? == -1
+        assert ran(mut c) == "2(31)"
+        // SA_RESETHAND, on a signal that does nothing by itself.
+        handle(mut c, 28, NOTE_TWO, 4)
+        assert c.kill(me, 28) == 0
+        assert c.usleep(5000)? == -1
+        assert c.kill(me, 28) == 0
+        assert c.usleep(5000)? == 0
+        assert ran(mut c) == "2(28)"
+        // The end of a program: its number is waited for as before.
+        handle(mut c, 20, NOTE_TWO, 2)
+        assert c.system(put(mut c, "exit 4")) == 0x400
+        let args = c.load_args(["sh", "-c", "sleep 0.05; exit 6"])
+        let sh = put(mut c, "/bin/sh")
+        let pid = c.spawn_program(sh, false, args, 0, 0, [])
+        assert pid > 0
+        assert c.waitpid(pid, p, 0)? == pid && c.i32(p) == 0x600
+        let _ = c.usleep(1000)?
+        let log = ran(mut c)
+        assert log == "2(20)" || log == "2(20) 2(20)"
+        for s in [20i32, 31] { assert c.signal(s, 0) != 0xffffffff }
+        assert !c.fault
+        let _ = c.close(r)
+        let _ = c.close(w)
+    }
+}
+
+/// Simulated BPF device state layered over real `rt.Os` pipes so BIOCSRTIMEOUT behavior is tested
+/// deterministically on every host (even without /dev/bpf permissions or on Linux).
+struct SimBpfState {
+    fd: i32 = -1i32
+    sec: i64 = 0i64
+    usec: i32 = 0i32
+    buffered: Vec<u8> = []
+    grtimeout_calls: i32 = 0i32
+}
+
+priv const TEST_BIOCSRTIMEOUT: u32 = 0x8010426du32
+priv const TEST_BIOCGRTIMEOUT: u32 = 0x4010426eu32
+priv const TEST_BIOCSETIF: u32 = 0x8020426cu32
+priv const TEST_BIOCSETF: u32 = 0x80104267u32
+priv const TEST_BIOCGBLEN: u32 = 0x40044266u32
+
+layer SimBpfOs(sim: std.sync.Mutex<SimBpfState>): rt.Os needs { rt.Os } {
+    fn now() -> i64 { rt.Os.now() }
+    fn ticks() -> i64 { rt.Os.ticks() }
+    fn sleep(ns: i64) { rt.Os.sleep(ns) }
+    fn random(mut into: [u8]) { rt.Os.random(mut into) }
+    fn open(path: [u8], flags: i32, mode: u32) -> i32 { rt.Os.open(path, flags, mode) }
+    fn close(fd: i32) -> i32 {
+        sim.with { mut s => if s.fd == fd { s.fd = -1i32; s.sec = 0i64; s.usec = 0i32; s.buffered.clear() } }
+        rt.Os.close(fd)
+    }
+    fn read(fd: i32, mut into: [u8]) -> i64 {
+        let nonblock = (rt.Os.flags(fd) & 4i32) != 0i32
+        let drained: i64 = -1i64
+        if nonblock {
+            sim.with { mut s =>
+                if s.fd == fd && !s.buffered.is_empty() {
+                    let k = std.num.min(s.buffered.len(), into.len())
+                    for i in 0u64..k { into[i] = s.buffered[i] }
+                    s.buffered.clear()
+                    drained = k.to_i64()
+                }
+            }
+        }
+        if drained >= 0i64 { return drained }
+        rt.Os.read(fd, mut into)
+    }
+    fn read_at(fd: i32, mut into: [u8], at: i64) -> i64 { rt.Os.read_at(fd, mut into, at) }
+    fn lay_over(fd: i32, mut into: [u8]) -> bool { rt.Os.lay_over(fd, mut into) }
+    fn lay_over_at(fd: i32, offset: i64, mut into: [u8]) -> bool { rt.Os.lay_over_at(fd, offset, mut into) }
+    fn write(fd: i32, b: [u8]) -> i64 { rt.Os.write(fd, b) }
+    fn write_at(fd: i32, b: [u8], at: i64) -> i64 { rt.Os.write_at(fd, b, at) }
+    fn seek(fd: i32, at: i64, whence: i32) -> i64 { rt.Os.seek(fd, at, whence) }
+    fn truncate(fd: i32, size: i64) -> i32 { rt.Os.truncate(fd, size) }
+    fn sync(fd: i32) -> i32 { rt.Os.sync(fd) }
+    fn is_tty(fd: i32) -> bool { rt.Os.is_tty(fd) }
+    fn flags(fd: i32) -> i32 { rt.Os.flags(fd) }
+    fn set_flags(fd: i32, flags: i32) -> i32 { rt.Os.set_flags(fd, flags) }
+    fn close_on_exec(fd: i32, set: i32) -> i32 { rt.Os.close_on_exec(fd, set) }
+    fn duplicate(fd: i32, least: i32) -> i32 { rt.Os.duplicate(fd, least) }
+    fn stat(path: [u8], follow: bool, mut st: rt.FileInfo) -> i32 { rt.Os.stat(path, follow, mut st) }
+    fn stat_open(fd: i32, mut st: rt.FileInfo) -> i32 { rt.Os.stat_open(fd, mut st) }
+    fn unlink(path: [u8]) -> i32 { rt.Os.unlink(path) }
+    fn rename(from: [u8], to: [u8]) -> i32 { rt.Os.rename(from, to) }
+    fn mkdir(path: [u8], mode: u32) -> i32 { rt.Os.mkdir(path, mode) }
+    fn mkfifo(path: [u8], mode: u32) -> i32 { rt.Os.mkfifo(path, mode) }
+    fn rmdir(path: [u8]) -> i32 { rt.Os.rmdir(path) }
+    fn chmod(path: [u8], mode: u32) -> i32 { rt.Os.chmod(path, mode) }
+    fn link(from: [u8], to: [u8]) -> i32 { rt.Os.link(from, to) }
+    fn symlink(text: [u8], at: [u8]) -> i32 { rt.Os.symlink(text, at) }
+    fn set_times(path: [u8], read: i64, changed: i64) -> i32 { rt.Os.set_times(path, read, changed) }
+    fn read_link(path: [u8], mut into: Vec<u8>) -> i32 { rt.Os.read_link(path, mut into) }
+    fn list(path: [u8], mut into: Vec<u8>) -> i32 { rt.Os.list(path, mut into) }
+    fn cwd() -> Vec<u8> { rt.Os.cwd() }
+    fn pid() -> i32 { rt.Os.pid() }
+    fn uid() -> u32 { rt.Os.uid() }
+    fn gid() -> u32 { rt.Os.gid() }
+    fn system_name() -> Vec<u8> { rt.Os.system_name() }
+    fn self_path() -> Vec<u8> { rt.Os.self_path() }
+    fn pipe(mut ends: (i32, i32)) -> i32 { rt.Os.pipe(mut ends) }
+    fn socket_pair(mut ends: (i32, i32)) -> i32 { rt.Os.socket_pair(mut ends) }
+    fn cpu_count() -> u64 { rt.Os.cpu_count() }
+    fn is_single_threaded() -> bool { rt.Os.is_single_threaded() }
+    fn spawn(path: str, args: Vec<str>, env: Vec<str>, dir: str, files: Vec<(i32, i32)>) -> i32 { rt.Os.spawn(path, args, env, dir, files) }
+    fn wait(pid: i32, how: i32, mut status: i32) -> i32 { rt.Os.wait(pid, how, mut status) }
+    fn kill(pid: i32, signal: i32) -> i32 { rt.Os.kill(pid, signal) }
+    fn process_info(what: i32, pid: i32, fd: i32, room: u32, mut into: Vec<u8>) -> i32 { rt.Os.process_info(what, pid, fd, room, mut into) }
+    fn split() -> i32 { rt.Os.split() }
+    fn leave(status: i32) { rt.Os.leave(status) }
+    fn poll(mut list: [u8], ms: i32) -> i32 { rt.Os.poll(mut list, ms) }
+    fn watch_signal(file: i32, signal: i32, how: i32, watched: u32) -> i32 { rt.Os.watch_signal(file, signal, how, watched) }
+    fn next_signal(file: i32) -> i32 { rt.Os.next_signal(file) }
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 { rt.Os.socket(family, kind, proto) }
+    fn bind(fd: i32, at: [u8]) -> i32 { rt.Os.bind(fd, at) }
+    fn connect(fd: i32, to: [u8]) -> i32 { rt.Os.connect(fd, to) }
+    fn listen(fd: i32, waiting: i32) -> i32 { rt.Os.listen(fd, waiting) }
+    fn accept(fd: i32, mut from: Vec<u8>) -> i32 { rt.Os.accept(fd, mut from) }
+    fn shutdown(fd: i32, how: i32) -> i32 { rt.Os.shutdown(fd, how) }
+    fn socket_name(fd: i32, other: bool, mut into: Vec<u8>) -> i32 { rt.Os.socket_name(fd, other, mut into) }
+    fn set_option(fd: i32, level: i32, name: i32, value: i32) -> i32 { rt.Os.set_option(fd, level, name, value) }
+    fn set_option_bytes(fd: i32, level: i32, name: i32, value: [u8], at: u64, more: [u8]) -> i32 { rt.Os.set_option_bytes(fd, level, name, value, at, more) }
+    fn option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32 { rt.Os.option(fd, level, name, mut into) }
+    fn send_to(fd: i32, b: [u8], to: [u8]) -> i64 { rt.Os.send_to(fd, b, to) }
+    fn receive_from(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 { rt.Os.receive_from(fd, mut into, mut from) }
+    fn recv_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64 { rt.Os.recv_packet(fd, mut into, flags, mut from) }
+    fn ioctl(fd: i32, what: u32, mut value: [u8], at: u64, mut more: [u8]) -> i32 {
+        if what == TEST_BIOCSRTIMEOUT && value.len() >= 16u64 {
+            let ok = false
+            sim.with { mut s =>
+                if s.fd == fd {
+                    s.sec = value[0..16].load_i64_le(0)
+                    s.usec = value[0..16].load_i32_le(8)
+                    ok = true
+                }
+            }
+            if ok { return 0i32 }
+        }
+        if what == TEST_BIOCGRTIMEOUT && value.len() >= 16u64 {
+            let ok = false
+            let sec: i64 = 0i64
+            let usec: i32 = 0i32
+            sim.with { mut s =>
+                s.grtimeout_calls = s.grtimeout_calls + 1i32
+                if s.fd == fd {
+                    sec = s.sec
+                    usec = s.usec
+                    ok = true
+                }
+            }
+            if ok {
+                std.bytes.store_u64_le_slice(mut value[0..16], 0, sec.to_u64())
+                std.bytes.store_u32_le_slice(mut value[0..16], 8, usec.to_u32())
+                return 0i32
+            }
+            return 0i32 - rt.ENOTTY
+        }
+        rt.Os.ioctl(fd, what, mut value, at, mut more)
+    }
+    fn interfaces(mut into: Vec<rt.Interface>) -> i32 { rt.Os.interfaces(mut into) }
+    fn find_host(node: [u8], service: [u8], wish: (i32, i32, i32, i32), mut into: Vec<rt.Found>) -> i32 { rt.Os.find_host(node, service, wish, mut into) }
+    fn name_host(a: [u8], flags: i32, mut host: Vec<u8>, mut service: Vec<u8>) -> i32 { rt.Os.name_host(a, flags, mut host, mut service) }
+    fn setting(name: [u8], mut into: Vec<u8>) -> i32 { rt.Os.setting(name, mut into) }
+    fn getrlimit(what: i32, mut cur: u64, mut max: u64) -> i32 { rt.Os.getrlimit(what, mut cur, mut max) }
+    fn setrlimit(what: i32, cur: u64, max: u64) -> i32 { rt.Os.setrlimit(what, cur, max) }
+}
+
+fn run_sim_bpf_test(sim: std.sync.Mutex<SimBpfState>) needs { std.test.Asserts, rt.Os, std.tasks.Tasks } fails { rt.Thrown } {
+    provide { SimBpfOs(sim), Functions } {
+        let c = new_machine()
+        let me = c.getpid()
+        let p = c.malloc(16)
+        assert c.pipe(p) == 0
+        let (r, w) = (c.i32(p), c.i32(p + 4))
+        sim.with { mut s => s.fd = r }
+        let buf = c.calloc(1, 64)
+        let tv = c.calloc(1, 16)
+        let args = va(mut c, [tv.to_u64()])
+
+        // Install a signal handler so alone(c) is false, matching dumpcap.
+        handle(mut c, 30, NOTE_TWO, 0)
+
+        // 1. Idle blocking read with BIOCSRTIMEOUT = 60ms returns 0 after ~60ms (never hangs).
+        c.set_i64(tv, 0)
+        c.set_i32(tv + 8, 60000)
+        assert c.ioctl(r, TEST_BIOCSRTIMEOUT, args) == 0
+        c.set_errno(0)
+        let t0 = rt.Os.ticks()
+        assert c.read(r, buf, 64)? == 0
+        let elapsed = rt.Os.ticks() - t0
+        assert elapsed >= 45000000i64 && elapsed < 1000000000i64
+        assert c.errno() == 0
+
+        // 2. Signals still interrupt immediately even with a long BIOCSRTIMEOUT.
+        c.set_i64(tv, 2)
+        c.set_i32(tv + 8, 0)
+        assert c.ioctl(r, TEST_BIOCSRTIMEOUT, args) == 0
+        assert c.kill(me, 30) == 0
+        let t1 = rt.Os.ticks()
+        assert c.read(r, buf, 64)? == -1 && c.errno() == rt.EINTR
+        assert rt.Os.ticks() - t1 < 500000000i64
+        assert ran(mut c) == "2(30)"
+
+        // 3. Packets buffered in BPF store buffer are rotated & drained via non-blocking read on timeout,
+        //    leaving the fd restored to blocking mode.
+        c.set_i64(tv, 0)
+        c.set_i32(tv + 8, 40000)
+        assert c.ioctl(r, TEST_BIOCSRTIMEOUT, args) == 0
+        sim.with { mut s => s.buffered = [80u8, 75u8, 84u8, 33u8] }
+        assert c.read(r, buf, 64)? == 4
+        assert get(c, buf) == "PKT!"
+        assert (rt.Os.flags(r) & 4i32) == 0i32
+
+        // 4. Non-blocking BPF fd returns -1/EAGAIN immediately (not 0).
+        let old_flags = rt.Os.flags(r)
+        assert rt.Os.set_flags(r, old_flags | 4i32) == 0
+        let t2 = rt.Os.ticks()
+        assert c.read(r, buf, 64)? == -1 && c.errno() == rt.EAGAIN
+        assert rt.Os.ticks() - t2 < 200000000i64
+        assert rt.Os.set_flags(r, old_flags) == 0
+
+        // 5. Clearing timeout via BIOCSRTIMEOUT({0, 0}) disables further BIOCGRTIMEOUT checks.
+        c.set_i64(tv, 0)
+        c.set_i32(tv + 8, 0)
+        assert c.ioctl(r, TEST_BIOCSRTIMEOUT, args) == 0
+        sim.with { mut s => s.grtimeout_calls = 0i32 }
+        let hi = put(mut c, "abc")
+        assert c.write(w, hi, 3) == 3
+        assert c.read(r, buf, 64)? == 3
+        let calls_after_zero: i32 = -1i32
+        sim.with { s => calls_after_zero = s.grtimeout_calls }
+        assert calls_after_zero == 0i32
+
+        // 6. Closing a timed BPF fd and reusing the same fd number for a normal pipe clears the
+        //    stale entry on first read and incurs zero BIOCGRTIMEOUT overhead thereafter.
+        c.set_i64(tv, 0)
+        c.set_i32(tv + 8, 30000)
+        assert c.ioctl(r, TEST_BIOCSRTIMEOUT, args) == 0
+        assert c.close(r) == 0
+        assert c.close(w) == 0
+        assert c.pipe(p) == 0
+        let (r2, w2) = (c.i32(p), c.i32(p + 4))
+        assert r2 == r
+        sim.with { mut s => s.grtimeout_calls = 0i32 }
+        assert c.write(w2, hi, 2) == 2
+        assert c.read(r2, buf, 64)? == 2
+        assert c.u8(buf) == 'a' && c.u8(buf + 1) == 'b'
+        let calls_first: i32 = -1i32
+        sim.with { s => calls_first = s.grtimeout_calls }
+        assert calls_first == 1i32
+        assert c.write(w2, hi + 2, 1) == 1
+        assert c.read(r2, buf, 64)? == 1
+        assert c.u8(buf) == 'c'
+        let calls_second: i32 = -1i32
+        sim.with { s => calls_second = s.grtimeout_calls }
+        assert calls_second == 1i32
+
+        assert c.signal(30, 0) == NOTE_TWO
+        assert !c.fault
+        let _ = c.close(r2)
+        let _ = c.close(w2)
+    }
+}
+
+test "BPF BIOCSRTIMEOUT ends idle reads, stays signal-interruptible, drains store buffer, and clears on fd reuse" {
+    let sim = std.sync.Mutex.new(SimBpfState {})
+    defer { let _ = std.sync.Mutex.into_inner(move sim) }
+    provide { std.sys.Host, rt.System } {
+        run_sim_bpf_test(sim)?
+    }
+}
+
+test "live macOS /dev/bpf BIOCSRTIMEOUT returns 0 when idle with signals installed" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let me = c.getpid()
+        let fd: i32 = -1
+        for i in 0i32..64i32 {
+            let path = put(mut c, "/dev/bpf$i")
+            fd = c.open(path, 0, va(mut c, []))
+            c.free(path)
+            if fd >= 0 { break }
+        }
+        // Skip cleanly on hosts without /dev/bpf read permissions.
+        if fd < 0 { return }
+        defer { let _ = c.close(fd) }
+
+        let ifr = c.calloc(1, 32)
+        let lo = put(mut c, "lo0")
+        let _ = c.strcpy(ifr, lo)
+        if c.ioctl(fd, TEST_BIOCSETIF, va(mut c, [ifr.to_u64()])) < 0 { return }
+
+        // Reject-all BPF program: { BPF_RET | BPF_K (0x06), 0, 0, 0 }.
+        let insn = c.calloc(1, 8)
+        c.set_u16(insn, 6u16)
+        let prog = c.calloc(1, 8)
+        c.set_u32(prog, 1u32)
+        c.set_u32(prog + 4, insn)
+        assert c.ioctl(fd, TEST_BIOCSETF, va(mut c, [prog.to_u64()])) == 0
+
+        let blen_p = c.calloc(1, 4)
+        assert c.ioctl(fd, TEST_BIOCGBLEN, va(mut c, [blen_p.to_u64()])) == 0
+        let blen = c.u32(blen_p)
+        assert blen > 0u32
+        let buf = c.malloc(blen)
+
+        // Set 60ms read timeout and install a signal handler (alone(c) == false).
+        let tv = c.calloc(1, 16)
+        c.set_i64(tv, 0)
+        c.set_i32(tv + 8, 60000)
+        assert c.ioctl(fd, TEST_BIOCSRTIMEOUT, va(mut c, [tv.to_u64()])) == 0
+        handle(mut c, 30, NOTE_TWO, 0)
+
+        let t0 = rt.Os.ticks()
+        assert c.read(fd, buf, blen)? == 0
+        let elapsed = rt.Os.ticks() - t0
+        assert elapsed >= 45000000i64 && elapsed < 1000000000i64
+
+        // Signal interrupts even when timeout is 2s.
+        c.set_i64(tv, 2)
+        c.set_i32(tv + 8, 0)
+        assert c.ioctl(fd, TEST_BIOCSRTIMEOUT, va(mut c, [tv.to_u64()])) == 0
+        assert c.kill(me, 30) == 0
+        let t1 = rt.Os.ticks()
+        assert c.read(fd, buf, blen)? == -1 && c.errno() == rt.EINTR
+        assert rt.Os.ticks() - t1 < 500000000i64
+        assert ran(mut c) == "2(30)"
+
+        // Non-blocking read returns -1/EAGAIN immediately.
+        let fl = rt.Os.flags(fd)
+        assert rt.Os.set_flags(fd, fl | 4i32) == 0
+        let t2 = rt.Os.ticks()
+        assert c.read(fd, buf, blen)? == -1 && c.errno() == rt.EAGAIN
+        assert rt.Os.ticks() - t2 < 200000000i64
+        assert rt.Os.set_flags(fd, fl) == 0
+
+        assert c.signal(30, 0) == NOTE_TWO
+        assert !c.fault
+    }
+}

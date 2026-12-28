@@ -1,0 +1,578 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Distribution: how often each value of a field is there, or each combination of up to four. Ledger: D-STAT-104 to 114.
+// What it does is that of Wireshark's ui/qt/distribution_dialog.cpp and models/distribution_model.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// The desk counts: src/gui/desk/plots_distribution.blood.
+
+namespace vamptap.screen.distribution
+
+pub struct State {
+    fields: ui.TextField
+    /// What is wrong with the fields, or a remark that begins with `~`.
+    wrong: str
+    /// Return was pressed: once the fields are checked they are counted.
+    eager: bool
+    /// The fields that are counted, as they were typed.
+    used: str
+    sieve: vamptap.pane.Sieve
+    pane: vamptap.pane.Pane
+    names: bool
+    chart: bool
+    /// The rows with the most, for the chart.
+    top: Vec<u64>
+    /// What the desk says: the fields' real names, values, packets, observations, entropy.
+    counted: str
+    distinct: u64
+    packets: u64
+    seen: u64
+    entropy: str
+    /// The rows are to be sorted by their number again.
+    fresh: bool
+    busy: bool
+    menu: vamptap.menu.State
+    saves: bool
+    trouble: str
+    /// Names that fit the word typed last, with what they mean, and the one the keys are on.
+    offers: Vec<(str, str)> = []
+    marked: Option<u64> = .None
+}
+
+/// As many bars as Wireshark can need on a large screen.
+const BARS: u64 = 80u64
+const LABEL: str = "Filter"
+
+/// What is done in the list of names below the fields.
+@derive(Copy) pub enum Pick { Step { by: i64 }, Take, At { k: u64 }, Over { k: Option<u64> }, Shut }
+const OFFERS: u64 = 9u64
+const OFFER_H: f32 = 26.0
+const FILES: [(vamptap.table.Form, str); 6] = [(.Text, "Plain Text…"), (.Csv, "CSV…"), (.Yaml, "YAML…"), (.Json, "JSON…"), (.Xml, "XML…"), (.Html, "HTML…")]
+
+/// `about`: the fields to begin with.
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    // A packet number instead of a field: nothing to begin with.
+    let first = if (std.num.parse_u32(about.trim()) ?? 0u32) > 0u32 { "" } else { about.trim() }
+    let p = vamptap.pane.Pane.new("rows", vamptap.window.inside().child("split"))
+    p.table.offers = vamptap.table.Offers { filter: true }
+    p.table.bars = ["percent"]
+    p.table.wide = "percent"
+    p.table.title = "Distribution"
+    p.table.empty = " "
+    p.table.more = [vamptap.table.Entry { verb: "filter", label: "Copy as Filter" }, vamptap.table.Entry { verb: "graphs", label: "Show in I/O Graph" }]
+    let f = ui.TextField {}
+    f.set(first)
+    let s = State {
+        fields: move f, wrong: "", eager: false, used: first.clone(), sieve: vamptap.pane.Sieve.new(""), pane: move p, names: false, chart: true, top: [], counted: "", distinct: 0u64, packets: 0u64, seen: 0u64
+        entropy: "", fresh: true, busy: !first.is_empty(), menu: vamptap.menu.State.new(), saves: false, trouble: ""
+    }
+    vamptap.windows.Opened { report: report(s), title: if first.is_empty() { "Distribution" } else { "Distribution of $first" }, about: here.file.clone(), w: 960.0, h: 620.0, state: move s }
+}
+
+fn report(s: State) -> str { "distribution,${s.used}" }
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+const SUM_H: f32 = 32.0
+const MORE_THAN_ONCE: str = "A packet can contain a field more than once: together more than 100%"
+
+/// Where the table is in the window, and the chart beside it.
+fn boxes(s: State, here: vamptap.windows.Here) -> (ui.Rect, f32) {
+    let all = vamptap.window.room(here, 2u32)
+    let sum = if s.counted.is_empty() { 0.0 } else { SUM_H }
+    let r = ui.Rect { x: all.x, y: all.y + sum, w: all.w, h: vamptap.fmax(all.h - sum, 0.0) }
+    let side = if s.chart && s.pane.sheet.len() > 0u64 { std.f32.round(r.w * 0.42) } else { 0.0 }
+    (ui.Rect { x: r.x, y: r.y, w: r.w - side, h: r.h }, side)
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let some = s.pane.sheet.len() > 0u64
+    if some && s.pane.table.chosen > 0u64 { facts.push(vamptap.pane.counted(s.pane.table.chosen, "value selected", "values selected")) }
+    if some && s.seen > s.packets { facts.push(MORE_THAN_ONCE.clone()) }
+    let trouble = if !s.trouble.is_empty() { s.trouble.clone() } else if s.wrong.starts_with("~") { "" } else { s.wrong.clone() }
+    vamptap.window.Foot { facts: move facts, trouble, actions: [vamptap.window.press("graphs", "Show in I/O Graph", some && s.pane.table.chosen > 0u64), vamptap.window.menu("copy", "Copy", some), vamptap.window.menu("save", "Save As", some)] }
+}
+
+fn nothing(s: State, here: vamptap.windows.Here) -> (str, str) {
+    if s.used.is_empty() { return ("Enter one or more fields above and press Apply.", "For example ip.ttl, or ip.src, tcp.dstport for a joint distribution.") }
+    if here.file.is_empty() || here.count == 0u32 { return (vamptap.window.none(here, "packets", false), "") }
+    if s.busy { return ("Counting …", "") }
+    if s.pane.sheet.len() > 0u64 { return ("", "") }
+    if s.sieve.used.trim().is_empty() { ("No packet has ${if s.counted.contains(",") { "all of these fields" } else { "this field" }}.", "") } else { (vamptap.pane.none(here, "values", s.sieve.used), "") }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let l = here.look
+    let (box, side) = boxes(s, here)
+    if s.pane.sheet.len() > 0u64 { v.key(.Char { ch: 's' }, ui.Mods { cmd: std.os.target() is .MacOs, ctrl: !(std.os.target() is .MacOs) }, .Foot { id: "save", at: ui.Rect { x: here.w - 90.0, y: here.h - 34.0, w: 76.0, h: 28.0 } }) }
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<vamptap.screen.plots.Act>| -> () {
+        ask_line(s, here, mut v)
+        s.sieve.draw(mut v, here, |move act| -> vamptap.screen.plots.Act { .Filter { act } })
+        if s.counted.is_empty() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 2.0 * vamptap.window.LINE_H, w: here.w, h: 1.0 }, fill: l.line }) } else { summary(s, here, mut v) }
+        let (why, more) = nothing(s, here)
+        if !why.is_empty() { v.col("split", ui.Box { w: .Fill, h: .Fixed(box.h) }) { mut v => vamptap.window.empty(mut v, "none", l, why, more) } }
+        else {
+            v.row("split", ui.Box { w: .Fill, h: .Fixed(box.h) }) { mut v =>
+                s.pane.draw(mut v, l, box.w, box.h, |move act| -> vamptap.screen.plots.Act { .Table { act } })
+                if side > 0.0 { chart(s, l, side, box.h, mut v) }
+            }
+        }
+    }, |mut v: ui.View<vamptap.screen.plots.Act>| -> () {
+        offered(s, here, mut v)
+        s.pane.draw_menu(mut v, l, |move act| -> vamptap.screen.plots.Act { .Table { act } })
+        v.scope("menu", |move act: vamptap.menu.Act| -> vamptap.screen.plots.Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+/// The names that fit, below the field and over everything else.
+fn offered(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    if s.offers.is_empty() { return }
+    let l = here.look
+    let mono = vamptap.face(12.0, ui.FACE_MONO)
+    let plain = vamptap.face(11.5, ui.FACE_REGULAR)
+    let x = vamptap.window.SIDE + v.measure_text(LABEL, vamptap.face(12.0, ui.FACE_REGULAR)) + 12.0
+    let y = vamptap.window.TITLE_H + vamptap.window.LINE_H - 4.0
+    let names: f32 = 0.0
+    let words: f32 = 0.0
+    for (name, about) in s.offers { names = vamptap.fmax(names, v.measure_text(name, mono)); words = vamptap.fmax(words, v.measure_text(about, plain)) }
+    let w = std.f32.ceil(vamptap.fmin(vamptap.fmax(names + words + 48.0, 260.0), vamptap.fmax(here.w - x - vamptap.window.SIDE, 160.0)))
+    names = vamptap.fmin(std.f32.ceil(names), w - 28.0)
+    let n = s.offers.len()
+    let high = n.to_f32() * OFFER_H + 10.0
+    let marked = s.marked
+    v.stack("offers", ui.Box.fill()) { mut v =>
+        v.col("under", ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+            v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(high), style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(5.0), ..vamptap.menu.float_style(l, 9.0) }) }) { mut v =>
+                for k in 0u64..n {
+                    let on = marked is .Some(m) && m == k
+                    let (name, about) = s.offers[k].clone()
+                    v.row_ix(k, ui.Box { h: .Fixed(OFFER_H), align: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(if on { l.red } else if l.dark { l.head } else { l.page }), radius: 5.0 }) }) { mut v =>
+                        let _ = v.paint_text(vamptap.menu.fit(mut v, name, mono, names), ui.PaintText { at: ui.Rect { x: 9.0, y: 0.0, w: names + 2.0, h: 18.0 }, color: if on { l.on_red } else { l.text }, font: mono, pin_y: .Center })
+                        let room = w - names - 46.0
+                        if room > 30.0 { let _ = v.paint_text(vamptap.menu.fit(mut v, about, plain, room), ui.PaintText { at: ui.Rect { x: 9.0 + names + 18.0, y: 0.0, w: room + 2.0, h: 18.0 }, color: if on { l.on_red } else { l.soft }, font: plain, pin_y: .Center }) }
+                    }
+                    v.describe(if on { ui.SELECTED } else { 0u8 }, name)
+                }
+            }
+        }
+    }
+    // A press beside the list closes it.
+    v.on_input(|move e| -> ui.Reply<vamptap.screen.plots.Act> {
+        let in_box = e.x >= x && e.x < x + w && e.y >= y && e.y < y + high
+        let k = std.f32.floor((e.y - y - 5.0) / OFFER_H)
+        let at: Option<u64> = if e.x >= x && e.x < x + w && k >= 0.0 && k < n.to_f32() { .Some(k.to_u64()) } else { .None }
+        match e.kind {
+            .Down { button, .. } => if at is .Some(k) && button == ui.Button.Left { .Send(.Offer { act: Pick.At { k } }) } else if in_box { .Take } else { .Send(.Offer { act: Pick.Shut }) }
+            .Move => if at == marked { if at is .Some(_) { .Take } else { .Pass } } else { .Send(.Offer { act: .Over { k: at } }) }
+            _ => .Pass
+        }
+    })
+}
+
+/// What was counted, in one line.
+fn summary(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let l = here.look
+    let words: Vec<str> = []
+    if !here.file.is_empty() && !s.busy {
+        words.push(vamptap.pane.counted(s.distinct, "distinct value", "distinct values"))
+        words.push("${vamptap.pane.counted(s.packets, "packet", "packets")} containing ${if s.counted.contains(",") { "all fields" } else { s.counted.clone() }}")
+        words.push(vamptap.pane.counted(s.seen, "observation", "observations"))
+        words.push("Entropy ${s.entropy} (normalized Shannon)")
+    }
+    v.row("sum", ui.Box { w: .Fill, h: .Fixed(SUM_H), align: .Center, style: v.style(ui.Style { bg: .Some(l.bar), pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        v.text("words", vamptap.window.joined(words), v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+    }
+}
+
+/// The fields, as wide as the filter below them, then what can be switched.
+fn ask_line(s: State, here: vamptap.windows.Here, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let l = here.look
+    let font = vamptap.face(12.0, ui.FACE_REGULAR)
+    let label = v.measure_text(LABEL, font)
+    v.row("ask", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE - 8.0 } }) }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(label) }) { mut v => v.text("label", "Field", v.style(ui.Style { color: .Some(l.soft), font })) }
+        v.col("which", ui.Box { w: .Fill }) { mut v =>
+            vamptap.window.field(mut v, "fields", "Up to four fields, separated by commas …", s.fields, 0.0, l, |move change| -> vamptap.screen.plots.Act { .Fields { change } }, !s.wrong.is_empty() && !s.wrong.starts_with("~"), true)
+            v.on_key(.Enter, ui.Mods {}, if s.marked is .Some(_) { vamptap.screen.plots.Act.Offer { act: .Take } } else { vamptap.screen.plots.Act.Return })
+            if !s.offers.is_empty() {
+                for (key, act) in [(ui.KeyIn.Down, Pick.Step { by: 1i64 }), (ui.KeyIn.Up, Pick.Step { by: -1i64 }), (ui.KeyIn.Tab, Pick.Take), (ui.KeyIn.Escape, Pick.Shut)] { v.on_key(key, ui.Mods {}, .Offer { act }) }
+            }
+        }
+        vamptap.window.action(mut v, vamptap.window.main("apply", "Apply", can_count(s, here)), l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.switch("names", "Resolve Values", s.names), l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } })
+        vamptap.window.action(mut v, vamptap.window.switch("chart", "Show Chart", s.chart), l, |id, at| -> vamptap.screen.plots.Act { .Foot { id: id.clone(), at } })
+    }
+}
+
+fn can_count(s: State, here: vamptap.windows.Here) -> bool { !s.busy && !here.file.is_empty() && !s.fields.value.trim().is_empty() && (s.wrong.is_empty() || s.wrong.starts_with("~")) && s.sieve.field.good() }
+
+/// The most common values beside the table, under a head like the table's.
+fn chart(s: State, l: vamptap.Look, w: f32, h: f32, mut v: ui.View<vamptap.screen.plots.Act>) {
+    let head = vamptap.table.HEAD_H
+    let list: Vec<vamptap.graph.Rank> = []
+    let sheet = s.pane.sheet
+    let last = sheet.columns.len() - 2u64
+    let picked = s.pane.table.picked
+    for k in s.top {
+        if list.len() >= vamptap.graph.rank_room(h - head) { break }
+        list.push(vamptap.graph.Rank { key: sheet.keys[k], name: label_of(s, k), value: sheet.num(k, last), chosen: picked.contains(sheet.keys[k]) })
+    }
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: head }, fill: l.bar })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: head - 1.0, w, h: 1.0 }, fill: l.line })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h }, fill: l.line })
+        let _ = v.paint_text("Most Common", ui.PaintText { at: ui.Rect { x: 14.0, y: std.f32.round((head - 15.0) / 2.0), w: w - 28.0, h: 15.0 }, color: l.soft, font: vamptap.face(11.0, ui.FACE_SEMIBOLD) })
+        v.col("head", ui.Box { w: .Fill, h: .Fixed(head) }) { mut _v => }
+        v.scope("ranks", |move act: vamptap.graph.RankAct| -> vamptap.screen.plots.Act { .Bar { act } }, |mut v: ui.View<vamptap.graph.RankAct>| -> () { vamptap.graph.ranks(mut v, "ranks", list, l, w, h - head) })
+    }
+}
+
+/// The values of a row with commas between them: `DistributionModel::rowLabel`.
+fn label_of(s: State, row: u64) -> str {
+    let words: Vec<str> = []
+    for c in 0u64..s.pane.sheet.columns.len() - 2u64 { words.push(s.pane.sheet.words(row, c)) }
+    std.text.join(words, ", ")
+}
+
+fn entries(s: State) -> Vec<vamptap.menu.Entry> {
+    if !s.saves { return s.pane.copy_menu() }
+    [vamptap.menu.entry(FILES[k].1, k.to_u32()) for k in 0u64..FILES.len()]
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+fn tell(here: vamptap.windows.Here, verb: str, keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: keys.clone(), value: value.clone() } } }
+
+/// Which comma-separated piece the caret stands in.
+fn piece_at(text: str, caret: u64) -> u64 {
+    let n = 0u64
+    let at = vamptap.min64(caret, text.len())
+    for i in 0u64..at { if text.byte(i) == 44u8 { n += 1u64 } }
+    n
+}
+
+/// Names for the word under the caret. Protocols and labels have no values to count.
+fn offer(mut s: State, here: vamptap.windows.Here) {
+    s.offers = []
+    s.marked = .None
+    let all = here.books.display.names
+    let words: Vec<str> = [w.trim() for w in s.fields.value.split(",")]
+    let at = vamptap.min64(piece_at(s.fields.value, s.fields.selection.caret), words.len() - 1u64)
+    let word = words[at].clone()
+    if word.is_empty() { return }
+    for k in all.offer(word, 60u64) {
+        let kind = all.kind(k.to_u64())
+        if s.offers.len() < OFFERS && kind != .Protocol && kind != .None { s.offers.push((all.name(k.to_u64()), all.label(k.to_u64()))) }
+    }
+    if s.offers.len() == 1u64 && s.offers[0].0 == word { s.offers = [] }
+}
+
+/// Puts a name in the place of the word under the caret and keeps the keyboard on the field.
+fn take(mut s: State, here: vamptap.windows.Here, k: u64) -> Vec<vamptap.windows.Effect> {
+    if k >= s.offers.len() { return [] }
+    let words: Vec<str> = [w.trim() for w in s.fields.value.split(",")]
+    let at = vamptap.min64(piece_at(s.fields.value, s.fields.selection.caret), words.len() - 1u64)
+    words[at] = s.offers[k].0.clone()
+    s.fields.set(std.text.join(words, ", "))
+    if at + 1u64 < words.len() {
+        let pos = 0u64
+        for i in 0u64..=at { if i > 0u64 { pos += 2u64 }; pos += words[i].len() }
+        s.fields.select(pos, pos)
+    }
+    s.offers = []
+    s.marked = .None
+    s.wrong = ""
+    [tell(here, "check", [], s.fields.value), .Focus { id: field_id() }]
+}
+
+/// Counts what stands in the two fields.
+fn count(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    s.offers = []
+    s.marked = .None
+    if !can_count(s, here) { return [] }
+    s.used = s.fields.value.trim()
+    s.sieve.used = s.sieve.field.value().trim()
+    s.sieve.field.applied = s.sieve.used.clone()
+    s.trouble = ""
+    s.fresh = true
+    s.busy = true
+    [.Ask { ask: .Watch { win: here.win, report: report(s), filter: s.sieve.used.clone() } }]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: vamptap.screen.plots.Act) -> Vec<vamptap.windows.Effect> {
+    let (box, _) = boxes(s, here)
+    match move act {
+        .Fields { change } => {
+            let before = s.fields.value.clone()
+            let _ = s.fields.apply_change(change)
+            if s.fields.value == before { return [] }
+            s.trouble = ""
+            s.eager = false
+            offer(mut s, here)
+            if s.fields.value.trim().is_empty() { s.wrong = ""; return [] }
+            [tell(here, "check", [], s.fields.value)]
+        }
+        .Offer { act } => {
+            let n = s.offers.len()
+            match act {
+                .Shut => { s.offers = []; s.marked = .None }
+                .Over { k } => { s.marked = k }
+                .Step { by } => { if n > 0u64 { s.marked = .Some(if s.marked is .Some(m) { ((m.to_i64() + by + n.to_i64()) % n.to_i64()).to_u64() } else if by > 0i64 { 0u64 } else { n - 1u64 }) } }
+                .Take => { return take(mut s, here, s.marked ?? 0u64) }
+                .At { k } => { return take(mut s, here, k) }
+            }
+            []
+        }
+        .Return => {
+            s.offers = []
+            s.marked = .None
+            if s.fields.value.trim().is_empty() { return [] }
+            s.eager = true
+            [tell(here, "check", [], s.fields.value)]
+        }
+        .Filter { act } => {
+            s.trouble = ""
+            let used = s.sieve.used.clone()
+            let out = s.sieve.hear(here, report(s), move act)
+            if s.sieve.used != used { s.fresh = true; s.busy = !s.used.is_empty() }
+            out
+        }
+        .Table { act } => { let out = s.pane.hear(here, box, move act); asked(mut s, here, move out) }
+        .Bar { act } => {
+            if act is .Pick { key, .. } { s.pane.table.sized(box.w, box.h); s.pane.table.select(s.pane.sheet, key) }
+            []
+        }
+        .Menu { act } => {
+            if !s.saves { return s.pane.copied(here, box, mut s.menu, act, "distribution") }
+            let all = entries(s)
+            if s.menu.hear(all, act) is .Some(k) { [s.pane.save(FILES[k.to_u64()].0, "distribution")] } else { [] }
+        }
+        .Foot { id, at } => {
+            s.offers = []
+            s.marked = .None
+            match id {
+                "apply" => count(mut s, here)
+                "names" => { s.names = !s.names; [tell(here, "resolve", [], if s.names { "1" } else { "0" })] }
+                "chart" => { s.chart = !s.chart; let (now, _) = boxes(s, here); s.pane.table.sized(now.w, now.h); [] }
+                "graphs" => [tell(here, "graphs", s.pane.table.selection(s.pane.sheet), "")]
+                "copy" | "save" => { s.saves = id == "save"; s.menu.open_under(at); [] }
+                _ => []
+            }
+        }
+        _ => []
+    }
+}
+
+/// The entries of the row menu that are ours.
+fn asked(mut s: State, here: vamptap.windows.Here, move out: Vec<vamptap.windows.Effect>) -> Vec<vamptap.windows.Effect> {
+    for (verb, keys) in s.pane.asked() { out.push(tell(here, verb, keys, "")) }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    if s.sieve.told(here, report(s), t) is .Some(out) { return out }
+    match move t {
+        .Body { body, .. } => match move body {
+            .Sheet { of } => {
+                let first = !s.pane.filled
+                s.busy = false
+                s.top = most(of)
+                let (_, _) = boxes(s, here)
+                s.pane.sheet = move of
+                let (box, _) = boxes(s, here)
+                let sheet = std.mem.replace(mut s.pane.sheet, vamptap.data.Sheet.new([]))
+                s.pane.take(here, box, move sheet)
+                if s.fresh && s.pane.sheet.len() > 0u64 { s.fresh = false; let _ = s.pane.table.hear(mut s.pane.sheet, .Sort { column: "count", down: true }) }
+                if first { return [if s.used.is_empty() { .Focus { id: field_id() } } else { s.pane.wants_focus() }] }
+            }
+            .Form { of } => {
+                s.counted = vamptap.desk.fact_of(of, "fields")
+                s.distinct = std.num.parse_u64(vamptap.desk.fact_of(of, "distinct")) ?? 0u64
+                s.packets = std.num.parse_u64(vamptap.desk.fact_of(of, "packets")) ?? 0u64
+                s.seen = std.num.parse_u64(vamptap.desk.fact_of(of, "observations")) ?? 0u64
+                s.entropy = vamptap.desk.fact_of(of, "entropy")
+                return [.Title { title: if s.counted.is_empty() { "Distribution" } else { "Distribution of ${s.counted}" }, about: here.file.clone() }]
+            }
+            _ => {}
+        }
+        .Text { verb, text, .. } => match verb {
+            "check" => {
+                s.wrong = text
+                if s.eager { s.eager = false; return count(mut s, here) }
+            }
+            "filter" => { return if text.is_empty() { [] } else { [.Copy { text }] } }
+            "graphs" => { return if text.is_empty() { [] } else { [.Open { kind: .IoGraph, about: text }] } }
+            _ => { return vamptap.pane.filtered(here, verb, text) }
+        }
+        .Trouble { title, text, .. } => { s.busy = false; s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+fn field_id() -> ui.Id { vamptap.window.inside().child("ask").child("which").child("fields") }
+
+/// The rows with the highest counts, the first ones first: `DistributionModel::topRows`.
+fn most(s: vamptap.data.Sheet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.columns.len() < 3u64 { return out }
+    let c = s.columns.len() - 2u64
+    for row in 0u64..s.len() {
+        let n = s.num(row, c)
+        if out.len() == BARS && s.num(out[BARS - 1u64], c) >= n { continue }
+        let at = out.len()
+        while at > 0u64 && s.num(out[at - 1u64], c) < n { at -= 1u64 }
+        out.push(row)
+        let k = out.len() - 1u64
+        while k > at { out.swap(k, k - 1u64); k -= 1u64 }
+        out.truncate(BARS)
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+fn made_up(names: str, rows: [(str, f64, f64)], packets: f64) -> Vec<vamptap.data.Body> {
+    let columns: Vec<vamptap.data.Column> = []
+    let n = 0u64
+    for name in names.split(", ") { columns.push(vamptap.data.Column { id: "value$n", title: name.clone() }); n += 1u64 }
+    columns.push(vamptap.data.Column { id: "count", title: "Count", unit: .Count, width: 110.0 })
+    columns.push(vamptap.data.Column { id: "percent", title: "Percent", unit: .Share, width: 120.0 })
+    let s = vamptap.data.Sheet.new(move columns)
+    let seen = 0.0
+    for k in 0u64..rows.len {
+        s.add(k)
+        let at = 0u64
+        for t in rows[k].0.split("|") { s.push_both(at, t, rows[k].1); at += 1u64 }
+        s.push_num(n, rows[k].2)
+        s.push_num(n + 1u64, rows[k].2 * 100.0 / packets)
+        seen += rows[k].2
+    }
+    let facts: Vec<vamptap.data.Item> = []
+    for (id, value) in [("fields", names.clone()), ("distinct", "${rows.len}"), ("packets", "${packets.to_u64()}"), ("observations", "${seen.to_u64()}"), ("entropy", "0.534")] { facts.push(vamptap.desk.fact_item(id, value)) }
+    [.Sheet { of: move s }, .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }]
+}
+
+const TTLS: [(str, f64, f64); 4] = [("64", 1.0, 120.0), ("128", 3.0, 300.0), ("51", 0.0, 4.0), ("117", 2.0, 80.0)]
+
+fn ready(about: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32 }, .Plots, about)
+    if about != "distribution" { give(mut b, made_up("ip.ttl", TTLS, 500.0)) }
+    b
+}
+fn give(mut b: vamptap.windows.Bench, move of: Vec<vamptap.data.Body>) { let part = 0u16; for body in move of { b.told(.Body { win: b.id, rev: 1u64, part, body: move body }); part += 1u16 } }
+
+fn state_of(b: vamptap.windows.Bench) -> State {
+    for w in b.wins.list { if w.screen is .Plots { s } { return s.count.clone() } }
+    open("", b.here).state
+}
+/// What the desk was asked to do last.
+fn last_do(b: vamptap.windows.Bench) -> (str, u64, str) {
+    let out: (str, u64, str) = ("", 0u64, "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = (verb.clone(), if keys.len() > 0u64 { keys[0u64] } else { 0u64 }, value.clone()) } }
+    out
+}
+
+test "with a field it counts at once, says how much, and the most common value is first" {
+    let b = ready("distribution,ip.ttl")
+    assert b.asked("distribution,ip.ttl")
+    assert b.shows("4 distinct values") && b.shows("500 packets containing ip.ttl") && b.shows("504 observations") && b.shows("Entropy 0.534")
+    let s = state_of(b)
+    assert s.top == [1u64, 0u64, 3u64, 2u64].to_vec() && s.pane.table.order[0u64] == 1u32
+    assert b.shows("Distribution of ip.ttl")
+}
+
+test "without a field it says what to do, and fields are checked before they are counted" {
+    let b = ready("distribution")
+    assert b.shows("Enter one or more fields above")
+    give(mut b, made_up("", [], 1.0))
+    assert b.hit(field_id())
+    b.type("ip.src")
+    let (verb, _, value) = last_do(b)
+    assert verb == "check" && value == "ip.src"
+    b.told(.Text { win: b.id, verb: "check", text: "“ip.sr” is neither a field nor a protocol name." })
+    assert b.shows("neither a field")
+    b.press(.Enter)
+    b.told(.Text { win: b.id, verb: "check", text: "" })
+    assert b.asked("distribution,ip.src")
+}
+
+test "names are offered for the last word, and one is taken with the keys or the mouse" {
+    let b = ready("distribution")
+    b.wins.books.display.names = vamptap.filter_field.Names.few()
+    assert b.hit(field_id())
+    b.type("ip.ttl, tcp.")
+    let s = state_of(b)
+    assert s.offers.len() > 3u64 && b.shows(s.offers[0].0)
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    let taken = state_of(b)
+    assert taken.fields.value == "ip.ttl, ${s.offers[1].0}" && taken.offers.is_empty()
+    let (verb, _, value) = last_do(b)
+    assert verb == "check" && value == taken.fields.value
+    // With a click (keyboard stays on the field), Tab takes the first, Escape and a press elsewhere close the list.
+    b.type(", udp.")
+    let again = state_of(b)
+    b.click(120.0, vamptap.window.TITLE_H + vamptap.window.LINE_H + 1.0 + OFFER_H * 0.5)
+    let after_click = state_of(b)
+    assert !again.offers.is_empty() && after_click.fields.value == "${taken.fields.value}, ${again.offers[0].0}"
+    b.type(", ip")
+    let ip_offers = state_of(b)
+    assert !ip_offers.offers.is_empty()
+    for (name, _) in ip_offers.offers { assert name != "ip" }
+    b.press(.Escape)
+    assert state_of(b).offers.is_empty()
+    b.type(".")
+    let dot_offers = state_of(b)
+    assert !dot_offers.offers.is_empty()
+    b.press(.Tab)
+    assert state_of(b).fields.value == "${after_click.fields.value}, ${dot_offers.offers[0].0}" && state_of(b).offers.is_empty()
+    b.type(", dns.")
+    assert !state_of(b).offers.is_empty()
+    b.click(700.0, 500.0)
+    assert state_of(b).offers.is_empty()
+}
+
+test "a bar selects its row, which can become graphs or a filter" {
+    let b = ready("distribution,ip.ttl")
+    b.click(900.0, 34.0 + 88.0 + SUM_H + vamptap.table.HEAD_H + 8.0 + 13.0)
+    assert state_of(b).pane.table.current is .Some(k) && k == 1u64
+    b.act("graphs")
+    let (verb, key, _) = last_do(b)
+    assert verb == "graphs" && key == 1u64
+    b.told(.Text { win: b.id, verb: "graphs", text: "name: 128\nfilter: ip.ttl == 128" })
+    let opened = false
+    for e in b.did { if e is .Open { kind, about } && kind == .IoGraph && about.contains("ip.ttl == 128") { opened = true } }
+    assert opened
+    b.told(.Text { win: b.id, verb: "filter", text: "ip.ttl == 128" })
+    assert b.copied() is .Some(t) && t == "ip.ttl == 128"
+}
+
+test "names, the chart and a filter of its own" {
+    let b = ready("distribution,ip.ttl")
+    b.hit(vamptap.window.inside().child("ask").child("act-names"))
+    let (verb, _, value) = last_do(b)
+    assert verb == "resolve" && value == "1"
+    let (_, side) = boxes(state_of(b), b.here)
+    assert side > 0.0
+    b.hit(vamptap.window.inside().child("ask").child("act-chart"))
+    let (_, gone) = boxes(state_of(b), b.here)
+    assert gone == 0.0
+}
+
+test "a file without the field, and no file" {
+    let b = ready("distribution,ip.ttl")
+    give(mut b, made_up("ip.ttl", [], 1.0))
+    assert b.shows("No packet has this field.")
+    let none = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(false) }, .Plots, "distribution,ip.ttl")
+    assert none.shows("No capture is open.") || none.shows("No packets")
+}

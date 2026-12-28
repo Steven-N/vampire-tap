@@ -1,0 +1,474 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Configuration profiles.
+//
+//     profiles                      part 0, the profiles: `name` (with those above it, `Office/Lab`), `type` (Default, Personal or
+//                                   Global), `filter`, `folder`. Part 1, a form: `current`, `folder` (where the profiles are),
+//                                   `count` (packets that are tried when the profile is chosen by a filter)
+//
+// The window keeps what was changed until OK. The rows of a message stand for the items of `ProfileModel`, all but the global ones,
+// their cells: the last part of the name; which row is the profile above, or nothing; the name on the disk, or what it is a copy
+// of; `new`, `copy` or `existing`; then "1" or nothing for: deleted, copied from a global one; the filter; "1" if that was changed; "1"
+// if it was imported. Rows travel as in tables.blood.
+//
+// `Ask.Do`:
+//
+//     profiles.apply    `value` is the number of packets, the row that is selected, or `/` and the name of a global profile, or nothing, U+001D, rows. Answered with "applied"
+//                       when all is done and the profile is changed. What went wrong is told to the main window
+//     profiles.import   `value` is a .zip or a folder, U+001D, the profile it goes into or nothing, U+001D, rows. Copied at once.
+//                       Answered with "imported" and rows: how many were left out, then a name each
+//     profiles.export   `value` is a file, U+001D, rows with the name in the file and the name on the disk. "exported" and how many
+//
+// All of them can be answered with "fault" and what is wrong. To change to a profile the window can also ask
+// `Ask.Do { win: 0, verb: "profile", value: NAME }`.
+//
+// From ui/profile.c, wsutil/filesystem.c; ui/qt/profile_dialog.cpp, models/profile_model.cpp.
+// Screen: src/gui/screen/profiles.blood. Ledger: D-EDIT-13 to 21.
+
+namespace vamptap.desk
+
+priv const DEFAULT_NAME: str = "Default"
+
+fn profiles_start(mut c: rt.Cx, mut _r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { "" }
+
+fn profiles_body(mut c: rt.Cx, mut _r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    c.profile_empty_list()?
+    c.profile_init(prefix)?
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "name", title: "Profile" }, vamptap.data.Column { id: "type", title: "Type" }
+        vamptap.data.Column { id: "filter", title: "Auto Switch Filter", cell: .Filter { capture: false } }, vamptap.data.Column { id: "folder", title: "Folder", shown: false }
+    ])
+    for p in list_at(c, c.profile_get_list()?) {
+        let name = c.u32(p.wrapping_add(ws.at_of.profile_def_name))
+        let global = c.bool(p.wrapping_add(ws.at_of.profile_def_is_global))
+        s.add(s.len())
+        s.push_text(0, text_at(c, name))
+        s.push_text(1, if global { "Global" } else if text_at(c, name) == DEFAULT_NAME { DEFAULT_NAME } else { "Personal" })
+        s.push_text(2, text_at(c, c.u32(p.wrapping_add(ws.at_of.profile_def_auto_switch_filter))))
+        s.push_text(3, taken(mut c, c.get_profile_dir(prefix, name, global)?)?)
+    }
+    let items: Vec<vamptap.data.Item> = [
+        fact("current", "", .Note, text_at(c, c.get_profile_name()?)), fact("folder", "", .Note, taken(mut c, c.get_profiles_dir(prefix)?)?)
+        fact("count", "Packets to try", .Line, "${c.i32(ws.g.recent.wrapping_add(ws.at_of.recent_settings_t_gui_profile_switch_check_count))}")
+    ]
+    [.Sheet { of: move s }, .Form { of: vamptap.data.Form { title: "", items: move items, ok: "OK" } }]
+}
+
+fn profiles_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+fn profiles_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+fn profiles_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let (first, rest) = cut_in_two(value)
+    let (verb, text) = match verb {
+        "profiles.apply" => ("applied", apply_profiles(mut c, mut s, out, first, edited_in(rest))?)
+        "profiles.import" => {
+            let (into, rows) = cut_in_two(rest)
+            match import_profiles(mut c, first, into, edited_in(rows))? { .Some(v) => ("imported", rows_text(v)), .None => ("fault", "${last_part(first)} is no zip file.") }
+        }
+        "profiles.export" => {
+            let _ = c.write_profile_recent()?
+            let rows = rows_in(rest)
+            let why = export_profiles(mut c, first, rows)?
+            if why.is_empty() { ("exported", "${rows.len()}") } else { ("fault", why) }
+        }
+        _ => { return }
+    }
+    if verb == "applied" && !text.is_empty() { tell(mut c, out, .Trouble { win: 0, title: "Not everything could be done with the profiles.", text: text.clone() }) }
+    tell(mut c, out, .Text { win, verb, text })
+}
+
+/// A text of the library, which is given back.
+priv fn taken(mut c: rt.Cx, p: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let s = text_at(c, p)
+    c.g_free(p)?
+    s
+}
+
+/// A profile as the window has it: `ProfileItem`.
+struct Edited { leaf: str, above: Option<u64>, reference: str, on_disk: bool, copy: bool, deleted: bool, from_global: bool, filter: str, changed: bool, import: bool }
+
+fn edited_in(text: str) -> Vec<Edited> {
+    let v: Vec<Edited> = []
+    for w in rows_in(text) {
+        if w.len() < 9 { continue }
+        let above = std.num.parse_u64(w[1]) ?? 0xffffffffu64
+        v.push(Edited {
+            leaf: w[0].clone(), above: if above < v.len() { .Some(above) } else { .None }, reference: w[2].clone(), on_disk: w[3] == "existing", copy: w[3] == "copy"
+            deleted: w[4] == "1", from_global: w[5] == "1", filter: w[6].clone(), changed: w[7] == "1", import: w[8] == "1"
+        })
+    }
+    v
+}
+/// The whole name. A row stands behind the one above it, so this ends.
+fn full_name(v: Vec<Edited>, i: u64) -> str {
+    if v[i].above is .Some(a) && a < i { "${full_name(v, a)}/${v[i].leaf}" } else { v[i].leaf.clone() }
+}
+priv fn slashes(s: str) -> u64 { let n: u64 = 0; for b in std.bytes.of_str(s) { if b == '/' { n = n + 1 } }; n }
+priv fn last_part(s: str) -> str { let at = s.len(); while at > 0 && s.byte(at - 1) != '/' { at = at - 1 }; s[at..s.len()].clone() }
+priv fn is_default(e: Edited) -> bool { e.on_disk && e.reference == DEFAULT_NAME }
+
+// ---------------------------------------------------------------------------
+// OK
+// ---------------------------------------------------------------------------
+
+/// `ProfileModel::applyChanges` and `ProfileDialog::buttonBoxAccepted`. Gives what went wrong, a line each; the rest is done.
+@overflow(wrap)
+priv fn apply_profiles(mut c: rt.Cx, mut s: Lib, out: Post, first: str, move v: Vec<Edited>) -> str needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let app = c.application_flavor_name_proper()?
+    let line: Vec<str> = []
+    for w in first.split(" ") { line.push(w.clone()) }
+    let count = std.num.parse_u64(line[0]) ?? 1000u64
+    let chosen = if line.len() > 1 { std.num.parse_u64(line[1]) ?? 0xffffffffu64 } else { 0xffffffffu64 }
+    c.set_u32(ws.g.recent.wrapping_add(ws.at_of.recent_settings_t_gui_profile_switch_check_count), count.to_u32())
+    if s.unsaved { save_settings(mut c, mut s)? }
+    let _ = c.write_profile_recent()?
+    let was = text_at(c, c.get_profile_name()?)
+    let now: Option<u64> = .None
+    for i in 0..v.len() { if v[i].on_disk && v[i].reference == was { now = .Some(i) } }
+    let said = ""
+
+    c.profile_empty_list()?
+    // What gets another name goes out of the way first, the deepest at the head, so that two can change their names.
+    let moved: Vec<u64> = []
+    for i in 0..v.len() {
+        let e = v[i]
+        if !e.on_disk || is_default(e) { continue }
+        let with_the_one_above = false
+        if e.deleted && e.above is .Some(a) { with_the_one_above = v[a].deleted && v[a].on_disk && e.reference.starts_with("${v[a].reference}/") }
+        let renamed = if e.above is .Some(a) { !v[a].on_disk || e.reference != "${v[a].reference}/${e.leaf}" } else { e.reference != e.leaf }
+        if if e.deleted { !with_the_one_above } else { renamed } { moved.push(i) }
+    }
+    moved.sort_by({ a, b => slashes(v[b].reference).cmp(slashes(v[a].reference)) })
+    let n = 0u64
+    let homes: Vec<str> = []
+    for i in moved {
+        let temp = "moving-$n"
+        while is_profile(mut c, temp)? || is_name_used(v, temp) { n = n + 1; temp = "moving-$n" }
+        n = n + 1
+        let home = v[i].reference.clone()
+        let why = rename_profile(mut c, mut v, home, temp)?
+        homes.push(if why.is_empty() { home } else { "" })
+        said.push(why)
+    }
+    let order: Vec<u64> = []
+    for k in 0..moved.len() { if !homes[k].is_empty() && !v[moved[k]].deleted { order.push(k) } }
+    order.sort_by({ a, b => slashes(full_name(v, moved[a])).cmp(slashes(full_name(v, moved[b]))) })
+    for k in order {
+        let i = moved[k]
+        let why = rename_profile(mut c, mut v, v[i].reference.clone(), full_name(v, i))?
+        // Better the old name than `moving-0`.
+        if !why.is_empty() { said.push(why); said.push(rename_profile(mut c, mut v, v[i].reference.clone(), homes[k])?) }
+    }
+
+    for i in 0..v.len() {
+        let e = v[i].clone()
+        if e.deleted { continue }
+        let name = give_text(mut c, if e.on_disk { e.reference } else { full_name(v, i) })
+        let from = give_text(mut c, e.reference)
+        let filter = give_text(mut c, e.filter)
+        let _ = c.profile_add_profile(name, from, false, filter)?
+        let room = c.enter(16)?
+        for k in 0u32..4u32 { c.set_u32(room + k * 4, 0) }
+        let writes = if e.on_disk { e.changed } else { e.copy || !e.filter.is_empty() }
+        if !e.on_disk {
+            if c.create_persconffile_profile(prefix, name, room)? == -1 {
+                said.push("The folder “${text_at(c, c.u32(room))}” could not be made: ${text_at(c, c.strerror(c.errno()))}.\n")
+                writes = false
+            } else if e.copy && c.copy_persconffile_profile(prefix, name, from, e.from_global, room, room + 4, room + 8)? == -1 {
+                said.push("“${text_at(c, c.u32(room))}” of “${e.reference}” could not be copied: ${text_at(c, c.strerror(c.errno()))}.\n")
+            }
+        }
+        if writes && !c.profile_save_settings(name, prefix, app, room + 12)? { said.push("${text_at(c, c.u32(room + 12)).trim()}\n") }
+        for k in 0u32..4u32 { c.g_free(c.u32(room + k * 4))? }
+        c.leave(room)
+        c.free(filter)
+        c.free(from)
+        c.free(name)
+    }
+    let reset = false
+    for i in 0..v.len() {
+        let e = v[i]
+        if !e.deleted || !e.on_disk { continue }
+        if e.above is .Some(a) && v[a].deleted && v[a].on_disk && e.reference.starts_with("${v[a].reference}/") { continue }
+        if is_default(e) { reset = true }
+        let name = give_text(mut c, e.reference)
+        let room = c.enter(16)?
+        c.set_u32(room, 0)
+        if c.delete_persconffile_profile(prefix, name, room)? == -1 { said.push("The folder “${text_at(c, c.u32(room))}” could not be deleted: ${text_at(c, c.strerror(c.errno()))}.\n") }
+        c.g_free(c.u32(room))?
+        c.leave(room)
+        c.free(name)
+    }
+    c.profile_inherit_clear_cache()?
+
+    // Which profile is it now?
+    let gone = now is .Some(i) && v[i].deleted
+    let called = if now is .Some(i) && !gone { v[i].reference.clone() } else { was.clone() }
+    let to = ""
+    if chosen < v.len() && !v[chosen].deleted { to = full_name(v, chosen) } else if gone { to = DEFAULT_NAME } else { to = called.clone() }
+    if chosen < v.len() && v[chosen].on_disk && !v[chosen].deleted { to = v[chosen].reference.clone() }
+    if chosen >= v.len() && first.contains(" /") { to = first[line[0].len() + 2..first.len()].clone() }
+    if called != was || gone {
+        // Nothing is written into a folder that has the old name now.
+        let p = give_text(mut c, if gone { "moving-$n" } else { called })
+        c.set_profile_name(p)?
+        c.free(p)
+    }
+    if gone || to != was || (reset && to == DEFAULT_NAME) || reset { change_profile(mut c, mut s, out, to)? } else { tell_profiles(mut c, s, out)? }
+    said.trim().clone()
+}
+
+priv fn is_name_used(v: Vec<Edited>, name: str) -> bool {
+    for i in 0..v.len() { if v[i].reference.lower() == name || full_name(v, i).lower() == name { return true } }
+    false
+}
+priv fn is_profile(mut c: rt.Cx, name: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, name)
+    let yes = c.profile_exists(c.application_configuration_environment_prefix()?, p, false)?
+    c.free(p)
+    yes
+}
+/// Gives a profile another name on the disk. All that are below it, or a copy of it, know it by the new one then.
+@overflow(wrap)
+priv fn rename_profile(mut c: rt.Cx, mut v: Vec<Edited>, from: str, to: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let a = give_text(mut c, from)
+    let b = give_text(mut c, to)
+    let room = c.enter(16)?
+    c.set_u32(room, 0)
+    c.set_u32(room + 4, 0)
+    let ok = c.rename_persconffile_profile(c.application_configuration_environment_prefix()?, a, b, room, room + 4)? != -1
+    let why = if ok { "" } else { "“${text_at(c, c.u32(room))}” could not be renamed to “${text_at(c, c.u32(room + 4))}”: ${text_at(c, c.strerror(c.errno()))}.\n" }
+    c.g_free(c.u32(room))?
+    c.g_free(c.u32(room + 4))?
+    c.leave(room)
+    c.free(b)
+    c.free(a)
+    if ok {
+        for e in mut v {
+            if e.from_global { continue }
+            if e.reference == from { e.reference = to.clone() } else if e.reference.starts_with("$from/") { e.reference = "$to${e.reference[from.len()..e.reference.len()]}" }
+        }
+    }
+    why
+}
+
+// ---------------------------------------------------------------------------
+// Import and export
+// ---------------------------------------------------------------------------
+
+/// What may be a profile in a zip file or a folder, its name from there on.
+priv struct Found { name: str, files: Vec<Zipped> }
+
+/// How many were left out, and the names of those that are profiles now. None if it is no zip file.
+@overflow(wrap)
+priv fn import_profiles(mut c: rt.Cx, path: str, into: str, v: Vec<Edited>) -> Option<Vec<Vec<str>>> needs { rt.World } fails { rt.Thrown } {
+    let found: Vec<Found> = []
+    if is_folder(mut c, path) {
+        let left = 5000u64
+        let own = has_config(mut c, path)?
+        if own { found.push(Found { name: last_part(path), files: files_of(mut c, path) }) }
+        look_below(mut c, path, if own { "${last_part(path)}/" } else { "" }, own, mut found, mut left)?
+    } else {
+        let d = read_all(mut c, path)
+        let .Some(files) = unzipped(d.view_of()) else { return .None }
+        found = folders_in(move files)
+    }
+    let base = taken(mut c, c.get_profiles_dir(c.application_configuration_environment_prefix()?)?)?
+    let known = c.allowed_profile_filenames()?
+    let names: Vec<str> = []
+    let skipped = 0u64
+    for f in found {
+        let name = if into.is_empty() { f.name.clone() } else { "$into/${f.name}" }
+        let top = name[0..std.bytes.find_byte(std.bytes.of_str(name), 0, name.len(), 47u8)]
+        if slashes(name) >= PROFILES_DEEP || top.clone().lower() == DEFAULT_NAME.lower() || is_there(mut c, "$base/$name")? || is_elsewhere(v, name) { skipped = skipped + 1; continue }
+        let folder = give_text(mut c, "$base/$name")
+        let _ = c.g_mkdir_with_parents(folder, 0o755i32)?
+        let made = f.files.is_empty()
+        for one in f.files {
+            let p = give_text(mut c, one.name)
+            let ours = c.g_hash_table_contains(known, p)? != 0
+            c.free(p)
+            if ours && write_all(mut c, "$base/$name/${one.name}", one.bytes.view_of()) { made = true }
+        }
+        // A folder with nothing but strange files is no profile.
+        if made { names.push(name) } else { let _ = c.g_rmdir(folder)? }
+        c.free(folder)
+    }
+    names.sort()
+    let rows: Vec<Vec<str>> = [["$skipped"]]
+    for n in names { rows.push([n.clone()]) }
+    .Some(rows)
+}
+/// Whether a profile above this one is another in the window than on the disk: then the files would come below the wrong one.
+priv fn is_elsewhere(v: Vec<Edited>, name: str) -> bool {
+    for at in 1..name.len() {
+        if name.byte(at) != '/' { continue }
+        let above = name[0..at]
+        let shown = v.len()
+        let owner = v.len()
+        for i in 0..v.len() {
+            if full_name(v, i) == above && (shown == v.len() || (v[shown].deleted && !v[i].deleted)) { shown = i }
+            if v[i].on_disk && v[i].reference == above { owner = i }
+        }
+        if if owner < v.len() { owner != shown } else { shown < v.len() && v[shown].on_disk } { return true }
+    }
+    false
+}
+/// Each folder of a zip file, those above first. `WiresharkZipHelper::unzip`: nothing gets out of the folder it is unpacked in.
+fn folders_in(move files: Vec<Zipped>) -> Vec<Found> {
+    let v: Vec<Found> = []
+    for f in files {
+        if f.name.lower().ends_with(".zip") || f.name.starts_with("/") { continue }
+        let parts: Vec<str> = []
+        let bad = false
+        for p in f.name.split("/") { if p == ".." { bad = true } else if !p.is_empty() && p != "." { parts.push(p.clone()) } }
+        if bad || parts.is_empty() { continue }
+        let file = if f.name.ends_with("/") { "" } else { parts.pop() ?? "" }
+        let at = ""
+        let last = v.len()
+        for p in parts {
+            at = if at.is_empty() { p.clone() } else { "$at/$p" }
+            last = v.len()
+            for i in 0..v.len() { if v[i].name == at { last = i; break } }
+            if last == v.len() { v.push(Found { name: at.clone(), files: [] }) }
+        }
+        if !file.is_empty() && !parts.is_empty() { v[last].files.push(Zipped { name: file, bytes: f.bytes.clone() }) }
+    }
+    v.sort_by({ a, b => a.name.cmp(b.name) })
+    v
+}
+/// The folders in a folder that are profiles: those below a profile, and those with a settings file. Wireshark takes a folder after
+/// those in it, and then finds that it is there already; here it is the other way round.
+priv fn look_below(mut c: rt.Cx, path: str, before: str, inside: bool, mut found: Vec<Found>, mut left: u64) needs { rt.World } fails { rt.Thrown } {
+    if slashes(before) > PROFILES_DEEP { return }
+    for name in entries_of(mut c, path, true) {
+        if left == 0 { return }
+        left = left - 1
+        let own = inside || has_config(mut c, "$path/$name")?
+        if own { found.push(Found { name: "$before$name", files: files_of(mut c, "$path/$name") }) }
+        look_below(mut c, "$path/$name", "$before$name/", own, mut found, mut left)?
+    }
+}
+priv fn has_config(mut c: rt.Cx, folder: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    for name in entries_of(mut c, folder, false) {
+        let p = give_text(mut c, "$folder/$name")
+        let has = c.config_file_exists_with_entries(p, 35i8)?
+        c.free(p)
+        if has { return true }
+    }
+    false
+}
+
+/// `ProfileModel::exportProfiles`. Gives what is wrong.
+@overflow(wrap)
+priv fn export_profiles(mut c: rt.Cx, path: str, rows: Vec<Vec<str>>) -> str needs { rt.World } fails { rt.Thrown } {
+    let prefix = c.application_configuration_environment_prefix()?
+    let all: Vec<Zipped> = []
+    for i in 0..rows.len() {
+        let w = rows[i]
+        if w.len() < 2 { continue }
+        for k in 0..i { if rows[k][0] == w[0] { return "Several profiles named “${last_part(w[0])}” cannot be exported together. Export them separately." } }
+        let p = give_text(mut c, w[1])
+        let folder = taken(mut c, c.get_profile_dir(prefix, p, false)?)?
+        c.free(p)
+        let files = files_of(mut c, folder)
+        if files.is_empty() { all.push(Zipped { name: "${w[0]}/", bytes: [], stamp: stamp_of(mut c, folder) }) }
+        for f in files { all.push(Zipped { name: "${w[0]}/${f.name}", bytes: f.bytes.clone(), stamp: f.stamp }) }
+    }
+    if all.is_empty() { return "There are no profiles to export." }
+    if write_all(mut c, path, zipped(all).view_of()) { "" } else { "“${last_part(path)}” could not be written: ${text_at(c, c.strerror(c.errno()))}." }
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+/// The folders, or the files, in a folder by name. Links are left out.
+@overflow(wrap)
+priv fn entries_of(mut c: rt.Cx, folder: str, folders: bool) -> Vec<str> needs { rt.Os } {
+    let v: Vec<str> = []
+    let p = give_text(mut c, folder)
+    let d = c.opendir(p)
+    c.free(p)
+    if d == 0 { return v }
+    let st = c.malloc(STAT_SIZE)
+    while true {
+        let e = c.readdir(d)
+        if e == 0 { break }
+        let name = text_at(c, e + ws.at_of.dirent_d_name)
+        if name == "." || name == ".." { continue }
+        let full = give_text(mut c, "$folder/$name")
+        if c.lstat(full, st) == 0 && c.u16(st + STAT_MODE) & 0xF000 == (if folders { 0x4000u16 } else { 0x8000u16 }) { v.push(move name) }
+        c.free(full)
+    }
+    c.free(st)
+    let _ = c.closedir(d)
+    v.sort()
+    v
+}
+priv fn files_of(mut c: rt.Cx, folder: str) -> Vec<Zipped> needs { rt.World } {
+    let v: Vec<Zipped> = []
+    for name in entries_of(mut c, folder, false) { v.push(Zipped { name: name.clone(), bytes: read_all(mut c, "$folder/$name"), stamp: stamp_of(mut c, "$folder/$name") }) }
+    v
+}
+@overflow(wrap)
+priv fn is_folder(mut c: rt.Cx, path: str) -> bool needs { rt.Os } {
+    let st = c.malloc(STAT_SIZE)
+    let p = give_text(mut c, path)
+    let yes = c.stat(p, st) == 0 && c.u16(st + STAT_MODE) & 0xF000 == 0x4000
+    c.free(p)
+    c.free(st)
+    yes
+}
+/// When a file was changed, as a zip file says it: the time of the place, seconds in twos.
+@overflow(wrap)
+priv fn stamp_of(mut c: rt.Cx, path: str) -> u32 needs { rt.World } {
+    let st = c.malloc(STAT_SIZE)
+    let p = give_text(mut c, path)
+    let o = 0x00210000u32
+    if c.stat(p, st) == 0 {
+        let t = c.localtime(st + STAT_CHANGED)
+        if t != 0 && c.i32(t + 20) >= 80 {
+            o = (c.u32(t + 20) - 80) << 25 | (c.u32(t + 16) + 1) << 21 | c.u32(t + 12) << 16 | c.u32(t + 8) << 11 | c.u32(t + 4) << 5 | c.u32(t) >> 1
+        }
+    }
+    c.free(p)
+    c.free(st)
+    o
+}
+@overflow(wrap)
+fn write_all(mut c: rt.Cx, path: str, d: [u8]) -> bool needs { rt.World } {
+    let p = give_text(mut c, path)
+    let how = give_text(mut c, "wb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    c.free(p)
+    if f == 0 { return false }
+    let ok = true
+    if d.len() > 0 {
+        let b = give_bytes(mut c, d)
+        ok = c.fwrite(b, 1, d.len().to_u32(), f) == d.len().to_u32()
+        c.free(b)
+    }
+    c.fclose(f) == 0 && ok
+}
+
+test "the folders of a zip file are profiles, and nothing gets out of them" {
+    let v = folders_in([
+        Zipped { name: "Office/Lab/hosts", bytes: [1u8] }, Zipped { name: "../evil", bytes: [2u8] }, Zipped { name: "/etc/hosts", bytes: [3u8] }, Zipped { name: "loose", bytes: [4u8] }
+        Zipped { name: "Office/preferences", bytes: [5u8] }, Zipped { name: "Empty/", bytes: [] }, Zipped { name: "Office/more.zip", bytes: [6u8] }, Zipped { name: "Office/../../up/hosts", bytes: [7u8] }
+    ])
+    let told = ""
+    for f in v { told = "$told ${f.name}:${f.files.len()}" }
+    assert told == " Empty:0 Office:1 Office/Lab:1"
+}
+
+test "a profile that was moved in the window takes no import" {
+    let v = edited_in("Default\u{1f}\u{1f}Default\u{1f}existing\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1e}New\u{1f}\u{1f}Old\u{1f}existing\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1e}Lab\u{1f}1\u{1f}Old/Lab\u{1f}existing\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}")
+    assert full_name(v, 2u64) == "New/Lab"
+    assert is_elsewhere(v, "Old/Thing") && is_elsewhere(v, "New/Thing") && !is_elsewhere(v, "Other/Thing") && !is_elsewhere(v, "Thing")
+}

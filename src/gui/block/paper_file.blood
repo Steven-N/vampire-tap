@@ -1,0 +1,149 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.paper
+
+// ============================================================================
+// The file: numbered objects, and a table that says where each begins
+// ============================================================================
+
+priv struct File { o: std.bytes.Bytes, places: Vec<u64> }
+
+/// Begins the next object and gives its number.
+fn File.open(mut f: File) -> u64 { f.places.push(f.o.len()); f.o.push_str("${f.places.len()} 0 obj\n"); f.places.len() }
+
+fn File.stream(mut f: File, extra: str, packed: [u8]) -> u64 {
+    let n = f.open()
+    f.o.push_str("<< /Length ${packed.len()} /Filter /FlateDecode$extra >>\nstream\n")
+    f.o.push_bytes(packed)
+    f.o.push_str("\nendstream\nendobj\n")
+    n
+}
+
+/// Ends the last page and gives the whole file. The paper is empty after it.
+pub fn Paper.done(mut p: Paper) -> Vec<u8> {
+    p.close()
+    let pages = std.mem.take(mut p.pages)
+    let count = pages.len()
+    // The foot is written last, when the number of pages is known.
+    let feet: Vec<Vec<u8>> = Vec.new()
+    if p.numbers || p.foot.len() > 0u64 {
+        let soft = ui.Color.from_rgb(0x71616Bu32, 1.0)
+        for k in 0u64..count {
+            p.start()
+            let y = p.h - p.margin - 2.0
+            let room = p.w - p.margin * 2.0
+            if p.foot.len() > 0u64 { let foot = p.foot.clone(); let text = p.cut(foot, room - 70.0, 8.0, .Plain); p.write(text, p.margin, y, room, 12.0, Pen { size: 8.0, ink: soft }) }
+            if p.numbers { p.write("${k + 1u64} / $count", p.margin, y, room, 12.0, Pen { size: 8.0, ink: soft, align: .Right }) }
+            feet.push(std.compress.deflate.deflate_zlib(p.ink.view_of()))
+        }
+    }
+
+    let f = File { o: std.bytes.Bytes.new(), places: Vec.new() }
+    f.o.push_str("%PDF-1.5\n%")
+    f.o.push_bytes([0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8, 10u8])
+    // 1 is the root, 2 the list of pages, 3 what the pages use. They are written last, so their places are kept free.
+    for _ in 0u64..3u64 { f.places.push(0u64) }
+
+    let lent: Vec<u64> = Vec.new()
+    for k in 0u64..p.fonts.len() { lent.push(if p.fonts[k].used.len() > 0u64 { f.put_font(p.fonts[k], k) } else { 0u64 }) }
+    let standard: Vec<u64> = Vec.new()
+    let names: [str; 4] = ["Helvetica", "Helvetica-Bold", "Courier", "Courier-Bold"]
+    let faces: [Face; 4] = [.Plain, .Bold, .Mono, .MonoBold]
+    for k in 0u64..4u64 {
+        standard.push(f.open())
+        f.o.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /${names[k]} /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [")
+        for c in 32u32..256u32 { f.o.push_str(" ${standard_width(faces[k], c.to_u8()).to_f64().to_u64()}") }
+        f.o.push_str(" ] >>\nendobj\n")
+    }
+
+    let kids = std.bytes.Bytes.new()
+    for k in 0u64..count {
+        let body = f.stream("", pages[k].view_of())
+        let foot = if feet.len() > 0u64 { f.stream("", feet[k].view_of()) } else { 0u64 }
+        let n = f.open()
+        f.o.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        put_num(mut f.o, p.w)
+        put_num(mut f.o, p.h)
+        f.o.push_str("] /Resources 3 0 R /Contents ")
+        // Each part begins with its own turned axis, so the second has to forget the first.
+        f.o.push_str(if foot > 0u64 { "[${f.places.len() + 1u64} 0 R $body 0 R ${f.places.len() + 2u64} 0 R $foot 0 R]" } else { "$body 0 R" })
+        f.o.push_str(" >>\nendobj\n")
+        if foot > 0u64 { for text in ["q", "Q"] { let _ = f.open(); f.o.push_str("<< /Length 2 >>\nstream\n$text\n\nendstream\nendobj\n") } }
+        kids.push_str("$n 0 R ")
+    }
+
+    f.at_last(1u64)
+    f.o.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    f.at_last(2u64)
+    f.o.push_str("<< /Type /Pages /Count $count /Kids [ ")
+    f.o.push_bytes(kids.view_of())
+    f.o.push_str("] >>\nendobj\n")
+    f.at_last(3u64)
+    f.o.push_str("<< /ProcSet [/PDF /Text] /Font <<")
+    for k in 0u64..4u64 { f.o.push_str(" /F${k + 1u64} ${standard[k]} 0 R") }
+    for k in 0u64..lent.len() { if lent[k] > 0u64 { f.o.push_str(" /L${k + 1u64} ${lent[k]} 0 R") } }
+    f.o.push_str(" >> /ExtGState <<")
+    for s in p.shades { f.o.push_str(" /G$s << /ca "); put_num(mut f.o, (s.to_f64() / 255.0).to_f32()); f.o.push_str("/CA "); put_num(mut f.o, (s.to_f64() / 255.0).to_f32()); f.o.push_str(">>") }
+    f.o.push_str(" >> >>\nendobj\n")
+    let info = f.open()
+    f.o.push_str("<< /Producer (Vampire Tap) /Title <FEFF")
+    put_utf16(mut f.o, p.title)
+    f.o.push_str("> >>\nendobj\n")
+
+    let table = f.o.len()
+    f.o.push_str("xref\n0 ${f.places.len() + 1u64}\n0000000000 65535 f \n")
+    for at in f.places {
+        // Always ten digits.
+        let div: u64 = 1000000000u64
+        while div > 0u64 { f.o.push_byte('0' + (at / div % 10u64).to_u8()); div = div / 10u64 }
+        f.o.push_str(" 00000 n \n")
+    }
+    f.o.push_str("trailer\n<< /Size ${f.places.len() + 1u64} /Root 1 0 R /Info $info 0 R >>\nstartxref\n$table\n%%EOF\n")
+    p.start()
+    f.o.into_vec()
+}
+
+/// Begins an object whose number was kept free.
+fn File.at_last(mut f: File, n: u64) { f.places[n - 1u64] = f.o.len(); f.o.push_str("$n 0 obj\n") }
+
+/// Puts a lent font into the file, with its letters only, and a table that says which character each glyph is, for copying.
+fn File.put_font(mut f: File, t: TrueType, k: u64) -> u64 {
+    let cut = t.cut()
+    let program = f.stream(" /Length1 ${cut.len()}", std.compress.deflate.deflate_zlib(cut.view_of()).view_of())
+    // Six letters before the name say that it is only a part of the font.
+    let name = "VMPTP${std.text.from_utf8_lossy([('A' + (k % 26u64).to_u8())])}+Lent"
+    let used = t.used.clone()
+    used.sort_by(|a, b| a.0.cmp(b.0))
+    let size = 1000.0 / t.per_em.to_f64()
+
+    let map = std.bytes.Bytes.new()
+    map.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let i: u64 = 0u64
+    while i < used.len() {
+        // At most a hundred at once.
+        let to = std.num.min(i + 100u64, used.len())
+        map.push_str("${to - i} beginbfchar\n")
+        while i < to { map.push_byte('<'); map.push_hex(used[i].0.to_u64(), 4u64, .Upper); map.push_str("> <"); put_scalar16(mut map, used[i].1); map.push_str(">\n"); i += 1u64 }
+        map.push_str("endbfchar\n")
+    }
+    map.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    let unicode = f.stream("", std.compress.deflate.deflate_zlib(map.view_of()).view_of())
+
+    let about = f.open()
+    let rise = (t.rise.to_f64() * size).to_i64()
+    let fall = (t.fall.to_f64() * size).to_i64()
+    f.o.push_str("<< /Type /FontDescriptor /FontName /$name /Flags 4 /FontBBox [-1000 $fall 2000 $rise] /ItalicAngle 0 /Ascent $rise /Descent $fall /CapHeight 716 /StemV 80 /FontFile2 $program 0 R >>\nendobj\n")
+    let letters = f.open()
+    f.o.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /FontDescriptor $about 0 R /DW 1000 /W [")
+    for (g, _) in used { f.o.push_str(" $g ["); put_num(mut f.o, t.advance(g)); f.o.push_str("]") }
+    f.o.push_str(" ] >>\nendobj\n")
+    let n = f.open()
+    f.o.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$letters 0 R] /ToUnicode $unicode 0 R >>\nendobj\n")
+    n
+}
+
+priv fn put_utf16(mut o: std.bytes.Bytes, text: str) { let t = std.bytes.of_str(text); let at: u64 = 0u64; while at < t.len() { let s = vamptap.talk.utf8_at(t, at, t.len()); put_scalar16(mut o, s.ch); at += s.len } }
+priv fn put_scalar16(mut o: std.bytes.Bytes, ch: u32) {
+    if ch < 0x10000u32 { o.push_hex(ch.to_u64(), 4u64, .Upper) } else { let v = ch - 0x10000u32; o.push_hex((0xD800u32 + (v >> 10u32)).to_u64(), 4u64, .Upper); o.push_hex((0xDC00u32 + (v & 0x3FFu32)).to_u64(), 4u64, .Upper) }
+}

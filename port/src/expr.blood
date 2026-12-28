@@ -1,0 +1,1496 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// Expressions
+// ============================================================================
+
+/// A place that can be read and written.
+pub enum Place {
+    Var { name: str, ty: u32 }
+    /// `off` bytes after the address `base`.
+    Mem { base: str, rank: u8, off: u32, ty: u32 }
+    Bits { base: str, rank: u8, off: u32, ty: u32, bit: u32, width: u32 }
+}
+
+pub fn address(base: str, rank: u8, off: u32) -> E {
+    if base.is_empty() { return E { s: "$off", rank: 0u8, lit: true, ty: T_U32, cv: .Some(off.to_i64()) } }
+    if off == 0u32 { return E { s: base.clone(), rank, lit: false, ty: T_U32, cv: .None } }
+    let b = if rank <= 3u8 { base.clone() } else { "($base)" }
+    E { s: "$b + $off", rank: 3u8, lit: false, ty: T_U32, cv: .None }
+}
+
+fn G.place_addr(mut g: G, p: Place) -> E {
+    match p {
+        .Var { name, .. } => { g.troubles.push("${g.path}: ${g.fname}: address of a register variable $name"); atom("0u32", T_U32) }
+        .Mem { base, rank, off, .. } => address(base, rank, off)
+        .Bits { base, rank, off, .. } => address(base, rank, off)
+    }
+}
+
+fn G.load(mut g: G, p: Place) -> E {
+    match p {
+        .Var { name, ty } => atom(name.clone(), ty)
+        .Mem { base, rank, off, ty } => {
+            let a = address(base, rank, off)
+            let shape = g.y.at(ty).shape
+            if shape == .Rec || shape == .Arr || shape == .Fun || shape == .Void { return E { ty, ..a } }
+            atom("c.${g.y.blood(ty)}(${a.s})", ty)
+        }
+        .Bits { base, rank, off, ty, bit, width } => {
+            let a = address(base, rank, off)
+            let q = g.y.at(ty)
+            let size = q.size
+            if q.shape == .Bool { return atom("c.bits(${a.s}, $size, $bit, $width) != 0", T_BOOL).as_cond() }
+            if q.signed { return g.convert(atom("c.bits_signed(${a.s}, $size, $bit, $width)", T_I64), ty) }
+            g.convert(atom("c.bits(${a.s}, $size, $bit, $width)", T_U64), ty)
+        }
+    }
+}
+
+fn E.as_cond(e: E) -> E { E { s: e.s.clone(), rank: 8u8, lit: false, ty: T_BOOL, cv: .None } }
+
+/// The statement that puts `v` in a place.
+fn G.store(mut g: G, p: Place, v: E) -> str {
+    match p {
+        .Var { name, .. } => "$name = ${v.s}"
+        .Mem { base, rank, off, ty } => {
+            let a = address(base, rank, off)
+            let q = g.y.at(ty)
+            if q.shape == .Rec || q.shape == .Arr { let n = g.y.size(g.t, ty); return "c.copy_to(${a.s}, ${v.s}, $n)" }
+            "c.set_${g.y.blood(ty)}(${a.s}, ${v.s})"
+        }
+        .Bits { base, rank, off, ty, bit, width } => {
+            let a = address(base, rank, off)
+            let q = g.y.at(ty)
+            // of a constant only the bits that fit are written down
+            if v.lit && width < 64u32 { let u = number_in(std.bytes.of_str(v.s)).to_u64() & ((1u64 << width.to_u64()) - 1u64); return "c.set_bits(${a.s}, ${q.size}, $bit, $width, $u)" }
+            let u = g.convert(v, T_U64)
+            "c.set_bits(${a.s}, ${q.size}, $bit, $width, ${u.s})"
+        }
+    }
+}
+
+/// Whether a piece of Blood does more than calculate: a call of a C function, or statements.
+fn acts(s: str) -> bool { s.contains("?") || s.contains("\x03") || s.contains(";") || s.contains("\x07") || s.contains("\n") }
+
+/// Whether it may change what lies in memory: calls of functions written by hand change no variables.
+fn G.changes(g: G, s: str) -> bool {
+    if s.contains("?") || s.contains("c.set_") || s.contains("c.copy_to(") || s.contains("c.zero(") { return true }
+    let from: u64 = 0u64
+    while true {
+        let a = s.find_from("\x03", from) catch { NotFound => { return false } }
+        let b = s.find_from("\x04", a) catch { NotFound => { return true } }
+        if !g.natives.contains(s[a + 1u64..b].clone()) { return true }
+        from = b
+    }
+    false
+}
+
+/// A place that is read and then written. When finding it does something (`*p++ += 1`), that must
+/// happen once: the address gets a name first. Returns the line for that, or nothing. The mark \x07 at
+/// its end becomes a new line, or inside a line `; `.
+fn G.once(mut g: G, p: Place) -> (str, Place) {
+    match p {
+        .Mem { base, off, ty, .. } => if acts(base) { let v = g.fresh(); return ("let $v = $base\x07", .Mem { base: v, rank: 0u8, off, ty }) }
+        .Bits { base, off, ty, bit, width, .. } => if acts(base) { let v = g.fresh(); return ("let $v = $base\x07", .Bits { base: v, rank: 0u8, off, ty, bit, width }) }
+        _ => {}
+    }
+    ("", p.as_type(p.type_of()))
+}
+
+fn Place.type_of(p: Place) -> u32 { match p { .Var { ty, .. } => ty, .Mem { ty, .. } => ty, .Bits { ty, .. } => ty } }
+
+/// Whether the way to a place leads through memory, so that a call can change it.
+fn Place.moves(p: Place) -> bool {
+    match p { .Var { .. } => false, .Mem { base, .. } => base.contains("c.") || base.contains("?") || base.contains("\x03"), .Bits { base, .. } => base.contains("c.") || base.contains("?") || base.contains("\x03") }
+}
+
+/// The place that an expression means.
+pub fn G.place(mut g: G, n: u32) -> Place {
+    let x = g.t.at(n)
+    match x.kind {
+        .Paren | .Const | .Generic => g.place(g.chosen(n))
+        .Ref => {
+            if g.locals.contains(x.to) {
+                let l = g.locals.get_view(x.to)
+                if l is .Some(v) {
+                    if v.mem { return .Mem { base: v.name.clone(), rank: 0u8, off: 0u32, ty: v.ty } }
+                    return .Var { name: v.name.clone(), ty: v.ty }
+                }
+            }
+            let ty = g.type_of(n)
+            if x.to_kind == .Function { return .Mem { base: g.function_number(g.t.text(x.name)), rank: 0u8, off: 0u32, ty } }
+            let k = g.global(x)
+            let v = g.globals[k.to_u64()].ty
+            .Mem { base: g.global_text(k), rank: 0u8, off: 0u32, ty: v }
+        }
+        .Member => {
+            let f = g.field(n)
+            let base = if x.has(F_ARROW) {
+                let e = g.value(x.child)
+                Place.Mem { base: e.typed_addr(), rank: e.rank, off: 0u32, ty: f.ty }
+            } else { g.place(x.child) }
+            match base {
+                .Mem { base, rank, off, .. } => if f.is_bits { .Bits { base: base.clone(), rank, off: off + f.off, ty: f.ty, bit: f.bit, width: f.width } } else { .Mem { base: base.clone(), rank, off: off + f.off, ty: f.ty } }
+                _ => { g.trouble(n, "member of a register variable"); .Mem { base: "0u32", rank: 0u8, off: 0u32, ty: f.ty } }
+            }
+        }
+        .Index => {
+            let i = g.t.at(x.child).next
+            let a = x.child
+            // `2[p]` is `p[2]`
+            let at = g.type_of(a)
+            let k = g.y.at(at)
+            if k.shape == .Int || k.shape == .Bool { let s = a; a = i; i = s }
+            let ty = g.type_of(n)
+            let size = g.y.size(g.t, ty)
+            let base = g.pointer_place(a)
+            g.moved(move base, i, size, ty, false)
+        }
+        .Unary => {
+            let op = g.t.raw(x.val)
+            if op == b"*" {
+                let ty = g.type_of(n)
+                let base = g.pointer_place(x.child)
+                return match base { .Mem { base, rank, off, .. } => .Mem { base: base.clone(), rank, off, ty }, _ => .Mem { base: "0u32", rank: 0u8, off: 0u32, ty } }
+            }
+            if op == b"__extension__" { return g.place(x.child) }
+            let e = g.value(n)
+            let ty = g.type_of(n)
+            .Mem { base: e.typed_addr(), rank: e.rank, off: 0u32, ty }
+        }
+        .Str => { let ty = g.type_of(n); let e = g.text_address(n); .Mem { base: e.s.clone(), rank: e.rank, off: 0u32, ty } }
+        .Predefined => { let ty = g.type_of(n); let s = g.own_name(n); let e = g.pooled(s); .Mem { base: e.s.clone(), rank: e.rank, off: 0u32, ty } }
+        .Compound2 => {
+            let ty = g.type_of(n)
+            let at = g.temp_mem(ty)
+            let fill = g.init_text(at.clone(), 0u32, ty, x.child)
+            .Mem { base: "{ $fill; $at }", rank: 0u8, off: 0u32, ty }
+        }
+        .Implicit | .Cast => {
+            let kind = g.t.raw(x.val)
+            if kind == b"NoOp" || kind == b"LValueBitCast" { let p = g.place(x.child); let ty = g.type_of(n); return p.as_type(ty) }
+            let e = g.value(n)
+            let ty = g.type_of(n)
+            .Mem { base: e.typed_addr(), rank: e.rank, off: 0u32, ty }
+        }
+        _ => {
+            let e = g.value(n)
+            let ty = g.type_of(n)
+            .Mem { base: e.typed_addr(), rank: e.rank, off: 0u32, ty }
+        }
+    }
+}
+
+fn Place.as_type(p: Place, ty: u32) -> Place {
+    match p {
+        .Var { name, .. } => .Var { name: name.clone(), ty }
+        .Mem { base, rank, off, .. } => .Mem { base: base.clone(), rank, off, ty }
+        .Bits { base, rank, off, bit, width, .. } => .Bits { base: base.clone(), rank, off, ty, bit, width }
+    }
+}
+
+fn E.typed_addr(e: E) -> str { if e.lit { "${e.s}u32" } else { e.s.clone() } }
+
+/// The place that a pointer expression points at, keeping constant offsets apart.
+priv fn G.pointer_place(mut g: G, n: u32) -> Place {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind == .Implicit || x.kind == .Cast {
+        let kind = g.t.raw(x.val)
+        if kind == b"ArrayToPointerDecay" { return g.place(x.child) }
+        if kind == b"BitCast" || kind == b"NoOp" { return g.pointer_place(x.child) }
+    }
+    if x.kind == .Unary && g.t.raw(x.val) == b"&" { return g.place(x.child) }
+    if x.kind == .Binary {
+        let op = g.t.text(x.val)
+        if op == "+" || op == "-" {
+            let l = x.child
+            let r = g.t.at(l).next
+            let lt = g.type_of(l)
+            let ls = g.y.at(lt)
+            let ty = g.type_of(k)
+            if g.y.at(ty).shape == .Ptr {
+                let of = g.y.at(ty).of
+                let size = g.y.size(g.t, of)
+                let (p, i) = if ls.shape == .Ptr { (l, r) } else { (r, l) }
+                let base = g.pointer_place(p)
+                return g.moved(move base, i, size, of, op == "-")
+            }
+        }
+    }
+    let e = g.value(n)
+    .Mem { base: e.typed_addr(), rank: e.rank, off: 0u32, ty: T_U8 }
+}
+
+/// A place `i` steps of `size` bytes further on.
+priv fn G.moved(mut g: G, move p: Place, i: u32, size: u32, ty: u32, back: bool) -> Place {
+    match p {
+        .Mem { base, rank, off, .. } => {
+            let k = g.constant(i)
+            if k is .Some(v) {
+                let d = (if back { 0i64.wrapping_sub(v) } else { v }).wrapping_mul(size.to_i64()).to_i32().to_i64()
+                if d >= 0i64 || off.to_i64() + d >= 0i64 { return .Mem { base: base.clone(), rank, off: (off.to_i64() + d).to_u32(), ty } }
+                let a = address(base, rank, off)
+                let m = 0i64 - d
+                return .Mem { base: "${a.within(3u8)} - $m", rank: 3u8, off: 0u32, ty }
+            }
+            let step = g.steps(i, size)
+            let sign: str = if back { "-" } else { "+" }
+            if back { let a = address(base, rank, off); return .Mem { base: "${a.within(3u8)} $sign ${step.within(2u8)}", rank: 3u8, off: 0u32, ty } }
+            let b = if rank <= 3u8 { base.clone() } else { "($base)" }
+            .Mem { base: "$b $sign ${step.within(2u8)}", rank: 3u8, off, ty }
+        }
+        _ => { g.trouble(i, "index of a register variable"); .Mem { base: "0u32", rank: 0u8, off: 0u32, ty } }
+    }
+}
+
+priv fn G.steps(mut g: G, i: u32, size: u32) -> E {
+    let e = g.value(i)
+    let u = g.convert(e, T_U32)
+    if size == 1u32 { return move u }
+    ranked("${u.within(2u8)} * $size", 2u8, T_U32)
+}
+
+fn G.temp_mem(mut g: G, ty: u32) -> str {
+    let size = g.y.size(g.t, ty)
+    let align = g.y.alignment(g.t, ty)
+    g.frame = round_up(g.frame, align)
+    let off = g.frame
+    g.frame += size
+    g.has_frame = true
+    if off == 0u32 { "fp" } else { "(fp + $off)" }
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+/// `e` as another scalar type.
+pub fn G.convert(mut g: G, e: E, to: u32) -> E {
+    let a = g.y.at(e.ty)
+    let b = g.y.at(to)
+    if b.shape == .Void || b.shape == .Rec || b.shape == .Arr || b.shape == .Bad || a.shape == .Rec || a.shape == .Arr { return E { s: e.s.clone(), rank: e.rank, lit: e.lit, ty: to, cv: .None } }
+    let from_name = g.y.blood(e.ty)
+    let to_name = g.y.blood(to)
+    if from_name == to_name { return E { s: e.s.clone(), rank: e.rank, lit: e.lit, ty: to, cv: e.cv } }
+    if b.shape == .Bool {
+        if e.lit { return atom(if e.s == "0" { "false" } else { "true" }, T_BOOL) }
+        let zero: str = if a.shape == .Float { "0.0" } else { "0" }
+        return ranked("${if is_float_text(e.s) { e.typed(g.y) } else { e.within(7u8) }} != $zero", 8u8, T_BOOL)
+    }
+    if a.shape == .Bool {
+        if e.s == "true" { return g.lit(1i64, to) }
+        if e.s == "false" { return g.lit(0i64, to) }
+        let i = "rt.int(${e.s})"
+        return atom(if to_name == "i32" { i } else { "$i.to_$to_name()" }, to)
+    }
+    if e.lit && a.shape != .Float && b.shape != .Float { return g.lit(number_in(std.bytes.of_str(e.s)), to) }
+    if e.lit && a.shape != .Float { return atom("${e.s}.0", to) }
+    let t = if e.lit { "${e.s}$from_name" } else if a.shape == .Float { with_type(e.s, from_name) } else { e.s.clone() }
+    if e.rank > 0u8 { t = "($t)" }
+    // C's way from floating to a small integer leads through one of 32 bits: what is too large is cut, not limited
+    if a.shape == .Float && b.shape == .Int && b.size < 4u32 { return atom("$t.to_${if b.signed { "i32" } else { "u32" }}().to_$to_name()", to) }
+    let cv: Option<i64> = if b.shape == .Int { if e.cv is .Some(v) { .Some(wrap_to(v, b.size, b.signed)) } else { .None } } else { .None }
+    E { s: "$t.to_$to_name()", rank: 0u8, lit: false, ty: to, cv }
+}
+
+/// A sum of floating literals has no type of its own: `0.25 * 16384.0` becomes `0.25f64 * 16384.0`.
+priv fn with_type(s: str, name: str) -> str {
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0u64
+    while from < b.len() && (b[from] < '0' || b[from] > '9') { from += 1u64 }
+    let end = from
+    while end < b.len() && (b[end] >= '0' && b[end] <= '9' || b[end] == '.' || b[end] == 'e' || (b[end] == '-' || b[end] == '+') && b[end - 1u64] == 'e') { end += 1u64 }
+    if end == from { return s.clone() }
+    for ch in b { if ch >= 'a' && ch <= 'z' && ch != 'e' || ch >= 'A' && ch <= 'Z' { return s.clone() } }
+    "${s[0u64..end]}$name${s[end..s.len()]}"
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+/// Whether the C type of an expression is an integer that a comparison made.
+priv fn G.is_test(g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    match x.kind {
+        .Paren | .Const => g.is_test(x.child)
+        .Unary => { let op = g.t.raw(x.val); op == b"!" || (op == b"__extension__" && g.is_test(x.child)) }
+        .Binary => { let op = g.t.raw(x.val); op == b"&&" || op == b"||" || op == b"==" || op == b"!=" || op == b"<" || op == b">" || op == b"<=" || op == b">=" }
+        .Implicit | .Cast => { let k = g.t.raw(x.val); (k == b"IntegralCast" || k == b"IntegralToBoolean" || k == b"BooleanToSignedIntegral") && g.is_test(x.child) }
+        _ => false
+    }
+}
+
+/// An expression used as a condition.
+pub fn G.cond(mut g: G, n: u32) -> E {
+    let x = g.t.at(n)
+    if x.kind == .Paren || x.kind == .Const { if g.constant(n) is .None { return g.cond(x.child) } }
+    let k = g.constant(n)
+    if k is .Some(v) { return atom(if v != 0i64 { "true" } else { "false" }, T_BOOL) }
+    if x.kind == .Unary {
+        let op = g.t.raw(x.val)
+        if op == b"!" { return g.negated(x.child) }
+        if op == b"__extension__" { return g.cond(x.child) }
+    }
+    if x.kind == .Binary {
+        let op = g.t.text(x.val)
+        let l = x.child
+        let r = g.t.at(l).next
+        if op == "&&" || op == "||" {
+            let a = g.cond(l)
+            let b = g.cond(r)
+            let rank: u8 = if op == "&&" { 9u8 } else { 10u8 }
+            // `&&` inside `||` keeps its parentheses, as people write it
+            let keep: u8 = if op == "&&" { 9u8 } else { 8u8 }
+            let left = if a.rank == rank { a.s.clone() } else { a.within(keep) }
+            return ranked("$left $op ${b.within(8u8)}", rank, T_BOOL)
+        }
+        if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" { return g.compare(op, l, r) }
+        if op == "," { let first = g.effect_line(l); let b = g.cond(r); return atom("{ $first; ${b.s} }", T_BOOL) }
+    }
+    if x.kind == .Implicit || x.kind == .Cast {
+        let kind = g.t.raw(x.val)
+        if (kind == b"IntegralCast" || kind == b"IntegralToBoolean") && g.is_test(x.child) { return g.cond(x.child) }
+        if kind == b"IntegralToBoolean" || kind == b"PointerToBoolean" { return g.cond(x.child) }
+        if kind == b"IntegralCast" || kind == b"BooleanToSignedIntegral" {
+            let ct = g.type_of(x.child)
+            let cs = g.y.at(ct)
+            let mt = g.type_of(n)
+            // widening does not change whether it is zero
+            if cs.shape == .Bool || cs.size <= g.y.at(mt).size { return g.cond(x.child) }
+        }
+    }
+    if x.kind == .Call && g.callee(n) == "__builtin_expect" { let a = g.t.at(x.child).next; if g.effect(g.t.at(a).next).is_empty() { return g.cond(a) } }
+    let e = g.value(n)
+    g.convert(e, T_BOOL)
+}
+
+priv fn G.negated(mut g: G, n: u32) -> E {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind == .Binary {
+        let op = g.t.raw(x.val)
+        let l = x.child
+        let r = g.t.at(l).next
+        if op == b"==" { return g.compare("!=", l, r) }
+        if op == b"!=" { return g.compare("==", l, r) }
+    }
+    if x.kind == .Unary && g.t.raw(x.val) == b"!" { return g.cond(x.child) }
+    let e = g.cond(n)
+    // `x != 0` turns into `x == 0`
+    if e.rank == 8u8 && e.s.ends_with(" != 0") && !e.s.contains(" && ") { let cut = e.s.len() - 5u64; return ranked("${e.s[0u64..cut].clone()} == 0", 8u8, T_BOOL) }
+    if e.s == "true" { return atom("false", T_BOOL) }
+    if e.s == "false" { return atom("true", T_BOOL) }
+    ranked("!${e.within(0u8)}", 1u8, T_BOOL)
+}
+
+priv fn G.compare(mut g: G, op: str, l: u32, r: u32) -> E {
+    let a = g.value(l)
+    let b = g.value(r)
+    let at = g.type_of(l)
+    let bt = g.type_of(r)
+    // both sides have the same type after C's conversions, but for pointers and NULL
+    let b = if g.y.blood(at) != g.y.blood(bt) && !(b.lit) { g.convert(b, at) } else { move b }
+    if g.y.at(at).shape == .Bool && (b.s == "true" || b.s == "false") {
+        let same = (op == "==") == (b.s == "true")
+        return if same { a.as_bool() } else { ranked("!${a.within(0u8)}", 1u8, T_BOOL) }
+    }
+    if (a.lit || is_float_text(a.s)) && (b.lit || is_float_text(b.s)) { return ranked("${a.typed(g.y)} $op ${b.s}", 8u8, T_BOOL) }
+    // `(x) < y` would read as a type argument
+    ranked("${a.within(3u8)} $op ${b.within(3u8)}", 8u8, T_BOOL)
+}
+
+fn E.as_bool(e: E) -> E { E { s: e.s.clone(), rank: e.rank, lit: false, ty: T_BOOL, cv: .None } }
+
+fn G.chosen(g: G, n: u32) -> u32 {
+    let x = g.t.at(n)
+    if x.kind != .Generic { return x.child }
+    // the controlling expression comes first, then the associations: the selected one is marked
+    let k = x.child
+    while k != 0u32 {
+        if (g.t.at(k).kind == .Null || g.t.at(k).kind == .Other) && g.t.at(k).has(F_ELSE) { return g.last_child(k) }
+        k = g.t.at(k).next
+    }
+    x.child
+}
+
+/// The value of an expression, with its C type.
+pub fn G.value(mut g: G, n: u32) -> E {
+    let x = g.t.at(n)
+    let ty = g.type_of(n)
+    if x.kind != .Str && x.kind != .Ref || x.to_kind == .EnumConst {
+        let k = g.constant(n)
+        if k is .Some(v) { return g.constant_text(n, v, ty) }
+    }
+    match x.kind {
+        .Paren | .Const | .Generic => g.value(g.chosen(n))
+        .Opaque => if x.child != 0u32 { g.value(x.child) } else { g.trouble(n, "opaque value"); atom("0", ty) }
+        .Float => atom(float_text(g.t.text(x.val)), ty)
+        .Str | .Predefined | .Compound2 | .Ref | .Member | .Index => { let p = g.place(n); if x.kind == .Ref || x.kind == .Member || x.kind == .Index { g.load(p) } else { let a = g.place_addr(p); E { ty, ..a } } }
+        .Implicit | .Cast => g.cast(n, ty)
+        .Unary => g.unary(n, ty)
+        .Binary => g.binary(n, ty)
+        .Assign => { let (line, back) = g.assign(n, true); let _ = line; E { ty, ..back } }
+        .Cond => {
+            let yes = g.t.at(x.child).next
+            let no = g.t.at(yes).next
+            if g.constant(x.child) is .Some(v) { let e = g.value(if v != 0i64 { yes } else { no }); return g.convert(e, ty) }
+            let q = g.cond(x.child)
+            if g.y.at(ty).shape == .Void { let a = g.effect_line(yes); let b = g.effect_line(no); return ranked("if ${q.s} { $a } else { $b }", 11u8, ty) }
+            let a = g.value(yes)
+            let b = g.value(no)
+            let a = g.convert(a, ty)
+            let b = g.convert(b, ty)
+            let at = a.typed(g.y)
+            ranked("if ${q.s} { $at } else { ${b.s} }", 11u8, ty)
+        }
+        .BinCond => {
+            // a ?: b
+            let common = x.child
+            let kids: Vec<u32> = []
+            let k = common
+            while k != 0u32 { kids.push(k); k = g.t.at(k).next }
+            let last = kids[kids.len() - 1u64]
+            let a = g.value(common)
+            let v = g.fresh()
+            let is_true = if g.y.at(a.ty).shape == .Bool { v.clone() } else { "$v != 0" }
+            let kept = g.convert(atom(v.clone(), a.ty), ty)
+            let b = g.value(last)
+            let b = g.convert(b, ty)
+            atom("{ let $v = ${a.typed(g.y)}; if $is_true { ${kept.s} } else { ${b.s} } }", ty)
+        }
+        .Call => g.call(n, ty)
+        .SizeOf => {
+            let what = if x.ty2.len > 0u32 { g.t.text(x.ty2) } else { g.t.text(g.t.at(x.child).ty) }
+            if !what.ends_with("[0]") { g.trouble(n, "size of a variable array") }
+            g.lit(0i64, ty)
+        }
+        .StmtExpr => g.statement_value(n, ty)
+        .VaArg => {
+            // the list is a variable that moves on by one slot
+            let p = g.place(g.past_decay(x.child))
+            let at = g.load(p)
+            let v = g.fresh()
+            let step = g.store(p, ranked("$v + 8", 3u8, T_U32))
+            let got = g.y.blood(ty)
+            let q = g.y.at(ty)
+            let slot = if q.shape == .Rec { "c.u32($v)" } else if q.shape == .Float { if q.size == 4u32 { "c.f64($v).to_f32()" } else { "c.f64($v)" } } else { "c.$got($v)" }
+            atom("{ let $v = ${at.s}; $step; $slot }", ty)
+        }
+        .NullPtr => atom("0", ty)
+        .Atomic => g.atomic(n, ty)
+        .OffsetOf => { let v = g.offset_of(n); g.lit(v, ty) }
+        _ => { let kind = x.kind; g.trouble(n, "expression of kind ${kind_name(kind)}"); atom("0", ty) }
+    }
+}
+
+fn kind_name(k: K) -> str { match k { .InitList => "initializer", .AddrLabel => "address of a label", .Choose => "choose", .Null => "nothing", .TypeNode => "type", _ => "other" } }
+
+fn G.past_decay(g: G, n: u32) -> u32 {
+    let k = n
+    while true {
+        let x = g.t.at(k)
+        if x.kind == .Implicit || x.kind == .Paren { k = x.child; continue }
+        break
+    }
+    k
+}
+
+/// Clang's JSON does not say what `offsetof` names, so it is read from the source text.
+pub fn G.offset_of(mut g: G, n: u32) -> i64 {
+    let x = g.t.at(n)
+    let path = g.t.files[x.file.to_u64()].clone()
+    let text = ""
+    let src = g.sources.get_view(path)
+    if src is .Some(s) {
+        let a = x.at.to_u64()
+        let b = x.end.to_u64() + x.end_len.to_u64()
+        if b <= s.len() && a < b { text = std.text.from_utf8_lossy(s.view_of()[a..b]) }
+    }
+    // offsetof(TYPE, member.member)
+    let open = text.find("(") catch { NotFound => { g.trouble(n, "offsetof"); return 0i64 } }
+    let comma = text.find(",") catch { NotFound => { g.trouble(n, "offsetof"); return 0i64 } }
+    let tname = text[open + 1u64..comma].trim()
+    let rest = text[comma + 1u64..text.len()].clone()
+    let ty = g.y.read(tname)
+    let off: u32 = 0u32
+    let word = ""
+    for ch in std.bytes.of_str(rest) {
+        if is_word(ch) { word.push_byte(ch); continue }
+        if !word.is_empty() {
+            let q = g.y.at(ty)
+            let found = false
+            if q.shape == .Rec {
+                let _ = g.y.size(g.t, ty)
+                let m = g.find_member(q.of, word)
+                if m is .Some(f) { off += f.off; ty = f.ty; found = true }
+            }
+            if !found { g.trouble(n, "offsetof $text"); return 0i64 }
+            word = ""
+        }
+        if ch == ')' { break }
+    }
+    off.to_i64()
+}
+
+/// A member by name, also inside unnamed structs and unions.
+fn G.find_member(mut g: G, rec: u32, name: str) -> Option<Member> {
+    let count = g.y.recs[rec.to_u64()].members.len()
+    for i in 0u64..count {
+        let m = g.y.recs[rec.to_u64()].members[i]
+        if m.anon {
+            let q = g.y.at(m.ty)
+            if q.shape == .Rec {
+                let _ = g.y.size(g.t, m.ty)
+                let f = g.find_member(q.of, name)
+                if f is .Some(v) { return .Some(Member { off: v.off + m.off, ..v }) }
+            }
+        } else if g.t.text(m.name) == name { return .Some(m) }
+    }
+    .None
+}
+
+/// Clang writes `1.0E+3`, `0.5`, `100`.
+fn float_text(s: str) -> str {
+    let low = s.replace("E", "e").replace("e+", "e")
+    if low.contains(".") || low.contains("e") {
+        if low.contains("e") && !low.contains(".") { return low.replace("e", ".0e") }
+        return low
+    }
+    "$low.0"
+}
+
+priv fn G.cast(mut g: G, n: u32, ty: u32) -> E {
+    let x = g.t.at(n)
+    let kind = g.t.raw(x.val)
+    let ch = x.child
+    if kind == b"LValueToRValue" { let p = g.place(ch); let e = g.load(p); return if g.y.is_scalar(ty) { move e } else { E { ty, ..e } } }
+    if kind == b"ArrayToPointerDecay" { let p = g.place(ch); let a = g.place_addr(p); return E { ty, ..a } }
+    if kind == b"FunctionToPointerDecay" || kind == b"BuiltinFnToFnPtr" { let p = g.place(ch); let a = g.place_addr(p); return E { ty, ..a } }
+    if kind == b"IntegralToBoolean" || kind == b"PointerToBoolean" || kind == b"FloatingToBoolean" { return g.cond(ch) }
+    if kind == b"ToVoid" { let s = g.effect_line(ch); return ranked(move s, 11u8, ty) }
+    if kind == b"NullToPointer" { return E { s: "0", rank: 0u8, lit: true, ty, cv: .Some(0i64) } }
+    if g.is_test(ch) && g.y.at(ty).shape != .Bool { let e = g.cond(ch); return g.convert(e, ty) }
+    let to_union = kind == b"ToUnion"
+    let is_int_cast = kind == b"IntegralCast"
+    if is_int_cast {
+        let q = g.y.at(ty)
+        if q.shape == .Int && q.size == 2u32 && !q.signed {
+            let bch = g.bare(ch)
+            if g.t.at(bch).kind == .Binary && g.t.raw(g.t.at(bch).val) == b"|" {
+                if g.byte_order_load(bch, ty) is .Some(bo) { return move bo }
+            }
+        }
+    }
+    let e = g.value(ch)
+    if to_union {
+        // `(union u) x`: every member begins where the union does
+        let at = g.temp_mem(ty)
+        let line = g.store(.Mem { base: at.clone(), rank: 0u8, off: 0u32, ty: g.type_of(ch) }, e)
+        return atom("{ $line; $at }", ty)
+    }
+    g.convert(e, ty)
+}
+
+priv fn G.unary(mut g: G, n: u32, ty: u32) -> E {
+    let x = g.t.at(n)
+    let op = g.t.text(x.val)
+    let ch = x.child
+    match op {
+        "&" => {
+            let p = g.place(ch)
+            let a = g.place_addr(p)
+            E { ty, ..a }
+        }
+        "*" => { let p = g.place(n); g.load(p) }
+        "!" => { let e = g.negated(ch); g.convert(e, ty) }
+        "-" => {
+            let e = g.value(ch)
+            if g.y.at(ty).shape == .Int && !g.y.at(ty).signed { return ranked("0 - ${e.within(2u8)}", 3u8, ty) }
+            // two signs before a number cancel out
+            if is_float_text(e.s) && e.s.starts_with("-") { return atom(e.s[1u64..e.s.len()].clone(), ty) }
+            let t = if e.lit { e.typed(g.y) } else { e.within(0u8) }
+            ranked("-$t", 1u8, ty)
+        }
+        "+" | "__extension__" => g.value(ch)
+        "~" => { let e = g.value(ch); let t = if e.lit { e.typed(g.y) } else { e.within(0u8) }; ranked("~$t", 1u8, ty) }
+        "++" | "--" => {
+            let p = g.place(ch)
+            let (first, p) = g.once(p)
+            let line = g.bumped(p, op == "++")
+            let now = g.load(p)
+            if x.has(F_POSTFIX) { let v = g.fresh(); atom("{ ${first}let $v = ${now.s}; $line; $v }", ty) } else { atom("{ $first$line; ${now.s} }", ty) }
+        }
+        _ => { g.trouble(n, "operator $op"); atom("0", ty) }
+    }
+}
+
+/// `x += 1` for a place of any kind.
+fn G.bumped(mut g: G, p: Place, up: bool) -> str {
+    let ty = p.type_of()
+    let q = g.y.at(ty)
+    let by: u32 = if q.shape == .Ptr { g.y.size(g.t, q.of) } else { 1u32 }
+    let one = if q.shape == .Float { "$by.0" } else { "$by" }
+    let sign: str = if up { "+" } else { "-" }
+    let now = g.load(p)
+    if q.shape == .Bool { return g.store(p, atom(if up { "true" } else { "!${now.within(0u8)}" }, ty)) }
+    if p is .Var { name, .. } { return "$name $sign= $one" }
+    g.store(p, ranked("${now.within(3u8)} $sign $one", 3u8, ty))
+}
+
+priv fn G.binary(mut g: G, n: u32, ty: u32) -> E {
+    let x = g.t.at(n)
+    let op = g.t.text(x.val)
+    let l = x.child
+    let r = g.t.at(l).next
+    if op == "=" { let (_, back) = g.assign(n, true); return E { ty, ..back } }
+    if op == "," { let a = g.effect_line(l); let b = g.value(r); return E { s: "{ $a; ${b.typed(g.y)} }", rank: 0u8, lit: false, ty, cv: .None } }
+    if g.is_test(n) { let e = g.cond(n); return g.convert(e, ty) }
+    if op == "|" && g.y.at(ty).shape == .Int {
+        if g.byte_order_load(n, ty) is .Some(bo) { return move bo }
+    }
+    let lt = g.type_of(l)
+    let rt = g.type_of(r)
+    let lq = g.y.at(lt)
+    let rq = g.y.at(rt)
+    if g.y.at(ty).shape == .Ptr { let p = g.pointer_place(n); let a = g.place_addr(p); return E { ty, ..a } }
+    if lq.shape == .Ptr && rq.shape == .Ptr && op == "-" {
+        let a = g.value(l)
+        let b = g.value(r)
+        let size = g.y.size(g.t, lq.of)
+        let d = "(${a.within(3u8)} - ${b.within(2u8)}).to_i32()"
+        return if size <= 1u32 { atom(move d, ty) } else { ranked("$d / $size", 2u8, ty) }
+    }
+    let a = g.value(l)
+    let b = g.value(r)
+    g.math(op, a, b, ty)
+}
+
+/// `a op b` in type `ty`, both sides being of it already (a shift's right side may differ).
+fn G.math(mut g: G, op: str, a: E, b: E, ty: u32) -> E {
+    let q = g.y.at(ty)
+    if is_float_text(a.s) && is_float_text(b.s) { return ranked("${a.typed(g.y)} $op ${b.s}", if op == "*" || op == "/" { 2u8 } else { 3u8 }, ty) }
+    if op == "/" || op == "%" {
+        if q.shape == .Int {
+            let known_ok = false
+            if b.cv is .Some(raw_v) {
+                let bv = wrap_to(raw_v, q.size, q.signed)
+                if q.signed && bv == -1i64 {
+                    if op == "/" {
+                        let lhs = if a.lit { if a.rank > 0u8 { "(${a.typed(g.y)})" } else { a.typed(g.y) } } else { a.within(2u8) }
+                        return ranked("0 - $lhs", 3u8, ty)
+                    }
+                    if acts(a.s) { return atom("{ let _ = ${a.typed(g.y)}; 0 }", ty) }
+                    return g.lit(0i64, ty)
+                }
+                if bv != 0i64 { known_ok = true }
+            }
+            if !known_ok {
+                // C on this machine gives 0 (and the left side for %) where Blood would stop
+                let f = if op == "/" { "div" } else { "rem" }
+                return atom("rt.${f}_${g.y.blood(ty)}(${a.s}, ${b.s})", ty)
+            }
+        }
+    }
+    let rank: u8 = match op { "*" | "/" | "%" => 2u8, "+" | "-" => 3u8, "<<" | ">>" => 4u8, "&" => 5u8, "^" => 6u8, _ => 7u8 }
+    let b = if op == "<<" || op == ">>" { g.convert(b, ty) } else if b.lit || a.lit || g.y.blood(a.ty) == g.y.blood(b.ty) { E { s: b.s.clone(), rank: b.rank, lit: b.lit, ty: b.ty, cv: b.cv } } else { g.convert(b, ty) }
+    let left = if a.lit { if b.lit || op == "<<" || op == ">>" { a.typed(g.y) } else { a.s.clone() } } else if a.rank == rank && op != "%" && op != "/" { a.s.clone() } else if rank >= 4u8 { a.within(1u8) } else { a.within(rank) }
+    let right = if rank >= 4u8 { b.within(1u8) } else { b.within(rank - 1u8) }
+    if a.lit && a.rank > 0u8 { left = "($left)" }
+    if b.lit && b.rank > 0u8 { right = "($right)" }
+    ranked("$left $op $right", rank, ty)
+}
+
+// ---------------------------------------------------------------------------
+// Byte-order load peephole (pntohu* / pletohu* and inline byte reconstruction)
+// ---------------------------------------------------------------------------
+
+priv fn G.is_pure_addr_expr(g: G, n: u32) -> bool {
+    if n == 0u32 { return true }
+    let x = g.t.at(n)
+    match x.kind {
+        .Ref | .Int | .Char | .NullPtr | .Str => true
+        .Paren | .Const | .Implicit | .Cast | .Member => g.is_pure_addr_expr(x.child)
+        .Index => g.is_pure_addr_expr(x.child) && g.is_pure_addr_expr(g.t.at(x.child).next)
+        .Unary => {
+            let op = g.t.raw(x.val)
+            (op == b"*" || op == b"&" || op == b"+" || op == b"-" || op == b"~" || op == b"__extension__") && g.is_pure_addr_expr(x.child)
+        }
+        .Binary => {
+            let op = g.t.raw(x.val)
+            op != b"=" && op != b"," && g.is_pure_addr_expr(x.child) && g.is_pure_addr_expr(g.t.at(x.child).next)
+        }
+        _ => false
+    }
+}
+
+priv fn G.collect_or_terms(g: G, n: u32, mut out: Vec<u32>) -> bool {
+    let k = g.bare(n)
+    let x = g.t.at(k)
+    if x.kind == .Binary && g.t.raw(x.val) == b"|" {
+        let l = x.child
+        let r = g.t.at(l).next
+        return g.collect_or_terms(l, mut out) && g.collect_or_terms(r, mut out)
+    }
+    if out.len() >= 8u64 { return false }
+    out.push(k)
+    true
+}
+
+/// Extracts `(lval_node, shift_bits)` from one term of a byte-order OR chain.
+priv fn G.extract_byte_term(mut g: G, n: u32, outer_ty: u32) -> Option<(u32, i64)> {
+    let cur = g.bare(n)
+    let outer_bits = (g.y.at(outer_ty).size * 8u32).to_i64()
+    // Track minimum signed width unwrapped above `<<` so we never miss a sign extension.
+    let min_signed_bits: i64 = 1000i64
+    while true {
+        let x = g.t.at(cur)
+        if x.kind == .Implicit || x.kind == .Cast {
+            let kd = g.t.raw(x.val)
+            if kd == b"NoOp" { cur = g.bare(x.child); continue }
+            if kd == b"IntegralCast" {
+                let st = g.type_of(x.child)
+                let sq = g.y.at(st)
+                if sq.shape != .Int { return .None }
+                let sbits = (sq.size * 8u32).to_i64()
+                let dt = g.type_of(cur)
+                let dq = g.y.at(dt)
+                if dq.shape != .Int { return .None }
+                let dbits = (dq.size * 8u32).to_i64()
+                if dbits < sbits { return .None }
+                if sq.signed && dbits > sbits && sbits < min_signed_bits { min_signed_bits = sbits }
+                cur = g.bare(x.child)
+                continue
+            }
+        }
+        break
+    }
+    let shift: i64 = 0i64
+    let x = g.t.at(cur)
+    if x.kind == .Binary && g.t.raw(x.val) == b"<<" {
+        let l = x.child
+        let r = g.t.at(l).next
+        let sv = g.constant(r)
+        if sv is .Some(sh) {
+            if sh < 0i64 || sh > 56i64 || sh % 8i64 != 0i64 { return .None }
+            let bt = g.type_of(cur)
+            let bq = g.y.at(bt)
+            if bq.shape != .Int { return .None }
+            let bbits = (bq.size * 8u32).to_i64()
+            if sh + 8i64 > bbits || sh + 8i64 > outer_bits { return .None }
+            if sh + 8i64 >= min_signed_bits { return .None }
+            shift = sh
+            cur = g.bare(l)
+        } else { return .None }
+    } else {
+        if 8i64 > outer_bits || 8i64 >= min_signed_bits { return .None }
+    }
+    // Now unwrap widening casts down to an unsigned 1-byte LValueToRValue load.
+    while true {
+        let y = g.t.at(cur)
+        if y.kind == .Implicit || y.kind == .Cast {
+            let kd = g.t.raw(y.val)
+            if kd == b"LValueToRValue" {
+                let lt = g.type_of(cur)
+                let lq = g.y.at(lt)
+                if lq.shape != .Int || lq.size != 1u32 || lq.signed { return .None }
+                let lval = g.bare(y.child)
+                let lx = g.t.at(lval)
+                if lx.kind != .Index && !(lx.kind == .Unary && g.t.raw(lx.val) == b"*") { return .None }
+                if !g.is_pure_addr_expr(lval) { return .None }
+                return .Some((lval, shift))
+            }
+            if kd == b"NoOp" { cur = g.bare(y.child); continue }
+            if kd == b"IntegralCast" {
+                let dt = g.type_of(cur)
+                let dq = g.y.at(dt)
+                // Casting u8 to signed i8 would sign-extend; any wider type preserves 0..255.
+                if dq.shape != .Int || (dq.size == 1u32 && dq.signed) { return .None }
+                cur = g.bare(y.child)
+                continue
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits a pure byte lvalue into `(base_str, rank, byte_offset)` handling both `p[k]` and `p[idx + k]`.
+priv fn G.byte_lval_addr(mut g: G, lval: u32) -> Option<(str, u8, i64)> {
+    let lx = g.t.at(lval)
+    if lx.kind == .Index {
+        let a = lx.child
+        let i = g.t.at(a).next
+        let at = g.type_of(a)
+        let ak = g.y.at(at)
+        if ak.shape == .Int || ak.shape == .Bool { let s = a; a = i; i = s }
+        if g.constant(i) is .None {
+            let bi = g.bare(i)
+            let ix = g.t.at(bi)
+            if ix.kind == .Binary {
+                let is_add = g.t.raw(ix.val) == b"+"
+                let is_sub = g.t.raw(ix.val) == b"-"
+                if is_add || is_sub {
+                    let il = ix.child
+                    let ir = g.t.at(il).next
+                    if g.constant(ir) is .Some(kv) {
+                        let base_pl = g.pointer_place(a)
+                        let moved = g.moved(move base_pl, il, 1u32, T_U8, false)
+                        if moved is .Mem { base, rank, off, .. } {
+                            let d = if is_sub { 0i64.wrapping_sub(kv) } else { kv }
+                            return .Some((base.clone(), rank, off.to_i64() + d))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pl = g.place(lval)
+    if pl is .Mem { base, rank, off, .. } { return .Some((base.clone(), rank, off.to_i64())) }
+    .None
+}
+
+/// Recognizes contiguous big-endian or little-endian byte reconstruction (`pntohu*`/`pletohu*` idioms)
+/// and emits a single fixed-width load (plus `rt.swap*` / mask / shift).
+priv fn G.byte_order_load(mut g: G, n: u32, ty: u32) -> Option<E> {
+    let terms: Vec<u32> = []
+    if !g.collect_or_terms(n, mut terms) { return .None }
+    let count = terms.len()
+    if count < 2u64 || count > 8u64 { return .None }
+    let q = g.y.at(ty)
+    if q.shape != .Int || (q.size.to_u64() < count && !(count == 3u64 && q.size >= 4u32) && !(count >= 5u64 && q.size >= 8u32)) { return .None }
+    let lvals: Vec<u32> = []
+    let shifts: Vec<i64> = []
+    for t in terms {
+        if g.extract_byte_term(t, ty) is .Some(pair) {
+            let (lv, sh) = pair
+            lvals.push(lv)
+            shifts.push(sh)
+        } else { return .None }
+    }
+    let base0 = ""
+    let rank0: u8 = 0u8
+    let offs: Vec<i64> = []
+    for i in 0u64..count {
+        if g.byte_lval_addr(lvals[i]) is .Some(info) {
+            let (b, r, o) = info
+            if i == 0u64 { base0 = move b; rank0 = r }
+            else if b != base0 { return .None }
+            offs.push(o)
+        } else { return .None }
+    }
+    let min_off = offs[0]
+    for i in 1u64..count { if offs[i] < min_off { min_off = offs[i] } }
+    if min_off < 0i64 || min_off > 0xffffffffi64 { return .None }
+    let seen: u32 = 0u32
+    let is_le = true
+    let is_be = true
+    let n_i64 = count.to_i64()
+    for i in 0u64..count {
+        let d = offs[i] - min_off
+        if d < 0i64 || d >= n_i64 { return .None }
+        let bit = 1u32 << d.to_u32()
+        if (seen & bit) != 0u32 { return .None }
+        seen = seen | bit
+        if shifts[i] != d * 8i64 { is_le = false }
+        if shifts[i] != (n_i64 - 1i64 - d) * 8i64 { is_be = false }
+    }
+    if !is_le && !is_be { return .None }
+    let addr = address(base0, rank0, min_off.to_u32()).s
+    let res = match count {
+        2u64 => if is_le { atom("c.u16($addr)", T_U16) } else { atom("rt.swap16(c.u16($addr))", T_U16) }
+        3u64 => if is_le { ranked("c.u32($addr) & 16777215u32", 5u8, T_U32) } else { ranked("rt.swap32(c.u32($addr)) >> 8u32", 4u8, T_U32) }
+        4u64 => if is_le { atom("c.u32($addr)", T_U32) } else { atom("rt.swap32(c.u32($addr))", T_U32) }
+        5u64 => if is_le { ranked("c.u64($addr) & 1099511627775u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 24u64", 4u8, T_U64) }
+        6u64 => if is_le { ranked("c.u64($addr) & 281474976710655u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 16u64", 4u8, T_U64) }
+        7u64 => if is_le { ranked("c.u64($addr) & 72057594037927935u64", 5u8, T_U64) } else { ranked("rt.swap64(c.u64($addr)) >> 8u64", 4u8, T_U64) }
+        _ => if is_le { atom("c.u64($addr)", T_U64) } else { atom("rt.swap64(c.u64($addr))", T_U64) }
+    }
+    .Some(g.convert(res, ty))
+}
+
+/// An assignment as a statement and, when `keep`, as a block with the value.
+pub fn G.assign(mut g: G, n: u32, keep: bool) -> (str, E) {
+    let x = g.t.at(n)
+    let op = g.t.text(x.val)
+    let l = x.child
+    let r = g.t.at(l).next
+    let lt = g.type_of(l)
+    let q = g.y.at(lt)
+    let p = g.place(l)
+    if op == "=" {
+        if q.shape == .Rec || q.shape == .Arr {
+            let e = g.value(r)
+            if !keep { return (g.store(p, e), atom("", lt)) }
+            let (first, p) = g.once(p)
+            let line = g.store(p, e)
+            let a = g.place_addr(p)
+            return ("", atom("{ $first$line; ${a.s} }", lt))
+        }
+        let e = g.value(r)
+        let e = g.convert(e, lt)
+        if p is .Var { name, .. } { return if keep { ("", atom("{ $name = ${e.s}; $name }", lt)) } else { (g.store(p, e), atom("", lt)) } }
+        // the right side comes first, as compilers have it: a call there may change where the left side is
+        let late = p.moves() && g.changes(e.s)
+        if !keep && !late { return (g.store(p, e), atom("", lt)) }
+        let first = ""
+        if late || !is_plain(e.s) {
+            let v = g.fresh()
+            first = "let $v: ${g.y.blood(lt)} = ${e.s}\x07"
+            e = atom(move v, lt)
+        }
+        if !keep { return ("$first${g.store(p, e)}", atom("", lt)) }
+        if p is .Bits { .. } {
+            // the value is what the field holds afterwards
+            let (second, p) = g.once(p)
+            let line = g.store(p, e)
+            let now = g.load(p)
+            return ("", atom("{ $first$second$line; ${now.s} }", lt))
+        }
+        return ("", atom("{ $first${g.store(p, e)}; ${e.typed(g.y)} }", lt))
+    }
+    // x op= y: calculated in the type that C's conversions give
+    let opl = op.len() - 1u64
+    let sign = op[0u64..opl].clone()
+    let e = g.value(r)
+    let first = ""
+    let late = if p is .Var { name, .. } { e.s.contains(";") && mentions_word(e.s, name) } else { g.changes(e.s) }
+    if late { let v = g.fresh(); first = "let $v: ${g.y.blood(e.ty)} = ${e.s}\x07"; e = atom(move v, e.ty) }
+    let (second, p) = g.once(p)
+    let line = ""
+    if q.shape == .Ptr {
+        let size = g.y.size(g.t, q.of)
+        let k = g.constant(r)
+        let step = if k is .Some(v) { let sv = (v * size.to_i64()).to_u32(); E { s: "$sv", rank: 0u8, lit: true, ty: T_U32, cv: .Some(sv.to_i64()) } } else { let u = g.convert(e, T_U32); if size == 1u32 { move u } else { ranked("${u.within(2u8)} * $size", 2u8, T_U32) } }
+        if p is .Var { name, .. } { line = "$name $sign= ${step.s}" } else { let now = g.load(p); line = g.store(p, ranked("${now.within(3u8)} $sign ${step.within(2u8)}", 3u8, lt)) }
+    } else {
+        let calc = if x.ty2.len > 0u32 { g.y.read(g.t.text(x.ty2)) } else { lt }
+        let shift = sign == "<<" || sign == ">>"
+        let narrow_ok = q.shape == .Int && g.y.at(calc).shape == .Int && (sign == "+" || sign == "-" || sign == "*" || sign == "&" || sign == "|" || sign == "^")
+        if p is .Var { name, .. } {
+            if narrow_ok || (g.y.blood(calc) == g.y.blood(lt) && sign != "/" && sign != "%") {
+                let v = g.convert(e, lt)
+                line = "$name $sign= ${v.s}"
+            }
+        }
+        if line.is_empty() {
+            let now = g.load(p)
+            let to = if narrow_ok { lt } else { calc }
+            let a = g.convert(now, to)
+            let b = if shift { E { s: e.s.clone(), rank: e.rank, lit: e.lit, ty: e.ty, cv: e.cv } } else { g.convert(e, to) }
+            let m = g.math(sign, a, b, to)
+            let v = g.convert(m, lt)
+            line = g.store(p, v)
+        }
+    }
+    if !keep { return ("$first$second$line", atom("", lt)) }
+    let now = g.load(p)
+    ("", atom("{ $first$second$line; ${now.s} }", lt))
+}
+
+// ---------------------------------------------------------------------------
+// Expressions for their effect
+// ---------------------------------------------------------------------------
+
+/// An expression as one line of statements, separated by `;`. Empty when it does nothing.
+pub fn G.effect(mut g: G, n: u32) -> str {
+    let x = g.t.at(n)
+    match x.kind {
+        .Paren | .Const | .Generic => g.effect(g.chosen(n))
+        .Implicit | .Cast => {
+            g.effect(x.child)
+        }
+        .Member => g.effect(x.child)
+        .Index => {
+            let a = g.effect(x.child)
+            let b = g.effect(g.t.at(x.child).next)
+            if a.is_empty() { move b } else if b.is_empty() { move a } else { "$a; $b" }
+        }
+        .Assign => { let (line, _) = g.assign(n, false); move line }
+        .Binary => {
+            let op = g.t.raw(x.val)
+            let l = x.child
+            let r = g.t.at(l).next
+            if op == b"=" { let (line, _) = g.assign(n, false); return move line }
+            if op == b"&&" || op == b"||" {
+                let q = if op == b"&&" { g.cond(l) } else { g.negated(l) }
+                let b = g.effect(r)
+                if b.is_empty() { return g.effect(l) }
+                return "if ${q.s} { $b }"
+            }
+            let a = g.effect(l)
+            let b = g.effect(r)
+            if a.is_empty() { move b } else if b.is_empty() { move a } else { "$a; $b" }
+        }
+        .Unary => {
+            let op = g.t.raw(x.val)
+            if op == b"++" || op == b"--" { let up = op == b"++"; let p = g.place(x.child); let (first, p) = g.once(p); let line = g.bumped(p, up); return "$first$line" }
+            g.effect(x.child)
+        }
+        .Cond => {
+            let yes = g.t.at(x.child).next
+            let no = g.t.at(yes).next
+            if g.constant(x.child) is .Some(v) { return g.effect(if v != 0i64 { yes } else { no }) }
+            let a = g.effect(yes)
+            let b = g.effect(no)
+            if a.is_empty() && b.is_empty() { return g.effect(x.child) }
+            if b.is_empty() { let q = g.cond(x.child); return "if ${q.s} { $a }" }
+            if a.is_empty() { let q = g.negated(x.child); return "if ${q.s} { $b }" }
+            let q = g.cond(x.child)
+            "if ${q.s} { $a } else { $b }"
+        }
+        .Call => {
+            let ty = g.type_of(n)
+            let e = g.call(n, ty)
+            // the mark becomes `let _ = ` where the call ends a block and would be its value
+            let s = if e.s == "()" || (g.y.at(ty).shape == .Void && !e.s.starts_with("c.call(")) { e.s.clone() } else { "\x02${e.s}" }
+            if is_fatal_call(g.callee(n)) { return "$s; ${g.terminal_return()}" }
+            s
+        }
+        .Ref | .Int | .Char | .Str | .Float | .SizeOf | .NullPtr | .ImplicitInit => ""
+        .StmtExpr => { let ty = g.type_of(n); let e = g.statement_value(n, ty); "let _ = ${e.s}" }
+        _ => { let e = g.value(n); "let _ = ${e.typed(g.y)}" }
+    }
+}
+
+/// Never empty.
+pub fn G.effect_line(mut g: G, n: u32) -> str { let s = g.effect(n); if s.is_empty() { "()" } else { move s } }
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+/// The name of the function that a call calls directly, or nothing.
+pub fn G.callee(g: G, n: u32) -> str {
+    let f = g.bare(g.t.at(n).child)
+    let x = g.t.at(f)
+    if x.kind == .Implicit && (g.t.raw(x.val) == b"FunctionToPointerDecay" || g.t.raw(x.val) == b"BuiltinFnToFnPtr") {
+        let r = g.t.at(g.bare(x.child))
+        if r.kind == .Ref && r.to_kind == .Function { return g.t.text(r.name) }
+        if r.kind == .Unary && g.t.raw(r.val) == b"*" { return "" }
+    }
+    ""
+}
+
+/// An argument as a 64-bit slot.
+fn G.slot(mut g: G, n: u32) -> str {
+    let e = g.value(n)
+    let q = g.y.at(e.ty)
+    if q.shape == .Float {
+        let d = g.convert(e, T_F64)
+        return "std.f64.to_bits(${d.s})"
+    }
+    if q.shape == .Bool { return "rt.int(${e.s}).to_u64()" }
+    if e.lit { if e.rank == 0u8 { return "${e.s}u64" } ; return "(${e.typed(g.y)}).to_u64()" }
+    if g.y.blood(e.ty) == "u64" { return e.s.clone() }
+    "${e.within(0u8)}.to_u64()"
+}
+
+priv fn G.call(mut g: G, n: u32, ty: u32) -> E {
+    let x = g.t.at(n)
+    let name = g.callee(n)
+    let args: Vec<u32> = []
+    let k = g.t.at(x.child).next
+    while k != 0u32 { args.push(k); k = g.t.at(k).next }
+    if name.starts_with("__builtin_") || name.starts_with("__c11_") || name.starts_with("__atomic_") || name.starts_with("__sync_") || name.starts_with("__port_") || name == "alloca" {
+        let b = g.builtin(n, name, args, ty)
+        if b is .Some(e) { return move e }
+        // __builtin_memcpy is memcpy, and so on
+        if name.starts_with("__builtin_") {
+            let base = name[10u64..name.len()].clone()
+            if g.natives.contains(base) || g.func_named.contains(base) { name = base }
+        }
+    }
+    if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { g.trouble(n, "$name that is not alone in an if") }
+    let ret_rec = g.y.at(ty).shape == .Rec
+    let list = ""
+    if ret_rec { list = g.temp_mem(ty) }
+    // the type of the function says which arguments are fixed
+    let ft = g.function_type(x.child)
+    let fq = g.y.at(ft)
+    let known = false
+    if !name.is_empty() && !g.natives.contains(name) {
+        // the definition, when it is in this file, knows more than a declaration without parameters
+        if g.func_named.lookup(name) is .Some(k) { if g.funcs[k.to_u64()].node != 0u32 { ft = g.funcs[k.to_u64()].ty; fq = g.y.at(ft); known = true } }
+    }
+    // `int f();` says nothing about its arguments: all of them are passed
+    let fixed = if fq.shape == .Fun && (known || fq.variadic || fq.count > 0u32) { fq.count.to_u64() } else { args.len() }
+    if name.is_empty() {
+        let f = g.value(x.child)
+        let slots = ""
+        if ret_rec { slots = "$list.to_u64()" }
+        for i in 0u64..args.len() {
+            if fq.variadic && i >= fixed { break }
+            if !slots.is_empty() { slots.push(", ") }
+            slots.push(g.slot(args[i]))
+        }
+        if fq.variadic { let more = g.va_list(args, fixed); if !slots.is_empty() { slots.push(", ") }; slots.push("$more.to_u64()") }
+        let s = if slots.is_empty() { "c.call(${f.typed_addr()}, rt.NO_ARGS)?" } else { "c.call(${f.typed_addr()}, [$slots])?" }
+        return g.from_slot(move s, ty)
+    }
+    for i in 0u64..args.len() {
+        if i >= fixed { break }
+        let e = g.value(args[i])
+        if fq.shape == .Fun && i < fq.count.to_u64() {
+            let pt = g.y.params[(fq.first.to_u64() + i)]
+            if g.y.is_scalar(pt) { e = g.convert(e, pt) }
+        }
+        if !list.is_empty() { list.push(", ") }
+        list.push(e.s)
+    }
+    // too few arguments: C leaves open what the others are
+    if fq.shape == .Fun && !fq.variadic { for i in args.len()..fixed { if !list.is_empty() { list.push(", ") }; let pt = g.y.params[fq.first.to_u64() + i]; list.push(zero_of(g.y, pt)) } }
+    if fq.variadic { let more = g.va_list(args, fixed); if !list.is_empty() { list.push(", ") }; list.push(more) }
+    let e = g.call_named(name, list, ty)
+    if fq.variadic || args.len() <= fixed { return move e }
+    // more arguments than the function has: only what they do counts
+    let extra = ""
+    for i in fixed..args.len() { let s = g.effect(args[i]); if !s.is_empty() { extra = "$extra$s; " } }
+    if extra.is_empty() { move e } else { atom("{ $extra${e.s} }", ty) }
+}
+
+/// `c.name(list)?`, as the function is a method or a plain one, and can fail or not.
+pub fn G.call_named(mut g: G, name: str, list: str, ty: u32) -> E {
+    let f = g.func_named.lookup(name)
+    if f is .Some(k) {
+        let me = g.funcs[k.to_u64()].node
+        if g.is_ours(k) && !g.natives.contains(name) {
+            g.use_function(k)
+            let _ = me
+            let sep: str = if list.is_empty() { "" } else { ", " }
+            return atom("${g.funcs[k.to_u64()].text_name()}(mut c$sep$list)\x03${g.unit}:${name}\x04", ty)
+        }
+    }
+    g.outer.insert(name.clone())
+    // whether it can fail is known when linking: the mark becomes `?` or nothing
+    atom("c.${method(name)}($list)\x03${name}\x04", ty)
+}
+
+/// The C function `name` as a method of the machine.
+pub fn method(name: str) -> str { if machine_own(name) { "${name}_" } else { safe(name) } }
+
+/// Names that mean something else in the machine than in a C program. A C function with such a
+/// name is not written by hand in `rt`, though a method is called so.
+pub fn machine_own(name: str) -> bool {
+    match name {
+        "enter" | "leave" | "call" | "copy_to" | "zero" | "bits" | "set_bits" | "m" | "sp" | "fault" | "va" | "bad" | "unit" | "mark" | "caught" | "atomic" | "settle"
+        | "unreachable" | "endtry" | "stack_full" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => true
+        _ => false
+    }
+}
+
+fn Func.text_name(f: Func) -> str { safe(f.name) }
+
+/// Functions that belong to this unit's own namespace: static ones, and all of a program's.
+pub fn G.is_ours(g: G, k: u32) -> bool {
+    let i = k.to_u64()
+    if g.funcs[i].node == 0u32 { return false }
+    g.funcs[i].is_static || g.funcs[i].is_inline
+}
+
+pub fn G.use_function(mut g: G, k: u32) {
+    let i = k.to_u64()
+    if !g.funcs[i].used { g.funcs[i].used = true; g.todo.push(k) }
+}
+
+/// The variadic arguments, laid out in slots above the stack.
+fn G.va_list(mut g: G, args: Vec<u32>, fixed: u64) -> str {
+    if args.len() <= fixed { return "c.va(rt.NO_ARGS)" }
+    let slots = ""
+    for i in fixed..args.len() {
+        if !slots.is_empty() { slots.push(", ") }
+        slots.push(g.slot(args[i]))
+    }
+    "c.va([$slots])"
+}
+
+/// What `c.call` gives back, as the type that the function returns.
+fn G.from_slot(g: G, move s: str, ty: u32) -> E {
+    let q = g.y.at(ty)
+    match q.shape {
+        .Void => atom(move s, ty)
+        .Bool => ranked("($s & 255) != 0", 8u8, ty)
+        .Float => if q.size == 4u32 { atom("std.f64.from_bits($s).to_f32()", ty) } else { atom("std.f64.from_bits($s)", ty) }
+        _ => if g.y.blood(ty) == "u64" { atom(move s, ty) } else { atom("$s.to_${g.y.blood(ty)}()", ty) }
+    }
+}
+
+/// The type of the function that a callee expression means.
+priv fn G.function_type(mut g: G, n: u32) -> u32 {
+    let ty = g.type_of(n)
+    let q = g.y.at(ty)
+    if q.shape == .Ptr { q.of } else { ty }
+}
+
+/// The number that stands for a pointer to a function.
+pub fn G.function_number(mut g: G, name: str) -> str {
+    let f = g.func_named.lookup(name)
+    if f is .Some(k) {
+        if g.is_ours(k) && !g.natives.contains(name) {
+            g.use_function(k)
+            let i = k.to_u64()
+            if !g.funcs[i].taken {
+                g.funcs[i].taken = true
+                g.funcs[i].slot = g.taken_static.len().to_u32()
+                g.taken_static.push(name.clone())
+            }
+            return "fn_${safe(name)}"
+        }
+    }
+    g.taken.insert(name.clone())
+    "ws.f.${safe(name)}"
+}
+
+// ---------------------------------------------------------------------------
+// Compiler built-ins
+// ---------------------------------------------------------------------------
+
+priv fn G.arg(mut g: G, n: u32) -> str { let e = g.value(n); e.typed(g.y) }
+
+/// A floating argument as `f64`.
+priv fn G.real(mut g: G, n: u32) -> E { let e = g.value(n); g.convert(e, T_F64) }
+
+/// What such a built-in gives back: a truth value or a number, or for `..f` a `float`.
+priv fn G.given(mut g: G, move s: str, of: u32, ty: u32) -> Option<E> { .Some(g.convert(ranked(move s, if of == T_BOOL { 8u8 } else { 0u8 }, of), ty)) }
+
+/// Clang keeps the arguments as pointer, order, value, order of failure, second value, weak. There is one
+/// thread to a machine, so the order means nothing.
+priv fn G.atomic(mut g: G, n: u32, ty: u32) -> E {
+    let x = g.t.at(n)
+    let name = g.t.text(x.name)
+    let kids = g.children(n)
+    let pt = g.type_of(kids[0])
+    let of = g.y.at(pt).of
+    let size = g.y.size(g.t, of)
+    let p = g.value(kids[0]).s
+    if name.ends_with("_load_n") || name == "__c11_atomic_load" { return g.convert(atom("c.atomic_get($p, $size)", T_U64), ty) }
+    if name == "__atomic_load" { let to = g.value(kids[2]).s; return atom("c.copy_to($to, $p, $size)", ty) }
+    if name == "__atomic_store" { let from = g.value(kids[2]).s; return atom("c.copy_to($p, $from, $size)", ty) }
+    if name == "__atomic_exchange" { let from = g.value(kids[2]).s; let to = g.value(kids[3]).s; return atom("{ c.copy_to($to, $p, $size); c.copy_to($p, $from, $size) }", ty) }
+    if name.contains("compare_exchange") {
+        let want = g.value(kids[2]).s
+        let e = g.value(kids[4])
+        let v = if name == "__atomic_compare_exchange" { "c.atomic_get(${e.s}, $size)" } else { g.convert(e, T_U64).within(9u8) }
+        return g.convert(atom("c.atomic_swap($p, $want, $v, $size)", T_BOOL), ty)
+    }
+    let e = g.value(kids[2])
+    let e = g.convert(e, T_U64)
+    let what = if name.ends_with("_store_n") || name == "__c11_atomic_store" { "put" } else if name.contains("exchange") { "exchange" } else { name.replace("__atomic_", "").replace("__c11_", "").replace("atomic_", "") }
+    let r = "c.atomic_$what($p, ${e.s}, $size)"
+    if g.y.at(ty).shape == .Void { return atom(r, ty) }
+    g.convert(atom(r, T_U64), ty)
+}
+
+priv fn G.builtin(mut g: G, n: u32, name: str, args: Vec<u32>, ty: u32) -> Option<E> {
+    match name {
+        "__builtin_va_start" => { let p = g.place(g.past_decay(args[0])); return .Some(atom(g.store(p, atom("va", T_U32)), ty)) }
+        "__builtin_va_end" | "__builtin_prefetch" => return .Some(atom(g.effect_line(args[0]), ty))
+        "__builtin_va_copy" => { let p = g.place(g.past_decay(args[0])); let e = g.value(args[1]); return .Some(atom(g.store(p, e), ty)) }
+        "__builtin_expect" | "__builtin_assume_aligned" | "__builtin_launder" => {
+            let e = g.value(args[0])
+            let e = g.convert(e, ty)
+            let more = if args.len() > 1u64 { g.effect(args[1]) } else { "" }
+            if more.is_empty() { return .Some(move e) }
+            let v = g.fresh()
+            return .Some(atom("{ let $v = ${e.typed(g.y)}; $more; $v }", ty))
+        }
+        "__port_exc_any" => return .Some(atom("true", T_BOOL))
+        "__port_exc_is" => { let e = g.value(args[0]); let exc = if g.tries.is_empty() { "0" } else { g.tries[g.tries.len() - 1u64].clone() }; return .Some(atom("c.exc_is($exc, ${e.s})", T_BOOL)) }
+        "__port_rethrow" => { let exc = if g.tries.is_empty() { "0" } else { g.tries[g.tries.len() - 1u64].clone() }; return .Some(atom("c.except_rethrow($exc)?", ty)) }
+        "__port_cleanup_push" => { let f = g.value(args[0]); let a = g.value(args[1]); return .Some(atom("c.cleanup_push(${f.s}, ${a.s})", ty)) }
+        "__port_cleanup_pop" => { let e = g.cond(args[0]); return .Some(atom("c.cleanup_pop(${e.s})?", ty)) }
+        "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => return .Some(atom("c.unreachable()?", ty))
+        "__builtin_assume" | "__sync_synchronize" => return .Some(atom("()", ty))
+        "__builtin_constant_p" => return .Some(g.lit(0i64, ty))
+        "__builtin_object_size" | "__builtin_dynamic_object_size" => return .Some(g.lit(-1i64, ty))
+        "__builtin_alloca" | "alloca" => { g.has_frame = true; let e = g.value(args[0]); let u = g.convert(e, T_U32); return g.given("c.enter(${u.s})?", T_U32, ty) }
+        "__builtin_clz" | "__builtin_clzl" => { let a = g.arg(args[0]); return .Some(atom("rt.clz32($a)", ty)) }
+        "__builtin_clzll" => { let a = g.arg(args[0]); return .Some(atom("rt.clz64($a)", ty)) }
+        "__builtin_ctz" | "__builtin_ctzl" => { let a = g.arg(args[0]); return .Some(atom("rt.ctz32($a)", ty)) }
+        "__builtin_ctzll" => { let a = g.arg(args[0]); return .Some(atom("rt.ctz64($a)", ty)) }
+        "__builtin_popcount" | "__builtin_popcountl" => { let a = g.arg(args[0]); return .Some(atom("rt.popcount($a.to_u64())", ty)) }
+        "__builtin_popcountll" => { let a = g.arg(args[0]); return .Some(atom("rt.popcount($a)", ty)) }
+        "__builtin_bswap16" => { let a = g.arg(args[0]); return .Some(atom("rt.swap16($a)", ty)) }
+        "__builtin_bswap32" => { let a = g.arg(args[0]); return .Some(atom("rt.swap32($a)", ty)) }
+        "__builtin_bswap64" => { let a = g.arg(args[0]); return .Some(atom("rt.swap64($a)", ty)) }
+        "__builtin_rotateleft32" => { let a = g.arg(args[0]); let n = g.arg(args[1]); return .Some(atom("rt.rotate32($a, $n)", ty)) }
+        "__builtin_rotateleft64" => { let a = g.arg(args[0]); let n = g.value(args[1]); let n = g.convert(n, T_U32); return .Some(atom("rt.rotate64($a, ${n.s})", ty)) }
+        "__builtin_isnan" => { let a = g.real(args[0]).s; return .Some(atom("rt.int(rt.is_nan($a))", ty)) }
+        "__builtin_isinf" | "__builtin_isinf_sign" => { let a = g.real(args[0]).s; return .Some(atom("rt.inf_sign($a)", ty)) }
+        "__builtin_isfinite" => { let a = g.real(args[0]).s; return .Some(atom("rt.int(rt.is_finite($a))", ty)) }
+        "__builtin_signbit" | "__builtin_signbitf" | "__builtin_signbitl" => { let a = g.real(args[0]).s; return .Some(atom("rt.int(rt.is_minus($a))", ty)) }
+        "__builtin_copysign" | "__builtin_copysignf" | "__builtin_copysignl" => { let a = g.real(args[0]).s; let b = g.real(args[1]).s; return g.given("rt.copysign($a, $b)", T_F64, ty) }
+        "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl" => { let a = g.real(args[0]).s; return g.given("rt.copysign($a, 1.0)", T_F64, ty) }
+        "__builtin_isunordered" => { let a = g.real(args[0]).s; let b = g.real(args[1]).s; return .Some(atom("rt.int(rt.unordered($a, $b))", ty)) }
+        "__builtin_islessgreater" => { let a = g.real(args[0]).s; let b = g.real(args[1]).s; return .Some(atom("rt.int(rt.less_or_greater($a, $b))", ty)) }
+        "__builtin_isgreater" | "__builtin_isgreaterequal" | "__builtin_isless" | "__builtin_islessequal" => {
+            let a = g.real(args[0])
+            let b = g.real(args[1])
+            let op = match name { "__builtin_isgreater" => ">", "__builtin_isgreaterequal" => ">=", "__builtin_isless" => "<", _ => "<=" }
+            return g.given("${if is_float_text(a.s) { a.typed(g.y) } else { a.within(3u8) }} $op ${b.within(3u8)}", T_BOOL, ty)
+        }
+        "__builtin_huge_val" | "__builtin_inf" | "__builtin_huge_vall" | "__builtin_infl" => return .Some(atom("rt.INFINITY", ty))
+        "__builtin_huge_valf" | "__builtin_inff" => return .Some(atom("rt.INFINITY.to_f32()", ty))
+        "__builtin_nan" | "__builtin_nanf" | "__builtin_nanl" => return .Some(atom(if g.y.at(ty).size == 4u32 { "rt.NAN.to_f32()" } else { "rt.NAN" }, ty))
+        "__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow" => {
+            let dst_id = g.overflow_reg_target(name, args[0], args[1], args[2])
+            if dst_id != 0u64 {
+                let reg_dst: Option<(str, u32)> = if g.locals.get_view(dst_id) is .Some(l) {
+                    if !l.mem { .Some((l.name.clone(), l.ty)) } else { .None }
+                } else { .None }
+                if reg_dst is .Some(pair) {
+                    let (dst_name, dst_ty) = pair
+                    return .Some(g.reg_overflow(name[10u64..13u64].clone(), args[0], args[1], dst_name, dst_ty))
+                }
+            }
+            let pt = g.type_of(args[2])
+            let of = g.y.at(pt).of
+            let q = g.y.at(of)
+            let a = g.slot(args[0])
+            let b = g.slot(args[1])
+            let at = g.type_of(args[0])
+            let bt = g.type_of(args[1])
+            let as_ = g.y.at(at).signed
+            let bs = g.y.at(bt).signed
+            let to = g.value(args[2])
+            let op = name[10u64..13u64].clone()
+            return .Some(ranked("c.${op}_overflow($a, $as_, $b, $bs, ${to.s}, ${q.size}, ${q.signed})", 0u8, T_BOOL))
+        }
+        _ => {}
+    }
+    if name.starts_with("__builtin___") {
+        // the checking versions: __builtin___memcpy_chk(d, s, n, size)
+        let base = name[12u64..name.len()].clone().replace("_chk", "")
+        let keep: Vec<u32> = []
+        let print = base == "snprintf" || base == "vsnprintf" || base == "sprintf" || base == "vsprintf"
+        if !print {
+            for i in 0u64..args.len() - 1u64 { keep.push(args[i]) }
+            let list = ""
+            for a in keep { let e = g.value(a); if !list.is_empty() { list.push(", ") }; list.push(e.s) }
+            return .Some(g.call_named(base, list, ty))
+        }
+    }
+
+    if name.starts_with("__sync_") && args.len() > 1u64 {
+        // __sync_fetch_and_add, __sync_add_and_fetch and so on
+        let of = g.y.at(g.type_of(args[0])).of
+        let size = g.y.size(g.t, of)
+        let p = g.value(args[0]).s
+        let e = g.value(args[1])
+        let v = g.convert(e, T_U64).s
+        let what = name[7u64..name.len()].clone()
+        while what.ends_with("_1") || what.ends_with("_2") || what.ends_with("_4") || what.ends_with("_8") { what = what[0u64..what.len() - 2u64].clone() }
+        if what.ends_with("compare_and_swap") {
+            let e = g.value(args[2])
+            let new = g.convert(e, T_U64).s
+            let old = g.fresh()
+            let is_bool = what.starts_with("bool")
+            let line = "let $old = c.atomic_get($p, $size); if $old == $v { c.atomic_put($p, $new, $size) }"
+            return g.given("{ $line; ${if is_bool { "$old == $v" } else { old }} }", if is_bool { T_BOOL } else { T_U64 }, ty)
+        }
+        if what == "lock_test_and_set" || what == "swap" { return g.given("c.atomic_exchange($p, $v, $size)", T_U64, ty) }
+        return g.given("c.atomic_${what.replace("_and_", "_")}($p, $v, $size)", T_U64, ty)
+    }
+    if name == "__sync_lock_release" { let of = g.y.at(g.type_of(args[0])).of; let size = g.y.size(g.t, of); let p = g.value(args[0]).s; return .Some(atom("c.atomic_put($p, 0, $size)", ty)) }
+    .None
+}
+
+/// Pure register lowering for `__builtin_{add,sub,mul}_overflow(a0, a1, &dst)` under `@overflow(wrap)`.
+priv fn G.reg_overflow(mut g: G, op: str, a0: u32, a1: u32, dst: str, dst_ty: u32) -> E {
+    let at = g.type_of(a0)
+    let bt = g.type_of(a1)
+    let aq = g.y.at(at)
+    let bq = g.y.at(bt)
+    let oq = g.y.at(dst_ty)
+    let dst_bt = g.y.blood(dst_ty)
+
+    // Hot path: u32 + u32 -> u32 / u32 - u32 -> u32 (fast_ensure_contiguous)
+    if oq.size == 4u32 && !oq.signed && !aq.signed && !bq.signed && aq.size <= 4u32 && bq.size <= 4u32 && (op == "add" || op == "sub") {
+        let ea = g.convert(g.value(a0), T_U32)
+        let eb = g.convert(g.value(a1), T_U32)
+        let va = g.fresh()
+        let vb = g.fresh()
+        if op == "add" {
+            let vs = g.fresh()
+            return atom("{ let $va: u32 = ${ea.s}; let $vb: u32 = ${eb.s}; let $vs: u32 = $va + $vb; $dst = $vs; $vs < $va }", T_BOOL)
+        }
+        return atom("{ let $va: u32 = ${ea.s}; let $vb: u32 = ${eb.s}; $dst = $va - $vb; $va < $vb }", T_BOOL)
+    }
+
+    // All <=32-bit combinations fit exactly in i64 (or u64 for unsigned * unsigned).
+    if aq.size <= 4u32 && bq.size <= 4u32 && oq.size <= 4u32 {
+        if op == "mul" && !aq.signed && !bq.signed {
+            let ea = g.convert(g.value(a0), T_U64)
+            let eb = g.convert(g.value(a1), T_U64)
+            let va = g.fresh()
+            let vb = g.fresh()
+            let vr = g.fresh()
+            let max_u: u64 = match oq.size {
+                1u32 => if oq.signed { 127u64 } else { 255u64 }
+                2u32 => if oq.signed { 32767u64 } else { 65535u64 }
+                _ => if oq.signed { 2147483647u64 } else { 4294967295u64 }
+            }
+            return atom("{ let $va: u64 = ${ea.s}; let $vb: u64 = ${eb.s}; let $vr: u64 = $va * $vb; $dst = $vr.to_$dst_bt(); $vr > ${max_u}u64 }", T_BOOL)
+        }
+        let ea = g.convert(g.value(a0), T_I64)
+        let eb = g.convert(g.value(a1), T_I64)
+        let va = g.fresh()
+        let vb = g.fresh()
+        let vr = g.fresh()
+        let sym: str = if op == "add" { "+" } else if op == "sub" { "-" } else { "*" }
+        let check = if oq.signed {
+            "$vr != $vr.to_$dst_bt().to_i64()"
+        } else {
+            let max_u: u64 = if oq.size == 1u32 { 255u64 } else if oq.size == 2u32 { 65535u64 } else { 4294967295u64 }
+            "$vr.to_u64() > ${max_u}u64"
+        }
+        return atom("{ let $va: i64 = ${ea.s}; let $vb: i64 = ${eb.s}; let $vr: i64 = $va $sym $vb; $dst = $vr.to_$dst_bt(); $check }", T_BOOL)
+    }
+
+    // 64-bit unsigned: u64 op u64 -> u64
+    if oq.size == 8u32 && !oq.signed {
+        let ea = g.convert(g.value(a0), T_U64)
+        let eb = g.convert(g.value(a1), T_U64)
+        let va = g.fresh()
+        let vb = g.fresh()
+        if op == "add" {
+            let vs = g.fresh()
+            return atom("{ let $va: u64 = ${ea.s}; let $vb: u64 = ${eb.s}; let $vs: u64 = $va + $vb; $dst = $vs; $vs < $va }", T_BOOL)
+        }
+        if op == "sub" {
+            return atom("{ let $va: u64 = ${ea.s}; let $vb: u64 = ${eb.s}; $dst = $va - $vb; $va < $vb }", T_BOOL)
+        }
+        let al = g.fresh(); let ah = g.fresh(); let bl = g.fresh(); let bh = g.fresh(); let m1 = g.fresh(); let m2 = g.fresh()
+        return atom("{ let $va: u64 = ${ea.s}; let $vb: u64 = ${eb.s}; $dst = $va * $vb; let $al = $va & 0xffffffffu64; let $ah = $va >> 32u64; let $bl = $vb & 0xffffffffu64; let $bh = $vb >> 32u64; let $m1 = $ah * $bl + (($al * $bl) >> 32u64); let $m2 = $al * $bh + ($m1 & 0xffffffffu64); ($ah * $bh + ($m1 >> 32u64) + ($m2 >> 32u64)) != 0u64 }", T_BOOL)
+    }
+
+    // 64-bit signed: i64 op i64 -> i64
+    let ea = g.convert(g.value(a0), T_I64)
+    let eb = g.convert(g.value(a1), T_I64)
+    let va = g.fresh()
+    let vb = g.fresh()
+    if op == "add" {
+        let vs = g.fresh()
+        return atom("{ let $va: i64 = ${ea.s}; let $vb: i64 = ${eb.s}; let $vs: i64 = $va + $vb; $dst = $vs; (($vs ^ $va) & ($vs ^ $vb)) < 0i64 }", T_BOOL)
+    }
+    if op == "sub" {
+        let vs = g.fresh()
+        return atom("{ let $va: i64 = ${ea.s}; let $vb: i64 = ${eb.s}; let $vs: i64 = $va - $vb; $dst = $vs; (($va ^ $vb) & ($va ^ $vs)) < 0i64 }", T_BOOL)
+    }
+    let neg = g.fresh(); let ua = g.fresh(); let ub = g.fresh(); let lo = g.fresh()
+    let al = g.fresh(); let ah = g.fresh(); let bl = g.fresh(); let bh = g.fresh(); let m1 = g.fresh(); let m2 = g.fresh()
+    atom("{ let $va: i64 = ${ea.s}; let $vb: i64 = ${eb.s}; let $neg = ($va < 0i64) != ($vb < 0i64); let $ua = if $va < 0i64 { 0u64 - $va.to_u64() } else { $va.to_u64() }; let $ub = if $vb < 0i64 { 0u64 - $vb.to_u64() } else { $vb.to_u64() }; let $lo = $ua * $ub; $dst = (if $neg { 0u64 - $lo } else { $lo }).to_i64(); let $al = $ua & 0xffffffffu64; let $ah = $ua >> 32u64; let $bl = $ub & 0xffffffffu64; let $bh = $ub >> 32u64; let $m1 = $ah * $bl + (($al * $bl) >> 32u64); let $m2 = $al * $bh + ($m1 & 0xffffffffu64); ($ah * $bh + ($m1 >> 32u64) + ($m2 >> 32u64)) != 0u64 || (if $neg { $lo > 0x8000000000000000u64 } else { $lo >= 0x8000000000000000u64 }) }", T_BOOL)
+}
+
+/// What `__func__` says: clang keeps it as a string, with the name that the function has in C.
+fn G.own_name(mut g: G, n: u32) -> str {
+    let k = g.last_child(n)
+    if k == 0u32 || g.t.at(k).kind != .Str { return g.fname.clone() }
+    let (b, _) = g.literal(k)
+    std.text.from_utf8_lossy(b)
+}

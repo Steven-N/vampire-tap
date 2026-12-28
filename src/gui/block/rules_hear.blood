@@ -1,0 +1,496 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.rules
+
+priv const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// ============================================================================
+// What the desk says
+// ============================================================================
+
+fn State.sized(mut r: State, w: f32, h: f32) { r.table.sized(w, vamptap.fmax(h - r.lines_h(), 0.0)) }
+fn State.lines_h(r: State) -> f32 { LINE_H * if r.values.is_empty() { 1.0 } else { 2.0 } }
+
+fn ask(here: vamptap.windows.Here, verb: str, keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: keys.clone(), value: value.clone() } } }
+
+/// Everything the desk tells the window. True if it was for the rules.
+pub fn State.told(mut r: State, here: vamptap.windows.Here, w: f32, h: f32, t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    r.sized(w, h)
+    match t {
+        .Body { body, .. } => {
+            match body {
+                .Sheet { of } => {
+                    // What was changed here is not lost because the table is read again.
+                    if r.edited && !r.applied { return out }
+                    let first = !r.filled
+                    r.sheet = of.clone()
+                    while r.sheet.fixed.len() < r.sheet.len() { r.sheet.fixed.push(false) }
+                    r.hidden = .None
+                    r.away.clear()
+                    r.queue = []
+                    r.asked = []
+                    for k in 0u64..r.sheet.len() { if !r.is_fixed(k) && !r.asks { r.queue.push(r.sheet.keys[k]) } }
+                    r.filled = true
+                    r.sent = false
+                    r.refresh()
+                    if r.hides { r.hide() }
+                    if first { r.table.want_focus() }
+                }
+                .Form { of } => {
+                    if r.edited && !r.applied { return out }
+                    r.facts(of)
+                    r.sized(w, h)
+                    r.refresh()
+                }
+                _ => {}
+            }
+        }
+        .Text { verb, text, .. } => match verb {
+            "applied" => { r.sent = false; r.edited = false; r.applied = true; r.none_yet = false; r.parent_was = r.parent ?? false }
+            "fault" => { r.sent = false; r.trouble = text.clone() }
+            "check" => { r.checked(text) }
+            "from" => { r.add(vamptap.desk.rows_in(text), false) }
+            "parent" => {
+                // Rows that came with the program are not the profile's own: those of the parents stand in for them.
+                if r.none_yet && !r.edited_rows { r.drop_own() }
+                r.add(vamptap.desk.rows_in(text), true)
+            }
+            "defaults" => { if r.none_yet && !r.edited_rows && r.own().is_empty() { let queue = r.edited_rows; r.add(vamptap.desk.rows_in(text), false); r.edited_rows = queue } }
+            "new" | "row" => { r.put_row(verb == "new", text) }
+            "choices" => { r.offer(text) }
+            "import" => { out.push(ask(here, "from", [], text)) }
+            "export" => { out.push(ask(here, "export", [], "$text\u{1d}${vamptap.desk.rows_text(r.for_export())}")) }
+            "cell" => { if std.mem.replace(mut r.browsing, Option<(u64, str)>.None) is .Some((key, column)) { let more = r.table.write(mut r.sheet, key, column, text); r.after(here, move more, mut out) } }
+            _ => {}
+        }
+        .Profiles { .. } => {
+            // Another profile has other rows; what was not agreed to is gone, as the title says whose rows they are.
+            r.edited = false
+            r.edited_rows = false
+        }
+        .Trouble { title, text, .. } => { r.sent = false; r.trouble = if title.is_empty() { text.clone() } else { "$title $text" } }
+        _ => {}
+    }
+    r.next_check(here, mut out)
+    r.give_focus(mut out)
+    out
+}
+
+fn State.give_focus(mut r: State, mut out: Vec<vamptap.windows.Effect>) { if r.table.focus(r.scope, "rows") is .Some(id) { out.push(.Focus { id }) } }
+
+fn State.add(mut r: State, rows: Vec<Vec<str>>, fixed: bool) {
+    r.show_all()
+    if !rows.is_empty() { r.add_rows(rows, fixed) }
+    if !fixed { r.edited = true; r.edited_rows = true }
+    if r.hides { r.hide() }
+}
+
+fn State.drop_own(mut r: State) {
+    r.show_all()
+    let fixed = r.sheet.fixed.clone()
+    r.drop(|k| -> bool { !fixed[k] })
+    r.queue = []
+}
+
+/// What else there is to know of the table.
+fn State.facts(mut r: State, f: vamptap.data.Form) {
+    r.helps = []
+    r.values = []
+    r.names = []
+    r.paths = []
+    r.parent = .None
+    for i in f.items {
+        if i.id.starts_with("help.") { r.helps.push((i.id[5u64..i.id.len()].clone(), i.help.clone())); continue }
+        match i.id {
+            "file" => { r.file = i.value.clone() }
+            "defaults" => { r.none_yet = i.value == "TRUE" }
+            "parent" => { r.parent = .Some(i.value == "TRUE"); r.parent_was = i.value == "TRUE" }
+            "sources" => {
+                if i.control is .Choice { names } { r.names = names.clone() }
+                for p in i.value.split("\n") { if p.len() > 0u64 { r.paths.push(p.clone()) } }
+            }
+            "same" => {
+                r.same = []
+                for x in i.value.split(" ") { r.same.push(x.clone()) }
+                if r.same.len() > 0u64 { r.any = r.same[0u64] == "any"; let _ = try r.same.remove(0u64) }
+            }
+            "blank" => { let b = vamptap.desk.rows_in(i.value); r.blank = if b.is_empty() { [] } else { b[0u64].clone() } }
+            "off" => { r.off = i.value.clone() }
+            _ => { let v = i.clone(); v.first = i.value.clone(); if v.control is .Line { r.field = ui.TextField {}; r.field.set(v.value) }; if !(v.control is .Note) { r.values.push(move v) } }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Checking
+// ----------------------------------------------------------------------------
+
+/// One question at a time: while it is on its way, what changes waits in the queue.
+fn State.next_check(mut r: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    if r.local { r.queue = [] }
+    if r.asked.len() > 0u64 || r.queue.is_empty() { return }
+    let at: std.Map<u64, u64> = std.Map.new()
+    for k in 0u64..r.sheet.len() { at.insert(r.sheet.keys[k], k) }
+    let keys: Vec<u64> = []
+    let rows: Vec<Vec<str>> = []
+    let rest: Vec<u64> = []
+    let seen: std.Set<u64> = std.Set.new()
+    for key in r.queue {
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        if keys.len() >= PIECE { rest.push(key); continue }
+        let k = at.get(key) ?? NO_ROW
+        if k != NO_ROW { keys.push(key); rows.push(r.cells(k)) }
+    }
+    r.queue = move rest
+    if keys.is_empty() { return }
+    r.asked = keys.clone()
+    out.push(ask(here, if r.asks { "row" } else { "check" }, keys, vamptap.desk.rows_text(rows)))
+}
+
+/// Faults of the rows that were asked about: those that were found before are gone, unless the row was changed again.
+fn State.checked(mut r: State, text: str) {
+    let asked: std.Set<u64> = std.Set.new()
+    for k in r.asked { asked.insert(k) }
+    r.asked = []
+    let at: std.Map<u64, u32> = std.Map.new()
+    for k in 0u64..r.sheet.len() { at.insert(r.sheet.keys[k], k.to_u32()) }
+    let kept: Vec<vamptap.data.Fault> = []
+    for f in r.sheet.faults { if !asked.contains(r.sheet.keys[f.row.to_u64()]) { kept.push(f.clone()) } }
+    for row in vamptap.desk.rows_in(text) {
+        if row.len() < 3u64 { continue }
+        let key: u64 = try { std.num.parse_u64(row[0u64])? } catch { _ => 0u64 }
+        let column: u64 = try { std.num.parse_u64(row[1u64])? } catch { _ => 0u64 }
+        let k = at.get(key) ?? vamptap.data.NEW_ROW
+        if k != vamptap.data.NEW_ROW && asked.contains(key) { kept.push(vamptap.data.Fault { row: k, column: column.to_u16(), text: row[2u64].clone() }) }
+    }
+    r.sheet.faults = move kept
+}
+
+/// The first row with a fault that is not turned off, and the first fault of all: what is said, and whether it holds back OK.
+fn State.fault(r: State) -> Option<(str, bool)> {
+    let best: Option<u64> = .None
+    let holds = false
+    let off = r.sheet.column(r.off)
+    for k in 0u64..r.sheet.faults.len() {
+        let f = r.sheet.faults[k]
+        if r.strict || off is .None || (off is .Some(c) && vamptap.table.is_on(r.sheet.bytes(f.row.to_u64(), c))) { holds = true }
+        if best is .None || (best is .Some(b) && r.sheet.faults[b].row > f.row) { best = .Some(k) }
+    }
+    let .Some(b) = best else { return .None }
+    let f = r.sheet.faults[b]
+    let name: str = if r.sheet.column("name") is .Some(c) { r.sheet.words(f.row.to_u64(), c) } else { "" }
+    if name.is_empty() { name = "${r.sheet.columns[f.column.to_u64()].title} in row ${f.row + 1u32}" }
+    .Some(("$name: ${f.text}", holds))
+}
+
+// ----------------------------------------------------------------------------
+// Rows that the desk puts right
+// ----------------------------------------------------------------------------
+
+/// The desk has the row for the selected packet, or the rows it was asked to put right.
+fn State.put_row(mut r: State, new: bool, text: str) {
+    let rows = vamptap.desk.rows_in(text)
+    let keys = std.mem.take(mut r.asked)
+    for i in 0u64..vamptap.min64(rows.len(), keys.len()) {
+        // It was changed again meanwhile.
+        if r.queue.contains(keys[i]) { continue }
+        let .Some(row) = r.row_of(keys[i]) else { continue }
+        for c in 0u64..vamptap.min64(rows[i].len(), r.sheet.columns.len()) {
+            if r.sheet.columns[c].id == "from" || r.sheet.words(row, c, true) == rows[i][c] { continue }
+            // What is being typed is not taken away.
+            if !new && r.table.edit is .Some(e) && e.key == keys[i] && e.column == r.sheet.columns[c].id { continue }
+            r.sheet.set(row, c, rows[i][c])
+        }
+    }
+    r.refresh()
+}
+
+/// The choices of a cell: the id of the column, then the names.
+fn State.offer(mut r: State, text: str) {
+    let rows = vamptap.desk.rows_in(text)
+    if rows.is_empty() { return }
+    let names: Vec<str> = []
+    for k in 1u64..rows[0u64].len() { names.push(rows[0u64][k].clone()) }
+    if r.table.current is .Some(key) { r.table.offer(key, rows[0u64][0u64], move names) }
+}
+
+// ============================================================================
+// What the reader does
+// ============================================================================
+
+pub fn State.hear(mut r: State, here: vamptap.windows.Here, w: f32, h: f32, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    r.sized(w, h)
+    match move act {
+        .Table { act } => {
+            let more = r.table.hear(mut r.sheet, move act)
+            r.after(here, move more, mut out)
+        }
+        .Line { id, at } => { r.line(here, id, at, mut out) }
+        .Foot { id, .. } => { r.press(here, id, mut out) }
+        .Menu { act } => { if r.menu.hear(r.entries(), act) is .Some(what) { r.choose(here, what, mut out) } }
+        .Value { change } => {
+            let _ = r.field.apply_change(change)
+            // One character, or none.
+            let last = last_letter(r.field.value)
+            if last != r.field.value { r.field.set(last) }
+            for i in 0u64..r.values.len() { if r.values[i].control is .Line && r.values[i].value != r.field.value { r.values[i].value = r.field.value.clone(); r.edited = true } }
+        }
+        .Colour { act } => { r.colouring(here, move act, mut out) }
+        .Coloured { keep } => {
+            if std.mem.replace(mut r.colour, Option<Colours>.None) is .Some(c) {
+                if !keep { for i in 0u64..c.form.items.len() { let more = r.table.write(mut r.sheet, c.key, c.form.items[i].id, c.was[i]); r.after(here, move more, mut out) } }
+                r.table.want_focus()
+            }
+        }
+        .Return => { r.press(here, "ok", mut out) }
+        .Escape => { r.press(here, "cancel", mut out) }
+    }
+    r.next_check(here, mut out)
+    r.give_focus(mut out)
+    out
+}
+
+/// A new row with these cells, as the command of another window asks for it.
+pub fn State.add_with(mut r: State, here: vamptap.windows.Here, cells: Vec<(str, str)>) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    let more = r.table.hear(mut r.sheet, .Do { verb: "add" })
+    r.after(here, move more, mut out)
+    if r.table.current is .Some(key) {
+        for (column, text) in cells { let more = r.table.write(mut r.sheet, key, column, text); r.after(here, move more, mut out) }
+        let more = r.table.hear(mut r.sheet, .EndEdit { keep: true })
+        r.after(here, move more, mut out)
+    }
+    r.next_check(here, mut out)
+    r.give_focus(mut out)
+    out
+}
+
+/// The same, but one cell stays open with this text in it, which is typed over.
+pub fn State.add_open(mut r: State, here: vamptap.windows.Here, cells: Vec<(str, str)>, name: str, text: str) -> Vec<vamptap.windows.Effect> {
+    let all = cells.clone()
+    all.push((name.clone(), text.clone()))
+    let out = r.add_with(here, all)
+    r.table.column = name.clone()
+    let more = r.table.hear(mut r.sheet, .Do { verb: "edit" })
+    r.after(here, move more, mut out)
+    r.give_focus(mut out)
+    out
+}
+
+/// Its last character.
+fn last_letter(text: str) -> str {
+    let at = text.len()
+    // A byte that begins with the bits 10 belongs to the character before it.
+    while at > 0u64 { at -= 1u64; if text.byte(at) & 0xC0u8 != 0x80u8 { break } }
+    text[at..text.len()].clone()
+}
+
+/// What the table wants done, and what follows from a change.
+fn State.after(mut r: State, here: vamptap.windows.Here, move wishes: Vec<vamptap.table.Wish>, mut out: Vec<vamptap.windows.Effect>) {
+    let changed = false
+    let again = false
+    // A row the desk still has to fill in.
+    let bare = false
+    for w in move wishes {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Go { frame } => out.push(.Go { frame, field: "" })
+            .Do { verb, .. } => { if verb == "copy.rows" { out.push(.Copy { text: r.table.copy_picked(r.sheet) }) } else { r.pressed.push(verb.clone()) } }
+            .Browse { key, column } => {
+                let folder = if r.sheet.column(column) is .Some(c) { r.sheet.columns[c].cell is .Folder } else { false }
+                r.browsing = .Some((key, column))
+                out.push(.Choose { verb: "cell", save: false, name: "", folder })
+            }
+            .PickColour { key, column } => { r.pick(key, column) }
+            .Choices { key, column } => { if !bare && r.row_of(key) is .Some(k) { out.push(ask(here, "choices", [key], "$column\u{1d}${vamptap.desk.rows_text([r.cells(k)])}")) } }
+            .Changed { how } => {
+                changed = true
+                match move how {
+                    .Cell { key, column, .. } => {
+                        r.queue.push(key)
+                        if r.same.contains(column) || column == "fg" || column == "bg" || column == r.off { again = true }
+                    }
+                    .Added { key, .. } => {
+                        again = true
+                        if r.asks { out.push(ask(here, "new", [key], "")); r.asked = [key]; bare = true; continue }
+                        r.queue.push(key)
+                        let k = 0u64
+                        for c in 0u64..r.sheet.columns.len() {
+                            if r.sheet.columns[c].id == "from" { continue }
+                            if k < r.blank.len() { let _ = r.table.write(mut r.sheet, key, r.sheet.columns[c].id.clone(), r.blank[k]) }
+                            k += 1u64
+                        }
+                    }
+                    .Copied { key, .. } => {
+                        again = true
+                        // A copy of a row of a parent is the profile's own.
+                        if r.row_of(key) is .Some(k) && r.sheet.column("from") is .Some(c) { r.sheet.set(k, c, "") }
+                        r.queue.push(key)
+                    }
+                    .Removed { .. } | .Moved { .. } => { again = true }
+                }
+            }
+            _ => {}
+        }
+    }
+    if bare { let _ = r.table.hear(mut r.sheet, .EndEdit { keep: true }) }
+    if changed { r.edited = true; r.edited_rows = true; r.trouble = "" }
+    while r.sheet.fixed.len() < r.sheet.len() { r.sheet.fixed.push(false) }
+    if again { r.refresh() }
+    if changed && r.hides && r.table.edit is .None { r.hide() }
+}
+
+/// The line above the table.
+fn State.line(mut r: State, here: vamptap.windows.Here, id: str, at: ui.Rect, mut out: Vec<vamptap.windows.Effect>) {
+    match id {
+        "add" | "remove" | "copy" | "up" | "down" | "clear" => {
+            let more = r.table.hear(mut r.sheet, .Do { verb: id.clone() })
+            r.after(here, move more, mut out)
+            if !(id == "add") { r.table.want_focus() }
+        }
+        "fg" | "bg" => { if r.table.current is .Some(key) { r.pick(key, id.clone()) } }
+        "profiles" | "file" => { r.menu_of = id.clone(); r.menu.open_under(at) }
+        _ => {
+            for i in r.values { if i.id == id { r.menu_of = i.id.clone(); r.menu.open_under(at); return } }
+            r.pressed.push(id.clone())
+        }
+    }
+}
+
+/// The foot.
+fn State.press(mut r: State, here: vamptap.windows.Here, id: str, mut out: Vec<vamptap.windows.Effect>) {
+    match id {
+        "cancel" => { out.push(.Close) }
+        "ok" => {
+            if !r.can_agree() { return }
+            if !r.is_changed() { out.push(.Close); return }
+            r.send(here, "apply", mut out)
+        }
+        "file" => {}
+        _ => { r.pressed.push(id.clone()) }
+    }
+}
+
+/// Sends all own rows, and what else was changed.
+pub fn State.send(mut r: State, here: vamptap.windows.Here, verb: str, mut out: Vec<vamptap.windows.Effect>) {
+    r.sent = true
+    r.applied = false
+    r.trouble = ""
+    out.push(ask(here, verb, [], r.parcel()))
+}
+
+/// All own rows, and what else was changed: what "apply" wants.
+pub fn State.parcel(r: State) -> str {
+    let form = ""
+    if r.parent is .Some(p) && p != r.parent_was { form = "parent: ${if p { "TRUE" } else { "FALSE" }}\n" }
+    for i in r.values { if i.value != i.first { form = "$form${i.id}: ${i.value}\n" } }
+    "$form\u{1d}${vamptap.desk.rows_text(r.own())}"
+}
+
+pub fn State.is_changed(r: State) -> bool { r.edited || (r.parent is .Some(p) && p != r.parent_was) }
+pub fn State.can_agree(r: State) -> bool { r.filled && !r.sent && !(r.fault() is .Some((_, holds)) && holds) }
+
+/// The rows that are selected, or all of them.
+fn State.for_export(r: State) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for k in 0u64..r.sheet.len() { if r.table.chosen == 0u64 || r.table.picked.contains(r.sheet.keys[k]) { out.push(r.cells(k)) } }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Menus
+// ----------------------------------------------------------------------------
+
+fn State.entries(r: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    if r.menu_of == "profiles" {
+        out.push(vamptap.menu.heading("Copy ${r.more} from"))
+        for k in 0u64..r.names.len() { out.push(vamptap.menu.entry(r.names[k], 100u32 + k.to_u32())) }
+        if r.names.is_empty() { out.push(vamptap.menu.Entry { words: "No other profile has any", enabled: false }) }
+        out.push(vamptap.menu.line())
+        if r.parent is .Some(p) { out.push(vamptap.menu.Entry { words: "Include the Parent Profile", what: 1u32, mark: .Tick, on: p }) }
+        out.push(vamptap.menu.Entry { words: "Hide What Is Not Used", what: 2u32, mark: .Tick, on: r.hides, enabled: r.hides || r.unused() > 0u64 })
+        out.push(vamptap.menu.line())
+        out.push(vamptap.menu.Entry { words: "Show File", what: 3u32, enabled: !r.none_yet && r.file.len() > 0u64 })
+        if r.moves_files { out.push(vamptap.menu.entry("Import …", 4u32)); out.push(vamptap.menu.Entry { words: if r.table.chosen > 0u64 { "Export Selected …" } else { "Export …" }, what: 5u32, enabled: r.sheet.len() > 0u64 }) }
+        return out
+    }
+    for i in r.values {
+        if i.id != r.menu_of { continue }
+        if i.control is .Choice { names } { for k in 0u64..names.len() { out.push(vamptap.menu.Entry { words: names[k].clone(), what: k.to_u32(), mark: .Dot, on: names[k] == i.value }) } }
+    }
+    out
+}
+
+fn State.choose(mut r: State, here: vamptap.windows.Here, what: u32, mut out: Vec<vamptap.windows.Effect>) {
+    if r.menu_of != "profiles" {
+        for i in 0u64..r.values.len() {
+            if r.values[i].id != r.menu_of { continue }
+            let name: str = if r.values[i].control is .Choice { names } && what.to_u64() < names.len() { names[what.to_u64()].clone() } else { "" }
+            if name.len() > 0u64 && name != r.values[i].value { r.values[i].value = name; r.edited = true }
+        }
+        return
+    }
+    if what >= 100u32 { if what.to_u64() - 100u64 < r.paths.len() { out.push(ask(here, "from", [], r.paths[what.to_u64() - 100u64])) }; return }
+    match what {
+        1u32 => {
+            let on = !(r.parent ?? false)
+            r.parent = .Some(on)
+            r.show_all()
+            let fixed = r.sheet.fixed.clone()
+            r.drop(|k| -> bool { fixed[k] })
+            r.refresh()
+            out.push(ask(here, "parent", [], if on { "1" } else { "0" }))
+        }
+        2u32 => { r.hides = !r.hides; if r.hides { r.hide() } else { r.show_all() } }
+        3u32 => { out.push(.Reveal { path: r.file.clone() }) }
+        4u32 => { out.push(.Choose { verb: "import", save: false, name: "" }) }
+        5u32 => { out.push(.Choose { verb: "export", save: true, name: r.more.clone() }) }
+        _ => {}
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Colours
+// ----------------------------------------------------------------------------
+
+/// Opens the colours of a row: all of them, the one that was clicked first in line for the keyboard.
+fn State.pick(mut r: State, key: u64, column: str) {
+    let .Some(row) = r.row_of(key) else { return }
+    if r.is_fixed(row) { return }
+    let items: Vec<vamptap.data.Item> = []
+    let was: Vec<str> = []
+    for c in 0u64..r.sheet.columns.len() {
+        if !(r.sheet.columns[c].cell is .Colour) { continue }
+        let v = r.sheet.words(row, c, true)
+        items.push(vamptap.data.Item { id: r.sheet.columns[c].id.clone(), label: r.sheet.columns[c].title.clone(), help: "", control: .Colour, value: v.clone(), first: v.clone(), fault: "" })
+        was.push(v)
+    }
+    let f = vamptap.data.Form { title: "", items, ok: "" }
+    let s = vamptap.form.State.new()
+    s.sized(f, COLOURS_W, colours_h(f))
+    s.show(f)
+    s.go(f, column)
+    r.colour = .Some(Colours { key, form: move f, state: move s, was })
+}
+
+pub const COLOURS_W: f32 = 340.0
+fn colours_h(f: vamptap.data.Form) -> f32 { 24.0 + 40.0 * f.items.len().to_f64().to_f32() }
+
+fn State.colouring(mut r: State, here: vamptap.windows.Here, move act: vamptap.form.Act, mut out: Vec<vamptap.windows.Effect>) {
+    let .Some(c) = std.mem.replace(mut r.colour, Option<Colours>.None) else { return }
+    c.state.hear(mut c.form, here.books, move act)
+    for w in move c.state.wanted() {
+        match move w {
+            .Changed { id } => { if vamptap.form.item_at(c.form, id) is .Some(k) && vamptap.form.colour_of(c.form.items[k].value) is .Some(_) { let more = r.table.write(mut r.sheet, c.key, id, c.form.items[k].value); r.after(here, move more, mut out) } }
+            .Copy { text } => { out.push(.Copy { text }) }
+            _ => {}
+        }
+    }
+    if c.state.focus(r.scope.child("colours").child("form")) is .Some(id) { out.push(.Focus { id }) }
+    r.colour = .Some(move c)
+}

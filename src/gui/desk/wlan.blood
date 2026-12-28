@@ -1,0 +1,176 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// WLAN traffic: `wlan`, a tree of networks and the stations in them
+// ============================================================================
+//
+// Screen: src/gui/screen/wlan.blood. Ledger: D-WLAN-42 to 44. The counting is in wlan_count.blood.
+//
+// Wireshark has one column for two things (Beacons of a network, Pkts Sent of a station) and changes its title with the
+// selection. Here each has its own. A key is the number of the network and, below 2^32, that of the station.
+//
+//     filter     answers with the filter of the first key
+
+/// A packet on the tape: the three addresses, its type, channel, length of the network's name, retry, protection, name.
+priv const WLAN_SIZE: u32 = 72
+priv const WLAN_TYPE: u32 = 24
+priv const WLAN_CHANNEL: u32 = 26
+priv const WLAN_NAME_LEN: u32 = 27
+priv const WLAN_RETRY: u32 = 28
+priv const WLAN_PROTECTION: u32 = 30
+priv const WLAN_NAME: u32 = 40
+
+fn wlan_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    // `wlan,stat,FILTER` is how Wireshark's command line has it.
+    let (first, rest) = cut_at_comma(args)
+    if r.filter.is_empty() { r.filter = if first == "stat" { rest } else { args.clone() } }
+    r.data = tape_new(mut c, WLAN_SIZE)?
+    let tap = give_text(mut c, "wlan")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, ws.f.cb_wlan_packet)?
+    c.free(tap)
+    e
+}
+
+fn wlan_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { tape_free(mut c, r.data)? }
+
+/// An address of up to 6 bytes as one number, 0 for none. The type counts: that of a network is not that of a station.
+@overflow(wrap)
+fn wlan_address(c: rt.Cx, a: u32) -> u64 {
+    let n = c.u32(a + ws.at_of._address_len)
+    let from = c.u32(a + ws.at_of._address_data)
+    let v: u64 = 0
+    if n == 0 || from == 0 { return 0 }
+    for i in 0u32..6 { v = (v << 8) | (if i < n { c.u8(from + i).to_u64() } else { 0 }) }
+    ((c.u32(a + ws.at_of._address_type) + 1).to_u64() << 48) | v
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_wlan_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, hdr: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if hdr == 0 { return 0 }
+    let type_ = c.u16(hdr + ws.at_of.wlan_hdr_t_type).to_u32()
+    let kind = type_ & 0xFF0
+    // Only management, extension and data that is not empty.
+    if !(kind == 0 || kind == 0x20 || kind == 0x30) || (kind == 0x20 && (type_ & 4) != 0) { return 0 }
+    let stats = hdr + ws.at_of.wlan_hdr_t_stats
+    let p = tape_add(mut c, tape)?
+    c.set_u64(p, wlan_address(c, hdr + ws.at_of.wlan_hdr_t_bssid))
+    c.set_u64(p + 8, wlan_address(c, hdr + ws.at_of.wlan_hdr_t_src))
+    c.set_u64(p + 16, wlan_address(c, hdr + ws.at_of.wlan_hdr_t_dst))
+    c.set_u16(p + WLAN_TYPE, type_.to_u16())
+    c.set_u8(p + WLAN_CHANNEL, c.u8(stats + ws.at_of.wlan_stats_t_channel))
+    c.set_u8(p + WLAN_NAME_LEN, std.num.min(c.u8(stats + ws.at_of.wlan_stats_t_ssid_len), 32u8))
+    c.set_u8(p + WLAN_RETRY, c.u8(stats + ws.at_of.wlan_stats_t_fc_retry))
+    for i in 0u32..10 { c.set_u8(p + WLAN_PROTECTION + i, c.u8(stats + ws.at_of.wlan_stats_t_protection + i)) }
+    for i in 0u32..32 { c.set_u8(p + WLAN_NAME + i, c.u8(stats + ws.at_of.wlan_stats_t_ssid + i)) }
+    1
+}
+
+@overflow(wrap)
+priv fn wlan_counted(c: rt.Cx, tape: u32) -> WlanNets {
+    let nets = WlanNets.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * WLAN_SIZE
+        nets.add(WlanHeader {
+            bssid: c.u64(p), src: c.u64(p + 8), dst: c.u64(p + 16), type_: c.u16(p + WLAN_TYPE), channel: c.u8(p + WLAN_CHANNEL), retry: c.u8(p + WLAN_RETRY) != 0
+        }, bytes_at(c, p + WLAN_NAME, c.u8(p + WLAN_NAME_LEN).to_u32()), raw_at(c, p + WLAN_PROTECTION))
+    }
+    nets
+}
+
+@overflow(wrap)
+fn wlan_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let nets = wlan_counted(c, r.data)
+    let f = Filler.new([
+        col("bssid", "BSSID", .Text), col("channel", "Channel", .Real { digits: 0 }), col("ssid", "SSID", .Text), col("packets", "Percent Packets", .Share), col("retries", "Percent Retry", .Share), col("retry", "Retry", .Count)
+        col("beacons", "Beacons", .Count), col("data", "Data Pkts", .Count), col("sent", "Pkts Sent", .Count), col("received", "Pkts Received", .Count)
+        col("probe_reqs", "Probe Reqs", .Count), col("probe_resps", "Probe Resp", .Count), col("auths", "Auths", .Count), col("deauths", "Deauths", .Count), col("others", "Other", .Count)
+        col("protection", "Protection", .Text)
+    ])
+    let none = std.f64.from_bits(0x7ff8000000000000)
+    for i in 0..nets.list.len() {
+        let w = nets.list[i]
+        f.leaf(wlan_key(i, 0), 0, 0)
+        f.both(wlan_text(w.bssid), (w.bssid & 0xFFFFFFFFFFFF).to_f64())
+        f.num(if w.channel > 0 { w.channel.to_f64() } else { none })
+        f.text(wlan_name(mut c, w)?)
+        f.num(w.all.packets.to_f64() * 100.0 / nets.packets.to_f64())
+        f.num(w.all.retry.to_f64() * 100.0 / w.all.packets.to_f64())
+        f.num(w.all.retry.to_f64())
+        f.num(w.all.beacons.to_f64())
+        f.num(w.all.data.to_f64())
+        f.num(none)
+        f.num(none)
+        wlan_rest(mut f, w.all)
+        f.text(w.protection)
+        // Beacons are not counted for stations, nor in the whole that their share is of.
+        let whole = w.all.packets - w.all.beacons
+        for k in 0..w.stations.len() {
+            let s = w.stations[k]
+            f.leaf(wlan_key(i, k + 1), 0, 1)
+            f.both(wlan_text(s.address), (s.address & 0xFFFFFFFFFFFF).to_f64())
+            f.num(none)
+            f.text("")
+            let any = s.all.packets > 0 && whole > 0
+            f.num(if any { s.all.packets.to_f64() * 100.0 / whole.to_f64() } else { 0.0 })
+            f.num(if any { s.all.retry.to_f64() * 100.0 / s.all.packets.to_f64() } else { 0.0 })
+            f.num(s.all.retry.to_f64())
+            f.num(none)
+            f.num(none)
+            f.num(s.sent.to_f64())
+            f.num(s.received.to_f64())
+            wlan_rest(mut f, s.all)
+            f.text(if !w.broadcast() && (w.bssid & 0xFFFFFFFFFFFF) == (s.address & 0xFFFFFFFFFFFF) && w.bssid != 0 && s.address != 0 { "Base station" } else { "" })
+        }
+    }
+    f.sheet.note = r.filter.clone()
+    [.Sheet { of: f.sheet }]
+}
+priv fn wlan_rest(mut f: Filler, n: WlanTally) {
+    f.num(n.probe_reqs.to_f64())
+    f.num(n.probe_resps.to_f64())
+    f.num(n.auths.to_f64())
+    f.num(n.deauths.to_f64())
+    f.num(n.others.to_f64())
+}
+@overflow(wrap) priv fn wlan_key(net: u64, station: u64) -> u64 { ((net + 1) << 32) | station }
+
+/// An address as C's `ether_to_str` prints it.
+fn wlan_text(a: u64) -> str {
+    if a == 0 { return "" }
+    let o = std.bytes.Bytes.with_capacity(17)
+    for i in 0u32..6 {
+        if i > 0 { o.push_byte(':') }
+        let b = (a >> ((5 - i) * 8)) & 255
+        o.push_byte(b"0123456789abcdef"[b >> 4])
+        o.push_byte(b"0123456789abcdef"[b & 15])
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// The name of a network as C's `format_text` makes it readable.
+priv fn wlan_name(mut c: rt.Cx, w: WlanNet) -> str needs { rt.World } fails { rt.Thrown } {
+    if w.name.is_empty() { return "<Broadcast>" }
+    if w.name.len() == 1 && w.name[0] == 0 { return "<Hidden>" }
+    let p = give_bytes(mut c, w.name.view_of())
+    let q = c.format_text(0, p, w.name.len().to_u32())?
+    let t = text_at(c, q)
+    c.wmem_free(0, q)?
+    c.free(p)
+    t
+}
+
+fn wlan_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    if verb != "filter" || keys.is_empty() { return .Nothing }
+    let nets = wlan_counted(c, r.data)
+    let i = keys[0] >> 32
+    let k = keys[0] & 0xFFFFFFFF
+    if i == 0 || i > nets.list.len() { return .Nothing }
+    let w = nets.list[i - 1]
+    if k == 0 { return .Text { text: w.filter() } }
+    if k > w.stations.len() { return .Nothing }
+    .Text { text: "wlan.addr==${wlan_text(w.stations[k - 1].address)}" }
+}

@@ -1,0 +1,323 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// 29West: the transports LBT-RM and LBT-RU, and streams of messages
+// ============================================================================
+//
+//     lbm,lbtrm                     sources; the second part has the receivers, the third the numbers of the chosen transport
+//     lbm,lbtru                     the same for LBT-RU
+//     lbm,streams                   messages between two endpoints, and below them the connections they came through
+//
+//     detail, `keys` ROW, `value`   what the third part lists: a transport, and one of the kinds of lbm_count.blood
+//     filter                        the filter of the chosen rows
+//
+// The ladder of these streams is `flow,lbm_uim`, in flow.blood. Rows and columns are from Wireshark's
+// ui/qt/lbm_lbtrm_transport_dialog.cpp, lbm_lbtru_transport_dialog.cpp and lbm_stream_dialog.cpp,
+//   Copyright (c) 2005-2014 Informatica Corporation. All Rights Reserved.
+// Screen: src/gui/screen/lbm.blood. Ledger: D-STAT-194 to 228.
+
+/// A packet of a transport: seconds, nanoseconds, its number; the texts of the address and of the transport; what it is; sequence number,
+/// reason, how many numbers it names and where these are; bytes.
+priv const LBM_SIZE: u32 = 48
+/// A message: the channel; the texts of both ends and of both addresses; ports, connection, bytes, packet.
+priv const LBM_STREAM_SIZE: u32 = 48
+
+priv fn is_ru(r: Report) -> bool { r.name == "lbm,lbtru" }
+
+fn lbm_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let streams = r.name == "lbm,streams"
+    r.data = tape_new(mut c, if streams { LBM_STREAM_SIZE } else { LBM_SIZE })?
+    c.set_u32(r.data + TAPE_OWN, if is_ru(r) { 1 } else { 0 })
+    let tap = give_text(mut c, if streams { "lbm_stream" } else if is_ru(r) { "lbm_lbtru" } else { "lbm_lbtrm" })
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, if streams { ws.f.cb_lbm_stream } else { ws.f.cb_lbm_packet })?
+    c.free(tap)
+    e
+}
+
+fn lbm_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { tape_free(mut c, r.data)? }
+
+fn lbm_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name == "lbm,streams" { return [.Sheet { of: lbm_streams_sheet(lbm_streams(c, r.data)) }] }
+    let list = lbm_list(c, r.data)
+    [.Sheet { of: lbm_sheet(list, true, is_ru(r)) }, .Sheet { of: lbm_sheet(list, false, is_ru(r)) }, .Sheet { of: lbm_detail(c, r.data, list, r.more, r.flags) }]
+}
+
+fn lbm_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "detail" => {
+            r.more = if keys.is_empty() { 0 } else { keys[0].to_u32() }
+            r.flags = std.num.parse_u32(value) ?? 0u32
+            .Draw
+        }
+        "filter" => {
+            let parts: Vec<str> = []
+            if r.name == "lbm,streams" {
+                let list = lbm_streams(c, r.data)
+                for k in keys { if k > 0 && k <= list.len() { let x = list[k - 1]; parts.push(if x.up == 0 { "lbmc.lbm_stream.stream_id==${x.channel}" } else { "(lbmc.lbm_stream.stream_id==${x.channel} && lbmc.lbm_stream.substream_id==${x.sub})" }) } }
+            } else {
+                let list = lbm_list(c, r.data)
+                for k in keys { if k > 0 && k <= list.len() { parts.push(lbm_filter(list, k - 1, is_ru(r))) } }
+            }
+            if parts.is_empty() { return .Nothing }
+            let all = parts[0].clone()
+            for k in 1..parts.len() { all = "$all || ${parts[k]}" }
+            .Text { text: if parts.len() == 1 { all } else { "($all)" } }
+        }
+        _ => .Nothing
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Transports
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rt.Cx.cb_lbm_packet(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, of: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let ru = c.u32(tape + TAPE_OWN) == 1
+    // DATA, SM, NAK, NCF, and only in LBT-RU: ACK, CREQ, RST.
+    let kind = match c.u8(of + ws.at_of.lbm_lbtru_tap_info_t_type) {
+        0 => if c.u8(of + ws.at_of.lbm_lbtru_tap_info_t_retransmission) != 0 { LBM_AGAIN } else { LBM_DATA }
+        2 => LBM_SM, 3 => LBM_NAK, 4 => LBM_NCF, 5 => LBM_ACK, 6 => LBM_CREQ, 7 => LBM_RST, _ => return 0
+    }
+    if !ru && (kind == LBM_ACK || kind == LBM_CREQ || kind == LBM_RST) { return 0 }
+    let a = c.address_to_str(c.u32(pinfo + ws.at_of.packet_info_pool), pinfo + ws.at_of.packet_info_src)?
+    let from = tape_keep(mut c, tape, a)?
+    let transport = tape_keep(mut c, tape, c.u32(of + ws.at_of.lbm_lbtru_tap_info_t_transport))?
+    // Up to here both are laid out alike.
+    let n: u32 = if kind == LBM_NAK || kind == LBM_NCF { c.u16(of + ws.at_of.lbm_lbtru_tap_info_t_num_sqns).to_u32() } else { 0 }
+    let numbers = c.u32(of + (if ru { ws.at_of.lbm_lbtru_tap_info_t_sqns } else { ws.at_of.lbm_lbtrm_tap_info_t_sqns }))
+    let kept: u32 = if n > 0 && numbers != 0 { c.g_string_chunk_insert_len(c.u32(tape + TAPE_TEXTS), numbers, (n * 4).to_i32())? } else { 0 }
+    let p = tape_add(mut c, tape)?
+    let time = pinfo + ws.at_of.packet_info_abs_ts
+    c.set_u64(p, c.u64(time))
+    c.set_u32(p + 8, c.u32(time + 8))
+    c.set_u32(p + 12, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u32(p + 16, from)
+    c.set_u32(p + 20, transport)
+    c.set_u32(p + 24, kind)
+    c.set_u32(p + 28, c.u32(of + ws.at_of.lbm_lbtru_tap_info_t_sqn))
+    c.set_u32(p + 32, match kind { LBM_NCF => c.u8(of + ws.at_of.lbm_lbtru_tap_info_t_ncf_reason).to_u32(), LBM_CREQ => c.u16(of + ws.at_of.lbm_lbtru_tap_info_t_creq_type).to_u32(), LBM_RST => c.u16(of + ws.at_of.lbm_lbtru_tap_info_t_rst_type).to_u32(), _ => 0 })
+    c.set_u32(p + 36, n)
+    c.set_u32(p + 40, kept)
+    c.set_u32(p + 44, c.u32(c.u32(pinfo + ws.at_of.packet_info_fd) + ws.at_of.frame_data_pkt_len))
+    1
+}
+
+/// An address, or a transport below one: `up` is the key of the address, 0 for an address. The key of a row is its place, from 1 on.
+priv struct LbmRow { up: u64, name: str, source: bool, of: LbmSum, address: u32, transport: u32 }
+
+@overflow(wrap)
+priv fn lbm_list(c: rt.Cx, tape: u32) -> Vec<LbmRow> {
+    let list: Vec<LbmRow> = []
+    // A host can be a source here and a receiver there.
+    let places: std.Map<(u32, u32, u32), u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * LBM_SIZE
+        let kind = c.u32(p + 24)
+        let source = kind < LBM_NAK
+        let at = c.i64(p) * 1000000000 + c.i32(p + 8).to_i64()
+        let up: u64 = 0
+        for transport in [0u32, c.u32(p + 20)] {
+            let name = (c.u32(p + 16), transport, if source { 1u32 } else { 0u32 })
+            let k = places.lookup(name) ?? list.len()
+            if k == list.len() {
+                let _ = places.insert(name, k)
+                list.push(LbmRow { up, name: text_at(c, if transport == 0 { c.u32(p + 16) } else { transport }), source, of: LbmSum {}, address: c.u32(p + 16), transport })
+            }
+            list[k].of.add(kind, c.u32(p + 44), c.u32(p + 36), at)
+            up = k + 1
+        }
+    }
+    list
+}
+
+/// What Wireshark's table begins with, and what can be shown beside that.
+priv fn lbm_columns(source: bool, ru: bool) -> Vec<vamptap.data.Column> {
+    let out: Vec<vamptap.data.Column> = [col("name", if source && ru { "Address/Transport/Client" } else { "Address/Transport" }, .Text)]
+    let kinds: Vec<(str, str, bool)> = if source { [("data", "Data", false), ("again", "RX data", false), ("ncf", "NCF", true), ("sm", "SM", false)] } else { [("nak", "NAK", true)] }
+    if ru { if source { kinds.push(("rst", "RST", false)) } else { kinds.push(("ack", "ACK", false)); kinds.push(("creq", "CREQ", false)) } }
+    for (id, words, named) in kinds {
+        out.push(col("${id}_frames", "$words frames", .Count))
+        if named { out.push(col("${id}_count", "$words count", .Count)) }
+        out.push(col("${id}_bytes", "$words bytes", .Bytes))
+        if named { out.push(lbm_hidden("${id}_fc", "$words frames/count")) }
+        out.push(lbm_hidden("${id}_fb", "$words frames/bytes"))
+        if named { out.push(lbm_hidden("${id}_cb", "$words count/bytes")); out.push(lbm_hidden("${id}_fcb", "$words frames/count/bytes")) }
+        out.push(col("${id}_rate", "$words rate", .BitsPerSecond))
+    }
+    out
+}
+priv fn lbm_hidden(id: str, title: str) -> vamptap.data.Column { vamptap.data.Column { shown: false, ..col(id, title, .Text) } }
+
+priv fn lbm_sheet(list: [LbmRow], source: bool, ru: bool) -> vamptap.data.Sheet {
+    let f = Filler.new(lbm_columns(source, ru))
+    let kinds: Vec<u32> = if source { [LBM_DATA, LBM_AGAIN, LBM_NCF, LBM_SM] } else { [LBM_NAK] }
+    if ru { if source { kinds.push(LBM_RST) } else { kinds.push(LBM_ACK); kinds.push(LBM_CREQ) } }
+    for (k, depth) in lbm_order([x.up for x in list]) {
+        let x = list[k]
+        if x.source != source { continue }
+        f.leaf(k + 1, 0, depth)
+        f.text(x.name)
+        for kind in kinds {
+            let (n, m, b) = (x.of.frames[kind.to_u64()], x.of.named[kind.to_u64()], x.of.bytes[kind.to_u64()])
+            let named = kind == LBM_NCF || kind == LBM_NAK
+            f.num(n.to_f64())
+            if named { f.num(m.to_f64()) }
+            f.num(b.to_f64())
+            if named { f.both("$n/$m", n.to_f64()) }
+            f.both("$n/$b", n.to_f64())
+            if named { f.both("$m/$b", m.to_f64()); f.both("$n/$m/$b", n.to_f64()) }
+            f.num(x.of.rate(kind))
+        }
+    }
+    move f.sheet
+}
+/// Every row of the first kind, and those that belong to it below: where they are, and how deep.
+priv fn lbm_order(ups: Vec<u64>) -> Vec<(u64, u8)> {
+    let below: Vec<Vec<u64>> = []
+    for _ in ups { below.push([]) }
+    for k in 0..ups.len() { if ups[k] != 0 { below[ups[k] - 1].push(k) } }
+    let out: Vec<(u64, u8)> = []
+    for k in 0..ups.len() { if ups[k] == 0 { out.push((k, 0)); for j in below[k] { out.push((j, 1)) } } }
+    out
+}
+
+/// The sequence numbers, or the reasons, of one kind of packet of one transport.
+@overflow(wrap)
+priv fn lbm_detail(c: rt.Cx, tape: u32, list: [LbmRow], key: u32, kind: u32) -> vamptap.data.Sheet {
+    let by_reason = kind == LBM_RST || kind == LBM_CREQ
+    let f = Filler.new([vamptap.data.Column { width: 240.0, ..col("sqn", if by_reason { "Reason" } else if kind == LBM_NCF { "SQN/Reason" } else { "SQN" }, .Text) }, col("count", "Count", .Count), col("frame", "Frame", .Real { digits: 0 })])
+    if key == 0 || key.to_u64() > list.len() || list[key.to_u64() - 1].up == 0 { return move f.sheet }
+    let of = list[key.to_u64() - 1]
+    // Whose numbers these are: the kind and the transport.
+    f.sheet.note = "$kind ${of.name}"
+    let hits: Vec<LbmHit> = []
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * LBM_SIZE
+        if c.u32(p + 20) != of.transport || c.u32(p + 16) != of.address || c.u32(p + 24) != kind { continue }
+        let (frame, reason) = (c.u32(p + 12), c.u32(p + 32))
+        if kind == LBM_NCF || kind == LBM_NAK {
+            if c.u32(p + 40) != 0 { for k in 0..c.u32(p + 36) { hits.push(LbmHit { number: c.u32(c.u32(p + 40) + k * 4), reason, frame }) } }
+        } else { hits.push(LbmHit { number: if by_reason { reason } else { c.u32(p + 28) }, reason: 0, frame }) }
+    }
+    let k: u64 = 0
+    for l in lbm_tree(move hits, kind == LBM_NCF) {
+        k += 1
+        f.leaf(k, l.frame, l.depth)
+        match l.what {
+            .Number => f.both(if kind == LBM_RST { lbm_reset(l.value) } else if kind == LBM_CREQ { lbm_request(l.value) } else { "${l.value}" }, l.value.to_f64())
+            .Reason => f.both(lbm_refusal(l.value), l.value.to_f64())
+            .Frame => f.both("", l.value.to_f64())
+        }
+        if l.what == .Frame { f.none() } else { f.num(l.count.to_f64()) }
+        if l.frame == 0 { f.none() } else { f.num(l.frame.to_f64()) }
+    }
+    move f.sheet
+}
+
+/// `LBTRM:10.0.0.1:14390:0000abcd:224.10.10.10:14400`: the host that sends, its port, the session, the group and its port.
+/// `LBT-RU:10.0.0.1:14380:0000abcd`: the session only if there is one.
+priv fn lbm_filter(list: [LbmRow], k: u64, ru: bool) -> str {
+    let x = list[k]
+    let from = list[if x.up == 0 { k } else { x.up - 1 }].name
+    let kinds: str = if ru { if x.source { "lbtru.hdr.type in {0, 2, 4, 7}" } else { "lbtru.hdr.type in {3, 5, 6}" } } else if x.source { "lbtrm.hdr.type != 3" } else { "lbtrm.hdr.type == 3" }
+    let all = "ip.src==$from && $kinds"
+    if x.up != 0 {
+        let p: Vec<str> = []
+        for w in x.name.split(":") { p.push(w.clone()) }
+        if !ru && p.len() == 6 { all = "$all && lbtrm.hdr.session_id==0x${p[3]}${if x.source { " && ip.dst==${p[4]}" } else { "" }}" }
+        if ru && p.len() >= 3 { all = "$all && udp.${if x.source { "src" } else { "dst" }}port==${p[2]}" }
+    }
+    "($all)"
+}
+
+// ----------------------------------------------------------------------------
+// Streams of messages
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rt.Cx.cb_lbm_stream(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, of: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let pool = c.u32(pinfo + ws.at_of.packet_info_pool)
+    let texts: [u32; 4] = [0, 0, 0, 0]
+    let ends: [u32; 2] = [of + ws.at_of.lbm_uim_stream_tap_info_t_endpoint_a, of + ws.at_of.lbm_uim_stream_tap_info_t_endpoint_b]
+    for k in 0u64..2 {
+        let e = ends[k]
+        // The number of an instance, or a domain with an address and a port.
+        let word: str = ""
+        if c.u32(e + ws.at_of.lbm_uim_stream_endpoint_t_type) == 0 {
+            for b in bytes_at(c, e + ws.at_of.lbm_uim_stream_endpoint_t_stream_info_ctxinst_ctxinst, 8) { word = "$word${lbm_hex(b)}" }
+        } else {
+            let a = c.address_to_str(pool, e + ws.at_of.lbm_uim_stream_endpoint_t_stream_info_dest_addr)?
+            word = "${c.u32(e + ws.at_of.lbm_uim_stream_endpoint_t_stream_info_dest_domain)}:${text_at(c, a)}:${c.u16(e + ws.at_of.lbm_uim_stream_endpoint_t_stream_info_dest_port)}"
+        }
+        let given = give_text(mut c, word)
+        texts[k] = tape_keep(mut c, tape, given)?
+        c.free(given)
+        let a = c.address_to_str(pool, pinfo + (if k == 0 { ws.at_of.packet_info_src } else { ws.at_of.packet_info_dst }))?
+        texts[k + 2] = tape_keep(mut c, tape, a)?
+    }
+    let p = tape_add(mut c, tape)?
+    c.set_u64(p, c.u64(of + ws.at_of.lbm_uim_stream_tap_info_t_channel))
+    for k in 0u32..4 { c.set_u32(p + 8 + k * 4, texts[k.to_u64()]) }
+    c.set_u16(p + 24, c.u32(pinfo + ws.at_of.packet_info_srcport).to_u16())
+    c.set_u16(p + 26, c.u32(pinfo + ws.at_of.packet_info_destport).to_u16())
+    c.set_u32(p + 28, c.u32(of + ws.at_of.lbm_uim_stream_tap_info_t_substream_id))
+    c.set_u32(p + 32, c.u32(of + ws.at_of.lbm_uim_stream_tap_info_t_bytes))
+    c.set_u32(p + 36, c.u32(pinfo + ws.at_of.packet_info_num))
+    1
+}
+priv fn lbm_hex(b: u8) -> str { let h = "0123456789abcdef"; let (x, y) = ((b >> 4).to_u64(), (b & 15).to_u64()); "${h[x..x + 1]}${h[y..y + 1]}" }
+
+/// A stream, or a connection of one: `up` is then the key of the stream.
+priv struct LbmStream { up: u64, channel: u64, sub: u32, a: str, b: str, messages: u64, bytes: u64, first: u32, last: u32 }
+
+@overflow(wrap)
+priv fn lbm_streams(c: rt.Cx, tape: u32) -> Vec<LbmStream> {
+    let list: Vec<LbmStream> = []
+    let places: std.Map<(u64, u32, u32), u64> = std.Map.new()
+    let (rows, n) = tape_rows(c, tape)
+    for i in 0..n {
+        let p = rows + i * LBM_STREAM_SIZE
+        let (channel, sub, bytes, frame) = (c.u64(p), c.u32(p + 28), c.u32(p + 32), c.u32(p + 36))
+        let up: u64 = 0
+        for below in 0u32..2 {
+            let name = (channel, below, if below == 1 { sub } else { 0u32 })
+            let k = places.lookup(name) ?? list.len()
+            if k == list.len() {
+                let _ = places.insert(name, k)
+                let (a, b) = if below == 0 { (text_at(c, c.u32(p + 8)), text_at(c, c.u32(p + 12))) } else { ("${text_at(c, c.u32(p + 16))}:${c.u16(p + 24)}", "${text_at(c, c.u32(p + 20))}:${c.u16(p + 26)}") }
+                list.push(LbmStream { up, channel, sub: if below == 1 { sub } else { 0 }, a, b, messages: 0, bytes: 0, first: frame, last: frame })
+            }
+            list[k].messages += 1
+            list[k].bytes += bytes.to_u64()
+            list[k].first = std.num.min(list[k].first, frame)
+            list[k].last = std.num.max(list[k].last, frame)
+            up = k + 1
+        }
+    }
+    list
+}
+
+priv fn lbm_streams_sheet(list: [LbmStream]) -> vamptap.data.Sheet {
+    let f = Filler.new([
+        col("stream", "Stream", .Text), col("a", "Endpoint A", .Text), col("b", "Endpoint B", .Text), col("messages", "Messages", .Count), col("bytes", "Bytes", .Bytes)
+        col("first", "First Frame", .Real { digits: 0 }), col("last", "Last Frame", .Real { digits: 0 })
+    ])
+    for (k, depth) in lbm_order([x.up for x in list]) {
+        let x = list[k]
+        f.leaf(k + 1, x.first, depth)
+        if depth == 0 { f.both("${x.channel}", x.channel.to_f64()) } else { f.both("${x.channel}.${x.sub}", x.sub.to_f64()) }
+        f.text(x.a)
+        f.text(x.b)
+        f.num(x.messages.to_f64())
+        f.num(x.bytes.to_f64())
+        f.num(x.first.to_f64())
+        f.num(x.last.to_f64())
+    }
+    move f.sheet
+}

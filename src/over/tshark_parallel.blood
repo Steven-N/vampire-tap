@@ -1,0 +1,2437 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Wave 4C-2: Strictly Gated 8-P-Core Flow-Sharded Parallel `tshark`.
+//
+// Targets:
+//   1. Summary List (`tshark -n -r <file>`) and broad `-Y` display filters where Wave 4B's guard
+//      cannot prune selectively (`kept > 40%`).
+//   2. TCP/UDP Conversations (`tshark -n -r <file> -q -z conv,tcp` / `-z conv,udp`).
+//
+// Parity & Safety Contract:
+//   - Zero bytes are ever written to real stdout (or stderr) until CLI eligibility, capture
+//     pre-scan soundness, live Wireshark config probe, and runtime per-packet protocol whitelist
+//     checks ALL succeed across every worker.
+//   - On ANY ineligible option, capture feature, user config override, unexpected cross-flow
+//     protocol, or I/O/dissection error, all worker buffers are discarded and `try_parallel_tshark`
+//     returns `.None` so `run_program_with_snap` executes exact sequential `tshark_main`.
+//   - Every worker maps the exact same `epan.snap` Copy-on-Write (`try_machine_from_snap_keep`),
+//     sharing clean pages and identical `wmem_map` hash seeds (`postseed`).
+//   - All packets of each canonical symmetric 5-tuple flow stay intact on one worker in strictly
+//     ascending capture order, with exact global `ref_frame` (frame 1), `prev_cap_frame`, and
+//     `cum_bytes_before` metadata.
+
+namespace vamptap.over
+
+// ============================================================================
+// Public Modes, Thresholds & Data Structures
+// ============================================================================
+
+pub const PAR_MODE_LIST: u8 = 0u8
+pub const PAR_MODE_CONV_TCP: u8 = 1u8
+pub const PAR_MODE_CONV_UDP: u8 = 2u8
+
+/// Minimum packet count to activate parallel sharding (bypassed when `VAMPTAP_PARALLEL_FORCE=1`).
+pub const PAR_MIN_PACKETS: u64 = 8000u64
+
+priv const PAR_MAX_FILE_SIZE: i64 = 268435456i64       // 256 MiB
+priv const PAR_MAX_DEFAULT_WORKERS: u64 = 8u64         // Cap at 8 Apple Silicon P-cores
+priv const PAR_MAX_EXPLICIT_WORKERS: u64 = 16u64
+priv const PAR_ELEPHANT_NUM: u64 = 75u64
+priv const PAR_ELEPHANT_DEN: u64 = 100u64
+priv const PAR_GUARD_KEEP_NUM: u64 = 40u64
+priv const PAR_GUARD_KEEP_DEN: u64 = 100u64
+priv const PAR_STDOUT_BATCH: u64 = 65536u64
+priv const PAR_MAX_SNAPLEN: u64 = 262144u64
+
+// Exact Wireshark timestamp type & precision constants (`ui/dissect_opts.c`).
+pub const PAR_TS_RELATIVE: u32 = 0u32
+pub const PAR_TS_RELATIVE_CAP: u32 = 1u32
+pub const PAR_TS_ABSOLUTE: u32 = 2u32
+pub const PAR_TS_ABSOLUTE_WITH_YMD: u32 = 3u32
+pub const PAR_TS_ABSOLUTE_WITH_YDOY: u32 = 4u32
+pub const PAR_TS_DELTA: u32 = 5u32
+pub const PAR_TS_DELTA_DIS: u32 = 6u32
+pub const PAR_TS_EPOCH: u32 = 7u32
+pub const PAR_TS_UTC: u32 = 8u32
+pub const PAR_TS_UTC_WITH_YMD: u32 = 9u32
+pub const PAR_TS_UTC_WITH_YDOY: u32 = 10u32
+pub const PAR_TS_NOT_SET: u32 = 11u32
+pub const PAR_TS_PREC_AUTO: i32 = -1i32
+pub const PAR_TS_PREC_NOT_SET: i32 = -2i32
+
+// Exact `tshark.c` / `epan/column.c` constants.
+priv const PAR_FILE_READ_IN_PROGRESS: u32 = 2u32
+priv const PAR_DF_OPTIMIZE: u32 = 4u32
+priv const PAR_DEFAULT_INIT_BUFFER_SIZE: u32 = 2048u32
+priv const PAR_TL_REQUIRES_PROTO_TREE: u32 = 1u32
+priv const PAR_TL_IS_DISSECTOR_HELPER: u32 = 8u32
+priv const PAR_REC_TYPE_PACKET: u32 = 0u32
+priv const PAR_COLUMN_DISPLAY_VALUES: i32 = 85i32      // 'U' (`epan/column.c`)
+priv const PAR_WS_EXIT_PRINT_ERROR: u8 = 16u8
+
+// Exact `src/ws/` static addresses verified against translated sources.
+priv const PAR_TSHARK_RO: u32 = ws.at.tshark_ro
+priv const PAR_TSHARK_EPAN_NEW_FUNCS: u32 = ws.at.tshark_ro + 8468u32
+priv const PAR_TAP_LISTENER_QUEUE: u32 = ws.at.epan_tap_rw + 80016u32
+priv const PAR_FN_IOUSERS_DRAW: u32 = ws.at.ui_cli_tap_iousers_fn + 0u32
+priv const PAR_WSLUA_PLUGIN_LIST: u32 = ws.at.epan_wslua_init_wslua_rw + 9292u32
+priv const PAR_POSTDISSECTORS_ARR: u32 = ws.at.epan_packet_rw + 16u32
+priv const PAR_PREFS_COLOR_RULES: u32 = ws.g.prefs + 276u32
+priv const PAR_PREFS_DISABLED_COLOR_RULES: u32 = ws.g.prefs + 277u32
+
+// Exact `tshark.c:print_columns` column format enum IDs (`src/ws/tshark.blood:153-180`).
+pub const PAR_COL_ABS_YMD_TIME: i32 = 0i32
+pub const PAR_COL_ABS_YDOY_TIME: i32 = 1i32
+pub const PAR_COL_ABS_TIME: i32 = 2i32
+pub const PAR_COL_CUMULATIVE_BYTES: i32 = 3i32
+pub const PAR_COL_CUSTOM: i32 = 4i32
+pub const PAR_COL_DELTA_TIME: i32 = 5i32
+pub const PAR_COL_DELTA_TIME_DIS: i32 = 6i32
+pub const PAR_COL_RES_DST: i32 = 7i32
+pub const PAR_COL_UNRES_DST: i32 = 8i32
+pub const PAR_COL_DEF_DST: i32 = 11i32
+pub const PAR_COL_DEF_DL_DST: i32 = 16i32
+pub const PAR_COL_DEF_DL_SRC: i32 = 17i32
+pub const PAR_COL_RES_DL_DST: i32 = 18i32
+pub const PAR_COL_UNRES_DL_DST: i32 = 19i32
+pub const PAR_COL_RES_DL_SRC: i32 = 20i32
+pub const PAR_COL_UNRES_DL_SRC: i32 = 21i32
+pub const PAR_COL_RES_NET_DST: i32 = 26i32
+pub const PAR_COL_UNRES_NET_DST: i32 = 27i32
+pub const PAR_COL_RES_NET_SRC: i32 = 28i32
+pub const PAR_COL_UNRES_NET_SRC: i32 = 29i32
+pub const PAR_COL_DEF_NET_DST: i32 = 30i32
+pub const PAR_COL_DEF_NET_SRC: i32 = 31i32
+pub const PAR_COL_NUMBER: i32 = 32i32
+pub const PAR_COL_NUMBER_DIS: i32 = 33i32
+pub const PAR_COL_REL_TIME: i32 = 36i32
+pub const PAR_COL_DEF_SRC: i32 = 38i32
+pub const PAR_COL_RES_SRC: i32 = 40i32
+pub const PAR_COL_UNRES_SRC: i32 = 41i32
+pub const PAR_COL_UTC_YMD_TIME: i32 = 45i32
+pub const PAR_COL_UTC_YDOY_TIME: i32 = 46i32
+pub const PAR_COL_UTC_TIME: i32 = 47i32
+pub const PAR_COL_CLS_TIME: i32 = 48i32
+
+/// Validated, whitelisted CLI options for parallel `tshark`.
+pub struct ParallelOpts {
+    pub mode: u8
+    pub path: str
+    pub dfilter: str
+    pub max_packets: u32
+    pub has_ts_opt: bool
+    pub ts_arg: str
+    pub ts_type: u32
+    pub ts_prec: i32
+}
+
+/// Pre-scanned per-frame wiretap and timestamp metadata (0-indexed for 1-based global frames).
+@derive(Copy)
+pub struct ParFrameMeta {
+    pub offset: i64
+    pub ts_sec: i64
+    pub ts_nsec: i32
+    pub wire_len: u32
+    pub cap_len: u32
+    pub cum_bytes_before: u32
+    pub flow_id: u32
+}
+
+/// Complete deterministic LPT parallel execution plan from capture pre-scan.
+pub struct ParPlan {
+    pub frames: Vec<ParFrameMeta>
+    pub num_flows: u64
+    pub max_flow_packets: u64
+    /// Per-worker 1-based global frame indices in strictly ascending capture order.
+    pub worker_frames: Vec<Vec<u32>>
+    pub is_pcapng: bool
+    /// Uniform timestamp decimal precision (`6` = micro, `9` = nano, `-1` = mixed/other).
+    pub ts_prec: i32
+}
+
+/// One formatted summary line span inside a worker's output byte buffer.
+@derive(Copy)
+pub struct ParLineSpan {
+    pub frame_num: u32
+    pub off: u64
+    pub len: u64
+}
+
+/// Sorted per-worker stream of formatted summary lines.
+pub struct ParLineStream {
+    pub buf: Vec<u8>
+    pub spans: Vec<ParLineSpan>
+}
+
+/// One formatted conversation row paired with its exact Wireshark sort key.
+pub struct ParConvRow {
+    pub tot_frames: u64
+    pub first_frame: u32
+    pub sub_order: u32
+    pub bytes: Vec<u8>
+}
+
+/// Cached column layout metadata for zero-overhead `print_columns` parity.
+@derive(Copy)
+pub struct ParColSpec {
+    pub idx: u32
+    pub fmt: i32
+    pub next_fmt: i32
+    pub visible: bool
+    pub use_expr_val: bool
+}
+
+priv struct WorkerOut {
+    aborted: bool
+    lines: ParLineStream
+    conv_header: Vec<u8>
+    conv_footer: Vec<u8>
+    conv_rows: Vec<ParConvRow>
+}
+
+priv fn aborted_worker() -> WorkerOut {
+    WorkerOut {
+        aborted: true
+        lines: ParLineStream { buf: [], spans: [] }
+        conv_header: []
+        conv_footer: []
+        conv_rows: []
+    }
+}
+
+// ============================================================================
+// Environment & CLI Eligibility Gate
+// ============================================================================
+
+priv fn env_lookup(environ: [u8], key: str) -> Option<str> {
+    let kb = std.bytes.of_str(key)
+    let klen = kb.len()
+    let from = 0u64
+    for i in 0u64..environ.len() {
+        if environ[i] != 0u8 { continue }
+        if i > from + klen && environ[from + klen] == '=' && environ[from..(from + klen)].eq(kb) {
+            return .Some(std.text.from_utf8_lossy(environ[(from + klen + 1u64)..i]))
+        }
+        from = i + 1u64
+    }
+    .None
+}
+
+priv fn env_flag_on(environ: [u8], key: str) -> bool {
+    match env_lookup(environ, key) {
+        .Some(v) => v.len() > 0u64 && v != "0"
+        .None => false
+    }
+}
+
+priv fn parse_dec_u64(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() { return .None }
+    let v = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > (0xffffffffffffffffu64 - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+/// Resolves worker count from `environ` and host CPU count.
+/// Returns 0 when parallel mode is disabled (`VAMPTAP_NO_PARALLEL=1`, `VAMPTAP_CORES=1`, or <2 CPUs).
+pub fn resolve_parallel_workers(environ: [u8]) -> u64 needs { rt.Os } {
+    if env_flag_on(environ, "VAMPTAP_NO_PARALLEL") { return 0u64 }
+    if env_lookup(environ, "VAMPTAP_CORES") is .Some(v) {
+        if !v.is_empty() {
+            match parse_dec_u64(v) {
+                .Some(n) if n >= 2u64 => { return std.num.min(n, PAR_MAX_EXPLICIT_WORKERS) }
+                _ => { return 0u64 }
+            }
+        }
+    }
+    let cpus = rt.Os.cpu_count()
+    let w = std.num.min(cpus, PAR_MAX_DEFAULT_WORKERS)
+    if w < 2u64 { 0u64 } else { w }
+}
+
+priv fn par_dbg(on: bool, msg: str) needs { rt.Os } {
+    if on { let _ = rt.Os.write(2, std.bytes.of_str("[vt-par] $msg\n")) }
+}
+
+/// Parses a Wireshark `-t <spec>` argument into `(ts_type, ts_prec)`, matching
+/// `src/ws/ui_dissect_opts.blood:83-163` identically.
+pub fn parse_parallel_ts_spec(spec: str) -> Option<(u32, i32)> {
+    let b = std.bytes.of_str(spec)
+    if b.is_empty() { return .None }
+    let dot = std.bytes.find_byte(b, 0u64, b.len(), '.')
+    let has_dot = dot < b.len()
+    let prec = PAR_TS_PREC_NOT_SET
+    if has_dot {
+        let pstr = std.text.from_utf8_lossy(b[(dot + 1u64)..b.len()])
+        if pstr.is_empty() {
+            prec = PAR_TS_PREC_AUTO
+        } else {
+            match parse_dec_u64(pstr) {
+                .Some(n) if n <= 9u64 => { prec = n.to_i32() }
+                _ => { return .None }
+            }
+        }
+    }
+    let tstr = std.text.from_utf8_lossy(b[0u64..dot])
+    let ts_type = match tstr {
+        "r" => PAR_TS_RELATIVE
+        "rc" => PAR_TS_RELATIVE_CAP
+        "a" => PAR_TS_ABSOLUTE
+        "ad" => PAR_TS_ABSOLUTE_WITH_YMD
+        "adoy" => PAR_TS_ABSOLUTE_WITH_YDOY
+        "d" => PAR_TS_DELTA
+        "dd" => PAR_TS_DELTA_DIS
+        "e" => PAR_TS_EPOCH
+        "u" => PAR_TS_UTC
+        "ud" => PAR_TS_UTC_WITH_YMD
+        "udoy" => PAR_TS_UTC_WITH_YDOY
+        "" if has_dot => PAR_TS_NOT_SET
+        _ => { return .None }
+    }
+    .Some((ts_type, prec))
+}
+
+/// Strict CLI whitelist parser for parallel `tshark` (`args` without `argv[0]`).
+/// Returns `.None` on ANY unknown/unsupported option, missing `-n` or `-r`, or unsafe filter.
+pub fn parse_parallel_args(args: [str]) -> Option<ParallelOpts> {
+    let has_n = false
+    let has_r = false
+    let has_q = false
+    let has_p = false
+    let has_y = false
+    let has_z = false
+    let has_c = false
+    let has_t = false
+
+    let path = ""
+    let dfilter = ""
+    let stat_arg = ""
+    let max_packets = 0u32
+    let ts_arg = ""
+    let ts_type = PAR_TS_NOT_SET
+    let ts_prec = PAR_TS_PREC_NOT_SET
+
+    let i = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        let ab = std.bytes.of_str(a)
+        if ab.len() < 2u64 || ab[0] != '-' || ab[1] == '-' {
+            return .None
+        }
+        let c0 = ab[1]
+        // Single-flag or value-bearing short option.
+        if c0 == 'r' || c0 == 'Y' || c0 == 'c' || c0 == 't' || c0 == 'z' {
+            let val = ""
+            if ab.len() > 2u64 {
+                val = a[2u64..a.len()].clone()
+                i += 1u64
+            } else {
+                if i + 1u64 >= n { return .None }
+                val = args[i + 1u64].clone()
+                i += 2u64
+            }
+            if c0 == 'r' {
+                if has_r || val.is_empty() || val == "-" { return .None }
+                has_r = true
+                path = move val
+            } else if c0 == 'Y' {
+                if has_y || val.is_empty() { return .None }
+                has_y = true
+                dfilter = move val
+            } else if c0 == 'z' {
+                if has_z || val.is_empty() { return .None }
+                has_z = true
+                stat_arg = move val
+            } else if c0 == 'c' {
+                if has_c { return .None }
+                match parse_dec_u64(val) {
+                    .Some(cnt) if cnt >= 1u64 && cnt <= 2147483647u64 => {
+                        has_c = true
+                        max_packets = cnt.to_u32()
+                    }
+                    _ => { return .None }
+                }
+            } else {
+                // -t <spec>
+                if has_t { return .None }
+                match parse_parallel_ts_spec(val) {
+                    .Some((tt, tp)) => {
+                        has_t = true
+                        ts_arg = move val
+                        ts_type = tt
+                        ts_prec = tp
+                    }
+                    .None => { return .None }
+                }
+            }
+            continue
+        }
+        // Boolean flag or clustered boolean flags consisting strictly of `n`, `q`, `P`.
+        for k in 1u64..ab.len() {
+            let ch = ab[k]
+            if ch == 'n' { has_n = true }
+            else if ch == 'q' { has_q = true }
+            else if ch == 'P' { has_p = true }
+            else { return .None }
+        }
+        i += 1u64
+    }
+
+    if !has_n || !has_r { return .None }
+
+    if has_q || has_z {
+        // Mode 2: `-q -z conv,tcp` or `-q -z conv,udp` (no `-Y`, no `-P`, no `-t d`/`-t dd`).
+        if !has_q || !has_z || has_y || has_p { return .None }
+        if has_t && (ts_type == PAR_TS_DELTA || ts_type == PAR_TS_DELTA_DIS) { return .None }
+        let mode = if stat_arg == "conv,tcp" {
+            PAR_MODE_CONV_TCP
+        } else if stat_arg == "conv,udp" {
+            PAR_MODE_CONV_UDP
+        } else {
+            return .None
+        }
+        return .Some(ParallelOpts {
+            mode, path: move path, dfilter: "", max_packets, has_ts_opt: has_t,
+            ts_arg: move ts_arg, ts_type, ts_prec
+        })
+    }
+
+    // Mode 1: Summary list or broad `-Y` display filter.
+    if has_y {
+        if filter_text_has_unsafe_field(dfilter) { return .None }
+        if has_t && ts_type == PAR_TS_DELTA_DIS { return .None }
+    }
+    .Some(ParallelOpts {
+        mode: PAR_MODE_LIST, path: move path, dfilter: move dfilter, max_packets,
+        has_ts_opt: has_t, ts_arg: move ts_arg, ts_type, ts_prec
+    })
+}
+
+// ============================================================================
+// Fast Capture Pre-Scan, Strict Soundness Classifier & Deterministic LPT
+// ============================================================================
+
+@inline priv fn p_be16(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8u64) | b[at + 1u64].to_u64() }
+@inline priv fn p_be32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24u64) | (b[at + 1u64].to_u64() << 16u64) | (b[at + 2u64].to_u64() << 8u64) | b[at + 3u64].to_u64()
+}
+@inline priv fn p_be64(b: [u8], at: u64) -> u64 { (p_be32(b, at) << 32u64) | p_be32(b, at + 4u64) }
+@inline priv fn p_rd16(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u16_le(b, at).to_u64() } else { p_be16(b, at) } }
+@inline priv fn p_rd32(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u32_le(b, at).to_u64() } else { p_be32(b, at) } }
+@inline priv fn p_rd64(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u64_le(b, at) } else { p_be64(b, at) } }
+
+@inline priv fn par_supported_link(link: u64) -> bool {
+    link == vamptap.LINK_ETHER || link == vamptap.LINK_SLL || link == vamptap.LINK_SLL2 ||
+    link == vamptap.LINK_NULL || link == vamptap.LINK_LOOP || vamptap.is_raw(link)
+}
+
+/// Exact UDP tunnel/encapsulation ports (mirrors `src/over/guard.blood:is_udp_tunnel_port`).
+@inline priv fn par_is_udp_tunnel_port(port: u16) -> bool {
+    match port {
+        434u16 | 1701u16 | 2123u16 | 2152u16 | 3386u16 | 3544u16 | 4500u16 |
+        4754u16 | 4789u16 | 4790u16 | 5246u16 | 5247u16 | 6081u16 | 6635u16 |
+        8472u16 | 9899u16 | 37008u16 => true
+        _ => false
+    }
+}
+
+/// Well-known cross-flow control ports that can spawn/correlate secondary flows across 5-tuples.
+@inline priv fn par_is_cross_flow_port(port: u16) -> bool {
+    match port {
+        20u16 | 21u16 | 69u16 | 88u16 | 111u16 | 135u16 |
+        554u16 | 1720u16 | 1723u16 | 2000u16 | 2427u16 | 2727u16 |
+        5060u16 | 5061u16 | 6667u16 | 8554u16 => true
+        _ => false
+    }
+}
+
+/// Broadcast/multicast UDP protocols whose transactions can span multiple 5-tuples
+/// (LLMNR multicast request -> unicast reply, DHCP 0.0.0.0/255.255.255.255, mDNS, NBNS).
+/// Coalesced into a single shared flow key per protocol so all packets of that protocol
+/// stay intact on one worker in exact capture order.
+@inline priv fn par_udp_shared_group(sp: u16, dp: u16) -> u64 {
+    if sp == 5355u16 || dp == 5355u16 { return 5355u64 }              // LLMNR
+    if sp == 5353u16 || dp == 5353u16 { return 5353u64 }              // mDNS
+    if sp == 137u16 || dp == 137u16 { return 137u64 }                 // NBNS
+    if sp == 67u16 || dp == 67u16 || sp == 68u16 || dp == 68u16 { return 67u64 }     // DHCPv4
+    if sp == 546u16 || dp == 546u16 || sp == 547u16 || dp == 547u16 { return 546u64 } // DHCPv6
+    0u64
+}
+
+/// Checks TCP options for MPTCP (kind 30), which couples subflows across different 5-tuples.
+priv fn tcp_has_mptcp_opt(b: [u8], l4: u64, doff: u64) -> bool {
+    let i = l4 + 20u64
+    let end = l4 + doff
+    while i < end {
+        let kind = b[i]
+        if kind == 0u8 { return false }
+        if kind == 1u8 { i += 1u64; continue }
+        if i + 1u64 >= end { return false }
+        let len = b[i + 1u64].to_u64()
+        if len < 2u64 || i + len > end { return false }
+        if kind == 30u8 { return true }
+        i += len
+    }
+    false
+}
+
+@inline priv fn par_sym_key4(is_tcp: bool, s4: u32, d4: u32, sp: u16, dp: u16) -> vamptap.Key {
+    let kind = if is_tcp { 1u64 } else { 2u64 }
+    let s = s4.to_u64()
+    let d = d4.to_u64()
+    let sp64 = sp.to_u64()
+    let dp64 = dp.to_u64()
+    if s > d || (s == d && sp64 > dp64) {
+        vamptap.Key { a0: 0u64, a1: s, b0: 0u64, b1: d, ports: (kind << 32u64) | (sp64 << 16u64) | dp64 }
+    } else {
+        vamptap.Key { a0: 0u64, a1: d, b0: 0u64, b1: s, ports: (kind << 32u64) | (dp64 << 16u64) | sp64 }
+    }
+}
+
+@inline priv fn par_sym_key6(is_tcp: bool, s0: u64, s1: u64, d0: u64, d1: u64, sp: u16, dp: u16) -> vamptap.Key {
+    let kind = (if is_tcp { 1u64 } else { 2u64 }) | 4u64
+    let sp64 = sp.to_u64()
+    let dp64 = dp.to_u64()
+    let high = if s0 != d0 { s0 > d0 } else if s1 != d1 { s1 > d1 } else { sp64 > dp64 }
+    if high {
+        vamptap.Key { a0: s0, a1: s1, b0: d0, b1: d1, ports: (kind << 32u64) | (sp64 << 16u64) | dp64 }
+    } else {
+        vamptap.Key { a0: d0, a1: d1, b0: s0, b1: s1, ports: (kind << 32u64) | (dp64 << 16u64) | sp64 }
+    }
+}
+
+/// Strictly classifies one packet into a canonical flow key.
+/// Returns `.None` (forcing immediate sequential fallback) on ANY unsupported linktype, >2 VLANs,
+/// non-IPv4/IPv6 packet (ARP, MPLS, PPPoE, etc.), IPv4 options or fragments, IPv6 extension headers
+/// or jumbograms, non-TCP/UDP L4 (ICMP/ICMPv6/GRE/ESP/AH/SCTP/IP-in-IP), MPTCP option,
+/// UDP tunnel ports, cross-flow control ports, or truncated L2/L3/L4 headers.
+priv fn classify_parallel_packet(b: [u8], link: u64) -> Option<vamptap.Key> {
+    let n = b.len()
+    let et = 0u64
+    let at = 0u64
+    if link == vamptap.LINK_ETHER {
+        if n < 14u64 { return .None }
+        et = p_be16(b, 12u64)
+        at = 14u64
+    } else if link == vamptap.LINK_SLL {
+        if n < 16u64 { return .None }
+        et = p_be16(b, 14u64)
+        at = 16u64
+    } else if link == vamptap.LINK_SLL2 {
+        if n < 20u64 { return .None }
+        et = p_be16(b, 0u64)
+        at = 20u64
+    } else if link == vamptap.LINK_NULL || link == vamptap.LINK_LOOP {
+        if n < 5u64 { return .None }
+        at = 4u64
+        let k = vamptap.loop_kind(b, link)
+        et = match k { 2u64 => 0x0800u64, 24u64 | 28u64 | 30u64 => 0x86ddu64, _ => 0u64 }
+    } else if vamptap.is_raw(link) {
+        if n < 1u64 { return .None }
+        let ver = (b[0] >> 4u8).to_u64()
+        et = if link == vamptap.LINK_IPV4 || (ver == 4u64 && link != vamptap.LINK_IPV6) { 0x0800u64 }
+             else if link == vamptap.LINK_IPV6 || ver == 6u64 { 0x86ddu64 }
+             else { 0u64 }
+    } else {
+        return .None
+    }
+
+    let vlans = 0u64
+    while et == 0x8100u64 || et == 0x88a8u64 || et == 0x9100u64 {
+        if vlans >= 2u64 || at + 4u64 > n { return .None }
+        et = p_be16(b, at + 2u64)
+        at += 4u64
+        vlans += 1u64
+    }
+
+    if et == 0x0800u64 {
+        if at + 20u64 > n { return .None }
+        let ver_ihl = b[at]
+        if (ver_ihl >> 4u8) != 4u8 { return .None }
+        let ihl = (ver_ihl & 0x0fu8).to_u64() * 4u64
+        if ihl != 20u64 { return .None }
+        if (p_be16(b, at + 6u64) & 0x3fffu64) != 0u64 { return .None }
+        let total = p_be16(b, at + 2u64)
+        if total != 0u64 && total < 20u64 { return .None }
+        let ip_stop = if total == 0u64 { n } else { std.num.min(n, at + total) }
+        let proto = b[at + 9u64]
+        let s4 = p_be32(b, at + 12u64).to_u32()
+        let d4 = p_be32(b, at + 16u64).to_u32()
+        let l4 = at + 20u64
+        if proto == 6u8 {
+            if l4 + 20u64 > ip_stop { return .None }
+            let doff = (b[l4 + 12u64] >> 4u8).to_u64() * 4u64
+            if doff < 20u64 || l4 + doff > ip_stop { return .None }
+            if doff > 20u64 && tcp_has_mptcp_opt(b, l4, doff) { return .None }
+            let sp = p_be16(b, l4).to_u16()
+            let dp = p_be16(b, l4 + 2u64).to_u16()
+            if par_is_cross_flow_port(sp) || par_is_cross_flow_port(dp) { return .None }
+            return .Some(par_sym_key4(true, s4, d4, sp, dp))
+        }
+        if proto == 17u8 {
+            if l4 + 8u64 > ip_stop { return .None }
+            let ulen = p_be16(b, l4 + 4u64)
+            if ulen < 8u64 { return .None }
+            let sp = p_be16(b, l4).to_u16()
+            let dp = p_be16(b, l4 + 2u64).to_u16()
+            if par_is_udp_tunnel_port(sp) || par_is_udp_tunnel_port(dp) { return .None }
+            if par_is_cross_flow_port(sp) || par_is_cross_flow_port(dp) { return .None }
+            let grp = par_udp_shared_group(sp, dp)
+            if grp != 0u64 {
+                return .Some(vamptap.Key { a0: 0u64, a1: 0u64, b0: 0u64, b1: 0u64, ports: (8u64 << 32u64) | grp })
+            }
+            return .Some(par_sym_key4(false, s4, d4, sp, dp))
+        }
+        return .None
+    }
+
+    if et == 0x86ddu64 {
+        if at + 40u64 > n { return .None }
+        if (b[at] >> 4u8) != 6u8 { return .None }
+        let plen = p_be16(b, at + 4u64)
+        if plen == 0u64 { return .None }
+        let next = b[at + 6u64]
+        let ip_stop = std.num.min(n, at + 40u64 + plen)
+        let l4 = at + 40u64
+        let s0 = p_be64(b, at + 8u64)
+        let s1 = p_be64(b, at + 16u64)
+        let d0 = p_be64(b, at + 24u64)
+        let d1 = p_be64(b, at + 32u64)
+        if next == 6u8 {
+            if l4 + 20u64 > ip_stop { return .None }
+            let doff = (b[l4 + 12u64] >> 4u8).to_u64() * 4u64
+            if doff < 20u64 || l4 + doff > ip_stop { return .None }
+            if doff > 20u64 && tcp_has_mptcp_opt(b, l4, doff) { return .None }
+            let sp = p_be16(b, l4).to_u16()
+            let dp = p_be16(b, l4 + 2u64).to_u16()
+            if par_is_cross_flow_port(sp) || par_is_cross_flow_port(dp) { return .None }
+            return .Some(par_sym_key6(true, s0, s1, d0, d1, sp, dp))
+        }
+        if next == 17u8 {
+            if l4 + 8u64 > ip_stop { return .None }
+            let ulen = p_be16(b, l4 + 4u64)
+            if ulen < 8u64 { return .None }
+            let sp = p_be16(b, l4).to_u16()
+            let dp = p_be16(b, l4 + 2u64).to_u16()
+            if par_is_udp_tunnel_port(sp) || par_is_udp_tunnel_port(dp) { return .None }
+            if par_is_cross_flow_port(sp) || par_is_cross_flow_port(dp) { return .None }
+            let grp = par_udp_shared_group(sp, dp)
+            if grp != 0u64 {
+                return .Some(vamptap.Key { a0: 0u64, a1: 0u64, b0: 0u64, b1: 0u64, ports: (8u64 << 32u64) | grp })
+            }
+            return .Some(par_sym_key6(false, s0, s1, d0, d1, sp, dp))
+        }
+        return .None
+    }
+
+    .None
+}
+
+@derive(Copy)
+priv struct PcapngIdb {
+    link: u32
+    units_per_sec: u64
+    ts_offset: i64
+}
+
+priv fn pow10_u64(exp: u8) -> u64 {
+    let v = 1u64
+    for _ in 0u8..exp { v = v * 10u64 }
+    v
+}
+
+/// Parses IDB options (`OPT_IDB_TSRESOL`, `OPT_IDB_TSOFFSET`, rejecting `OPT_IDB_FCSLEN` or
+/// unsupported high-exponent binary/decimal resolutions).
+priv fn parse_pcapng_idb_opts(d: [u8], opt_start: u64, opt_end: u64, le: bool) -> Option<(u64, i64)> {
+    let units = 1000000u64
+    let ts_off = 0i64
+    let at = opt_start
+    while at < opt_end {
+        if at + 4u64 > opt_end { return .None }
+        let code = p_rd16(d, at, le)
+        let olen = p_rd16(d, at + 2u64, le)
+        at += 4u64
+        if code == 0u64 { break }
+        let padded = (olen + 3u64) & ~3u64
+        if at + padded > opt_end { return .None }
+        if code == 9u64 {
+            // OPT_IDB_TSRESOL
+            if olen != 1u64 { return .None }
+            let raw = d[at]
+            let exp = raw & 0x7fu8
+            if (raw & 0x80u8) != 0u8 {
+                if exp > 30u8 { return .None }
+                units = 1u64 << exp.to_u64()
+            } else {
+                if exp > 9u8 { return .None }
+                units = pow10_u64(exp)
+            }
+        } else if code == 14u64 {
+            // OPT_IDB_TSOFFSET
+            if olen != 8u64 { return .None }
+            ts_off = p_rd64(d, at, le).to_i64()
+        } else if code == 13u64 {
+            // OPT_IDB_FCSLEN -> bail conservatively
+            return .None
+        }
+        at += padded
+    }
+    .Some((units, ts_off))
+}
+
+/// Checks trailing EPB options for non-zero FCS length flags (`OPT_PKT_FLAGS` = 2).
+priv fn pcapng_epb_opts_safe(d: [u8], opt_start: u64, opt_end: u64, le: bool) -> bool {
+    let at = opt_start
+    while at < opt_end {
+        if at + 4u64 > opt_end { return false }
+        let code = p_rd16(d, at, le)
+        let olen = p_rd16(d, at + 2u64, le)
+        at += 4u64
+        if code == 0u64 { break }
+        let padded = (olen + 3u64) & ~3u64
+        if at + padded > opt_end { return false }
+        if code == 2u64 && olen == 4u64 {
+            let flags = p_rd32(d, at, le)
+            if ((flags & 480u64) >> 5u64) != 0u64 { return false }
+        }
+        at += padded
+    }
+    true
+}
+
+@derive(Copy)
+priv struct FlowStat {
+    fid: u32
+    count: u32
+    first_frame: u32
+}
+
+/// Deterministic LPT (Longest Processing Time) flow-to-worker assignment.
+/// Sorts flows by `(count DESC, first_frame ASC)` and assigns each flow greedily to the
+/// least-loaded worker (ties broken by lowest worker id). Output per-worker frame lists are
+/// guaranteed strictly ascending and partition `1..=frames.len()` without overlap.
+priv fn assign_flows_lpt(frames: [ParFrameMeta], flow_counts: [u32], flow_first: [u32], workers: u64) -> Vec<Vec<u32>> {
+    let nf = flow_counts.len()
+    let stats: Vec<FlowStat> = Vec.with_capacity(nf)
+    for fid in 0u64..nf {
+        stats.push(FlowStat { fid: fid.to_u32(), count: flow_counts[fid], first_frame: flow_first[fid] })
+    }
+    stats.sort_unstable_by(|a, b| {
+        if a.count != b.count { b.count.cmp(a.count) }
+        else if a.first_frame != b.first_frame { a.first_frame.cmp(b.first_frame) }
+        else { a.fid.cmp(b.fid) }
+    })
+
+    let wload: Vec<u64> = Vec.filled(workers, 0u64)
+    let flow_to_w: Vec<u64> = Vec.filled(nf, 0u64)
+    for s in stats {
+        let best_w = 0u64
+        let best_l = wload[0u64]
+        for w in 1u64..workers {
+            if wload[w] < best_l {
+                best_l = wload[w]
+                best_w = w
+            }
+        }
+        flow_to_w[s.fid.to_u64()] = best_w
+        wload[best_w] = best_l + s.count.to_u64()
+    }
+
+    let wframes: Vec<Vec<u32>> = Vec.with_capacity(workers)
+    for w in 0u64..workers {
+        wframes.push(Vec.with_capacity(wload[w]))
+    }
+    for idx in 0u64..frames.len() {
+        let w = flow_to_w[frames[idx].flow_id.to_u64()]
+        wframes[w].push((idx + 1u64).to_u32())
+    }
+    wframes
+}
+
+/// Pre-scans an uncompressed PCAP or PCAPNG capture buffer for safe flow-sharded parallel `tshark`.
+/// Checks capture structure, Wave 4B guard selectivity (when `dfilter` is non-empty and `!force`),
+/// L2/L3/L4 soundness on every frame, profitability thresholds, and builds the deterministic LPT plan.
+@overflow(wrap)
+pub fn prescan_for_parallel(data: [u8], max_packets: u32, workers: u64, force: bool, dfilter: str) -> Option<ParPlan> {
+    if workers < 2u64 || data.len() < 24u64 { return .None }
+
+    // Smart Wave 4B interaction: when `-Y` has a non-trivial guard that prunes >= 60% of frames,
+    // hand back to sequential Wave 4B guard which already runs in ~0.08-0.10s.
+    if !force && !dfilter.is_empty() {
+        let g = compile_guard(dfilter)
+        if !g.is_always_true() {
+            if scan_capture_guard(data, g, DnsConfig.defaults()) is .Some(res) {
+                let lim = if max_packets > 0u32 && max_packets < res.count { max_packets.to_u64() } else { res.count.to_u64() }
+                if lim > 0u64 {
+                    let kept = 0u64
+                    for k in 0u64..lim {
+                        if res.may_match[k] != 0u8 { kept += 1u64 }
+                    }
+                    if kept * PAR_GUARD_KEEP_DEN <= lim * PAR_GUARD_KEEP_NUM {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+
+    let magic = p_be32(data, 0u64)
+    let frames: Vec<ParFrameMeta> = []
+    let flows = vamptap.Keys.empty()
+    let flow_counts: Vec<u32> = []
+    let flow_first: Vec<u32> = []
+    let cum_bytes = 0u32
+    let is_pcapng = false
+    let ts_prec = -1i32
+    let limit = if max_packets > 0u32 { max_packets.to_u64() } else { 0x7fffffffu64 }
+
+    if magic == 0xa1b2c3d4u64 || magic == 0xd4c3b2a1u64 || magic == 0xa1b23c4du64 || magic == 0x4d3cb2a1u64 {
+        let le = magic == 0xd4c3b2a1u64 || magic == 0x4d3cb2a1u64
+        let nano = magic == 0xa1b23c4du64 || magic == 0x4d3cb2a1u64
+        ts_prec = if nano { 9i32 } else { 6i32 }
+        let vmaj = p_rd16(data, 4u64, le)
+        let vmin = p_rd16(data, 6u64, le)
+        if vmaj != 2u64 || vmin < 4u64 { return .None }
+        let link = p_rd32(data, 20u64, le) & 0x0fffffffu64
+        if !par_supported_link(link) { return .None }
+        let end = data.len()
+        let at = 24u64
+        while at < end && frames.len() < limit {
+            if at + 16u64 > end { return .None }
+            let ts_sec = p_rd32(data, at, le).to_i64()
+            let ts_sub = p_rd32(data, at + 4u64, le)
+            let ts_nsec = if nano {
+                if ts_sub >= 1000000000u64 { return .None }
+                ts_sub.to_i32()
+            } else {
+                if ts_sub >= 1000000u64 { return .None }
+                (ts_sub * 1000u64).to_i32()
+            }
+            let cap = p_rd32(data, at + 8u64, le)
+            let wlen = p_rd32(data, at + 12u64, le)
+            if cap > PAR_MAX_SNAPLEN || wlen < cap { return .None }
+            let pkt_off = at + 16u64
+            let next = pkt_off + cap
+            if next > end { return .None }
+
+            let key = match classify_parallel_packet(data[pkt_off..next], link) {
+                .Some(k) => k
+                .None => { return .None }
+            }
+            let fid = flows.add(key)
+            let fnum = (frames.len() + 1u64).to_u32()
+            if fid == flow_counts.len() {
+                flow_counts.push(1u32)
+                flow_first.push(fnum)
+            } else {
+                flow_counts[fid] = flow_counts[fid] + 1u32
+            }
+            frames.push(ParFrameMeta {
+                offset: at.to_i64()
+                ts_sec, ts_nsec
+                wire_len: wlen.to_u32()
+                cap_len: cap.to_u32()
+                cum_bytes_before: cum_bytes
+                flow_id: fid.to_u32()
+            })
+            cum_bytes = cum_bytes + wlen.to_u32()
+            at = next
+        }
+        if frames.len() < limit && at != end { return .None }
+    } else if magic == 0x0a0d0d0au64 {
+        is_pcapng = true
+        let end = data.len()
+        let at = 0u64
+        let le = true
+        let seen_shb = false
+        let seen_pkt = false
+        let idbs: Vec<PcapngIdb> = []
+        let first_link = 0xffffffffu32
+
+        while at < end && frames.len() < limit {
+            if at + 12u64 > end { return .None }
+            if p_be32(data, at) == 0x0a0d0d0au64 {
+                if seen_shb { return .None } // Multiple sections -> bail
+                seen_shb = true
+                if at + 28u64 > end { return .None }
+                let bom = p_be32(data, at + 8u64)
+                if bom == 0x4d3c2b1au64 { le = true }
+                else if bom == 0x1a2b3c4du64 { le = false }
+                else { return .None }
+            }
+            if !seen_shb { return .None }
+            let kind = p_rd32(data, at, le)
+            let size = p_rd32(data, at + 4u64, le)
+            if size < 12u64 || (size & 3u64) != 0u64 || at + size > end { return .None }
+            let trailer = p_rd32(data, at + size - 4u64, le)
+            if trailer != size { return .None }
+            let body = at + 8u64
+            let stop = at + size - 4u64
+
+            if kind == 0x0a0d0d0au64 {
+                // SHB (already validated at offset 0)
+            } else if kind == 1u64 {
+                // IDB: only allowed before first packet block, and all IDBs must share the same supported encap.
+                if seen_pkt || body + 8u64 > stop { return .None }
+                let link = p_rd16(data, body, le).to_u32()
+                if !par_supported_link(link.to_u64()) { return .None }
+                if first_link == 0xffffffffu32 { first_link = link }
+                else if link != first_link { return .None }
+                let (units, ts_off) = match parse_pcapng_idb_opts(data, body + 8u64, stop, le) {
+                    .Some(p) => p
+                    .None => { return .None }
+                }
+                idbs.push(PcapngIdb { link, units_per_sec: units, ts_offset: ts_off })
+            } else if kind == 6u64 {
+                // Enhanced Packet Block (EPB)
+                seen_pkt = true
+                if body + 20u64 > stop { return .None }
+                let iid = p_rd32(data, body, le)
+                if iid >= idbs.len() { return .None }
+                let idb = idbs[iid]
+                let idb_prec = if idb.units_per_sec == 1000000u64 { 6i32 } else if idb.units_per_sec == 1000000000u64 { 9i32 } else { -2i32 }
+                if ts_prec == -1i32 { ts_prec = idb_prec } else if ts_prec != idb_prec { ts_prec = -2i32 }
+                let ts_hi = p_rd32(data, body + 4u64, le)
+                let ts_lo = p_rd32(data, body + 8u64, le)
+                let cap = p_rd32(data, body + 12u64, le)
+                let wlen = p_rd32(data, body + 16u64, le)
+                if cap > PAR_MAX_SNAPLEN || wlen < cap { return .None }
+                let pkt_off = body + 20u64
+                let pkt_pad = (cap + 3u64) & ~3u64
+                if pkt_off + pkt_pad > stop { return .None }
+                if !pcapng_epb_opts_safe(data, pkt_off + pkt_pad, stop, le) { return .None }
+
+                let ts = (ts_hi << 32u64) | ts_lo
+                let ts_sec = (ts / idb.units_per_sec).to_i64() + idb.ts_offset
+                let ts_frac = ts % idb.units_per_sec
+                let ts_nsec = ((ts_frac * 1000000000u64) / idb.units_per_sec).to_i32()
+
+                let key = match classify_parallel_packet(data[pkt_off..(pkt_off + cap)], idb.link.to_u64()) {
+                    .Some(k) => k
+                    .None => { return .None }
+                }
+                let fid = flows.add(key)
+                let fnum = (frames.len() + 1u64).to_u32()
+                if fid == flow_counts.len() {
+                    flow_counts.push(1u32)
+                    flow_first.push(fnum)
+                } else {
+                    flow_counts[fid] = flow_counts[fid] + 1u32
+                }
+                frames.push(ParFrameMeta {
+                    offset: at.to_i64()
+                    ts_sec, ts_nsec
+                    wire_len: wlen.to_u32()
+                    cap_len: cap.to_u32()
+                    cum_bytes_before: cum_bytes
+                    flow_id: fid.to_u32()
+                })
+                cum_bytes = cum_bytes + wlen.to_u32()
+            } else if kind == 5u64 && seen_pkt {
+                // Trailing Interface Statistics Block (ISB): allowed after packets only.
+            } else {
+                // NRB (4), DSB (10), SPB (3), obsolete PB (2), custom/unknown blocks -> bail!
+                return .None
+            }
+            at += size
+        }
+        if frames.len() < limit && at != end { return .None }
+    } else {
+        return .None
+    }
+
+    let n = frames.len()
+    let num_flows = flow_counts.len()
+    if n == 0u64 || num_flows == 0u64 { return .None }
+
+    let max_flow = 0u64
+    for cnt in flow_counts {
+        if cnt.to_u64() > max_flow { max_flow = cnt.to_u64() }
+    }
+
+    if !force {
+        if n < PAR_MIN_PACKETS { return .None }
+        if num_flows < 2u64 { return .None }
+        if max_flow * PAR_ELEPHANT_DEN > n * PAR_ELEPHANT_NUM { return .None }
+    }
+
+    // Trim worker count to avoid booting idle workers beyond what the largest flow or packet
+    // volume can keep busy (while using all P-cores on balanced multi-flow captures).
+    let eff_workers = if force {
+        workers
+    } else {
+        let cap_by_flow = (n + max_flow - 1u64) / max_flow
+        let cap_by_size = std.num.max(2u64, n / 3500u64)
+        std.num.min(workers, std.num.min(num_flows, std.num.min(cap_by_flow, cap_by_size)))
+    }
+    if eff_workers < 2u64 { return .None }
+
+    let worker_frames = assign_flows_lpt(frames.view_of(), flow_counts.view_of(), flow_first.view_of(), eff_workers)
+    .Some(ParPlan {
+        frames: move frames
+        num_flows
+        max_flow_packets: max_flow
+        worker_frames: move worker_frames
+        is_pcapng
+        ts_prec: if ts_prec == 6i32 || ts_prec == 9i32 { ts_prec } else { -1i32 }
+    })
+}
+
+/// Reads a regular uncompressed PCAP/PCAPNG file from the host filesystem into a byte buffer.
+priv fn read_parallel_capture_file(path: str) -> Option<Vec<u8>> needs { rt.Os } {
+    if path.is_empty() || path == "-" { return .None }
+    let fd = rt.Os.open(std.bytes.of_str(path), 0i32, 0u32)
+    if fd < 0i32 { return .None }
+    let st = rt.FileInfo { atime: (0i64, 0i64), mtime: (0i64, 0i64), ctime: (0i64, 0i64), birth: (0i64, 0i64) }
+    if rt.Os.stat_open(fd, mut st) < 0i32 || (st.mode & 0xf000u16) != 0x8000u16 || st.size < 24i64 || st.size > PAR_MAX_FILE_SIZE {
+        let _ = rt.Os.close(fd)
+        return .None
+    }
+    let head = [0u8; 4]
+    if rt.Os.read(fd, mut head[0u64..4u64]) != 4i64 {
+        let _ = rt.Os.close(fd)
+        return .None
+    }
+    let m = p_be32(head[0u64..4u64], 0u64)
+    let ok = m == 0xa1b2c3d4u64 || m == 0xd4c3b2a1u64 || m == 0xa1b23c4du64 || m == 0x4d3cb2a1u64 || m == 0x0a0d0d0au64
+    if !ok {
+        let _ = rt.Os.close(fd)
+        return .None
+    }
+    let total = st.size.to_u64()
+    let buf = Vec.filled<u8>(total, 0u8)
+    for k in 0u64..4u64 { buf[k] = head[k] }
+    let got = 4u64
+    while got < total {
+        let want = std.num.min(total - got, 1048576u64)
+        let r = rt.Os.read(fd, mut buf[got..(got + want)])
+        if r <= 0i64 { break }
+        got += r.to_u64()
+    }
+    let _ = rt.Os.close(fd)
+    if got != total { return .None }
+    .Some(move buf)
+}
+
+// ============================================================================
+// Exact `tshark.c:print_columns` Formatter (100% Byte-for-Byte Parity)
+// ============================================================================
+
+@inline priv fn col_is_src(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_SRC || fmt == PAR_COL_RES_SRC || fmt == PAR_COL_UNRES_SRC
+}
+@inline priv fn col_is_dst(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_DST || fmt == PAR_COL_RES_DST || fmt == PAR_COL_UNRES_DST
+}
+@inline priv fn col_is_dl_src(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_DL_SRC || fmt == PAR_COL_RES_DL_SRC || fmt == PAR_COL_UNRES_DL_SRC
+}
+@inline priv fn col_is_dl_dst(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_DL_DST || fmt == PAR_COL_RES_DL_DST || fmt == PAR_COL_UNRES_DL_DST
+}
+@inline priv fn col_is_net_src(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_NET_SRC || fmt == PAR_COL_RES_NET_SRC || fmt == PAR_COL_UNRES_NET_SRC
+}
+@inline priv fn col_is_net_dst(fmt: i32) -> bool {
+    fmt == PAR_COL_DEF_NET_DST || fmt == PAR_COL_RES_NET_DST || fmt == PAR_COL_UNRES_NET_DST
+}
+
+@inline priv fn append_col_padded(mut out: Vec<u8>, fmt: i32, text: [u8]) {
+    let tlen = text.len()
+    if fmt == PAR_COL_NUMBER || fmt == PAR_COL_NUMBER_DIS {
+        let pad = if tlen < 5u64 { 5u64 - tlen } else { 0u64 }
+        for _ in 0u64..pad { out.push(32u8) }
+        out.push_bytes(text)
+    } else if fmt == PAR_COL_CLS_TIME || fmt == PAR_COL_REL_TIME || fmt == PAR_COL_ABS_TIME ||
+              fmt == PAR_COL_ABS_YMD_TIME || fmt == PAR_COL_ABS_YDOY_TIME ||
+              fmt == PAR_COL_UTC_TIME || fmt == PAR_COL_UTC_YMD_TIME || fmt == PAR_COL_UTC_YDOY_TIME {
+        let pad = if tlen < 10u64 { 10u64 - tlen } else { 0u64 }
+        for _ in 0u64..pad { out.push(32u8) }
+        out.push_bytes(text)
+    } else if col_is_src(fmt) || col_is_dl_src(fmt) || col_is_net_src(fmt) {
+        let pad = if tlen < 12u64 { 12u64 - tlen } else { 0u64 }
+        for _ in 0u64..pad { out.push(32u8) }
+        out.push_bytes(text)
+    } else if col_is_dst(fmt) || col_is_dl_dst(fmt) || col_is_net_dst(fmt) {
+        out.push_bytes(text)
+        let pad = if tlen < 12u64 { 12u64 - tlen } else { 0u64 }
+        for _ in 0u64..pad { out.push(32u8) }
+    } else {
+        out.push_bytes(text)
+    }
+}
+
+@inline priv fn append_col_sep(mut out: Vec<u8>, fmt: i32, next_fmt: i32) {
+    if next_fmt < 0i32 { return }
+    if (col_is_src(fmt) && col_is_dst(next_fmt)) ||
+       (col_is_dl_src(fmt) && col_is_dl_dst(next_fmt)) ||
+       (col_is_net_src(fmt) && col_is_net_dst(next_fmt)) {
+        // " → " (UTF-8: 0x20 0xe2 0x86 0x92 0x20)
+        out.push(32u8)
+        out.push(0xe2u8)
+        out.push(0x86u8)
+        out.push(0x92u8)
+        out.push(32u8)
+    } else if (col_is_dst(fmt) && col_is_src(next_fmt)) ||
+              (col_is_dl_dst(fmt) && col_is_dl_src(next_fmt)) ||
+              (col_is_net_dst(fmt) && col_is_net_src(next_fmt)) {
+        // " ← " (UTF-8: 0x20 0xe2 0x86 0x90 0x20)
+        out.push(32u8)
+        out.push(0xe2u8)
+        out.push(0x86u8)
+        out.push(0x90u8)
+        out.push(32u8)
+    } else {
+        out.push(32u8)
+    }
+}
+
+/// Pure, unit-testable mirror of `src/ws/tshark.blood:print_columns` (lines 4502-4625) + trailing `\n`.
+pub fn format_columns_line_bytes(cols: [ParColSpec], texts: [Vec<u8>], mut out: Vec<u8>) {
+    for k in 0u64..cols.len() {
+        let col = cols[k]
+        if !col.visible { continue }
+        append_col_padded(mut out, col.fmt, texts[k].view_of())
+        append_col_sep(mut out, col.fmt, col.next_fmt)
+    }
+    out.push(10u8)
+}
+
+/// Zero-allocation hot-path formatter reading column strings directly out of `c.m`.
+/// When `patch_delta_dis` is true (display filter + visible `COL_DELTA_TIME_DIS`), writes a single
+/// `0u8` sentinel byte in place of `COL_DELTA_TIME_DIS` for exact in-order ROB patch-up.
+@overflow(wrap)
+priv fn format_columns_line_cx(c: rt.Cx, cinfo: u32, cols: [ParColSpec], patch_delta_dis: bool, mut out: Vec<u8>) {
+    let items_base = c.u32(cinfo + 8u32)
+    let expr_base = c.u32(cinfo + 24u32)
+    let mlen = c.m.len()
+    for col in cols {
+        if !col.visible { continue }
+        if patch_delta_dis && col.fmt == PAR_COL_DELTA_TIME_DIS {
+            out.push(0u8)
+            append_col_sep(mut out, col.fmt, col.next_fmt)
+            continue
+        }
+        let p = 0u32
+        if col.use_expr_val && expr_base != 0u32 {
+            p = c.u32(expr_base + col.idx * 4u32)
+        }
+        if p == 0u32 {
+            p = c.u32(items_base + col.idx * 48u32 + 28u32)
+        }
+        if p != 0u32 && p.to_u64() < mlen {
+            let from = p.to_u64()
+            let end = std.bytes.find_byte(c.m, from, mlen, 0u8)
+            append_col_padded(mut out, col.fmt, c.m[from..end])
+        } else {
+            append_col_padded(mut out, col.fmt, b"")
+        }
+        append_col_sep(mut out, col.fmt, col.next_fmt)
+    }
+    out.push(10u8)
+}
+
+/// Formats `ts - prev` exactly like Wireshark's `set_time_seconds` (`[-]<sec>.<6 or 9 digits>`).
+@overflow(wrap)
+priv fn append_delta_seconds(mut out: Vec<u8>, s1: i64, ns1: i32, s0: i64, ns0: i32, prec: i32) {
+    let ds = s1 - s0
+    let dns = ns1.to_i64() - ns0.to_i64()
+    if dns < 0i64 { ds -= 1i64; dns += 1000000000i64 }
+    let neg = false
+    if ds < 0i64 {
+        neg = true
+        if dns > 0i64 {
+            ds = -(ds + 1i64)
+            dns = 1000000000i64 - dns
+        } else {
+            ds = -ds
+        }
+    }
+    if neg { out.push('-') }
+    let tmp = [0u8; 24]
+    let n = 0u64
+    let v = ds.to_u64()
+    if v == 0u64 {
+        tmp[0u64] = '0'
+        n = 1u64
+    } else {
+        while v > 0u64 {
+            tmp[n] = '0' + (v % 10u64).to_u8()
+            v = v / 10u64
+            n += 1u64
+        }
+    }
+    let k = n
+    while k > 0u64 { k -= 1u64; out.push(tmp[k]) }
+    out.push('.')
+    let frac = if prec == 6i32 { (dns.to_u64() + 500u64) / 1000u64 } else { dns.to_u64() }
+    let digits = if prec == 6i32 { 6u64 } else { 9u64 }
+    let div = if prec == 6i32 { 100000u64 } else { 100000000u64 }
+    for _ in 0u64..digits {
+        out.push('0' + ((frac / div) % 10u64).to_u8())
+        div = div / 10u64
+    }
+}
+
+/// Appends one line to `dst`, substituting any `0u8` `COL_DELTA_TIME_DIS` sentinel with exact
+/// displayed-frame delta seconds (empty on the first emitted frame).
+priv fn append_line_with_delta(mut dst: Vec<u8>, line: [u8], f_num: u32, frames: [ParFrameMeta], prec: i32, mut has_prev: bool, mut prev_s: i64, mut prev_ns: i32) {
+    let idx = std.bytes.find_byte(line, 0u64, line.len(), 0u8)
+    if idx >= line.len() {
+        dst.push_bytes(line)
+        return
+    }
+    let cur = frames[f_num.to_u64() - 1u64]
+    let pos = 0u64
+    while pos < line.len() {
+        let z = std.bytes.find_byte(line, pos, line.len(), 0u8)
+        if z > pos { dst.push_bytes(line[pos..z]) }
+        if z >= line.len() { break }
+        if has_prev {
+            append_delta_seconds(mut dst, cur.ts_sec, cur.ts_nsec, prev_s, prev_ns, prec)
+        }
+        pos = z + 1u64
+    }
+    has_prev = true
+    prev_s = cur.ts_sec
+    prev_ns = cur.ts_nsec
+}
+
+// ============================================================================
+// Ordered ROB K-Way Merge & Conversation Table Merge
+// ============================================================================
+
+/// Merges `W` per-worker sorted `(frame_num, line)` streams into a single strictly ordered buffer.
+pub fn merge_ordered_lines(streams: [ParLineStream]) -> Vec<u8> {
+    let wcount = streams.len()
+    let total = 0u64
+    for s in streams { total += s.buf.len() }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let pos: Vec<u64> = Vec.filled(wcount, 0u64)
+    loop {
+        let best_w = wcount
+        let best_f = 0xffffffffu32
+        for w in 0u64..wcount {
+            let idx = pos[w]
+            if idx < streams[w].spans.len() {
+                let f = streams[w].spans[idx].frame_num
+                if best_w == wcount || f < best_f {
+                    best_f = f
+                    best_w = w
+                }
+            }
+        }
+        if best_w == wcount { break }
+        let sp = streams[best_w].spans[pos[best_w]]
+        pos[best_w] = pos[best_w] + 1u64
+        out.push_bytes(streams[best_w].buf[sp.off..(sp.off + sp.len)])
+    }
+    out
+}
+
+/// Writes all bytes of `data` to `fd`, handling short writes. Returns `-rt.EPIPE` on broken pipe
+/// or negative errno on write error, or 0 on success.
+priv fn write_all_fd(fd: i32, data: [u8]) -> i32 needs { rt.Os } {
+    let at = 0u64
+    let n = data.len()
+    while at < n {
+        let r = rt.Os.write(fd, data[at..n])
+        if r <= 0i64 {
+            return if r == 0i64 { -1i32 } else { r.to_i32() }
+        }
+        at += r.to_u64()
+    }
+    0i32
+}
+
+/// Streams K-way merged ordered summary lines to `fd` in 64 KiB batches (handles EPIPE cleanly).
+priv fn write_merged_lines_fd(fd: i32, streams: [ParLineStream], frames: [ParFrameMeta], patch_delta: bool, ts_prec: i32) -> i32 needs { rt.Os } {
+    let wcount = streams.len()
+    let pos: Vec<u64> = Vec.filled(wcount, 0u64)
+    let chunk: Vec<u8> = Vec.with_capacity(PAR_STDOUT_BATCH + 4096u64)
+    let has_prev = false
+    let prev_s = 0i64
+    let prev_ns = 0i32
+    loop {
+        let best_w = wcount
+        let best_f = 0xffffffffu32
+        for w in 0u64..wcount {
+            let idx = pos[w]
+            if idx < streams[w].spans.len() {
+                let f = streams[w].spans[idx].frame_num
+                if best_w == wcount || f < best_f {
+                    best_f = f
+                    best_w = w
+                }
+            }
+        }
+        if best_w == wcount { break }
+        let sp = streams[best_w].spans[pos[best_w]]
+        pos[best_w] = pos[best_w] + 1u64
+        let line = streams[best_w].buf[sp.off..(sp.off + sp.len)]
+        if patch_delta {
+            append_line_with_delta(mut chunk, line, sp.frame_num, frames, ts_prec, mut has_prev, mut prev_s, mut prev_ns)
+        } else {
+            chunk.push_bytes(line)
+        }
+        if chunk.len() >= PAR_STDOUT_BATCH {
+            let err = write_all_fd(fd, chunk.view_of())
+            if err != 0i32 { return err }
+            chunk.clear()
+        }
+    }
+    if !chunk.is_empty() {
+        let err = write_all_fd(fd, chunk.view_of())
+        if err != 0i32 { return err }
+    }
+    0i32
+}
+
+/// Exact Wireshark `iousers_draw` ordering: `tot_frames DESC`, ties broken by `first_frame ASC`,
+/// then `sub_order ASC`.
+@inline priv fn conv_row_before(a: ParConvRow, b: ParConvRow) -> bool {
+    if a.tot_frames != b.tot_frames { return a.tot_frames > b.tot_frames }
+    if a.first_frame != b.first_frame { return a.first_frame < b.first_frame }
+    a.sub_order < b.sub_order
+}
+
+/// Merges per-worker conversation row buckets (each sorted in `iousers_draw` order) into the exact
+/// Wireshark `conv,tcp`/`conv,udp` report (`header` + merged rows + `footer`).
+pub fn merge_conv_rows(header: [u8], footer: [u8], buckets: [Vec<ParConvRow>]) -> Vec<u8> {
+    let wcount = buckets.len()
+    let total = header.len() + footer.len()
+    for b in buckets {
+        for r in b { total += r.bytes.len() }
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_bytes(header)
+    let pos: Vec<u64> = Vec.filled(wcount, 0u64)
+    loop {
+        let best_w = wcount
+        for w in 0u64..wcount {
+            let idx = pos[w]
+            if idx < buckets[w].len() {
+                if best_w == wcount || conv_row_before(buckets[w][idx], buckets[best_w][pos[best_w]]) {
+                    best_w = w
+                }
+            }
+        }
+        if best_w == wcount { break }
+        out.push_bytes(buckets[best_w][pos[best_w]].bytes.view_of())
+        pos[best_w] = pos[best_w] + 1u64
+    }
+    out.push_bytes(footer)
+    out
+}
+
+priv fn write_merged_conv_fd(fd: i32, header: [u8], footer: [u8], buckets: [Vec<ParConvRow>]) -> i32 needs { rt.Os } {
+    let merged = merge_conv_rows(header, footer, buckets)
+    write_all_fd(fd, merged.view_of())
+}
+
+// ============================================================================
+// Live Wireshark Worker Safety Gates & Protocol Whitelist
+// ============================================================================
+
+priv fn par_cstr_at(c: rt.Cx, p: u32) -> str {
+    if p == 0u32 { return "" }
+    let from = p.to_u64()
+    if from >= c.m.len() { return "" }
+    let end = std.bytes.find_byte(c.m, from, c.m.len(), 0u8)
+    std.text.from_utf8_lossy(c.m[from..end])
+}
+
+@overflow(wrap)
+priv fn par_put_cstr(mut c: rt.Cx, b: [u8]) -> u32 {
+    let p = c.malloc(b.len().to_u32() + 1u32)
+    if p == 0u32 { return 0u32 }
+    c.m.copy_from_slice(p.to_u64(), b, 0u64, b.len())
+    c.set_u8(p + b.len().to_u32(), 0u8)
+    p
+}
+
+@overflow(wrap)
+priv fn par_resolv_mask(c: rt.Cx) -> u32 {
+    let m = 0u32
+    for k in 0u32..10u32 {
+        if c.bool(ws.g.gbl_resolv_flags + k) { m = m | (1u32 << k) }
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn par_pref_is_modified(mut c: rt.Cx, module_b: [u8], pref_b: [u8]) -> bool needs { rt.World } fails { rt.Thrown } {
+    let mp = par_put_cstr(mut c, module_b)
+    let pp = par_put_cstr(mut c, pref_b)
+    if mp == 0u32 || pp == 0u32 {
+        if mp != 0u32 { c.free(mp) }
+        if pp != 0u32 { c.free(pp) }
+        return true
+    }
+    let m = c.prefs_find_module(mp)?
+    let modified = false
+    if m != 0u32 {
+        let pref = c.prefs_find_preference(m, pp)?
+        if pref != 0u32 && !c.bool(pref + 24u32) {
+            modified = !c.prefs_pref_is_default(pref)?
+        }
+    }
+    c.free(mp)
+    c.free(pp)
+    modified
+}
+
+@overflow(wrap)
+priv fn par_uat_has_entries(mut c: rt.Cx, name_b: [u8]) -> bool needs { rt.World } fails { rt.Thrown } {
+    let np = par_put_cstr(mut c, name_b)
+    if np == 0u32 { return true }
+    let u = c.uat_find(np)?
+    c.free(np)
+    if u == 0u32 { return false }
+    let nrows_p = c.u32(u + ws.at_of.uat_t_nrows_p)
+    if nrows_p != 0u32 && c.u32(nrows_p) != 0u32 { return true }
+    let raw = c.u32(u + ws.at_of.uat_t_raw_data)
+    raw != 0u32 && c.u32(raw + 4u32) != 0u32
+}
+
+@overflow(wrap)
+priv fn par_has_decryption_active(mut c: rt.Cx, wth: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if wth != 0u32 && c.wtap_file_get_num_dsbs(wth)? != 0u32 { return true }
+    for sname in ["TLS", "WireGuard"] {
+        let sp = par_put_cstr(mut c, std.bytes.of_str(sname))
+        if sp == 0u32 { return true }
+        let cnt = c.secrets_get_count(sp)?
+        c.free(sp)
+        if cnt != 0u32 { return true }
+    }
+    if par_pref_is_modified(mut c, b"tls", b"keylog_file")? ||
+       par_pref_is_modified(mut c, b"tls", b"psk")? ||
+       par_pref_is_modified(mut c, b"dtls", b"psk")? ||
+       par_pref_is_modified(mut c, b"kerberos", b"decrypt")? ||
+       par_pref_is_modified(mut c, b"kerberos", b"file")? ||
+       par_pref_is_modified(mut c, b"wg", b"keylog_file")? ||
+       par_pref_is_modified(mut c, b"ssh", b"keylog_file")? {
+        return true
+    }
+    for uname in ["ssl_keys", "dtls_keys", "rsa_keys", "ikev2_decryption_table", "esp_sa", "80211_keys", "zigbee_pc_keys", "snmp_users"] {
+        if par_uat_has_entries(mut c, std.bytes.of_str(uname))? { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn par_has_decode_as_overrides(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16u32)?
+    c.set_u32(fp, 0u32)
+    c.dissector_all_tables_foreach_changed(ws.f.cb_note_changed, fp)?
+    let list = c.u32(fp)
+    if list != 0u32 { c.g_slist_free(list)? }
+    c.leave(fp)
+    list != 0u32
+}
+
+@overflow(wrap)
+priv fn par_has_active_postdissector(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let arr = c.u32(PAR_POSTDISSECTORS_ARR)
+    if arr == 0u32 { return false }
+    let data = c.u32(arr)
+    let len = c.u32(arr + 4u32)
+    if data == 0u32 { return false }
+    for i in 0u32..len {
+        let handle = c.u32(data + i * 8u32)
+        if handle == 0u32 { continue }
+        let proto = c.u32(handle + 24u32)
+        if proto == 0u32 { return true }
+        if !c.proto_is_protocol_enabled(proto)? { continue }
+        let pid = c.proto_get_id(proto)?
+        let fname = if pid > 0i32 { par_cstr_at(c, c.proto_get_protocol_filter_name(pid)?) } else { "" }
+        if fname == "mate" {
+            if par_pref_is_modified(mut c, b"mate", b"config")? { return true }
+            continue
+        }
+        if fname == "snort" {
+            if par_pref_is_modified(mut c, b"snort", b"alerts_source")? { return true }
+            continue
+        }
+        return true
+    }
+    false
+}
+
+/// Checks if any Lua plugin or personal `init.lua` script is loaded.
+@overflow(wrap)
+priv fn par_has_lua_scripts(mut c: rt.Cx, prefix: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.u32(PAR_WSLUA_PLUGIN_LIST) != 0u32 { return true }
+    let init_name = par_put_cstr(mut c, b"init.lua")
+    if init_name == 0u32 { return true }
+    let pdir = c.get_plugins_pers_dir(prefix)?
+    let f1 = if pdir != 0u32 { c.g_build_filename(pdir, c.va([init_name.to_u64(), 0u64]))? } else { 0u32 }
+    let has1 = f1 != 0u32 && c.file_exists(f1)?
+    if f1 != 0u32 { c.g_free(f1)? }
+    let f2 = c.get_persconffile_path(init_name, false, prefix)?
+    let has2 = f2 != 0u32 && c.file_exists(f2)?
+    if f2 != 0u32 { c.g_free(f2)? }
+    c.free(init_name)
+    has1 || has2
+}
+
+@overflow(wrap)
+priv fn par_dfilter_has_unsafe_refs(mut c: rt.Cx, df: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if df == 0u32 { return true }
+    if c.dfilter_requires_columns(df)? { return true }
+    for fname in [
+        "frame.time_delta_displayed", "frame.cum_bytes", "frame.ignored", "frame.marked",
+        "frame.color_rule", "tcp.stream", "udp.stream", "mptcp.stream",
+        "sctp.assoc_index", "quic.connection.number"
+    ] {
+        let fp = par_put_cstr(mut c, std.bytes.of_str(fname))
+        if fp == 0u32 { return true }
+        let hfid = c.proto_registrar_get_id_byname(fp)?
+        c.free(fp)
+        if hfid > 0i32 && c.dfilter_interested_in_field(df, hfid)? { return true }
+    }
+    false
+}
+
+/// Builds a fast O(1) lookup bitmap indexed by Wireshark `proto_id` for the audited
+/// flow-local protocol whitelist. Any protocol outside this bitmap encountered in
+/// `pinfo->layers` triggers an immediate clean fallback to sequential `tshark`.
+@overflow(wrap)
+priv fn build_allowed_proto_bitmap(mut c: rt.Cx) -> Vec<bool> needs { rt.World } fails { rt.Thrown } {
+    let ids: Vec<u32> = []
+    let max_id = 0u32
+    for pname in [
+        "frame", "_ws.malformed", "_ws.short", "_ws.unreassembled", "_ws.expert", "malformed",
+        "eth", "ethertype", "vlan", "sll", "null", "loop", "raw",
+        "ip", "ipv6", "tcp", "udp", "tcp.segments",
+        "tls", "ssl", "http", "message-http", "http2", "http3", "quic",
+        "dns", "mdns", "nbns", "nbdgm", "nbss", "llmnr",
+        "ntp", "dhcp", "dhcpv6", "bootp", "snmp", "ssh", "smtp", "imap", "pop",
+        "ldap", "cldap", "smb", "smb2", "mysql", "pgsql", "redis", "resp", "mqtt",
+        "websocket", "grpc", "protobuf", "json", "xml", "mime_multipart", "media",
+        "data", "data-text-lines", "data-lines", "urlencoded-form",
+        "x509af", "x509ce", "x509if", "x509sat", "x509crl",
+        "ns_cert_exts", "pkixalgs", "pkixac", "pkixproxy", "pkixqualified", "pkixtsp", "logotypecertextn",
+        "pkcs-1", "pkcs1", "pkcs8", "pkcs10", "pkcs12", "cms", "pkix1explicit", "pkix1implicit",
+        "ocsp", "ber", "per", "asn1", "gssapi", "gss-api", "ntlmssp", "spnego"
+    ] {
+        let p = par_put_cstr(mut c, std.bytes.of_str(pname))
+        if p == 0u32 { continue }
+        let id = c.proto_get_id_by_filter_name(p)?
+        c.free(p)
+        if id > 0i32 {
+            let u = id.to_u32()
+            ids.push(u)
+            if u > max_id { max_id = u }
+        }
+    }
+    let map: Vec<bool> = Vec.filled(max_id.to_u64() + 1u64, false)
+    for id in ids { map[id.to_u64()] = true }
+    map
+}
+
+/// Inspects `pinfo->layers` (`edt + 276`) and error/tunnel flags (`edt + 16 + 192`).
+/// Returns false if ANY protocol outside `allowed` or any error/GRE encapsulation flag appears.
+@inline @overflow(wrap)
+priv fn packet_layers_allowed(c: rt.Cx, edt: u32, allowed: [bool]) -> bool {
+    // Reject `pinfo->flags.in_error_pkt` (bit 0) or `pinfo->flags.in_gre_pkt` (bit 1).
+    if (c.u32(edt + 208u32) & 3u32) != 0u32 { return false }
+    let layers = c.u32(edt + 276u32)
+    if layers == 0u32 { return true }
+    let node = c.u32(layers + 4u32)
+    let alen = allowed.len()
+    while node != 0u32 {
+        let pid = c.u32(node + 8u32).to_u64()
+        if pid >= alen || !allowed[pid] { return false }
+        node = c.u32(node)
+    }
+    true
+}
+
+/// Validates visible columns in `cinfo` and builds the cached `ParColSpec` table.
+/// Returns `.None` if any visible column is order-dependent under `-Y` (other than `COL_DELTA_TIME_DIS`
+/// when uniform `ts_prec` is 6 or 9 and default seconds formatting is active) or is a custom column.
+@overflow(wrap)
+priv fn build_and_check_columns(mut c: rt.Cx, cinfo: u32, has_dfilter: bool, ts_prec: i32) -> Option<(Vec<ParColSpec>, bool)> needs { rt.World } fails { rt.Thrown } {
+    let n_i32 = c.i32(cinfo + ws.at_of.epan_column_info_num_cols)
+    let cols_p = c.u32(cinfo + ws.at_of.epan_column_info_columns)
+    if n_i32 <= 0i32 || cols_p == 0u32 { return .None }
+    let n = n_i32.to_u32()
+    let ts_type = c.timestamp_get_type()
+    let can_patch_delta = (ts_prec == 6i32 || ts_prec == 9i32) && c.timestamp_get_precision() == PAR_TS_PREC_AUTO && c.timestamp_get_seconds_type()? == 0u32
+    let patch_delta = false
+    let specs: Vec<ParColSpec> = Vec.with_capacity(n.to_u64())
+    for i in 0u32..n {
+        let item = cols_p + i * 48u32
+        let fmt = c.i32(item)
+        let vis = c.get_column_visible(i.to_i32())?
+        let next_fmt = if i + 1u32 < n { c.i32(cols_p + (i + 1u32) * 48u32) } else { -1i32 }
+        let use_expr = c.get_column_display_format(i.to_i32())?.to_i32() == PAR_COLUMN_DISPLAY_VALUES
+        if vis {
+            if fmt == PAR_COL_CUSTOM { return .None }
+            if has_dfilter {
+                if fmt == PAR_COL_NUMBER_DIS || fmt == PAR_COL_CUMULATIVE_BYTES {
+                    return .None
+                }
+                if fmt == PAR_COL_DELTA_TIME_DIS {
+                    if !can_patch_delta { return .None }
+                    patch_delta = true
+                }
+                if fmt == PAR_COL_CLS_TIME && ts_type == PAR_TS_DELTA_DIS {
+                    return .None
+                }
+            }
+        }
+        specs.push(ParColSpec { idx: i, fmt, next_fmt, visible: vis, use_expr_val: use_expr })
+    }
+    .Some((move specs, patch_delta))
+}
+
+/// Locates the `iousers_t*` registered by `init_iousers` in `tap_listener_queue`,
+/// ensuring no other non-helper tap listeners exist.
+@overflow(wrap)
+priv fn find_iousers_tap(c: rt.Cx) -> Option<u32> {
+    let tl = c.u32(PAR_TAP_LISTENER_QUEUE)
+    let found = 0u32
+    while tl != 0u32 {
+        let flags = c.u32(tl + 12u32)
+        if (flags & PAR_TL_IS_DISSECTOR_HELPER) == 0u32 {
+            let draw_fn = c.u32(tl + 36u32)
+            if draw_fn != PAR_FN_IOUSERS_DRAW { return .None }
+            if found != 0u32 { return .None }
+            let hash = c.u32(tl + 24u32)
+            if hash == 0u32 { return .None }
+            let iu = c.u32(hash + 8u32)
+            if iu == 0u32 || c.u32(iu + 16u32) != iu { return .None }
+            found = iu
+        }
+        tl = c.u32(tl)
+    }
+    if found == 0u32 { .None } else { .Some(found) }
+}
+
+@derive(Copy)
+priv struct LocalConvKey {
+    tot_frames: u64
+    first_frame: u32
+    idx: u32
+}
+
+/// Extracts exact header, footer, and per-conversation row bytes from Wireshark's own `iousers_draw`
+/// output captured via `open_memstream`, paired 1-to-1 with global `first_frame` numbers.
+@overflow(wrap)
+priv fn extract_worker_conv_output(
+    mut c: rt.Cx, iu: u32, conv_first: [u32], keep_chrome: bool
+) -> Option<(Vec<u8>, Vec<u8>, Vec<ParConvRow>)> needs { rt.World } fails { rt.Thrown } {
+    let arr = c.u32(iu + 12u32)
+    let count = if arr != 0u32 { c.u32(arr + 4u32) } else { 0u32 }
+    if count.to_u64() != conv_first.len() { return .None }
+
+    let keys: Vec<LocalConvKey> = Vec.with_capacity(count.to_u64())
+    if arr != 0u32 && count > 0u32 {
+        let base = c.u32(arr)
+        for i in 0u32..count {
+            let iui = base + i * 184u32
+            let tot = c.u64(iui + 56u32) + c.u64(iui + 64u32)
+            // `iousers_draw` breaks at 0 and starts `max_frames = UINT_MAX`.
+            if tot == 0u64 || tot >= 4294967295u64 { return .None }
+            keys.push(LocalConvKey { tot_frames: tot, first_frame: conv_first[i.to_u64()], idx: i })
+        }
+    }
+    // Sort keys into the EXACT row emission order of `iousers_draw` (`tot_frames DESC, idx ASC`).
+    keys.sort_unstable_by(|a, b| {
+        if a.tot_frames != b.tot_frames { b.tot_frames.cmp(a.tot_frames) }
+        else { a.idx.cmp(b.idx) }
+    })
+
+    // Redirect `ws.g.stdout` to an in-memory `open_memstream` and let Wireshark format every byte.
+    let fp = c.enter(16u32)?
+    let buf_ptr_p = fp
+    let size_p = fp + 8u32
+    c.set_u32(buf_ptr_p, 0u32)
+    c.set_u32(size_p, 0u32)
+    let mem_fp = c.open_memstream(buf_ptr_p, size_p)
+    if mem_fp == 0u32 { c.leave(fp); return .None }
+    let saved_stdout = c.u32(ws.g.stdout)
+    c.set_u32(ws.g.stdout, mem_fp)
+    let draw_ok = true
+    try {
+        c.draw_tap_listeners(true)?
+        let _ = c.fflush(mem_fp)
+    } catch { rt.Thrown { .. } => { draw_ok = false } }
+    c.set_u32(ws.g.stdout, saved_stdout)
+    let raw_ptr = c.u32(buf_ptr_p)
+    let raw_len = c.u32(size_p).to_u64()
+    let raw: Vec<u8> = if draw_ok && raw_ptr != 0u32 && raw_ptr.to_u64() + raw_len <= c.m.len() {
+        c.m[raw_ptr.to_u64()..(raw_ptr.to_u64() + raw_len)].to_vec()
+    } else {
+        []
+    }
+    let _ = c.fclose(mem_fp)
+    if raw_ptr != 0u32 { c.free(raw_ptr) }
+    c.leave(fp)
+    if !draw_ok || raw.is_empty() { return .None }
+
+    // Split into `\n`-terminated lines: 5 header lines + `keys.len()` row lines + 1 footer line.
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let at = 0u64
+    let rlen = raw.len()
+    while at < rlen {
+        let nl = std.bytes.find_byte(raw.view_of(), at, rlen, 10u8)
+        if nl >= rlen { return .None }
+        line_starts.push(at)
+        line_ends.push(nl + 1u64)
+        at = nl + 1u64
+    }
+    let nlines = line_starts.len()
+    if nlines != 6u64 + keys.len() { return .None }
+
+    let header: Vec<u8> = if keep_chrome { raw[line_starts[0u64]..line_ends[4u64]].to_vec() } else { [] }
+    let footer: Vec<u8> = if keep_chrome { raw[line_starts[nlines - 1u64]..line_ends[nlines - 1u64]].to_vec() } else { [] }
+    let rows: Vec<ParConvRow> = Vec.with_capacity(keys.len())
+    for j in 0u64..keys.len() {
+        let li = 5u64 + j
+        rows.push(ParConvRow {
+            tot_frames: keys[j].tot_frames
+            first_frame: keys[j].first_frame
+            sub_order: keys[j].idx
+            bytes: raw[line_starts[li]..line_ends[li]].to_vec()
+        })
+    }
+    .Some((move header, move footer, move rows))
+}
+
+// ============================================================================
+// Worker Execution Engine
+// ============================================================================
+
+@overflow(wrap)
+priv fn run_one_worker(
+    wid: u64,
+    snap: rt.Snap,
+    environ: [u8],
+    argv_list: [str],
+    opts: ParallelOpts,
+    frames: [ParFrameMeta],
+    my_frames: [u32],
+    abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32,
+    plan_ts_prec: i32,
+    is_tty_stdout: bool,
+    dbg: bool
+) -> WorkerOut needs { rt.World } {
+    if abort_flag[0u64].load(.Relaxed) != 0u32 { return aborted_worker() }
+
+    let c = match rt.Cx.try_machine_from_snap_keep(snap) {
+        .Some(m) => move m
+        .None => { abort_flag[0u64].store(1u32, .Relaxed); return aborted_worker() }
+    }
+    wake_ws_caches(mut c)
+    c.load_environ(environ)
+    if trap_mode != 0u32 { c.set_u32(rt.TRAP_AT_THROW, trap_mode) }
+    let argv_vec: Vec<str> = Vec.with_capacity(argv_list.len())
+    for a in argv_list { argv_vec.push(a.clone()) }
+    let argv = c.load_args(argv_vec)
+    if argv == 0u32 { abort_flag[0u64].store(1u32, .Relaxed); return aborted_worker() }
+
+    // Silence real stdout & stderr inside every worker via `open_memstream` so zero bytes ever
+    // reach fd 1 or fd 2 on any abort or error path.
+    let saved_out = c.u32(ws.g.stdout)
+    let saved_err = c.u32(ws.g.stderr)
+    let sink_meta = c.malloc(16u32)
+    let sink_out = if sink_meta != 0u32 { c.open_memstream(sink_meta, sink_meta + 4u32) } else { 0u32 }
+    let sink_err = if sink_meta != 0u32 { c.open_memstream(sink_meta + 8u32, sink_meta + 12u32) } else { 0u32 }
+    if sink_out != 0u32 { c.set_u32(ws.g.stdout, sink_out) }
+    if sink_err != 0u32 { c.set_u32(ws.g.stderr, sink_err) }
+
+    let wth_open = 0u32
+    let k_top = c.mark()
+    let out = aborted_worker()
+
+    try {
+        out = run_one_worker_inner(mut c, argv, wid, opts, frames, my_frames, abort_flag, plan_ts_prec, is_tty_stdout, dbg, mut wth_open)?
+    } catch { rt.Thrown { .. } => {
+        c.sp = k_top.sp
+        c.cleanups.truncate(k_top.clean)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        out = aborted_worker()
+    } }
+
+    // Always close wiretap host fds before dropping `Cx` so zero host fds ever leak.
+    if wth_open != 0u32 {
+        let k_cl = c.mark()
+        try { c.wtap_close(wth_open)? } catch { rt.Thrown { .. } => {
+            c.sp = k_cl.sp
+            c.cleanups.truncate(k_cl.clean)
+        } }
+    }
+    c.set_u32(ws.g.stdout, saved_out)
+    c.set_u32(ws.g.stderr, saved_err)
+    if sink_out != 0u32 { let _ = c.fclose(sink_out) }
+    if sink_err != 0u32 { let _ = c.fclose(sink_err) }
+    out
+}
+
+@overflow(wrap)
+priv fn run_one_worker_inner(
+    mut c: rt.Cx,
+    argv: u32,
+    wid: u64,
+    opts: ParallelOpts,
+    frames: [ParFrameMeta],
+    my_frames: [u32],
+    abort_flag: [std.sync.Atomic<u32>],
+    plan_ts_prec: i32,
+    is_tty_stdout: bool,
+    dbg: bool,
+    mut wth_open: u32
+) -> WorkerOut needs { rt.World } fails { rt.Thrown } {
+    // 1. Exact `tshark_main` initialization sequence (restored snapshot tail ~2 ms).
+    c.g_set_prgname(PAR_TSHARK_RO)?
+    let _ = c.setlocale(0i32, PAR_TSHARK_RO + 7u32)
+    c.ws_tzset()?
+    c.cmdarg_err_init(ws.f.stderr_cmdarg_err, ws.f.stderr_cmdarg_err_cont)?
+    c.ws_log_init(ws.f.vcmdarg_err, PAR_TSHARK_RO + 8u32)?
+
+    let err_msg = c.configuration_init(c.u32(argv), PAR_TSHARK_RO + 1703u32)?
+    if err_msg != 0u32 {
+        c.g_free(err_msg)?
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+    c.initialize_funnel_ops()?
+    c.timestamp_set_type(PAR_TS_RELATIVE)?
+    c.timestamp_set_precision(PAR_TS_PREC_AUTO)?
+    c.timestamp_set_seconds_type(0u32)?
+
+    let fp = c.enter(56u32)?
+    let app_data = fp
+    let charset_p = fp + 24u32
+    let err_p = fp + 28u32
+    let err_info_p = fp + 32u32
+    let dfcode_p = fp + 36u32
+    let df_err_p = fp + 40u32
+    let tmp_cum_p = fp + 44u32
+
+    let prefix = c.application_configuration_environment_prefix()?
+    c.zero(app_data, 24u32)
+    c.set_u32(app_data, prefix)
+    c.set_u32(app_data + 4u32, c.application_columns()?)
+    c.set_i32(app_data + 8u32, c.application_num_columns()?.to_i32())
+    c.set_u32(app_data + 12u32, ws.f.register_all_protocols)
+    c.set_u32(app_data + 16u32, ws.f.register_all_protocol_handoffs)
+    c.set_u32(app_data + 20u32, if opts.mode == PAR_MODE_LIST { 0u32 } else { ws.g.tap_reg_listener })
+
+    if !c.epan_init(0u32, 0u32, true, app_data)? {
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+    if opts.mode != PAR_MODE_LIST {
+        c.conversation_table_set_gui_info(ws.f.init_iousers)?
+    }
+
+    let prefs_p = c.epan_load_settings()?
+    let cf = ws.g.cfile
+    c.cap_file_init(cf)?
+    c.disable_name_resolution()
+
+    if opts.has_ts_opt {
+        let ts_cstr = par_put_cstr(mut c, std.bytes.of_str(opts.ts_arg))
+        if ts_cstr == 0u32 {
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+        let ok_ts = c.dissect_opts_handle_opt(116i32, ts_cstr)?
+        c.free(ts_cstr)
+        if !ok_ts {
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+    }
+
+    let sock_err = c.ws_init_sockets()?
+    if sock_err != 0u32 {
+        c.g_free(sock_err)?
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+    c.prefs_apply_all()?
+
+    if c.u32(ws.g.global_dissect_options) != PAR_TS_NOT_SET {
+        c.timestamp_set_type(c.u32(ws.g.global_dissect_options))?
+    }
+    if c.i32(ws.g.global_dissect_options + 4u32) != PAR_TS_PREC_NOT_SET {
+        c.timestamp_set_precision(c.i32(ws.g.global_dissect_options + 4u32))?
+    }
+    if !c.setup_enabled_and_disabled_protocols()? {
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+
+    // 2. Live config safety probe (aborts cleanly to sequential on ANY user override / hazard).
+    if par_resolv_mask(c) != 0u32 ||
+       par_has_lua_scripts(mut c, prefix)? ||
+       par_has_decode_as_overrides(mut c)? ||
+       par_has_active_postdissector(mut c)? ||
+       c.postdissectors_want_hfids()? ||
+       c.bool(PAR_PREFS_COLOR_RULES) ||
+       c.bool(PAR_PREFS_DISABLED_COLOR_RULES) {
+        if wid == 0u64 { par_dbg(dbg, "worker bail: live config/lua/decode_as/postdissector/color") }
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+
+    // In Mode 1, bail on non-UTF-8 TTYs (print_stream_text converts encoding on non-UTF-8 TTYs).
+    if opts.mode == PAR_MODE_LIST && is_tty_stdout {
+        if c.g_get_charset(charset_p)? == 0i32 {
+            if wid == 0u64 { par_dbg(dbg, "worker bail: non-UTF-8 tty stdout") }
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+    }
+
+    // Build column array & check column safety in Mode 1.
+    let col_specs: Vec<ParColSpec> = []
+    let patch_delta_dis = false
+    let dfcode = 0u32
+    if opts.mode == PAR_MODE_LIST {
+        c.build_column_format_array(cf + 208u32, c.u32(prefs_p + 4u32).to_i32(), true)?
+        if c.tap_listeners_require_dissection()? || c.have_filtering_tap_listeners()? || c.tap_listeners_require_columns()? {
+            if wid == 0u64 { par_dbg(dbg, "worker bail: unexpected tap listener in list mode") }
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+        match build_and_check_columns(mut c, cf + 208u32, !opts.dfilter.is_empty(), plan_ts_prec)? {
+            .Some((cs, pd)) => { col_specs = move cs; patch_delta_dis = pd }
+            .None => {
+                if wid == 0u64 { par_dbg(dbg, "worker bail: unsupported/order-dependent visible column") }
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+        }
+        if !opts.dfilter.is_empty() {
+            let df_txt = par_put_cstr(mut c, std.bytes.of_str(opts.dfilter))
+            if df_txt == 0u32 {
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+            c.set_u32(dfcode_p, 0u32)
+            c.set_u32(df_err_p, 0u32)
+            let expanded = c.dfilter_expand(df_txt, df_err_p)?
+            c.free(df_txt)
+            if expanded == 0u32 {
+                if c.u32(df_err_p) != 0u32 { c.df_error_free(df_err_p)? }
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+            let exp_str = par_cstr_at(c, expanded)
+            if filter_text_has_unsafe_field(exp_str) {
+                c.g_free(expanded)?
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+            let compiled = c.dfilter_compile_full(expanded, dfcode_p, df_err_p, PAR_DF_OPTIMIZE, PAR_TSHARK_RO + 7627u32)?
+            c.g_free(expanded)?
+            if !compiled {
+                if c.u32(df_err_p) != 0u32 { c.df_error_free(df_err_p)? }
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+            dfcode = c.u32(dfcode_p)
+            if par_dfilter_has_unsafe_refs(mut c, dfcode)? {
+                if wid == 0u64 { par_dbg(dbg, "worker bail: dfilter references unsafe/order-dependent field") }
+                c.dfilter_free(dfcode)?
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+            c.set_u32(cf + 120u32, dfcode)
+        }
+    }
+
+    // 3. Open capture file with `do_random = true` and create worker epan session.
+    let fname_p = par_put_cstr(mut c, std.bytes.of_str(opts.path))
+    if fname_p == 0u32 {
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+    c.set_i32(err_p, 0i32)
+    c.set_u32(err_info_p, 0u32)
+    let wth = c.wtap_open_offline(fname_p, 0u32, err_p, err_info_p, true, prefix)?
+    if c.u32(err_info_p) != 0u32 { c.g_free(c.u32(err_info_p))? }
+    if wth == 0u32 {
+        c.free(fname_p)
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+    wth_open = wth
+
+    c.set_u32(cf + 176u32, wth)
+    c.set_i64(cf + 24u32, 0i64)
+    c.set_u32(cf + 8u32, c.g_strdup(fname_p)?)
+    c.free(fname_p)
+    c.set_bool(cf + 16u32, false)
+    c.set_bool(cf + 17u32, false)
+    let cd_t = c.wtap_file_type_subtype(wth)?
+    c.set_u16(cf + 32u32, cd_t.to_u16())
+    c.set_u32(cf + 36u32, 0u32)
+    c.set_u32(cf + 52u32, 0u32)
+    c.set_bool(cf + 84u32, false)
+    c.set_u32(cf + 88u32, 0u32)
+    c.set_i32(cf + 112u32, c.wtap_snapshot_length(wth).to_i32())
+    c.nstime_set_zero(cf + 96u32)
+    c.set_u32(cf + 180u32, 0u32)
+    c.set_u32(cf + 184u32, 0u32)
+    c.set_u32(cf + 188u32, 0u32)
+    c.set_u32(cf + 192u32, 0u32)
+    c.set_u32(cf + 4u32, PAR_FILE_READ_IN_PROGRESS)
+    c.epan_free(c.u32(cf))?
+    let session = c.epan_new(cf + 176u32, PAR_TSHARK_EPAN_NEW_FUNCS)?
+    c.set_u32(cf, session)
+    c.set_resolution_synchrony(true)?
+
+    if par_has_decryption_active(mut c, wth)? {
+        if wid == 0u64 { par_dbg(dbg, "worker bail: decryption active") }
+        c.leave(fp)
+        abort_flag[0u64].store(1u32, .Relaxed)
+        return aborted_worker()
+    }
+
+    // 4. Mode 2 (`conv,tcp` / `conv,udp`) tap registration.
+    let iu = 0u32
+    let conv_first: Vec<u32> = []
+    if opts.mode != PAR_MODE_LIST {
+        let stat_s = if opts.mode == PAR_MODE_CONV_TCP { "conv,tcp" } else { "conv,udp" }
+        let sp = par_put_cstr(mut c, std.bytes.of_str(stat_s))
+        if sp == 0u32 {
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+        let reg_ok = c.process_stat_cmd_arg(sp)?
+        c.free(sp)
+        if !reg_ok || !c.start_requested_stats()? {
+            c.leave(fp)
+            abort_flag[0u64].store(1u32, .Relaxed)
+            return aborted_worker()
+        }
+        match find_iousers_tap(c) {
+            .Some(ptr) => { iu = ptr }
+            .None => {
+                if wid == 0u64 { par_dbg(dbg, "worker bail: could not locate unique iousers tap") }
+                c.leave(fp)
+                abort_flag[0u64].store(1u32, .Relaxed)
+                return aborted_worker()
+            }
+        }
+    }
+
+    // 5. Build runtime flow-local protocol whitelist bitmap & per-worker frame buffers.
+    let allowed_protos = build_allowed_proto_bitmap(mut c)?
+    let loop_fp = c.enter(528u32)?
+    let rec = loop_fp                    // 248 bytes (`wtap_rec`)
+    let fdata = loop_fp + 256u32         // 88 bytes (`frame_data`)
+    let ref_fd = loop_fp + 352u32        // 88 bytes (global frame 1 reference)
+    let prev_cap_fd = loop_fp + 440u32   // 88 bytes (global f_num - 1 predecessor)
+
+    c.wtap_rec_init(rec, PAR_DEFAULT_INIT_BUFFER_SIZE)?
+    c.zero(ref_fd, 88u32)
+    c.set_u32(ref_fd, 1u32)
+    c.set_i64(ref_fd + 56u32, frames[0u64].ts_sec)
+    c.set_i32(ref_fd + 64u32, frames[0u64].ts_nsec)
+    c.set_bits(ref_fd + 84u32, 4u32, 7u32, 1u32, 1u64) // has_ts = 1
+    c.zero(prev_cap_fd, 88u32)
+
+    let cinfo = 0u32
+    let create_tree = false
+    if opts.mode == PAR_MODE_LIST {
+        cinfo = cf + 208u32
+        create_tree = dfcode != 0u32
+    } else {
+        let tap_flags = c.union_of_tap_listener_flags()
+        create_tree = c.have_filtering_tap_listeners()? || ((tap_flags & PAR_TL_REQUIRES_PROTO_TREE) != 0u32)
+        if c.tap_listeners_require_columns()? {
+            c.build_column_format_array(cf + 208u32, c.u32(prefs_p + 4u32).to_i32(), true)?
+            cinfo = cf + 208u32
+        }
+    }
+    let edt = c.epan_dissect_new(session, create_tree, false)?
+
+    let lines_buf: Vec<u8> = if opts.mode == PAR_MODE_LIST { Vec.with_capacity(my_frames.len() * 96u64) } else { [] }
+    let line_spans: Vec<ParLineSpan> = if opts.mode == PAR_MODE_LIST { Vec.with_capacity(my_frames.len()) } else { [] }
+
+    // 6. Hot per-packet dissection loop in strictly ascending global frame order.
+    let aborted = false
+    let step = 0u64
+    for f_num in my_frames {
+        if (step & 63u64) == 0u64 && abort_flag[0u64].load(.Relaxed) != 0u32 {
+            aborted = true
+            break
+        }
+        step += 1u64
+
+        let meta = frames[f_num.to_u64() - 1u64]
+        c.set_i32(err_p, 0i32)
+        c.set_u32(err_info_p, 0u32)
+        if !c.wtap_seek_read(wth, meta.offset, rec, err_p, err_info_p)? {
+            if c.u32(err_info_p) != 0u32 { c.g_free(c.u32(err_info_p))? }
+            aborted = true
+            break
+        }
+        // Soundness check: wiretap's parsed record MUST match pre-scanned metadata bit-for-bit.
+        if c.u32(rec) != PAR_REC_TYPE_PACKET ||
+           (c.u32(rec + 4u32) & 1u32) == 0u32 ||
+           c.i64(rec + 16u32) != meta.ts_sec ||
+           c.i32(rec + 24u32) != meta.ts_nsec ||
+           c.u32(rec + 44u32) != meta.wire_len {
+            if wid == 0u64 { par_dbg(dbg, "worker bail: wiretap metadata mismatch at frame $f_num") }
+            aborted = true
+            break
+        }
+
+        c.frame_data_init(fdata, f_num, rec, meta.offset, meta.cum_bytes_before)
+        c.set_u32(cf + 180u32, ref_fd)
+        if f_num > 1u32 {
+            let pmeta = frames[f_num.to_u64() - 2u64]
+            c.set_u32(prev_cap_fd, f_num - 1u32)
+            c.set_i64(prev_cap_fd + 56u32, pmeta.ts_sec)
+            c.set_i32(prev_cap_fd + 64u32, pmeta.ts_nsec)
+            c.set_bits(prev_cap_fd + 84u32, 4u32, 7u32, 1u32, 1u64)
+            c.set_u32(cf + 188u32, prev_cap_fd)
+            c.set_u32(cf + 184u32, if dfcode == 0u32 { prev_cap_fd } else { 0u32 })
+        } else {
+            c.set_u32(cf + 188u32, 0u32)
+            c.set_u32(cf + 184u32, 0u32)
+        }
+
+        if dfcode != 0u32 {
+            c.epan_dissect_prime_with_dfilter(edt, dfcode)?
+        }
+        c.frame_data_set_before_dissect(fdata, cf + 96u32, cf + 180u32, c.u32(cf + 184u32))?
+        let block = c.wtap_block_ref(c.u32(rec + 208u32))
+
+        // Match `tshark.c:process_packet_single_pass` identically (skips `wslua_prime_dfilter`
+        // and honors any built-in `TL_IS_DISSECTOR_HELPER` tap listener in both modes).
+        c.epan_dissect_run_with_taps(edt, cd_t, rec, fdata, cinfo)?
+
+        // Runtime cross-flow / unaudited protocol guard.
+        if !packet_layers_allowed(c, edt, allowed_protos.view_of()) {
+            if dbg { par_dbg(true, "worker $wid bail: unaudited protocol layer at frame $f_num") }
+            c.epan_dissect_reset(edt)?
+            c.frame_data_destroy(fdata)?
+            c.set_u32(rec + 208u32, block)
+            aborted = true
+            break
+        }
+
+        if opts.mode == PAR_MODE_LIST {
+            let passed = if dfcode != 0u32 { c.dfilter_apply_edt(dfcode, edt)? } else { true }
+            if passed {
+                c.set_u32(tmp_cum_p, meta.cum_bytes_before)
+                c.frame_data_set_after_dissect(fdata, tmp_cum_p)
+                c.epan_dissect_fill_in_columns(edt, false, true)?
+                let lo = lines_buf.len()
+                format_columns_line_cx(c, cinfo, col_specs.view_of(), patch_delta_dis, mut lines_buf)
+                line_spans.push(ParLineSpan { frame_num: f_num, off: lo, len: lines_buf.len() - lo })
+            }
+        } else {
+            let arr = c.u32(iu + 12u32)
+            let new_cnt = if arr != 0u32 { c.u32(arr + 4u32).to_u64() } else { 0u64 }
+            while conv_first.len() < new_cnt {
+                conv_first.push(f_num)
+            }
+        }
+
+        c.epan_dissect_reset(edt)?
+        c.frame_data_destroy(fdata)?
+        c.set_u32(rec + 208u32, block)
+    }
+
+    c.epan_dissect_free(edt)?
+    c.wtap_rec_cleanup(rec)?
+    c.leave(loop_fp)
+
+    if aborted || abort_flag[0u64].load(.Relaxed) != 0u32 {
+        abort_flag[0u64].store(1u32, .Relaxed)
+        c.leave(fp)
+        return aborted_worker()
+    }
+
+    if opts.mode == PAR_MODE_LIST {
+        c.leave(fp)
+        return WorkerOut {
+            aborted: false
+            lines: ParLineStream { buf: move lines_buf, spans: move line_spans }
+            conv_header: []
+            conv_footer: []
+            conv_rows: []
+        }
+    }
+
+    // Mode 2: format exact rows (and header/footer on worker 0) via Wireshark's own `iousers_draw`.
+    match extract_worker_conv_output(mut c, iu, conv_first.view_of(), wid == 0u64)? {
+        .Some((hdr, ftr, rows)) => {
+            c.leave(fp)
+            WorkerOut {
+                aborted: false
+                lines: ParLineStream { buf: [], spans: [] }
+                conv_header: move hdr
+                conv_footer: move ftr
+                conv_rows: move rows
+            }
+        }
+        .None => {
+            abort_flag[0u64].store(1u32, .Relaxed)
+            c.leave(fp)
+            aborted_worker()
+        }
+    }
+}
+
+/// Non-recursive binary fork ladder (`run_slot_16 -> 8 -> 4 -> 2 -> 1`) using Blood's structured
+/// `scope { fork { ... } }`. Spawns exact `hi - lo` concurrent OS threads for `1..=16` workers
+/// without recursive callback cycles, running worker `lo` on the calling thread.
+priv fn run_slot_1(
+    lo: u64, hi: u64, snap: rt.Snap, environ: [u8], argv_list: [str], opts: ParallelOpts,
+    frames: [ParFrameMeta], worker_frames: [Vec<u32>], abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32, plan_ts_prec: i32, is_tty_stdout: bool, dbg: bool
+) -> Vec<WorkerOut> needs { rt.World } {
+    let out: Vec<WorkerOut> = Vec.with_capacity(hi - lo)
+    for w in lo..hi {
+        out.push(run_one_worker(w, snap, environ, argv_list, opts, frames, worker_frames[w].view_of(), abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg))
+    }
+    out
+}
+
+priv fn aborted_workers(count: u64, abort_flag: [std.sync.Atomic<u32>]) -> Vec<WorkerOut> {
+    abort_flag[0u64].store(1u32, .Relaxed)
+    let bad: Vec<WorkerOut> = Vec.with_capacity(count)
+    for _ in 0u64..count { bad.push(aborted_worker()) }
+    bad
+}
+
+priv fn run_slot_2(
+    lo: u64, hi: u64, snap: rt.Snap, environ: [u8], argv_list: [str], opts: ParallelOpts,
+    frames: [ParFrameMeta], worker_frames: [Vec<u32>], abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32, plan_ts_prec: i32, is_tty_stdout: bool, dbg: bool
+) -> Vec<WorkerOut> needs { rt.World, std.tasks.Tasks } {
+    if hi <= lo + 1u64 {
+        return run_slot_1(lo, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+    }
+    let mid = lo + (hi - lo) / 2u64
+    let (left, right) = scope {
+        let t = fork { run_slot_1(mid, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg) }
+        let l = run_slot_1(lo, mid, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+        let r = match std.tasks.Task.join(move t) { .Ok(v) => move v, .Err(_) => aborted_workers(hi - mid, abort_flag) }
+        (move l, move r)
+    }
+    for item in move right { left.push(move item) }
+    left
+}
+
+priv fn run_slot_4(
+    lo: u64, hi: u64, snap: rt.Snap, environ: [u8], argv_list: [str], opts: ParallelOpts,
+    frames: [ParFrameMeta], worker_frames: [Vec<u32>], abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32, plan_ts_prec: i32, is_tty_stdout: bool, dbg: bool
+) -> Vec<WorkerOut> needs { rt.World, std.tasks.Tasks } {
+    if hi <= lo + 2u64 {
+        return run_slot_2(lo, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+    }
+    let mid = lo + (hi - lo) / 2u64
+    let (left, right) = scope {
+        let t = fork { run_slot_2(mid, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg) }
+        let l = run_slot_2(lo, mid, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+        let r = match std.tasks.Task.join(move t) { .Ok(v) => move v, .Err(_) => aborted_workers(hi - mid, abort_flag) }
+        (move l, move r)
+    }
+    for item in move right { left.push(move item) }
+    left
+}
+
+priv fn run_slot_8(
+    lo: u64, hi: u64, snap: rt.Snap, environ: [u8], argv_list: [str], opts: ParallelOpts,
+    frames: [ParFrameMeta], worker_frames: [Vec<u32>], abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32, plan_ts_prec: i32, is_tty_stdout: bool, dbg: bool
+) -> Vec<WorkerOut> needs { rt.World, std.tasks.Tasks } {
+    if hi <= lo + 4u64 {
+        return run_slot_4(lo, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+    }
+    let mid = lo + (hi - lo) / 2u64
+    let (left, right) = scope {
+        let t = fork { run_slot_4(mid, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg) }
+        let l = run_slot_4(lo, mid, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+        let r = match std.tasks.Task.join(move t) { .Ok(v) => move v, .Err(_) => aborted_workers(hi - mid, abort_flag) }
+        (move l, move r)
+    }
+    for item in move right { left.push(move item) }
+    left
+}
+
+priv fn run_slot_16(
+    lo: u64, hi: u64, snap: rt.Snap, environ: [u8], argv_list: [str], opts: ParallelOpts,
+    frames: [ParFrameMeta], worker_frames: [Vec<u32>], abort_flag: [std.sync.Atomic<u32>],
+    trap_mode: u32, plan_ts_prec: i32, is_tty_stdout: bool, dbg: bool
+) -> Vec<WorkerOut> needs { rt.World, std.tasks.Tasks } {
+    if hi <= lo + 8u64 {
+        return run_slot_8(lo, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+    }
+    let mid = lo + (hi - lo) / 2u64
+    let (left, right) = scope {
+        let t = fork { run_slot_8(mid, hi, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg) }
+        let l = run_slot_8(lo, mid, snap, environ, argv_list, opts, frames, worker_frames, abort_flag, trap_mode, plan_ts_prec, is_tty_stdout, dbg)
+        let r = match std.tasks.Task.join(move t) { .Ok(v) => move v, .Err(_) => aborted_workers(hi - mid, abort_flag) }
+        (move l, move r)
+    }
+    for item in move right { left.push(move item) }
+    left
+}
+
+/// True when `-Y` compiles to a selective Wave 4B guard (anything more specific than a bare
+/// transport/network protocol like `tcp`/`udp`/`ip`/`ipv6`). Returning early BEFORE reading the
+/// capture file avoids double-reading/double-scanning on selective filters (`dns`, `http`, ports, IPs).
+pub fn dfilter_prefers_wave4b_guard(dfilter: str) -> bool {
+    let g = compile_guard(dfilter)
+    if g.is_always_true() { return false }
+    match g.nodes[g.root] {
+        .ProtoTcp | .ProtoUdp | .ProtoIp | .ProtoIpv6 | .FrameLen { .. } | .FrameNumber { .. } => false
+        _ => true
+    }
+}
+
+// ============================================================================
+// Top-Level Coordinator Entry Point (Called from `desk.blood:run_program_with_snap`)
+// ============================================================================
+
+/// Attempts strictly gated, 100% byte-identical flow-sharded parallel `tshark`.
+///
+/// Ownership invariant:
+///   - NEVER closes `snap` (caller closes `snap` when `.Some(rc)` is returned, or reuses `snap`
+///     for sequential `tshark_main` when `.None` is returned).
+///   - NEVER writes a single byte to real stdout unless all workers pass every gate and runtime check.
+pub fn try_parallel_tshark(snap: rt.Snap, environ: [u8], me: str, args: [str]) -> Option<u8> needs { rt.World, std.tasks.Tasks } {
+    let dbg = env_flag_on(environ, "VAMPTAP_PARALLEL_DEBUG")
+    let workers = resolve_parallel_workers(environ)
+    if workers < 2u64 {
+        par_dbg(dbg, "bail: workers=$workers (<2 or disabled)")
+        return .None
+    }
+    let opts = match parse_parallel_args(args) {
+        .Some(o) => move o
+        .None => { par_dbg(dbg, "bail: CLI args ineligible"); return .None }
+    }
+    let force = env_flag_on(environ, "VAMPTAP_PARALLEL_FORCE")
+    if !force && !opts.dfilter.is_empty() && dfilter_prefers_wave4b_guard(opts.dfilter) {
+        par_dbg(dbg, "bail: selective filter handed off to Wave 4B guard (0-cost)")
+        return .None
+    }
+    let data = match read_parallel_capture_file(opts.path) {
+        .Some(b) => move b
+        .None => { par_dbg(dbg, "bail: capture unreadable/compressed/non-regular"); return .None }
+    }
+    let plan = match prescan_for_parallel(data.view_of(), opts.max_packets, workers, force, opts.dfilter) {
+        .Some(p) => move p
+        .None => { par_dbg(dbg, "bail: prescan/soundness/selectivity/profitability gate"); return .None }
+    }
+    // Drop raw capture bytes before workers map `epan.snap` to keep peak RSS minimal.
+    let _drop_data = move data
+
+    let active_workers = plan.worker_frames.len()
+    par_dbg(dbg, "ACTIVE: mode=${opts.mode} workers=$active_workers (avail=$workers) frames=${plan.frames.len()} flows=${plan.num_flows} max_flow=${plan.max_flow_packets}")
+
+    let argv_list: Vec<str> = [if vamptap.last_part(me) == "tshark" { me.clone() } else { "tshark" }]
+    for a in args { argv_list.push(a.clone()) }
+    let trap_mode = match env_lookup(environ, "VAMPTAP_TRAP") {
+        .Some(v) if v == "2" => 2u32
+        .Some(_) => 1u32
+        .None => 0u32
+    }
+    let is_tty_stdout = rt.Os.is_tty(1i32)
+    let abort_flag = Vec.zeroed_atomic_u32(1u64)
+
+    let outs = run_slot_16(
+        0u64, active_workers, snap, environ, argv_list.view_of(), opts,
+        plan.frames.view_of(), plan.worker_frames.view_of(), abort_flag.view_of(),
+        trap_mode, plan.ts_prec, is_tty_stdout, dbg
+    )
+
+    if abort_flag[0u64].load(.Relaxed) != 0u32 {
+        par_dbg(dbg, "fallback: worker aborted; handing off cleanly to sequential tshark")
+        return .None
+    }
+    for o in outs {
+        if o.aborted {
+            par_dbg(dbg, "fallback: worker returned aborted")
+            return .None
+        }
+    }
+
+    // All workers passed every gate and runtime protocol check -> ordered commit to real stdout!
+    if opts.mode == PAR_MODE_LIST {
+        let streams: Vec<ParLineStream> = Vec.with_capacity(outs.len())
+        for o in move outs {
+            let WorkerOut { lines, .. } = move o
+            streams.push(move lines)
+        }
+        let werr = write_merged_lines_fd(1i32, streams.view_of(), plan.frames.view_of(), !opts.dfilter.is_empty(), plan.ts_prec)
+        if werr != 0i32 {
+            report_stdout_write_error(werr)
+            return .Some(PAR_WS_EXIT_PRINT_ERROR)
+        }
+        return .Some(0u8)
+    }
+
+    // Mode 2 (`conv,tcp` / `conv,udp`) ordered merge commit.
+    let header: Vec<u8> = []
+    let footer: Vec<u8> = []
+    let buckets: Vec<Vec<ParConvRow>> = Vec.with_capacity(outs.len())
+    let first = true
+    for o in move outs {
+        let WorkerOut { conv_header, conv_footer, conv_rows, .. } = move o
+        if first {
+            header = move conv_header
+            footer = move conv_footer
+            first = false
+        }
+        buckets.push(move conv_rows)
+    }
+    let werr = write_merged_conv_fd(1i32, header.view_of(), footer.view_of(), buckets.view_of())
+    if werr != 0i32 {
+        report_stdout_write_error(werr)
+        return .Some(PAR_WS_EXIT_PRINT_ERROR)
+    }
+    .Some(0u8)
+}
+
+/// Mirrors `tshark.c:show_print_file_io_error` for real stdout write errors (silent on `EPIPE`).
+priv fn report_stdout_write_error(werr: i32) needs { rt.Os } {
+    if werr == 0i32 - rt.EPIPE { return }
+    if werr == 0i32 - rt.ENOSPC {
+        let _ = rt.Os.write(2i32, b"tshark: Not all the packets could be printed because there is no space left on the file system.\n")
+    } else {
+        let _ = rt.Os.write(2i32, b"tshark: An error occurred while printing packets.\n")
+    }
+}

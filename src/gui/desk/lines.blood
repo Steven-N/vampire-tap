@@ -1,0 +1,292 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// A line is made as in Wireshark's ui/qt/models/packet_list_record.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// The lines of the packet list
+// ============================================================================
+//
+// Only lines that were asked for are made, and they are kept until something may have changed them. A line costs one
+// run of the packet through the library.
+
+/// More lines than this are not kept.
+priv const KEEP: u64 = 100000
+/// Sentinel key in `s.lines` (valid Wireshark frames are 1-based) used to detect external `forget(mut s)` clears.
+priv const ROW_CACHE_SENTINEL: u32 = 0u32
+
+/// Lines are made anew from now on.
+fn forget(mut s: Lib) { s.lines.clear() }
+
+/// Active row cache capacity from Wireshark preferences.
+fn row_cache_budget(c: rt.Cx) -> u64 {
+    let most = c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_packet_list_cached_rows_max).to_u64()
+    if most > 0u64 { most } else { KEEP }
+}
+
+/// Arms `s.lines` with a sentinel matching the current `rt.Cx` row-cache generation.
+/// Any caller of `forget(mut s)` wipes the sentinel, causing `row_cache_sync` to clear stale cells.
+fn row_cache_arm(c: rt.Cx, mut s: Lib) {
+    let gen = vamptap.over.row_cache_gen(c)
+    s.lines.insert(ROW_CACHE_SENTINEL, Line { frame: 0u32, cells: [], inks: [], flags: 0u16, related: 0u8, conv: gen })
+}
+
+/// Ensures the `rt.Cx`-hosted column cell cache is invalidated if any caller called `forget(mut s)`.
+fn row_cache_sync(mut c: rt.Cx, mut s: Lib) {
+    if vamptap.over.row_cache_len(c) == 0u32 { return }
+    let ok = try { s.lines.get(ROW_CACHE_SENTINEL)?.conv == vamptap.over.row_cache_gen(c) } catch { std.NotFound { .. } => false }
+    if !ok { vamptap.over.row_cache_clear(mut c) }
+}
+
+/// Stores a newly constructed `Line` into `s.lines` (respecting cache budget) and mirrors its cells
+/// into the `rt.Cx` row cache so subsequent sorts avoid re-dissection.
+priv fn cache_line(mut c: rt.Cx, mut s: Lib, frame: u32, l: Line) {
+    if frame == ROW_CACHE_SENTINEL { return }
+    row_cache_sync(mut c, mut s)
+    let budget = row_cache_budget(c)
+    let had_sentinel = try { let _ = s.lines.get(ROW_CACHE_SENTINEL)?; true } catch { std.NotFound { .. } => false }
+    let real_len = if had_sentinel && s.lines.len() > 0u64 { s.lines.len() - 1u64 } else { s.lines.len() }
+    if real_len >= budget {
+        s.lines.clear()
+        if had_sentinel && vamptap.over.row_cache_len(c) > 0u32 { row_cache_arm(c, mut s) }
+    }
+    s.lines.insert(frame, l.clone())
+    if !l.cells.is_empty() && (l.flags & LINE_BROKEN) == 0u16 {
+        vamptap.over.row_cache_store_cells(mut c, frame, l.cells.view_of(), budget)
+        row_cache_arm(c, mut s)
+    }
+}
+
+/// `first` counts in the order shown. Reuses a single `epan_dissect_t` and `wtap_rec` across all
+/// uncached rows in the viewport slice.
+@overflow(wrap)
+fn answer_lines(mut c: rt.Cx, mut s: Lib, out: Post, no: u32, win: u32, first: u32, count: u32) needs { rt.World } fails { rt.Thrown } {
+    row_cache_sync(mut c, mut s)
+    let end = std.num.min(first.to_u64() + count.to_u64(), s.shown.len())
+    let at = first.to_u64()
+    let from = at
+    let lines: Vec<Line> = []
+    let begun = now()
+    let cinfo = CF + ws.at_of.capture_file_cinfo
+    let fp = 0u32
+    let edt = 0u32
+    let rec = 0u32
+    let found = 0u32
+    let tags = false
+    let epan = 0u32
+    let cd_t = 0i32
+    let ready = false
+
+    while at < end {
+        let frame = s.shown[at] + 1u32
+        let cached: Option<Line> = try { .Some(s.lines.get(frame)?.clone()) } catch { std.NotFound { .. } => .None }
+        if cached is .Some(hit) {
+            lines.push(move hit)
+        } else {
+            if !ready {
+                fp = c.enter(ws.at_of.size_epan_dissect + ws.at_of.size_wtap_rec + 16u32)?
+                edt = fp
+                rec = fp + ws.at_of.size_epan_dissect
+                found = rec + ws.at_of.size_wtap_rec
+                c.wtap_rec_init(rec, 2048u32)?
+                tags = c.tag_rules_used()?
+                let tree = tags || c.color_filters_used()? || c.have_custom_cols(cinfo)? || c.have_field_extractors()?
+                epan = c.u32(CF + ws.at_of.capture_file_epan)
+                cd_t = c.u16(CF + ws.at_of.capture_file_cd_t).to_i32()
+                c.epan_dissect_init(edt, epan, tree, false)?
+                ready = true
+            }
+            let l = make_line_reused(mut c, frame, cinfo, edt, rec, found, tags, cd_t, .None)?
+            cache_line(mut c, mut s, frame, l.clone())
+            lines.push(move l)
+        }
+        at = at + 1u64
+        if at < end && now() - begun > 20000000u64 {
+            if ready {
+                c.epan_dissect_cleanup(edt)?
+                c.wtap_rec_cleanup(rec)?
+                c.leave(fp)
+            }
+            // Many lines: what is there goes out, and something more urgent may go first.
+            tell(mut c, out, .Lines { win, first: from.to_u32(), lines: move lines })
+            s.queue.put_rest(Order { no, ask: .Lines { win, first: at.to_u32(), count: (end - at).to_u32() } })
+            return
+        }
+    }
+    if ready {
+        c.epan_dissect_cleanup(edt)?
+        c.wtap_rec_cleanup(rec)?
+        c.leave(fp)
+    }
+    tell(mut c, out, .Lines { win, first: from.to_u32(), lines: move lines })
+}
+
+pub fn line_of(mut c: rt.Cx, mut s: Lib, frame: u32) -> Line needs { rt.World } fails { rt.Thrown } {
+    if frame == ROW_CACHE_SENTINEL { return Line { frame: 0u32, cells: [], inks: [], flags: 0u16, related: 0u8 } }
+    row_cache_sync(mut c, mut s)
+    try { return s.lines.get(frame)?.clone() } catch { std.NotFound { .. } => {} }
+    let l = make_line(mut c, frame, .None)?
+    cache_line(mut c, mut s, frame, l.clone())
+    l
+}
+
+/// Dissects one row using an already-initialized `epan_dissect_t` and `wtap_rec`, resetting `edt`
+/// after dissection so callers can batch across many rows without per-row init/cleanup overhead.
+@overflow(wrap)
+priv fn make_line_reused(mut c: rt.Cx, frame: u32, cinfo: u32, edt: u32, rec: u32, found: u32, tags: bool, cd_t: i32, only: Option<u64>) -> Line needs { rt.World } fails { rt.Thrown } {
+    let l = Line { frame, cells: [], inks: [], flags: 0u16, related: 0u8 }
+    let fd = frame_at(mut c, frame)?
+    if fd == 0u32 { return l }
+    let bits = c.u32(fd + ws.at_of.frame_data_marked)
+    if (bits & 0x10u32) != 0u32 { l.flags = l.flags | LINE_MARKED }
+    if (bits & 0x40u32) != 0u32 { l.flags = l.flags | LINE_IGNORED }
+    if (bits & 0x20u32) != 0u32 { l.flags = l.flags | LINE_REFERENCE }
+    if (bits & 0x3u32) == 2u32 { l.flags = l.flags | LINE_NEEDED }
+    if !c.cf_read_record_no_alert(CF, fd, rec)? {
+        l.flags = l.flags | LINE_BROKEN
+        c.col_fill_in_error(cinfo, fd, false, false)?
+        l.cells = cells_of(mut c, fd, cinfo, only)?
+        return l
+    }
+    if only is .None {
+        c.color_filters_prime_edt(edt)?
+        if tags { c.tag_rules_prime_edt(edt)? }
+        c.set_u32(fd + ws.at_of.frame_data_need_colorize, c.u32(fd + ws.at_of.frame_data_need_colorize) | 0x200u32)
+    }
+    c.col_custom_prime_edt(edt, cinfo)?
+    c.epan_dissect_run(edt, cd_t, rec, fd, cinfo)?
+    let pi = edt + ws.at_of.epan_dissect_pi
+    l.severity = severity_of(c.u32(pi + ws.at_of.packet_info_expert_severity))
+    c.epan_dissect_fill_in_columns(edt, false, false)?
+    l.cells = cells_of(mut c, fd, cinfo, only)?
+
+    if only is .None {
+        c.set_u32(found, 0u32)
+        c.set_u32(fd + ws.at_of.frame_data_color_filter, c.color_filters_colorize_packet_all(edt, c.wmem_file_scope()?, found, false)?)
+        if c.u32(found) != 0u32 {
+            let at = c.wmem_list_head(c.u32(found))?
+            while at != 0u32 {
+                let rule = c.wmem_list_frame_data(at)?
+                l.inks.push(.Exact { fg: colour_at(c, rule + ws.at_of.color_filter_t_fg_color), bg: colour_at(c, rule + ws.at_of.color_filter_t_bg_color) })
+                at = c.wmem_list_frame_next(at)?
+            }
+            c.wmem_destroy_list(c.u32(found))?
+        }
+        if tags { l.tags = tags_of(mut c, edt)? }
+        if comments_at(mut c, fd, rec)? != 0u32 { l.flags = l.flags | LINE_COMMENT }
+        let conv = c.find_conversation_pinfo_ro(pi, 0u32)?
+        if conv != 0u32 { l.conv = c.u32(conv + ws.at_of.conversation_conv_index) }
+    }
+    c.epan_dissect_reset(edt)?
+    l
+}
+
+/// Dissects all column cells for `frame` using an already-initialized `edt`/`rec` (no color/tag overhead),
+/// caching every column in `rt.Cx` row cache so subsequent sorts on any column are O(1) cache hits.
+@overflow(wrap)
+fn cells_for_sort_reused(mut c: rt.Cx, mut s: Lib, frame: u32, cinfo: u32, edt: u32, rec: u32, cd_t: i32, column: u64, budget: u64) -> str needs { rt.World } fails { rt.Thrown } {
+    let fd = frame_at(mut c, frame)?
+    if fd == 0u32 { return "" }
+    if !c.cf_read_record_no_alert(CF, fd, rec)? {
+        c.col_fill_in_error(cinfo, fd, false, false)?
+        let one = cells_of(mut c, fd, cinfo, .Some(column))?
+        return if one.len() > 0u64 { one[0].clone() } else { "" }
+    }
+    c.col_custom_prime_edt(edt, cinfo)?
+    c.epan_dissect_run(edt, cd_t, rec, fd, cinfo)?
+    c.epan_dissect_fill_in_columns(edt, false, false)?
+    let all = cells_of(mut c, fd, cinfo, .None)?
+    c.epan_dissect_reset(edt)?
+    if !all.is_empty() {
+        vamptap.over.row_cache_store_cells(mut c, frame, all.view_of(), budget)
+        row_cache_arm(c, mut s)
+    }
+    if column < all.len() { all[column].clone() } else { "" }
+}
+
+/// `only`: for a sort, which needs one text and no colours.
+@overflow(wrap)
+priv fn make_line(mut c: rt.Cx, frame: u32, only: Option<u64>) -> Line needs { rt.World } fails { rt.Thrown } {
+    let l = Line { frame, cells: [], inks: [], flags: 0u16, related: 0u8 }
+    let fd = frame_at(mut c, frame)?
+    if fd == 0u32 { return l }
+    let cinfo = CF + ws.at_of.capture_file_cinfo
+    let fp = c.enter(ws.at_of.size_epan_dissect + ws.at_of.size_wtap_rec + 16u32)?
+    let edt = fp
+    let rec = fp + ws.at_of.size_epan_dissect
+    let found = rec + ws.at_of.size_wtap_rec
+    c.wtap_rec_init(rec, 2048u32)?
+    let tags = c.tag_rules_used()?
+    let tree = if only is .None {
+        tags || c.color_filters_used()? || c.have_custom_cols(cinfo)? || c.have_field_extractors()?
+    } else {
+        c.have_custom_cols(cinfo)? || c.have_field_extractors()?
+    }
+    c.epan_dissect_init(edt, c.u32(CF + ws.at_of.capture_file_epan), tree, false)?
+    let cd_t = c.u16(CF + ws.at_of.capture_file_cd_t).to_i32()
+    l = make_line_reused(mut c, frame, cinfo, edt, rec, found, tags, cd_t, only)?
+    c.epan_dissect_cleanup(edt)?
+    c.wtap_rec_cleanup(rec)?
+    c.leave(fp)
+    l
+}
+
+priv fn cells_of(mut c: rt.Cx, fd: u32, cinfo: u32, only: Option<u64>) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<str> = []
+    let n = c.i32(cinfo.wrapping_add(ws.at_of.epan_column_info_num_cols))
+    let from: i32 = 0
+    let to: i32 = n
+    if only is .Some(i) { from = i.to_i32(); to = std.num.min(from + 1, n) }
+    for i in from..to {
+        // The library fills in what is in the packet; this is for the number, the time and the like.
+        c.col_fill_in_frame_data(fd, cinfo, i, false)?
+        v.push(text_at(c, c.get_column_text(cinfo, i)?))
+    }
+    v
+}
+
+/// The packets's tags, one for each rule whose filter it passes.
+priv fn tags_of(mut c: rt.Cx, edt: u32) -> Vec<Tag> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<Tag> = []
+    for r in list_at(c, c.tag_rules_get_list()?) {
+        let code = c.u32(r.wrapping_add(ws.at_of._tag_rule_c_tagfilter))
+        if c.bool(r.wrapping_add(ws.at_of._tag_rule_disabled)) || code == 0 || !c.dfilter_apply_edt(code, edt)? { continue }
+        v.push(Tag {
+            text: text_at(c, c.u32(r.wrapping_add(ws.at_of._tag_rule_tag_content)))
+            url: text_at(c, c.u32(r.wrapping_add(ws.at_of._tag_rule_tag_url)))
+            rule: text_at(c, c.u32(r.wrapping_add(ws.at_of._tag_rule_rule_name)))
+        })
+    }
+    v
+}
+
+/// How many comments the packet has. `rec`: what was read from the file.
+priv fn comments_at(mut c: rt.Cx, fd: u32, rec: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let b = block_of(mut c, fd, rec)?
+    if b == 0 { 0 } else { c.wtap_block_count_option(b, OPT_COMMENT)? }
+}
+priv const OPT_COMMENT: u32 = 1
+
+/// The options of a packet, as they are now: the user may have changed them.
+fn block_of(mut c: rt.Cx, fd: u32, rec: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if (c.u32(fd.wrapping_add(ws.at_of.frame_data_has_modified_block)) & 0x100) != 0 {
+        return c.cap_file_provider_get_modified_block(CF.wrapping_add(ws.at_of.capture_file_provider), fd)?
+    }
+    c.u32(rec.wrapping_add(ws.at_of.wtap_rec_block))
+}
+fn comments_of(mut c: rt.Cx, block: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<str> = []
+    if block == 0 { return v }
+    let fp = c.enter(8)?
+    for i in 0..c.wtap_block_count_option(block, OPT_COMMENT)? {
+        if c.wtap_block_get_nth_string_option_value(block, OPT_COMMENT, i, fp)? == 0 { v.push(text_at(c, c.u32(fp))) }
+    }
+    c.leave(fp)
+    v
+}
+
+/// The library's `PI_*` as ours: a comment is nothing here, it has a flag of its own.
+fn severity_of(pi: u32) -> u8 { ((pi & 0x00F00000) >> 21).to_u8() }

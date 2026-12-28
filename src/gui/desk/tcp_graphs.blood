@@ -1,0 +1,267 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From ui/tap-tcp-stream.c and ui/qt/tcp_stream_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Original code by Pavel Mores <pvl@uh.cz>, win32 port: rwh@unifiedtech.com
+
+namespace vamptap.desk
+
+// ============================================================================
+// One TCP stream as a graph: `tcp,graph,KIND,STREAM`
+// ============================================================================
+//
+// KIND is stevens, tcptrace, throughput, rtt or window. STREAM is the number of the stream, or `frame:N` for the stream of packet N.
+// Screen: src/gui/screen/tcp_graphs.blood. Ledger: D-STAT-146 to 189. Parts:
+//
+//     0   the graph
+//     1   a form that nobody sees: `stream`, `streams` how many there are, `title` as Wireshark's title line, `from` and `to` the ends of
+//         the stream, `there` and `back` what was sent, `origin` nanoseconds since 1970 of the zero on the time axis, `zone`, `trouble`
+//     2   the packets of the stream: number, seconds, length, sequence number, acknowledgement, window
+//
+// What can be done, always with a value; none but `stream` and `frame` reads the packets again:
+//
+//     stream N, frame N      another stream
+//     kind KIND
+//     back 0|1               the other direction
+//     average SECONDS        the window of the throughput
+//     sampling 0..3          round trip times: all data packets, with SACK, those of TCP itself, Karn's
+//     by-seq 0|1             round trip times by sequence number
+//     numbers 0|1            1: sequence numbers the other way, absolute or relative
+//     capture 0|1            1: time from the start of the capture
+//     sacks 0|1              1: packets with a SACK can be clicked
+
+/// `r.data`.
+priv const TG_STREAM: u32 = 0
+priv const TG_LIST: u32 = 4
+priv const TG_COUNT: u32 = 8
+priv const TG_ROOM: u32 = 12
+priv const TG_SRC: u32 = 16
+priv const TG_DST: u32 = 32
+priv const TG_SPORT: u32 = 48
+priv const TG_DPORT: u32 = 50
+priv const TG_KIND: u32 = 52
+priv const TG_BACK: u32 = 56
+priv const TG_SAMPLING: u32 = 60
+priv const TG_BY_SEQ: u32 = 64
+priv const TG_NUMBERS: u32 = 68
+priv const TG_CAPTURE: u32 = 72
+priv const TG_SACKS: u32 = 76
+priv const TG_WINDOW: u32 = 80
+/// `nstime_t`: when the capture starts.
+priv const TG_START: u32 = 88
+priv const TG_SIZE: u32 = 104
+
+/// A packet of the stream.
+priv const TS_TIME: u32 = 0
+priv const TS_NUM: u32 = 8
+priv const TS_SEQ: u32 = 12
+priv const TS_ACK: u32 = 16
+priv const TS_RAW: u32 = 20
+priv const TS_WIN: u32 = 24
+priv const TS_LEN: u32 = 28
+priv const TS_FLAGS: u32 = 32
+priv const TS_AWAY: u32 = 36
+priv const TS_KARN: u32 = 40
+priv const TS_SACKS: u32 = 44
+priv const TS_LEFT: u32 = 48
+priv const TS_RIGHT: u32 = 64
+priv const TS_RAW_ACK: u32 = 80
+priv const TS_SIZE: u32 = 88
+
+priv const TCP_KINDS: [str; 5] = ["stevens", "tcptrace", "throughput", "rtt", "window"]
+
+fn tcp_kind_of(name: str) -> Option<u32> { for i in 0..TCP_KINDS.len() { if TCP_KINDS[i] == name { return .Some(i.to_u32()) } }; .None }
+
+fn tcp_graphs_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    // `args` begins with the word `graph`.
+    let (_, rest) = cut_at_comma(args)
+    let (name, which) = cut_at_comma(rest)
+    let kind = match tcp_kind_of(name) { .Some(k) => k, .None => { return "Which graph? stevens, tcptrace, throughput, rtt or window." } }
+    r.data = c.calloc(1, TG_SIZE)
+    c.set_u32(r.data + TG_KIND, kind)
+    c.set_f64(r.data + TG_WINDOW, c.f64(ws.g.recent + ws.at_of.recent_settings_tag_gui_tsgd_ma_window_size))
+    if !(c.f64(r.data + TG_WINDOW) > 0.0) { c.set_f64(r.data + TG_WINDOW, 1.0) }
+    let stream = if which.starts_with("frame:") { stream_of_frame(mut c, which[6..which.len()])? } else { std.num.parse_u32(which) ?? 0u32 }
+    c.set_u32(r.data + TG_STREAM, stream)
+    let tap = give_text(mut c, "tcp")
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tcp_graph_reset, ws.f.cb_tcp_graph_packet)?
+    c.free(tap)
+    e
+}
+
+/// The stream a packet belongs to; 0xFFFFFFFF if it is in none, or in several.
+@overflow(wrap)
+priv fn stream_of_frame(mut c: rt.Cx, number: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let at = CF + ws.at_of.capture_file_current_frame
+    let had = c.u32(at)
+    let frame = c.frame_data_sequence_find(c.u32(frames_of_file()), std.num.parse_u32(number) ?? 0u32)?
+    if frame == 0 { return 0xFFFFFFFF }
+    c.set_u32(at, frame)
+    let stream = c.select_tcpip_session(CF)?
+    c.set_u32(at, had)
+    stream
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_tcp_graph_reset(mut c: rt.Cx, g: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(g + TG_COUNT, 0)
+    c.free(c.u32(g + TG_SRC + ws.at_of.address_data))
+    c.free(c.u32(g + TG_DST + ws.at_of.address_data))
+    c.zero(g + TG_SRC, 32)
+    0
+}
+
+/// `copy_address`.
+@overflow(wrap)
+priv fn keep_address(mut c: rt.Cx, to: u32, from: u32) {
+    let n = c.u32(from + ws.at_of.address_len)
+    c.copy_to(to, from, 16)
+    let data = c.malloc(if n == 0 { 1u32 } else { n })
+    c.copy_to(data, c.u32(from + ws.at_of.address_data), n)
+    c.set_u32(to + ws.at_of.address_data, data)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_tcp_graph_packet(mut c: rt.Cx, g: u32, pinfo: u32, edt: u32, h: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if c.u32(h + ws.at_of.tcpheader_th_stream) != c.u32(g + TG_STREAM) { return 0 }
+    let bits = c.u16(h + ws.at_of.tcpheader_th_flags).to_u32()
+    let (src, dst) = (h + ws.at_of.tcpheader_ip_src, h + ws.at_of.tcpheader_ip_dst)
+    let (sport, dport) = (c.u16(h + ws.at_of.tcpheader_th_sport), c.u16(h + ws.at_of.tcpheader_th_dport))
+    if c.u32(g + TG_SRC) == ws.at_of.AT_NONE || c.u32(g + TG_DST) == ws.at_of.AT_NONE {
+        // What the server sends is taken to be of more interest: the one that answers a SYN, otherwise the one with the lower port.
+        let server = if bits & 2 != 0 { bits & 16 != 0 } else { sport < dport }
+        keep_address(mut c, g + TG_SRC, if server { src } else { dst })
+        keep_address(mut c, g + TG_DST, if server { dst } else { src })
+        c.set_u16(g + TG_SPORT, if server { sport } else { dport })
+        c.set_u16(g + TG_DPORT, if server { dport } else { sport })
+        c.copy_to(g + TG_START, c.u32(pinfo + ws.at_of.packet_info_fd) + ws.at_of.frame_data_abs_ts, 16)
+        // Of the capture, not of this packet.
+        let rel = pinfo + ws.at_of.packet_info_rel_ts
+        let (s, ns) = (c.i64(g + TG_START) - c.i64(rel), c.i32(g + TG_START + 8) - c.i32(rel + 8))
+        if ns < 0 { s = s - 1; ns = ns + 1000000000 }
+        c.set_i64(g + TG_START, s)
+        c.set_i32(g + TG_START + 8, ns)
+    }
+    let away = c.compare_headers(g + TG_SRC, g + TG_DST, c.u16(g + TG_SPORT), c.u16(g + TG_DPORT), src, dst, sport, dport, 0)? == 0
+    if away && c.compare_headers(g + TG_SRC, g + TG_DST, c.u16(g + TG_SPORT), c.u16(g + TG_DPORT), src, dst, sport, dport, 1)? == 0 { return 0 }
+    let n = c.u32(g + TG_COUNT)
+    if n == c.u32(g + TG_ROOM) {
+        let room = if n == 0 { 256u32 } else { n * 2 }
+        c.set_u32(g + TG_LIST, c.realloc(c.u32(g + TG_LIST), room * TS_SIZE))
+        c.set_u32(g + TG_ROOM, room)
+    }
+    let p = c.u32(g + TG_LIST) + n * TS_SIZE
+    c.set_u32(g + TG_COUNT, n + 1)
+    let rel = pinfo + ws.at_of.packet_info_rel_ts
+    c.set_f64(p + TS_TIME, c.i64(rel).to_f64() + c.i32(rel + 8).to_f64() / 1000000000.0)
+    c.set_u32(p + TS_NUM, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u32(p + TS_SEQ, c.u32(h + ws.at_of.tcpheader_th_seq))
+    c.set_u32(p + TS_ACK, c.u32(h + ws.at_of.tcpheader_th_ack))
+    c.set_u32(p + TS_RAW, c.u32(h + ws.at_of.tcpheader_th_rawseq))
+    c.set_u32(p + TS_RAW_ACK, c.u32(h + ws.at_of.tcpheader_th_rawack))
+    c.set_u32(p + TS_WIN, c.u32(h + ws.at_of.tcpheader_th_win))
+    c.set_u32(p + TS_LEN, c.u32(h + ws.at_of.tcpheader_th_seglen))
+    c.set_u32(p + TS_FLAGS, bits)
+    c.set_u32(p + TS_AWAY, if away { 1u32 } else { 0u32 })
+    c.set_u32(p + TS_KARN, if c.bool(h + ws.at_of.tcpheader_flagkarn) { 1u32 } else { 0u32 })
+    c.set_u32(p + TS_SACKS, std.num.min(c.u8(h + ws.at_of.tcpheader_num_sack_ranges).to_u32(), 4u32))
+    c.copy_to(p + TS_LEFT, h + ws.at_of.tcpheader_sack_left_edge, 16)
+    c.copy_to(p + TS_RIGHT, h + ws.at_of.tcpheader_sack_right_edge, 16)
+    0
+}
+
+@overflow(wrap)
+fn tcp_graphs_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let g = r.data
+    let back = c.u32(g + TG_BACK) != 0
+    let segs: Vec<TcpSeg> = []
+    let table = Filler.new([
+        col("num", "No.", .Real { digits: 0 }), col("time", "Time", .Seconds), col("len", "Length", .Bytes), col("seq", TCP_SEQ, .Real { digits: 0 })
+        col("ack", "Acknowledgment", .Real { digits: 0 }), col("win", "Window", .Bytes)
+    ])
+    let (there, away, there_bytes, away_bytes) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..c.u32(g + TG_COUNT) {
+        let p = c.u32(g + TG_LIST) + i * TS_SIZE
+        let on = (c.u32(p + TS_AWAY) != 0) == back
+        let s = TcpSeg {
+            ts: c.f64(p + TS_TIME), num: c.u32(p + TS_NUM), seq: c.u32(p + TS_SEQ), ack: c.u32(p + TS_ACK), raw: c.u32(p + TS_RAW), raw_ack: c.u32(p + TS_RAW_ACK), win: c.u32(p + TS_WIN), len: c.u32(p + TS_LEN)
+            flags: c.u32(p + TS_FLAGS), on, karn: c.u32(p + TS_KARN) != 0, sacks: c.u32(p + TS_SACKS).to_u64()
+            left: [c.u32(p + TS_LEFT), c.u32(p + TS_LEFT + 4), c.u32(p + TS_LEFT + 8), c.u32(p + TS_LEFT + 12)]
+            right: [c.u32(p + TS_RIGHT), c.u32(p + TS_RIGHT + 4), c.u32(p + TS_RIGHT + 8), c.u32(p + TS_RIGHT + 12)]
+        }
+        if on { there = there + 1; there_bytes = there_bytes + s.len.to_u64() } else { away = away + 1; away_bytes = away_bytes + s.len.to_u64() }
+        table.row(s.num.to_u64(), s.num)
+        for n in [s.num.to_f64(), s.ts, s.len.to_f64(), s.seq.to_f64(), s.ack.to_f64(), s.win.to_f64()] { table.num(n) }
+        segs.push(move s)
+    }
+    let tcp = give_text(mut c, "tcp")
+    let name = give_text(mut c, "relative_sequence_numbers")
+    let pref = c.prefs_find_preference(c.prefs_find_module(tcp)?, name)?
+    c.free(tcp)
+    c.free(name)
+    let look = TcpLook {
+        kind: match c.u32(g + TG_KIND) { 0 => .Stevens, 1 => .Tcptrace, 2 => .Throughput, 3 => .Rtt, _ => .Window }
+        window: c.f64(g + TG_WINDOW), sampling: c.u32(g + TG_SAMPLING), by_seq: c.u32(g + TG_BY_SEQ) != 0, absolute: c.u32(g + TG_NUMBERS) != 0, capture: c.u32(g + TG_CAPTURE) != 0
+        sacks: c.u32(g + TG_SACKS) != 0, relative: pref != 0 && c.prefs_get_bool_value(pref, ws.at_of.pref_current)?
+    }
+    let (shift, _) = tcp_offsets(segs, look)
+    let lines = tcp_lines(segs, look)
+    let ends = ["", ""]
+    if !segs.is_empty() {
+        for i in 0..2u32 {
+            let a = c.address_to_display(0, g + TG_SRC + i * 16)?
+            let host = text_at(c, a)
+            c.wmem_free(0, a)?
+            let port = c.u16(g + TG_SPORT + i * 2)
+            ends[i.to_u64()] = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+        }
+    }
+    let start = c.i64(g + TG_START) * 1000000000 + c.i32(g + TG_START + 8).to_i64() + (shift * 1000000000.0 + 0.5).to_i64()
+    let title = match look.kind { .Stevens => "Sequence Numbers (Stevens)", .Tcptrace => "Sequence Numbers (tcptrace)", .Throughput => "Throughput", .Rtt => "Round Trip Time", .Window => "Window Scaling" }
+    let facts: Vec<vamptap.data.Item> = []
+    for (id, value) in [
+        ("stream", "${c.u32(g + TG_STREAM)}"), ("streams", "${c.get_tcp_stream_count()?}"), ("title", title.clone())
+        ("from", if back { ends[1].clone() } else { ends[0].clone() }), ("to", if back { ends[0].clone() } else { ends[1].clone() })
+        ("there", "$there $there_bytes"), ("back", "$away $away_bytes"), ("origin", "$start"), ("zone", "${zone_at(mut c, start / 1000000000)?}"), ("window", "${look.window}")
+    ] { facts.push(fact_item(id, value)) }
+    [.Graph { of: move lines }, .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } }, .Sheet { of: move table.sheet }]
+}
+
+@overflow(wrap)
+fn tcp_graphs_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let g = r.data
+    let n = std.num.parse_u32(value) ?? 0u32
+    if verb == "stream" || verb == "frame" {
+        let stream = if verb == "frame" { stream_of_frame(mut c, value)? } else { n }
+        if stream == c.u32(g + TG_STREAM) || stream >= c.get_tcp_stream_count()? { return .Nothing }
+        c.set_u32(g + TG_STREAM, stream)
+        c.set_u32(g + TG_BACK, 0)
+        return .Again
+    }
+    if verb == "average" {
+        let secs = std.num.parse_f64(value) ?? 0.0
+        if !(secs > 0.0) { return .Nothing }
+        c.set_f64(g + TG_WINDOW, secs)
+        return .Draw
+    }
+    let at = match verb {
+        "kind" => { match tcp_kind_of(value) { .Some(k) => { c.set_u32(g + TG_KIND, k); return .Draw }, .None => { return .Nothing } } }
+        "back" => TG_BACK
+        "sampling" => TG_SAMPLING
+        "by-seq" => TG_BY_SEQ
+        "numbers" => TG_NUMBERS
+        "capture" => TG_CAPTURE
+        "sacks" => TG_SACKS
+        _ => { return .Nothing }
+    }
+    c.set_u32(g + at, n)
+    .Draw
+}
+
+@overflow(wrap)
+fn tcp_graphs_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    let _ = c.cb_tcp_graph_reset(r.data)?
+    c.free(c.u32(r.data + TG_LIST))
+    c.free(r.data)
+}

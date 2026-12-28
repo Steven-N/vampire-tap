@@ -1,0 +1,524 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The Lua console, and the text windows and dialogs of Lua scripts. Ledger: D-ANA-28, D-TOOL-18 to 20, D-TOOL-49 to 53.
+// Made of: Talk, Lines. The shape of a screen is described in docs/ui/SCREENS.md; what the desk sends is described in
+// src/gui/desk/lua_windows.blood.
+//
+// `about`: "console" is Lua's, "console,NAME" another one; "window,N" a text window; "dialog,N,FIELDS" a dialog.
+//
+// Follows Wireshark's ui/qt/io_console_dialog.cpp, funnel_text_dialog.cpp and funnel_string_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.lua_windows
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "FunnelTextDialog"
+
+@derive(Copy, Eq) pub enum What { Text, Edit, Console, Dialog }
+
+pub struct State {
+    what: What
+    came: bool = false
+    data: vamptap.data.Talk
+    talk: vamptap.talk.State
+    /// What is typed: a text that can be changed, or Lua for the console.
+    pad: vamptap.lines.Pad
+    /// The buttons of the script, or the names of the fields.
+    words: Vec<str> = []
+    fields: Vec<ui.TextField> = []
+    find: ui.TextField = ui.TextField {}
+    pattern: bool = true
+    /// Why the pattern cannot be used, for a text that can be changed.
+    fault: str = ""
+    menu: vamptap.menu.State
+    /// The menu is that of the text, not of the buttons.
+    of_text: bool = false
+    ticking: bool = false
+    /// The script is at work.
+    busy: bool = false
+    /// The Lua that was run last went well, and the words for it.
+    good: bool = true
+    said: str = ""
+    trouble: str = ""
+}
+
+pub enum Act {
+    Talk { act: vamptap.talk.Act }
+    Pad { act: vamptap.lines.Act }
+    Field { k: u64, change: ui.FieldChange }
+    Find { change: ui.FieldChange }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Next
+    Previous
+    Pattern
+    GoFind
+    Run
+    Agree
+    Close
+}
+
+priv const FIND_W: f32 = 260.0
+priv const ROW_H: f32 = 36.0
+priv const DIALOG_W: f32 = 460.0
+/// Room above and below the fields of a dialog.
+priv const EDGE: f32 = 12.0
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let p = about.split(",")
+    let what: What = match p[0u64] { "dialog" => .Dialog, "window" => .Text, _ => .Console }
+    let s = State { what, data: nothing(), talk: vamptap.talk.State.new(.Text), pad: vamptap.lines.Pad.new(), menu: vamptap.menu.State.new() }
+    s.talk.load(s.data)
+    let n = if what == .Dialog && p.len() > 2u64 { std.num.parse_u64(p[2u64]) ?? 1u64 } else { 1u64 }
+    let h = match what { .Dialog => vamptap.fmin(tall(n), 640.0), .Text | .Edit => 480.0, .Console => 520.0 }
+    let report = if what == .Dialog { "lua,window,${if p.len() > 1u64 { p[1u64].clone() } else { "0" }}" } else { "lua,$about" }
+    s.fit(here.w, here.h)
+    let first: Vec<vamptap.windows.Effect> = if what == .Console { [.Focus { id: pad_id() }] } else { [] }
+    vamptap.windows.Opened { state: move s, title: if what == .Console { "${if p.len() > 1u64 { p[1u64].clone() } else { "Lua" }} Console" } else { "" }, w: if what == .Dialog { DIALOG_W } else { 720.0 }, h, report, first }
+}
+priv fn nothing() -> vamptap.data.Talk { vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "" } }
+/// How high a dialog with so many fields is.
+priv fn tall(n: u64) -> f32 { vamptap.window.TITLE_H + vamptap.window.FOOT_H + EDGE * 2.0 + n.to_f64().to_f32() * ROW_H }
+
+priv fn pad_id() -> ui.Id { vamptap.window.inside().child("in").child("pad-of").child("pad") }
+priv fn find_id() -> ui.Id { vamptap.window.inside().child("search").child("find") }
+
+/// The input of the console grows with what is in it, up to half of the window.
+priv fn State.input_h(s: State, h: f32) -> f32 {
+    let room = (h - vamptap.window.TITLE_H - vamptap.window.FOOT_H) * 0.5
+    vamptap.fmax(vamptap.fmin(vamptap.lines.high(s.pad.lines()), room - EDGE), vamptap.lines.LINE * 2.0 + 14.0)
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) {
+    let inner = h - vamptap.window.TITLE_H - vamptap.window.FOOT_H
+    let wide = w - vamptap.window.SIDE * 2.0
+    match s.what {
+        .Text => s.talk.sized(s.data, w, vamptap.fmax(inner - vamptap.window.LINE_H, 40.0))
+        .Console => {
+            s.pad.sized(wide)
+            let high = s.input_h(h)
+            s.pad.shows = shown_in(high)
+            s.talk.sized(s.data, w, vamptap.fmax(inner - high - EDGE, 40.0))
+        }
+        .Edit => { s.pad.sized(wide); s.pad.shows = shown_in(inner - vamptap.window.LINE_H - EDGE) }
+        .Dialog => {}
+    }
+}
+priv fn shown_in(h: f32) -> u64 { vamptap.max64(((h - 14.0) / vamptap.lines.LINE).to_f64().to_u64(), 1u64) }
+
+// ============================================================================
+// The picture
+// ============================================================================
+
+/// How many of the script's buttons fit into the foot. The rest is behind "More".
+priv fn State.fitting(s: State, w: f32) -> u64 {
+    let room = w - 210.0
+    let x: f32 = 0.0
+    for k in 0u64..s.words.len() {
+        x += wide_of(s.words[k])
+        let last = k + 1u64 == s.words.len()
+        if x > (if last { room } else { room - 60.0 }) { return k }
+    }
+    s.words.len()
+}
+priv fn wide_of(words: str) -> f32 { let n: u64 = 0u64; for i in 0u64..words.len() { if words.is_char_boundary(i) { n += 1u64 } }; n.to_f64().to_f32() * 7.0 + 18.0 }
+
+priv fn State.entries(s: State, w: f32) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    if s.of_text {
+        out.push(vamptap.menu.Entry { words: "Copy", what: 0u32, key: "⌘C" })
+        out.push(vamptap.menu.Entry { words: "Select All", what: 1u32, key: "⌘A" })
+        out.push(vamptap.menu.line())
+        out.push(vamptap.menu.Entry { words: "Wrap long lines", what: 2u32, mark: .Tick, on: s.talk.wrapped() })
+        return out
+    }
+    for k in s.fitting(w)..s.words.len() { out.push(vamptap.menu.Entry { words: s.words[k].clone(), what: k.to_u32() }) }
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let facts: Vec<str> = []
+    let actions: Vec<vamptap.window.Action> = []
+    match s.what {
+        .Console => {
+            if s.said.len() > 0u64 && s.good { facts.push(s.said.clone()) }
+            actions.push(vamptap.window.press("clear", "Clear", s.data.bytes.len() > 0u64 || s.said.len() > 0u64))
+            actions.push(vamptap.window.main("run", "Evaluate", s.pad.text.trim().len() > 0u64 && s.came))
+        }
+        .Dialog => { actions.push(vamptap.window.press("cancel", "Cancel")); actions.push(vamptap.window.main("ok", "OK", s.came)) }
+        .Text | .Edit => {
+            if s.busy { facts.push("Working…") } else if s.came { facts.push(s.size()) }
+            let n = s.fitting(here.w)
+            for k in 0u64..n { actions.push(vamptap.window.press("b$k", s.words[k], !s.busy)) }
+            if n < s.words.len() { actions.push(vamptap.window.menu("more", "More", !s.busy)) }
+        }
+    }
+    let trouble = if s.trouble.len() > 0u64 { s.trouble.clone() } else if s.what == .Console && !s.good { s.said.clone() } else { "" }
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble, actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        match s.what {
+            .Dialog => s.draw_fields(mut v, here)
+            .Console => s.draw_console(mut v, here)
+            .Text | .Edit => s.draw_text(mut v, here)
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() {
+            let list = s.entries(here.w)
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// "12 lines"
+priv fn State.size(s: State) -> str {
+    if s.what == .Edit && s.pad.text.len() == 0u64 || s.what == .Text && s.data.bytes.len() == 0u64 { return "Empty" }
+    let n: u64 = 1u64
+    if s.what == .Edit { for i in 0u64..s.pad.text.len() { if s.pad.text.byte(i) == 10u8 && i + 1u64 < s.pad.text.len() { n += 1u64 } } }
+    else { let b = s.data.bytes.view_of(); for i in 0u64..b.len() { if b[i] == 10u8 && i + 1u64 < b.len() { n += 1u64 } } }
+    if n == 1u64 { "1 line" } else { "${vamptap.commas(n)} lines" }
+}
+
+priv fn State.draw_text(s: State, mut v: ui.View<Act>, here: vamptap.windows.Here) {
+    let l = here.look
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .GoFind)
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Next)
+    v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .Previous)
+    s.draw_find(mut v, here.w, l)
+    if s.what == .Edit {
+        v.stack("in", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE, bottom: EDGE } }) { mut v =>
+            let h = here.h - vamptap.window.TITLE_H - vamptap.window.FOOT_H - vamptap.window.LINE_H - EDGE
+            pad_in(mut v, s.pad, here.w - vamptap.window.SIDE * 2.0, h, "", l)
+        }
+    } else if s.data.bytes.len() == 0u64 { vamptap.window.empty(mut v, "none", l, if s.came { "The script has written nothing here yet." } else { "Opening…" }) }
+    else { talk_in(mut v, s, l) }
+}
+
+priv fn talk_in(mut v: ui.View<Act>, s: State, l: vamptap.Look) {
+    v.scope("talk", |move act: vamptap.talk.Act| -> Act { .Talk { act } }, |mut v: ui.View<vamptap.talk.Act>| -> () { vamptap.talk.draw(mut v, "text", s.data, s.talk, l) })
+}
+priv fn pad_in(mut v: ui.View<Act>, p: vamptap.lines.Pad, w: f32, h: f32, hint: str, l: vamptap.Look) {
+    v.scope("pad-of", |move act: vamptap.lines.Act| -> Act { .Pad { act } }, |mut v: ui.View<vamptap.lines.Act>| -> () { vamptap.lines.draw(mut v, "pad", p, w, h, false, hint, l) })
+}
+
+priv fn State.draw_find(s: State, mut v: ui.View<Act>, w: f32, l: vamptap.Look) {
+    let f = s.talk.facts()
+    let (text, wrong) = s.talk.sought()
+    let edit = s.what == .Edit
+    let fault = if edit { s.fault.clone() } else { wrong }
+    let some = if edit { s.find.value.len() > 0u64 } else { f.hits > 0u64 }
+    v.row("search", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        vamptap.window.field(mut v, "find", if s.pattern { "Find a regular expression" } else { "Find" }, s.find, vamptap.fmin(FIND_W, w * 0.4), l, |move change| -> Act { .Find { change } })
+        v.on_key(.Enter, ui.Mods {}, .Next)
+        v.on_key(.Enter, ui.Mods { shift: true }, .Previous)
+        vamptap.window.tick(mut v, "pattern", if w < 560.0 { "Regex" } else { "Regular expression" }, s.pattern, l, Act.Pattern)
+        vamptap.parts.sign_button(mut v, "previous", "Find Previous", .Up, some, l, Act.Previous, 24.0)
+        vamptap.parts.sign_button(mut v, "next", "Find Next", .Down, some, l, Act.Next, 24.0)
+        let says = if fault.len() > 0u64 { fault.clone() } else if edit || text.len() == 0u64 { "" } else if f.hits == 0u64 { if f.finding { "Looking…" } else { "Not found" } } else if f.hit > 0u64 { "${vamptap.commas(f.hit)} of ${vamptap.commas(f.hits)}" } else { vamptap.commas(f.hits) }
+        let font = vamptap.face(12.0, ui.FACE_REGULAR)
+        v.text("hits", vamptap.menu.fit(mut v, says, font, vamptap.fmax(w - FIND_W - 280.0, 40.0)), v.style(ui.Style { color: .Some(if fault.len() > 0u64 { l.bad } else { l.soft }), font }))
+    }
+}
+
+priv fn State.draw_console(s: State, mut v: ui.View<Act>, here: vamptap.windows.Here) {
+    let l = here.look
+    v.key(.Enter, ui.Mods { cmd: true }, .Run)
+    let high = s.input_h(here.h)
+    v.stack("out", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.data.bytes.len() == 0u64 { vamptap.window.empty(mut v, "none", l, "Nothing printed yet.", "“=” in front of an expression prints what it gives:  = get_version()") } else { talk_in(mut v, s, l) }
+    }
+    v.stack("in", ui.Box { w: .Fill, h: .Fixed(high + EDGE), pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE, bottom: EDGE } }) { mut v =>
+        pad_in(mut v, s.pad, here.w - vamptap.window.SIDE * 2.0, high, "Use ${if std.os.target() is .MacOs { "⌘↩" } else { "Ctrl+Return" }} to evaluate.", l)
+    }
+}
+
+priv fn State.draw_fields(s: State, mut v: ui.View<Act>, here: vamptap.windows.Here) {
+    let l = here.look
+    let font = vamptap.face(12.5, ui.FACE_REGULAR)
+    let wide: f32 = 40.0
+    for t in s.words { wide = vamptap.fmax(wide, v.measure_text(t, font)) }
+    wide = vamptap.fmin(wide, here.w * 0.45)
+    let room = vamptap.fmax(here.w - vamptap.window.SIDE * 2.0 - wide - 12.0, 60.0)
+    v.scroll("fields", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("above", .Fill, .Fixed(EDGE))
+        for k in 0u64..s.fields.len() {
+            v.row("field-$k", ui.Box { w: .Fill, h: .Fixed(ROW_H), align: .Center, gap: 12.0, pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) { mut v =>
+                v.stack("name", ui.Box { w: .Fixed(wide), h: .Hug }) { mut v => v.text("words", vamptap.menu.fit(mut v, s.words[k], font, wide), v.style(ui.Style { color: .Some(l.text), font })) }
+                vamptap.window.field(mut v, "value", "", s.fields[k], room, l, |move change| -> Act { .Field { k, change } })
+                v.describe(0u8, s.words[k])
+                v.on_key(.Enter, ui.Mods {}, .Agree)
+            }
+        }
+        v.spacer("below", .Fill, .Fixed(EDGE))
+    }
+    v.key(.Escape, ui.Mods {}, .Close)
+}
+
+// ============================================================================
+// What happens
+// ============================================================================
+
+priv fn do_it(here: vamptap.windows.Here, verb: str, value: str, keys: Vec<u64>) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: keys.clone(), value: value.clone() } } }
+
+priv fn State.say(mut s: State, move act: vamptap.talk.Act) -> Vec<vamptap.windows.Effect> {
+    s.talk.hear(s.data, move act)
+    let w = s.talk.take_wants()
+    let out: Vec<vamptap.windows.Effect> = []
+    if w.copy is .Some(text) { out.push(.Copy { text: text.clone() }) }
+    if w.menu is .Some(at) { s.of_text = true; s.menu.open_at(at.0, at.1 + vamptap.window.TITLE_H + if s.what == .Text { vamptap.window.LINE_H } else { 0.0f32 }) }
+    if w.find && s.what == .Text { out.push(.Focus { id: find_id() }) }
+    s.rouse(w.tick, mut out)
+    out
+}
+
+/// The clock runs only while the text is looked through.
+priv fn State.rouse(mut s: State, more: bool, mut out: Vec<vamptap.windows.Effect>) {
+    let on = more || s.talk.busy()
+    if on != s.ticking { s.ticking = on; out.push(.Tick { on }) }
+}
+
+/// Looks for the words, in one way or the other.
+priv fn State.seek(mut s: State) -> Vec<vamptap.windows.Effect> {
+    if s.what == .Edit { s.fault = ""; return [] }
+    let text = s.find.value.clone()
+    let pattern = s.pattern
+    s.say(.Find { text, exact: false, pattern })
+}
+
+/// The next place in a text that is being changed, which is then selected. After the last comes the first.
+priv fn State.step(mut s: State, back: bool) {
+    let want = s.find.value.clone()
+    if want.len() == 0u64 { return }
+    let whole: Vec<u8> = []
+    whole.push_str(s.pad.text)
+    let p = match vamptap.read_pattern(std.bytes.of_str(if s.pattern { want.clone() } else { "\\Q$want\\E" })) { .Ok(p) => p, .Err(why) => { s.fault = why.clone(); return } }
+    let here = if back { vamptap.min64(s.pad.anchor, s.pad.caret) } else { vamptap.max64(s.pad.anchor, s.pad.caret) }
+    let first: Option<(u64, u64)> = .None
+    let best: Option<(u64, u64)> = .None
+    let at: u64 = 0u64
+    while p.place(whole.view_of(), at) is .Some(hit) {
+        let (from, to) = hit
+        if to > from {
+            if first is .None { first = .Some(hit) }
+            if back { if to <= here { best = .Some(hit) } } else if from >= here { best = .Some(hit); break }
+        }
+        at = vamptap.max64(to, from + 1u64)
+        if at > whole.len() { break }
+    }
+    // Backwards from the first place goes to the last one.
+    if back && best is .None { at = 0u64; while p.place(whole.view_of(), at) is .Some(hit) { if hit.1 > hit.0 { best = .Some(hit) }; at = vamptap.max64(hit.1, hit.0 + 1u64); if at > whole.len() { break } } }
+    let to = match best { .Some(x) => x, .None => match first { .Some(x) => x, .None => { s.fault = "Not found"; return } } }
+    s.fault = ""
+    s.pad.anchor = to.0
+    s.pad.caret = to.1
+    let (row, _) = s.pad.place(to.0)
+    if row < s.pad.top || row >= s.pad.top + s.pad.shows { s.pad.top = vamptap.min64(vamptap.sat_sub(row, s.pad.shows / 2u64), vamptap.sat_sub(s.pad.lines(), s.pad.shows)) }
+}
+
+priv fn State.run(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if s.pad.text.trim().len() == 0u64 || !s.came { return [] }
+    s.said = ""
+    s.good = true
+    s.trouble = ""
+    [do_it(here, "lua.run", s.pad.text, [])]
+}
+
+/// The answers of a dialog. A field has one line only.
+priv fn State.agree(s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if !s.came { return [] }
+    let all = ""
+    for k in 0u64..s.fields.len() { all = "$all${if k > 0u64 { "\n" } else { "" }}${s.fields[k].value.replace("\n", " ")}" }
+    [do_it(here, "lua.answer", all, []), .Close]
+}
+
+priv fn State.press(mut s: State, here: vamptap.windows.Here, k: u64) -> Vec<vamptap.windows.Effect> { s.trouble = ""; [do_it(here, "lua.press", "", [k])] }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Talk { act } => s.say(move act)
+        .Pad { act } => {
+            let was = s.pad.text.clone()
+            let out: Vec<vamptap.windows.Effect> = []
+            for w in move s.pad.hear(move act) { match w { .Copy { text } => { out.push(.Copy { text }) }, .Paste => { out.push(.Paste { verb: "pad" }) }, .Came => {} } }
+            s.typed(here, was, mut out)
+            out
+        }
+        .Field { k, change } => { if k < s.fields.len() { s.fields[k].apply_change(change) }; [] }
+        .Find { change } => { s.find.apply_change(change); s.seek() }
+        .Pattern => { s.pattern = !s.pattern; s.seek() }
+        .Next => { if s.what == .Edit { s.step(false); [] } else { s.say(.Next) } }
+        .Previous => { if s.what == .Edit { s.step(true); [] } else { s.say(.Previous) } }
+        .GoFind => [.Focus { id: find_id() }]
+        .Run => s.run(here)
+        .Agree => s.agree(here)
+        .Close => [.Close]
+        .Foot { id, at } => match id {
+            "run" => s.run(here)
+            "clear" => { s.said = ""; s.good = true; [do_it(here, "lua.clear", "", [])] }
+            "ok" => s.agree(here)
+            "cancel" => [.Close]
+            "more" => { s.of_text = false; s.menu.open_under(at); [] }
+            _ => s.press(here, std.num.parse_u64(id[1u64..id.len()]) ?? 0u64)
+        }
+        .Menu { act } => {
+            let list = s.entries(here.w)
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            if !s.of_text { return s.press(here, what.to_u64()) }
+            match what {
+                0u32 => s.say(.Copy)
+                1u32 => s.say(.All)
+                _ => { let on = !s.talk.wrapped(); s.say(.Wrap { on }) }
+            }
+        }
+    }
+}
+
+/// The text was changed: the script may ask for it, so the desk has to know.
+priv fn State.typed(mut s: State, here: vamptap.windows.Here, was: str, mut out: Vec<vamptap.windows.Effect>) {
+    if s.pad.text == was { return }
+    if s.what == .Edit { out.push(do_it(here, "lua.text", s.pad.text, [])) } else { if s.good { s.said = "" }; s.fit(here.w, here.h) }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => {
+            match move body {
+                .Talk { of } => {
+                    let more = of.bytes.len() > s.data.bytes.len()
+                    s.data = move of
+                    if s.what == .Text || s.what == .Console { s.talk.load(s.data) }
+                    // What was printed last is in sight.
+                    if more && s.what == .Console { return s.say(.Key { key: .End, mods: ui.Mods { cmd: true } }) }
+                    let out: Vec<vamptap.windows.Effect> = []
+                    s.rouse(false, mut out)
+                    out
+                }
+                .Form { of } => s.formed(here, of)
+                _ => []
+            }
+        }
+        .Text { verb, text, .. } => match verb {
+            "sized" => { s.fit(here.w, here.h); let out: Vec<vamptap.windows.Effect> = []; s.rouse(false, mut out); out }
+            "pad" => { let was = s.pad.text.clone(); s.pad.insert(text); let out: Vec<vamptap.windows.Effect> = []; s.typed(here, was, mut out); out }
+            "lua.run" => { s.good = text.starts_with("0\n"); s.said = text[vamptap.min64((text.find("\n") ?? 0u64) + 1u64, text.len())..text.len()].clone(); [] }
+            _ => []
+        }
+        .Trouble { title, text, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        _ => []
+    }
+}
+
+/// What the window is, and its buttons or fields. It comes after the text.
+priv fn State.formed(mut s: State, here: vamptap.windows.Here, f: vamptap.data.Form) -> Vec<vamptap.windows.Effect> {
+    if f.ok == "gone" { return [.Close] }
+    let out: Vec<vamptap.windows.Effect> = []
+    let first = !s.came
+    s.came = true
+    let was = s.what
+    s.what = match f.ok { "edit" => .Edit, "dialog" => .Dialog, "console" => .Console, _ => .Text }
+    if s.what != .Console || first { out.push(.Title { title: f.title.clone(), about: "" }) }
+    if s.what == .Dialog {
+        // What is typed is not to be lost.
+        if first {
+            s.words = [i.label.clone() for i in f.items]
+            s.fields = [ui.TextField { value: i.value.clone() } for i in f.items]
+            if s.fields.len() > 0u64 { out.push(.Focus { id: vamptap.window.inside().child("fields").child("field-0").child("value") }) }
+        }
+        return out
+    }
+    s.words = [i.label.clone() for i in f.items]
+    if s.what == .Edit { let text = std.text.from_utf8_lossy(s.data.bytes.view_of()); if text != s.pad.text { s.pad.set(text) } }
+    if was != s.what { s.fault = ""; if s.what == .Text { s.talk.load(s.data) } else { out.push(.Focus { id: pad_id() }) } }
+    s.fit(here.w, here.h)
+    if was != s.what { out.append_move(s.seek()) }
+    if first && s.what == .Text { out.push(.Focus { id: vamptap.window.inside().child("talk").child("text") }) }
+    s.rouse(false, mut out)
+    out
+}
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { s.say(.Tick) }
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv fn said_by_desk(mut b: vamptap.windows.Bench, text: str, title: str, ok: str, items: [(str, str)]) {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    let of = vamptap.data.Talk { bytes: move bytes, turns: [vamptap.data.Turn { at: 0u64, len: text.len(), side: 0u8, frame: 0u32, time: 0.0 }], sides: [], note: "" }
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Talk { of } })
+    let list: Vec<vamptap.data.Item> = []
+    for x in items { list.push(vamptap.data.Item { id: "0", label: x.0.clone(), help: "", control: .Button, value: x.1.clone(), first: "", fault: "" }) }
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Form { of: vamptap.data.Form { title: title.clone(), items: move list, ok: ok.clone() } } })
+}
+/// The last question for the desk: its verb, the first key and the value.
+priv fn asked_last(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { out = "$verb ${if keys.len() > 0u64 { "${keys[0u64]}" } else { "-" }} $value" } }
+    out
+}
+priv fn closes(b: vamptap.windows.Bench) -> bool { for e in b.did { if e is .Close { return true } }; false }
+
+test "the console runs what is typed and says how it went" {
+    let b = vamptap.windows.Bench.open(.LuaWindows, "console")
+    assert b.asked("lua,console") && b.shows("Lua Console")
+    said_by_desk(mut b, "", "Lua Console", "console", [])
+    assert b.shows("Nothing printed yet.")
+    b.click(200.0, 470.0)
+    b.type("= 1 + 1")
+    b.press(.Enter, ui.Mods { cmd: true })
+    assert asked_last(b) == "lua.run - = 1 + 1"
+    said_by_desk(mut b, "2", "Lua Console", "console", [])
+    b.told(.Text { win: b.id, verb: "lua.run", text: "0\nCode evaluated successfully" })
+    assert b.shows("Code evaluated successfully") && b.shows("= 1 + 1")
+    b.type(" +")
+    assert !b.shows("Code evaluated successfully")
+    b.press(.Enter, ui.Mods { cmd: true })
+    b.told(.Text { win: b.id, verb: "lua.run", text: "-1\nSyntax error during precompilation" })
+    assert b.shows("Syntax error during precompilation")
+    // Return alone is another line.
+    b.press(.Enter)
+    b.type("x")
+    b.press(.Enter, ui.Mods { cmd: true })
+    assert asked_last(b) == "lua.run - = 1 + 1 +\nx"
+}
+
+test "a text window has the script's buttons, can be searched, and changed when the script lets it" {
+    let b = vamptap.windows.Bench.open(.LuaWindows, "window,3")
+    assert b.asked("lua,window,3")
+    said_by_desk(mut b, "one\ntwo\nthree\n", "Log", "text", [("Clear", ""), ("Uppercase", "")])
+    assert b.shows("Log") && b.shows("Uppercase") && b.shows("3 lines") && b.shows("three")
+    b.click(120.0, vamptap.window.TITLE_H + 22.0)
+    b.type("T.")
+    for _ in 0u64..20u64 { b.tick(16000000u64) }
+    assert b.shows("1 of 2")
+    b.click(720.0 - 40.0, 480.0 - 17.0)
+    assert asked_last(b) == "lua.press 1 "
+    said_by_desk(mut b, "one\ntwo", "Log", "edit", [("Clear", ""), ("Uppercase", "")])
+    b.click(200.0, 200.0)
+    b.type("!")
+    assert asked_last(b) == "lua.text - one\ntwo!"
+    assert b.shows("2 lines")
+    said_by_desk(mut b, "", "Log", "gone", [])
+    assert closes(b)
+}
+
+test "more buttons than there is room for are in a menu" {
+    let b = vamptap.windows.Bench.open(.LuaWindows, "window,1")
+    said_by_desk(mut b, "x", "Tools", "text", [("Count the packets", ""), ("Count the bytes", ""), ("Look up the hosts", ""), ("Write a report", ""), ("Start from the beginning", ""), ("Another one", "")])
+    assert b.shows("Count the packets") && b.shows("More") && !b.shows("Another one")
+}
+
+test "a dialog asks, and Return answers" {
+    let b = vamptap.windows.Bench.open(.LuaWindows, "dialog,2,2")
+    assert b.asked("lua,window,2")
+    said_by_desk(mut b, "", "Who is there?", "dialog", [("Name", "Ann"), ("Town", "")])
+    assert b.shows("Who is there?") && b.shows("Name") && b.shows("Ann") && b.shows("OK")
+    b.click(300.0, vamptap.window.TITLE_H + EDGE + ROW_H * 1.5)
+    b.type("Oslo")
+    b.press(.Enter)
+    assert asked_last(b) == "lua.answer - Ann\nOslo"
+    assert closes(b)
+}

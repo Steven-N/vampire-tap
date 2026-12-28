@@ -1,0 +1,344 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// What the commands of the menus do
+// ============================================================================
+
+/// What the question about a file that is not saved says, for commands that put another one in its place.
+pub fn before_run(run: vamptap.commands.Run) -> Option<vamptap.window.Before> {
+    match run {
+        .Start => .Some(.Capture)
+        .Restart => .Some(.Restart)
+        .Window { kind, about } => match kind {
+            .HexDump => .Some(.Import)
+            .ExportPdus => match about { "pdus" => .Some(.ExportPdus), "strip" => .Some(.StripHeaders), _ => .None }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// A command, from a menu, a key, a button or the command finder.
+pub fn Front.run(mut f: Front, move run: vamptap.commands.Run) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    f.fresh = true
+    // These lose the file that is open.
+    if before_run(run) is .Some(_) { f.leave(.Run { run: move run }); return }
+    f.run_now(move run)
+}
+
+priv fn on(b: bool) -> str { if b { "TRUE" } else { "FALSE" } }
+
+pub fn Front.run_now(mut f: Front, move run: vamptap.commands.Run) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let here = f.app.pick_at(f.app.row)
+    match move run {
+        .Nothing | .Line | .Slot { .. } => {}
+        .Window { kind, about } => { f.open_window(kind, about) }
+        .PacketWindow { kind, about } => { f.packet_window(kind, about) }
+        .LinkedWindow => { if f.app.line is .Some(k) && f.app.link_of(k.to_u64()) is .Some((frame, _)) && frame > 0u32 { f.open_window(.PacketWindow, "$frame") } }
+        .Page { url } | .OpenTag { url } => { f.jobs.push(.Page { url }) }
+
+        .Open => { f.open_window(.Open, "open") }
+        .OpenRecent { path } => { f.leave(.Open { path }) }
+        .ClearRecent => { f.app.recent = []; f.app.set("recent.capture_file", "") }
+        .Merge => { f.open_window(.Open, "merge") }
+        .Close => { if f.ahead != 0u32 { let id = f.ahead; f.shut(id) } else if f.app.open { f.leave(.Close) } else { f.leave(.Quit) } }
+        .Save => { if f.app.info.scratch { f.open_window(.Open, "save-as") } else { f.main_do("open.save", "") } }
+        .SaveAs => { f.open_window(.Open, "save-as") }
+        .FileInSet { back } => { f.main_do(if back { "file-set.previous" } else { "file-set.next" }, "") }
+        .ExportBytes => { f.open_window(.ShowBytes, f.bytes_about()) }
+        .Quit => { f.leave(.Quit) }
+
+        .Copy => { f.app.copy_now(bytes_in(f.book)) }
+        .CopyList { form, heads } => { f.app.copy_rows(bytes_in(f.book), match form { .Text => "text", .Csv => "csv", .Yaml => "yaml", .Html => "html" }, heads, !heads) }
+        .CopyTree { selected } => { f.app.want_copy = .Some(f.app.tree_as(selected)) }
+        .CopyField { what } => { f.copy_field(what) }
+        .CopyBytes { form } => {
+            let (a, b) = f.app.chosen_bytes()
+            let raw = f.app.raw(bytes_in(f.book))
+            let part = if b > a && b <= raw.len() { raw[a..b] } else { raw }
+            if form is .Mime { f.jobs.push(.CopyAs { kind: RAW_BYTES, data: part.to_vec(), text: "" }) } else { f.app.want_copy = .Some(bytes_as(part, form)) }
+        }
+        .CopyFilterAs { name } => { f.asks.push(.Do { win: 0u32, verb: "filter.as", keys: [], value: "$name\n${f.app.typed()}" }) }
+        .Find => { f.open_slip(.Find) }
+        .FindNext { back } => { f.find_again(back) }
+        .FindInPacket => { if !f.app.sought.inside { f.app.sought.inside = true; f.app.sought.how_before = f.app.sought.how; if f.app.sought.how < 2u32 { f.app.sought.how = 2u32 } }; f.open_slip(.Find) }
+        .SelectAll => { f.app.hear(bytes_in(f.book), .PickAll) }
+        .MarkSelected => { f.app.turn(vamptap.desk.MARK, f.app.frames(NO_MOST)) }
+        .MarkAll { on } => { f.app.mark(vamptap.desk.MARK, [i + 1u32 for i in f.app.picks], on) }
+        .IgnoreSelected => { f.app.turn(vamptap.desk.MARK_IGNORE, f.app.frames(NO_MOST)) }
+        .IgnoreAll { on } => { f.app.mark(vamptap.desk.MARK_IGNORE, [i + 1u32 for i in f.app.picks], on) }
+        .TimeReference => { f.app.turn(vamptap.desk.MARK_REFERENCE, f.app.frames(NO_MOST)) }
+        .ClearTimeReferences => { f.app.mark(vamptap.desk.MARK_REFERENCE, f.app.refs.frames(), false) }
+        .NextMark { back } => { f.main_do("go.mark", if back { "previous" } else { "next" }) }
+        .NextTimeReference { back } => { f.main_do("go.reference", if back { "previous" } else { "next" }) }
+        .AddComment => { f.open_window(.Comments, "packet") }
+        .EditComment { n } => { f.open_window(.Comments, "packet,$n") }
+        .DeleteComment { n } => { if here is .Some(i) { f.asks.push(.Do { win: 0u32, verb: "comments.set", keys: [i + 1u64], value: "$n\n" }) } }
+        .DeleteComments => { f.asks.push(.Do { win: 0u32, verb: "comments.remove", keys: [n.to_u64() for n in f.app.frames(NO_MOST)], value: "" }) }
+        .DeleteAllComments => { f.main_do("comments.remove-all", "") }
+        .DiscardSecrets => { f.main_do("secrets.remove", "") }
+
+        .Show { part } => { f.show_part(part) }
+        .ShowBar { name } => { let _ = name }
+        .FullScreen => { f.app.want_full = true }
+        .TimeFormat { n } => { f.change("gui.time_format", TIME_FORMATS[n.to_u64() % 11u64]) }
+        .TimePrecision { n } => { f.change("gui.time_precision", if n == 0u8 { "AUTO" } else { "${n - 1u8}" }) }
+        .TimeHours => { f.change("gui.seconds_format", if f.app.view.time_hours { "SECONDS" } else { "HOUR_MIN_SEC" }) }
+        .Resolve { layer } => {
+            let (name, old) = match layer { .Physical => ("nameres.mac_name", f.app.view.physical), .Network => ("nameres.network_name", f.app.view.network), .Transport => ("nameres.transport_name", f.app.view.transport) }
+            match layer { .Physical => { f.app.view.physical = !old }, .Network => { f.app.view.network = !old }, .Transport => { f.app.view.transport = !old } }
+            f.app.set(name, on(!old))
+        }
+        .EditName => { f.open_slip(.Name) }
+        .Zoom { by } => { f.change("gui.zoom_level", "${if by == 0i8 { 0 } else { f.app.zoom + by.to_i32() }}") }
+        .Appearance { to } => { f.change("gui.color_scheme", match to { .System => "system", .Light => "light", .Dark => "dark" }) }
+        .Fold { open, all } => { f.app.hear(bytes_in(f.book), .Fold { open, reach: if all { FOLD_ALL } else { FOLD_BELOW } }) }
+        .Colourize => { f.change("gui.packet_list_colorize", on(!f.app.view.colourize)) }
+        .RowColours { how } => { f.app.view.row_colours = how }
+        .ColourConversation { n } => { if f.app.conversation() is .Some(text) { f.main_do("colours.temporary", "$n\n$text") } }
+        .ColourField { n } => { if f.field_filter().len() > 0u64 { f.main_do("colours.temporary", "$n\n${f.field_filter()}") } }
+        .ResetColours => { f.main_do("colours.reset", "") }
+        .NewColourRule { field } => { f.open_window(.Colouring, "color,${if field { f.field_filter() } else { f.app.conversation() ?? "" }}") }
+        .ColourRule { what } => { if what == .Edit { f.open_window(.Colouring, "color") } else { let rule = f.colour_rule_name(); if rule.len() > 0u64 { f.main_do("colours.toggle", rule) } } }
+        .Aggregate => { f.change("capture.aggregation_view", on(!f.app.view.aggregate)) }
+        .PinRows => {
+            // All of them or none, as Wireshark does.
+            let of = [n - 1u32 for n in f.app.frames(vamptap.commands.MOST_PINNED)]
+            match f.app.pinning() {
+                .Pin => { for i in of { if !has_u32(f.app.pins, i) { f.app.pins.push(i) } } }
+                .Unpin => { f.app.pins = [i for i in f.app.pins if !has_u32(of, i)] }
+                .TooMany => { f.app.say("At most ${vamptap.commands.MOST_PINNED} rows can be pinned.") }
+                .None => {}
+            }
+            f.app.settle()
+        }
+        .UnpinRows => { f.app.pins = []; f.app.settle() }
+        .GoPinned => { if f.app.pinned_at is .Some(k) && k < f.app.pins.len() { f.go(f.app.pins[k] + 1u32) } }
+        .ResetLayout => { f.app.reset_split() }
+        .ResizeColumns => { f.jobs.push(.Fit { cols: [k for k in 0u64..f.app.cols.len() if f.app.cols[k].shown] }) }
+        .FitColumn => { f.on_column(.Fit) }
+        .Redissect => { f.app.kept = Map.new<u32, vamptap.desk.Line>(); f.main_do("list.redissect", "") }
+        .Reload => { f.leave(.Reload { as_type: 0u32 }) }
+        .ReloadAs => { f.main_do("list.reload-as", "") }
+        .ReloadLua => { f.main_do("scripts.reload", "") }
+
+        .GoTo => { f.open_slip(.GoTo) }
+        .GoLinked => { if f.app.line is .Some(k) && f.app.link_of(k.to_u64()) is .Some((frame, url)) { if frame > 0u32 { f.go(frame) } else if url.len() > 0u64 { f.jobs.push(.Page { url }) } } }
+        .Go { to } => { f.go_step(to) }
+        .AutoScroll => { f.change("capture.auto_scroll", on(!f.app.view.auto_scroll)) }
+        .Pane { back } => { f.next_pane(back) }
+        .FocusFilter => { f.app.want_focus = .Some(PANE_FILTER) }
+
+        .Start => {
+            f.jobs.push(.Stop)
+            f.app.start_capture()
+        }
+        .Stop => { f.main_do("capture.stop", "") }
+        .Restart => { f.main_do("capture.restart", "") }
+        .RefreshInterfaces => { f.main_do("interfaces.again", "") }
+        .Interface { what } => {
+            if f.app.interface_at.clone() is .Some(name) {
+                match what {
+                    .Start => { f.app.choose([name]); f.app.start_capture() }
+                    .Hide => { f.change("capture.devices_hide", if f.app.hidden_devices.len() > 0u64 { "${f.app.hidden_devices},$name" } else { name }); f.main_do("interfaces.again", "") }
+                    .HideType => { for i in f.app.interfaces.clone() { if i.name == name && !f.app.type_hidden(i.kind) { let t = f.app.types_with(i.kind); f.change("gui.interfaces_hidden_types", t) } } }
+                }
+            }
+        }
+        .ShowInterfaces { type_ } => { let t = f.app.types_with(type_); f.change("gui.interfaces_hidden_types", t) }
+        .InterfaceBar { title } => { let v = f.app.bars_with(title); f.change("gui.interface_toolbar_show", v) }
+        .HiddenInterfaces => { f.app.view.hidden_interfaces = !f.app.view.hidden_interfaces; f.app.set("gui.interfaces_show_hidden", on(f.app.view.hidden_interfaces)) }
+        .RecentFile { what } => {
+            if f.app.recent_at.clone() is .Some(path) {
+                match what { .Reveal => { f.jobs.push(.Reveal { path }) }, .CopyPath => { f.jobs.push(.Copy { text: path }) }, .Forget => { f.app.recent = [r.clone() for r in f.app.recent if r.path != path]; f.main_do("recent.forget", path) } }
+            }
+        }
+
+        .ApplyColumn => { if f.field_name().len() > 0u64 { let name = f.field_name(); f.app.add_column(name, [0u64]) } }
+        .UseField { how, apply } => { let text = if f.app.fell.len() > 0u64 { std.mem.replace(mut f.app.fell, "") } else { f.field_filter() }; if text.len() > 0u64 { f.join(text, how, apply) } }
+        .ConversationFilter { name } => { for s in f.app.streams.clone() { if s.name == name { f.app.use_filter(bytes_in(f.book), s.filter) } } }
+        .FilterSctp => { if f.app.conversation() is .Some(text) { f.app.use_filter(bytes_in(f.book), text) } }
+        .UseFilter { text } => { f.app.use_filter(bytes_in(f.book), text) }
+        .KeepFilter { on } => { let text = f.app.typed(); if on { f.open_window(.Filters, "display,add,$text") } else { f.main_do("filters.remove", text) } }
+        .Extra { id } => { f.main_do("scripts.menu", "$id") }
+
+        .Commands => { f.finder.show(f.facts, f.live); f.jobs.push(.Focus { win: 0u32, id: vamptap.finder.field_id(ui.key("all").child("finder"), "find") }) }
+        .CheckUpdates => { f.jobs.push(.Page { url: "https://www.wireshark.org/download.html" }) }
+        .Shark => { f.app.flight = f.now_ns; f.app.now_ns = f.now_ns }
+
+        .Set { name, value } => { f.change(name, value) }
+        .EditSetting { name } => { f.open_slip(.Setting { name }) }
+        .TurnOff { proto } => { f.main_do("enabled.off", proto) }
+        .SwitchProfile { name } => { f.leave(.Nothing); f.main_do("profile", name) }
+        .Profile { what } => { f.open_window(.Profiles, match what { .New => "new", .Edit => "edit", .Delete => "delete", .ImportZip => "import-zip", .ImportFolder => "import-folder", .ExportOne => "export-one", .ExportAll => "export-all" }) }
+
+        .ShowColumn { id } => { for k in 0u64..f.app.cols.len() { if f.app.cols[k].id == id { f.app.cols[k].shown = !f.app.cols[k].shown } }; f.app.say_columns() }
+        .EditColumn => { f.on_column(.Edit) }
+        .ColumnWidth => { f.on_column(.Width) }
+        .RemoveColumn => { f.on_column(.Remove) }
+        .Freeze { on } => { f.on_column(.Freeze { on }) }
+        .Align { to } => { f.on_column(.Align { to }) }
+        .ShowAs { form } => { f.on_column(.ShowAs { form }) }
+
+        .GraphField { how } => { f.open_window(.IoGraph, "${how_word(how)},${f.field_name()}") }
+        .PlotField { filtered } => { f.open_window(.Plots, if filtered { "${f.field_name()},${f.app.used}" } else { f.field_name() }) }
+        .WikiPage => { let p = f.proto_name(); if p.len() > 0u64 { f.jobs.push(.Page { url: "https://wiki.wireshark.org/Protocols/$p" }) } }
+        .FieldReference => {
+            let p = f.proto_name()
+            let field = f.field_name()
+            if p.len() > 0u64 {
+                let tail = if field.len() > 0u64 && field != p { "#$field" } else { "" }
+                f.jobs.push(.Page { url: "https://www.wireshark.org/docs/dfref/${p[0u64..min64(1u64, p.len())]}/$p.html$tail" })
+            }
+        }
+
+        .Hover => { f.change("gui.allow_hover_selection", on(!f.app.view.hover)) }
+        .Annotate { what } => { f.annotate(what) }
+        .OffsetMark { what } => { f.offset(what) }
+        .BytesAs { base } => { f.change("gui.bytes_view", BASES[match base { .Hexadecimal => 0u64, .Decimal => 1u64, .Octal => 2u64, .Bits => 3u64 }]) }
+        .TextAs { code } => { f.change("gui.bytes_encoding", CODES[match code { .Frame => 0u64, .Ascii => 1u64, .Ebcdic => 2u64, .Utf8 => 3u64 }]) }
+        .DiagramValues => { f.change("gui.packet_diagram_field_values", on(!f.app.view.diagram_values)) }
+        .Diagram { what } => { match what { .Refresh => { f.app.lay_diagram(); f.app.dia_top = 0.0; f.app.dia_left = 0.0 }, .Save => { f.jobs.push(.Diagram { save: true }) }, .CopyImage => { f.jobs.push(.Diagram { save: false }) } } }
+        .Type { what } => { f.type_in(what) }
+        .ButtonsLeft => { f.change("gui.geometry_leftalign_actions", on(!f.app.view.buttons_left)) }
+        .Button { what } => { f.on_button(what) }
+        .PacketBytes => { f.app.view.packet_bytes = !f.app.view.packet_bytes }
+        .PacketLayout { beside } => { f.app.view.packet_beside = beside }
+    }
+}
+
+priv const NO_MOST: u64 = 0xFFFFFFFFFFu64
+priv fn has_u32(all: Vec<u32>, x: u32) -> bool { for a in all { if a == x { return true } }; false }
+priv fn how_word(h: vamptap.commands.Sum) -> str { match h { .Sum => "SUM(Y Field)", .Frames => "COUNT FRAMES(Y Field)", .Fields => "COUNT FIELDS(Y Field)", .Max => "MAX(Y Field)", .Min => "MIN(Y Field)", .Throughput => "THROUGHPUT(Y Field)", .Average => "AVG(Y Field)", .Load => "LOAD(Y Field)" } }
+
+fn Front.main_do(mut f: Front, verb: str, value: str) { f.asks.push(.Do { win: 0u32, verb: verb.clone(), keys: [], value: value.clone() }) }
+
+/// Changes a setting here at once, and in the library.
+pub fn Front.change(mut f: Front, name: str, value: str) { if f.app.set_for_packet(name, value) { return }; let _ = f.app.setting(name, value); f.app.set(name, value) }
+
+/// A window about the packet or the stream selected.
+priv fn Front.packet_window(mut f: Front, kind: vamptap.windows.Kind, about: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let frame = f.here().frame
+    if frame == 0u32 { return }
+    let what = about.clone()
+    match kind {
+        .PacketWindow => { what = "$frame" }
+        .ShowBytes => { what = f.bytes_about() }
+        // The distribution of the field that is selected.
+        .Plots => { if !f.field_name().is_empty() { what = "$about,${f.field_name()}" } }
+        .Follow => {
+            // The report of a stream is `follow,tcp,ascii,5`.
+            for s in f.app.streams { if s.report.starts_with("follow,$about,ascii,") { what = "$about,${s.report[("follow,$about,ascii,".len())..s.report.len()]}"; break } }
+        }
+        _ => {}
+    }
+    f.open_window(kind, what)
+}
+
+/// `FRAME,SOURCE,FROM,LENGTH,FIELD NAME` of the line selected, or of the bytes marked with the mouse.
+pub fn Front.bytes_about(f: Front) -> str {
+    let (a, b) = f.app.chosen_bytes()
+    "${f.here().frame},${f.app.source},$a,${b - a},${f.field_name()}"
+}
+
+/// The name of the field selected: `tcp.port`.
+pub fn Front.field_name(f: Front) -> str { if f.app.line is .Some(k) { f.app.tree.field(k.to_u64()).clone() } else { "" } }
+
+/// The filter for the field selected; in the list, for the cell.
+pub fn Front.field_filter(f: Front) -> str {
+    if f.app.pane == PANE_LIST && f.app.cell_col is .Some(c) && f.app.pick_at(f.app.row) is .Some(i) { if f.app.cell_filter(bytes_in(f.book), i, c) is .Some(t) { return t } }
+    f.app.line_filter(bytes_in(f.book)) ?? ""
+}
+
+priv fn Front.field_value(f: Front) -> str { if f.app.line is .Some(k) && k.to_u64() < f.app.facts.len() { f.app.facts[k.to_u64()].value.clone() } else { "" } }
+
+priv fn Front.proto_name(f: Front) -> str {
+    if f.app.line is .Some(k) {
+        let p = f.app.proto_lines.at(k.to_u64())
+        if p.len() > 0u64 { return p }
+    }
+    let name = f.field_name()
+    name[0u64..(name.find(".") ?? name.len())].clone()
+}
+
+/// The name of the colouring rule on the selected line (`frame.coloring_rule.name` or its sibling `frame.coloring_rule.string`).
+priv fn Front.colour_rule_name(f: Front) -> str {
+    if f.field_name() == "frame.coloring_rule.name" { return f.field_value() }
+    if f.field_name() == "frame.coloring_rule.string" && f.app.line is .Some(k) && k > 0u32 {
+        let prev = k.to_u64() - 1u64
+        if prev < f.app.tree.nodes.len() && f.app.tree.field(prev) == "frame.coloring_rule.name" && prev < f.app.facts.len() { return f.app.facts[prev].value.clone() }
+    }
+    ""
+}
+
+priv fn Front.copy_field(mut f: Front, what: vamptap.commands.FieldPart) {
+    let k = (f.app.line ?? 0u32).to_u64()
+    if k >= f.app.tree.nodes.len() { return }
+    // What the value of a field is as a text, the library knows best.
+    if what is .Value && f.app.lib { f.asks.push(.Do { win: 0u32, verb: "copy.value", keys: [k], value: "" }); return }
+    f.app.want_copy = .Some(match what { .Description => f.app.tree.text(k).clone(), .Name => f.field_name(), .Value => f.field_value(), .Filter => f.field_filter() })
+}
+
+/// Joins a filter to the one in the field, in Wireshark's way.
+pub fn Front.join(mut f: Front, text: str, how: vamptap.commands.Join, apply: bool) needs { std.tasks.Tasks } {
+    let old = f.app.typed().trim().clone()
+    let whole = match how {
+        .Selected => text.clone()
+        .Not => "!($text)"
+        .And => if old.len() > 0u64 { "($old) && ($text)" } else { text.clone() }
+        .Or => if old.len() > 0u64 { "($old) || ($text)" } else { text.clone() }
+        .AndNot => if old.len() > 0u64 { "($old) && !($text)" } else { "!($text)" }
+        .OrNot => if old.len() > 0u64 { "($old) || !($text)" } else { "!($text)" }
+    }
+    if apply { f.app.use_filter(bytes_in(f.book), whole) } else { f.app.write_filter(bytes_in(f.book), whole) }
+}
+
+priv fn Front.go(mut f: Front, frame: u32) { if !f.app.go_frame(bytes_in(f.book), frame, "") { f.app.want_frame = .Some(frame) } }
+
+priv fn Front.go_step(mut f: Front, to: vamptap.commands.Step) {
+    let n = f.app.picks.len()
+    if n == 0u64 { return }
+    let row = f.app.row
+    match to {
+        .Next => { if row + 1u64 < n { f.app.go_row(bytes_in(f.book), row + 1u64); f.app.see_row(); if f.app.info.live && f.app.most() > 0.0 && !f.app.at_bottom() { f.app.view.auto_scroll = false } } }
+        .Previous => { if row > 0u64 { f.app.go_row(bytes_in(f.book), row - 1u64); f.app.see_row(); if f.app.info.live && f.app.most() > 0.0 && !f.app.at_bottom() { f.app.view.auto_scroll = false } } }
+        .First => { f.app.go_row(bytes_in(f.book), 0u64); f.app.see_row(); if f.app.info.live && f.app.most() > 0.0 && !f.app.at_bottom() { f.app.view.auto_scroll = false } }
+        .Last => { f.app.go_row(bytes_in(f.book), n - 1u64); f.app.see_row(); if f.app.info.live { f.app.view.auto_scroll = true } }
+        .Forward | .Back => { if f.app.trail_step(to == .Back) is .Some(frame) { f.app.on_trail = true; f.go(frame) } }
+        .NextInConversation => { f.main_do("go.conversation", "next") }
+        .PreviousInConversation => { f.main_do("go.conversation", "previous") }
+        .FirstInConversation => { f.main_do("go.conversation", "first") }
+        .LastInConversation => { f.main_do("go.conversation", "last") }
+    }
+}
+
+/// F6: from pane to pane.
+priv fn Front.next_pane(mut f: Front, back: bool) {
+    let all: Vec<u8> = []
+    for h in f.app.holds() { if h != HOLD_NONE { all.push(h) } }
+    if all.len() == 0u64 { return }
+    let at: u64 = 0u64
+    for k in 0u64..all.len() { if all[k] == f.app.pane { at = k } }
+    let to = all[(at + (if back { all.len() - 1u64 } else { 1u64 })) % all.len()]
+    f.app.pane = to
+    f.app.want_focus = .Some(to)
+}
+
+priv fn Front.show_part(mut f: Front, part: vamptap.commands.Part) {
+    let v = f.app.view
+    let (name, old) = match part {
+        .MainBar => ("gui.toolbar_main_show", v.main_bar)
+        .FilterBar => ("gui.filter_toolbar_show", v.filter_bar)
+        .WirelessBar => ("gui.wireless_toolbar_show", v.wireless_bar)
+        .StatusBar => ("gui.statusbar_show", v.status_bar)
+        .List => ("gui.packet_list_show", v.list)
+        .Details => ("gui.tree_view_show", v.details)
+        .Bytes => ("gui.byte_view_show", v.bytes)
+        .Diagram => ("gui.packet_diagram_show", v.diagram)
+    }
+    f.change(name, on(!old))
+    f.app.settle()
+}

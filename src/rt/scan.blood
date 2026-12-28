@@ -1,0 +1,404 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The scanner follows Apple's Libc, which has it from BSD:
+// Copyright (c) 1990, 1993
+//     The Regents of the University of California. All rights reserved.
+// This code is derived from software contributed to Berkeley by Chris Torek.
+//
+// Redistribution and use in source and binary forms, with or without modification, are permitted
+// provided that the following conditions are met: 1. Redistributions of source code must retain
+// the above copyright notice, this list of conditions and the following disclaimer.
+// 2. Redistributions in binary form must reproduce the above copyright notice, this list of
+// conditions and the following disclaimer in the documentation and/or other materials provided
+// with the distribution. 3. Neither the name of the University nor the names of its contributors
+// may be used to endorse or promote products derived from this software without specific prior
+// written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+// WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+// FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+// BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+// OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+// STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+namespace rt
+
+// ============================================================================
+// scanf: numbers and words out of text
+// ============================================================================
+//
+// The scanner works on text that is in memory. For a stream that is its buffer: when the scanner
+// comes to the end of it, more is read and it starts again. Wide characters (`%ls`) are not read;
+// nothing here asks for them.
+
+priv const SCAN_TEXT: u32 = 0x8000
+priv const SCAN_ROOM: u32 = 513
+
+priv struct Scan {
+    p: u32
+    end: u32
+    /// It wanted to see what comes after the end.
+    hit: bool
+    /// There may be more of it.
+    more: bool
+}
+/// Whether there is another byte.
+@inline priv fn has(mut s: Scan) -> bool {
+    if s.p < s.end { return true }
+    s.hit = true
+    false
+}
+@overflow(wrap) priv fn skip_space(mut c: Cx, mut s: Scan) { while has(mut s) && is(c, c.u8(s.p).to_i32(), SPACE) != 0 { s.p = s.p + 1 } }
+
+/// The set of `[...]`; returns where the format goes on. Bytes that belong to it have their bit set.
+@overflow(wrap) priv fn read_set(c: Cx, at: u32, mut set: [u64; 4]) -> u32 {
+    let f = at
+    let ch = c.u8(f)
+    f = f + 1
+    let not = ch == '^'
+    if not { ch = c.u8(f); f = f + 1 }
+    let yes: [u64; 4] = [0u64; 4]
+    if ch == 0 { f = f - 1 } else {
+        while true {
+            yes[(ch >> 6).to_u64()] = yes[(ch >> 6).to_u64()] | (1u64 << (ch & 63).to_u64())
+            let next = c.u8(f)
+            f = f + 1
+            // A row of bytes, which can go on: a-c-e.
+            while next == '-' {
+                let last = c.u8(f)
+                if last == ']' || last < ch { break }
+                f = f + 1
+                for k in ch.to_u32()..=last.to_u32() { yes[(k >> 6).to_u64()] = yes[(k >> 6).to_u64()] | (1u64 << (k & 63).to_u64()) }
+                ch = last
+                next = c.u8(f)
+                f = f + 1
+            }
+            if next == 0 { f = f - 1; break }
+            if next == ']' { break }
+            ch = next
+        }
+    }
+    for i in 0u64..4u64 { set[i] = if not { ~yes[i] } else { yes[i] } }
+    f
+}
+
+/// How long the number at the start of the text is, as `scanf` sees it: 0 if there is none.
+/// `base` becomes the base to read it in.
+@overflow(wrap) priv fn whole_length(mut c: Cx, mut s: Scan, width: u32, mut base: u32, prefix: bool) -> u32 {
+    let start = s.p
+    let sign = true
+    let prefix = prefix
+    let digits = false
+    let nonzero = false
+    let had_sign: u32 = 0
+    let left = std.num.min(width, SCAN_ROOM - 1)
+    while left > 0 && has(mut s) {
+        let ch = c.u8(s.p)
+        if ch == '0' {
+            if base == 0 { base = 8; prefix = true }
+            if digits || nonzero { prefix = false }
+            sign = false
+            digits = true
+        } else if ch >= '1' && ch <= '9' {
+            if base == 0 { base = 10 }
+            if ch >= '8' && base <= 8 { break }
+            sign = false
+            prefix = false
+            digits = true
+            nonzero = true
+        } else if (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+            if base <= 10 { break }
+            sign = false
+            prefix = false
+            digits = true
+            nonzero = true
+        } else if ch == '+' || ch == '-' {
+            if !sign { break }
+            sign = false
+            had_sign = 1
+        } else if ch == 'x' || ch == 'X' {
+            if !prefix || s.p != start + 1 + had_sign { break }
+            base = 16
+            prefix = false
+        } else { break }
+        s.p = s.p + 1
+        left = left - 1
+    }
+    if !digits { s.p = start; return 0 }
+    // "0x" and nothing after it: the x stays.
+    let last = c.u8(s.p - 1)
+    if last == 'x' || last == 'X' { s.p = s.p - 1 }
+    s.p - start
+}
+
+/// The same for a number with a point: the longest start of the text that is one.
+@overflow(wrap) priv fn real_length(mut c: Cx, mut s: Scan, width: u32) -> u32 {
+    let start = s.p
+    let stop = if width == 0 { 0xffffffffu32 } else { start + width }
+    // The last place where what was read is a number.
+    let good = start
+    let at = start
+    s.p = at
+    if s.p < stop && has(mut s) && (c.u8(s.p) == '-' || c.u8(s.p) == '+') { s.p = s.p + 1 }
+    if !(s.p < stop && has(mut s)) { s.p = start; return 0 }
+    let ch = c.u8(s.p) | 32
+    if ch == 'i' {
+        let word = "infinity"
+        let k: u32 = 0
+        while k < 8 && s.p < stop && has(mut s) && (c.u8(s.p) | 32) == word.byte(k.to_u64()) {
+            s.p = s.p + 1
+            k = k + 1
+            if k == 3 || k == 8 { good = s.p }
+        }
+        // It looks at one more byte before it knows.
+        if k == 8 && s.p < stop { let _ = has(mut s) }
+    } else if ch == 'n' {
+        let word = "nan"
+        let k: u32 = 0
+        while k < 3 && s.p < stop && has(mut s) && (c.u8(s.p) | 32) == word.byte(k.to_u64()) { s.p = s.p + 1; k = k + 1 }
+        if k == 3 {
+            good = s.p
+            if s.p < stop && has(mut s) && c.u8(s.p) == '(' {
+                s.p = s.p + 1
+                while s.p < stop && has(mut s) {
+                    let ch = c.u8(s.p)
+                    s.p = s.p + 1
+                    if ch == ')' { good = s.p; break }
+                    if ch != '_' && is(c, ch.to_i32(), ALPHA | DIGIT) == 0 { break }
+                }
+            }
+        }
+    } else {
+        let hex = false
+        let any = false
+        if ch == ('0' | 32) && c.u8(s.p) == '0' {
+            s.p = s.p + 1
+            good = s.p
+            any = true
+            if s.p < stop && has(mut s) && (c.u8(s.p) | 32) == 'x' { hex = true; any = false; s.p = s.p + 1 }
+        }
+        let point = false
+        while s.p < stop && has(mut s) {
+            let ch = c.u8(s.p)
+            if is_digit(ch) || (hex && digit_of(ch) < 16) { any = true; s.p = s.p + 1; good = s.p }
+            else if ch == point_byte(c) && !point { point = true; s.p = s.p + 1; if any { good = s.p } }
+            else { break }
+        }
+        if any && s.p < stop && has(mut s) && (c.u8(s.p) | 32) == (if hex { 'p' } else { 'e' }) {
+            s.p = s.p + 1
+            if s.p < stop && has(mut s) && (c.u8(s.p) == '-' || c.u8(s.p) == '+') { s.p = s.p + 1 }
+            while s.p < stop && has(mut s) && is_digit(c.u8(s.p)) { s.p = s.p + 1; good = s.p }
+        }
+    }
+    s.p = good
+    good - start
+}
+
+/// Copies a piece of the text to where it can end with a zero.
+@overflow(wrap) priv fn piece(mut c: Cx, from: u32, n: u32) -> u32 {
+    let to = if n < 2048 { SCAN_TEXT } else { c.malloc(n + 1) }
+    copy(mut c, to, from, n)
+    c.set_u8(to + n, 0)
+    to
+}
+
+/// Stores a whole number in a variable of `size` bytes.
+@inline priv fn store_whole(mut c: Cx, p: u32, v: u64, size: u32) {
+    if p == 0 { c.fault = true; return }
+    match size {
+        1u32 => c.set_u8(p, v.to_u8())
+        2u32 => c.set_u16(p, v.to_u16())
+        4u32 => c.set_u32(p, v.to_u32())
+        _ => c.set_u64(p, v)
+    }
+}
+
+/// Reads text by a format. Returns how many variables it filled, or -1 if the text ended before
+/// the first.
+@overflow(wrap) priv fn scan(mut c: Cx, mut s: Scan, fmt: u32, args: u32) -> i32 {
+    let f = fmt
+    let va = args
+    let count = 0i32
+    let begin = s.p
+    while true {
+        let ch = c.u8(f)
+        f = f + 1
+        if ch == 0 { return count }
+        if is(c, ch.to_i32(), SPACE) != 0 { skip_space(mut c, mut s); continue }
+        if ch != '%' {
+            if !has(mut s) { return ended(count) }
+            if c.u8(s.p) != ch { return count }
+            s.p = s.p + 1
+            continue
+        }
+        let width: u32 = 0
+        let quiet = false
+        let size: u32 = 4
+        while true {
+            ch = c.u8(f)
+            f = f + 1
+            if is_digit(ch) { width = width * 10 + (ch - 48).to_u32() }
+            else if ch == '*' { quiet = true }
+            else if ch == '$' {
+                if width < 1 { return ended(count) }
+                va = args + (width - 1) * 8
+                width = 0
+            }
+            else if ch == 'l' { size = if c.u8(f - 2) == 'l' { 8u32 } else { 5u32 } }
+            else if ch == 'q' || ch == 'j' || ch == 'L' { size = 8 }
+            else if ch == 'h' { size = if size == 2 { 1u32 } else { 2u32 } }
+            else if ch == 't' || ch == 'z' { size = 4 }
+            else { break }
+        }
+        // `long` has 4 bytes, but `%lf` is a double.
+        let long = size == 5
+        if long { size = 4 }
+        if ch == 0 { return -1 }
+        if ch == '%' {
+            skip_space(mut c, mut s)
+            if !has(mut s) { return ended(count) }
+            if c.u8(s.p) != ch { return count }
+            s.p = s.p + 1
+            continue
+        }
+        if ch == 'n' {
+            if quiet { continue }
+            if s.hit && s.more { return count }
+            let p = c.u32(va)
+            va = va + 8
+            if p != 0 { store_whole(mut c, p, (s.p - begin).to_u64(), size) }
+            continue
+        }
+        let set: [u64; 4] = [0u64; 4]
+        if ch == '[' { f = read_set(c, f, mut set) }
+        else {
+            let known = "diouxXpaAeEfFgGscSC"
+            let found = false
+            for k in 0u64..known.len() { if known.byte(k) == ch { found = true } }
+            if !found { return count }
+        }
+        if !has(mut s) { return ended(count) }
+        if ch == 'c' || ch == 'C' {
+            let n = std.num.min(std.num.max(width, 1), s.end - s.p)
+            if n < width { s.hit = true }
+            if s.hit && s.more { return count }
+            if !quiet {
+                copy(mut c, c.u32(va), s.p, n)
+                va = va + 8
+                count = count + 1
+            }
+            s.p = s.p + n
+            continue
+        }
+        if ch != '[' {
+            skip_space(mut c, mut s)
+            if !has(mut s) { return ended(count) }
+        }
+        if width == 0 && (ch == '[' || ch == 's' || ch == 'S') { width = 0xffffffff }
+        match ch {
+            '[' | 's' | 'S' => {
+                let from = s.p
+                if ch == '[' {
+                    while s.p - from < width && has(mut s) && in_set(set, c.u8(s.p)) { s.p = s.p + 1 }
+                    if s.p == from { return count }
+                } else {
+                    while s.p - from < width && has(mut s) && is(c, c.u8(s.p).to_i32(), SPACE) == 0 { s.p = s.p + 1 }
+                }
+                // It will start again with more of the text.
+                if s.hit && s.more { return count }
+                if !quiet {
+                    let to = c.u32(va)
+                    va = va + 8
+                    copy(mut c, to, from, s.p - from)
+                    c.set_u8(to + (s.p - from), 0)
+                    count = count + 1
+                }
+            }
+            'a' | 'A' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
+                let from = s.p
+                let n = real_length(mut c, mut s, width)
+                if n == 0 { return count }
+                // It will start again with more of the text.
+                if s.hit && s.more { return count }
+                if !quiet {
+                    let at = piece(mut c, from, n)
+                    let to = c.u32(va)
+                    va = va + 8
+                    if long || size == 8 { let v = c.strtod(at, 0); c.set_f64(to, v) } else { let v = c.strtof(at, 0); c.set_f32(to, v) }
+                    if at != SCAN_TEXT { c.free(at) }
+                    count = count + 1
+                }
+            }
+            _ => {
+                let base: u32 = match ch { 'd' | 'u' => 10, 'i' => 0, 'o' => 8, _ => 16 }
+                let from = s.p
+                let n = whole_length(mut c, mut s, if width == 0 { 0xffffffffu32 } else { width }, mut base, base == 16)
+                if n == 0 { return count }
+                // It will start again with more of the text.
+                if s.hit && s.more { return count }
+                if !quiet {
+                    let at = piece(mut c, from, n)
+                    let v = if ch == 'd' || ch == 'i' { c.strtoll(at, 0, base.to_i32()).to_u64() } else { c.strtoull(at, 0, base.to_i32()) }
+                    store_whole(mut c, c.u32(va), v, if ch == 'p' { 4u32 } else { size })
+                    va = va + 8
+                    count = count + 1
+                }
+            }
+        }
+    }
+    count
+}
+@inline priv fn ended(count: i32) -> i32 { if count > 0 { count } else { -1 } }
+
+pub fn Cx.vsscanf(mut c: Cx, text: u32, fmt: u32, va: u32) -> i32 {
+    let s = Scan { p: text, end: text_end(c, text), hit: false, more: false }
+    scan(mut c, mut s, fmt, va)
+}
+pub fn Cx.sscanf(mut c: Cx, text: u32, fmt: u32, va: u32) -> i32 { c.vsscanf(text, fmt, va) }
+
+@overflow(wrap) pub fn Cx.vfscanf(mut c: Cx, f: u32, fmt: u32, va: u32) -> i32 needs { Os } {
+    let whole = false
+    if c.u32(f + POS) >= c.u32(f + READ_END) && !refill(mut c, f) { whole = true }
+    while true {
+        let s = Scan { p: c.u32(f + POS), end: c.u32(f + READ_END), hit: false, more: !whole }
+        if s.end == 0 { s.end = s.p }
+        let n = scan(mut c, mut s, fmt, va)
+        if s.hit && !whole {
+            if !read_more(mut c, f) { whole = true }
+            continue
+        }
+        if s.p != s.end || c.u32(f + READ_END) != 0 { c.set_u32(f + POS, s.p) }
+        if s.hit && s.p == s.end { set_flag(mut c, f, F_EOF) }
+        return n
+    }
+    0
+}
+pub fn Cx.fscanf(mut c: Cx, f: u32, fmt: u32, va: u32) -> i32 needs { Os } { c.vfscanf(f, fmt, va) }
+pub fn Cx.scanf(mut c: Cx, fmt: u32, va: u32) -> i32 needs { Os } { c.vfscanf(c.u32(var_stdin), fmt, va) }
+
+/// Reads more behind what is in the buffer already.
+@overflow(wrap) priv fn read_more(mut c: Cx, f: u32) -> bool needs { Os } {
+    let buf = c.u32(f + BUF)
+    let have = c.u32(f + READ_END) - c.u32(f + POS)
+    copy(mut c, buf, c.u32(f + POS), have)
+    c.set_u32(f + POS, buf)
+    c.set_u32(f + READ_END, buf + have)
+    let size = c.u32(f + SIZE)
+    if have == size {
+        let p = c.realloc(buf - BEFORE, size * 2 + BEFORE)
+        if p == 0 { return false }
+        size = size * 2
+        buf = p + BEFORE
+        c.set_u32(f + BUF, buf)
+        c.set_u32(f + POS, buf)
+        c.set_u32(f + READ_END, buf + have)
+        c.set_u32(f + SIZE, size)
+    }
+    let n = raw_read(mut c, f, buf + have, if (c.u32(f) & F_PLAIN) != 0 { 1u32 } else { size - have })
+    if n < 0 { set_flag(mut c, f, F_ERROR) }
+    if n <= 0 { return false }
+    c.set_u32(f + READ_END, buf + have + n.to_u32())
+    set_flag(mut c, f, F_READING)
+    true
+}

@@ -1,0 +1,334 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Graphs: I/O Graphs, Plots, the TCP stream graphs, RLC, SCTP, RTP analysis, the wave forms of the RTP player.
+//
+// How a screen uses it
+//
+//     graph: vamptap.graph.State                       // in the screen's own State; `State.new(.Io)` in `open`
+//     s.graph.put(part.to_u64(), move g)               // in `told`, for each `Body.Graph { of: g }`
+//     s.graph.cut(2u64)                                // when there are now only so many parts
+//     v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () {
+//         vamptap.graph.draw(mut v, "graph", s.graph, here.look, here.w, here.h - 78.0)
+//     })
+//     .Graph { act } => { s.graph.hear(move act) … }   // in `hear`
+//     s.graph.run(.Reset)                              // for the screen's own buttons and menus
+//     for w in move s.graph.wanted() { … }             // after `hear` and `run`: what only the window can do
+//     s.graph.hint()                                   // the sentence for the foot, as Wireshark says it
+//
+// Parts 0, 1, 2 … stand under one another and share the axis at the bottom. Values are in the units of the axis; times are
+// seconds. When the first packet was is in `origin_ns`, and `zone_s` is how far east the reader's clock is: they are only
+// needed for a clock on the axis. New data keeps the place the reader moved to, and which lines are switched off.
+//
+// The keys are Wireshark's, and each kind of window has its own small differences: see `Kind`. What is not of the graph
+// (D, S, 1 to 5, Page Up in the TCP graphs …) is passed on, so the screen can take it with `v.key`.
+// `State.commands` gives the same list for a menu, with Wireshark's names.
+//
+// The keyboard: a click gives it to the graph. To give it from the start: `.Focus { id: vamptap.graph.focus_id(parent, "graph") }`,
+// where `parent` is the node it is drawn in, `ui.Id.root().child("graph")` for the scope above.
+//
+// Menu: `s.graph.menu(first)` gives the entries for `vamptap.menu`, numbered from `first`; `s.graph.chosen(n, first)` says which
+// `Do` the reader chose, for `run`. (graph_menu.blood)
+//
+// To save (`s` is the graph's State):
+//     s.csv()  s.csv_of(key, shift)                    // text; I/O Graphs saves all lines, Plots one of them
+//     s.pdf(title, w, h)                               // the bytes of a PDF with one page; no window needed
+//     s.print(mut paper, x, y, w, h)                   // the same on a page of your own, for a report
+//     s.image(look, w, h), then encoded(img, .Png)     // PNG, JPEG, BMP: `image` needs `ui.WindowHost`, so only the desk can call it
+//     form_of(path)                                    // which picture a file name asks for
+//
+// Also here: `vamptap.graph.ranks` in graph_ranks.blood (sideways bars, for Distribution), `vamptap.spark` in spark.blood (small
+// lines in tables). The triangles come from `vamptap.mesh` in plot_mesh*.blood, which knows no window.
+
+
+namespace vamptap.graph
+
+// ============================================================================
+// What a screen sees
+// ============================================================================
+
+/// Which of Wireshark's windows it stands in. It decides about keys and wheel:
+/// - `Io`: R zooms out, Alt+arrows move 100 points.
+/// - `Plots`: as `Io`, and A puts the axis on top.
+/// - `Tcp`: R resets, U switches short numbers, a click on an axis asks for another origin or for relative numbers.
+/// - `Rlc`: R resets, Page Up and Down move 200 points, the values stay between 0 and 65,546.
+/// - `Sctp`: the wheel zooms the time only.
+/// - `Rtp`: as `Io`.
+/// - `Player`: only the time can be moved and zoomed, there is no value axis, and spans are drawn as wave forms.
+@derive(Copy, Eq) pub enum Kind { Io, Plots, Tcp, Rlc, Sctp, Rtp, Player }
+
+/// Where the legend stands: above or below the graph.
+@derive(Copy, Eq) pub enum Place { TopLeft, Top, TopRight, BottomLeft, Bottom, BottomRight }
+
+@derive(Copy, Eq) pub enum Area { Plot, Across, Up, Right }
+
+/// All that can be done with a graph, from its keys, a menu or a button.
+@derive(Copy, Eq) pub enum Do {
+    Reset
+    ZoomIn, ZoomOut, ZoomInX, ZoomOutX, ZoomInY, ZoomOutY
+    /// Move by so many points.
+    Pan { x: i32, y: i32 }
+    /// Go To Packet Under Cursor.
+    Go
+    /// Capture / Session Time Origin: the screen has to do it.
+    Origin
+    /// Whether a drag moves the graph or marks what to zoom to.
+    DragZoom
+    Crosshairs
+    /// 15 k instead of 15,000.
+    Units
+    Clock
+    Log
+    TopAxis
+    Legend
+    LegendAt { at: Place }
+    /// Wireshark's markers. Add and Delete work at the pointer.
+    AddMarker, DeleteMarker, DeleteMarkers, MarkerDifferences, MarkerValues
+}
+
+/// What only the window can do.
+pub enum Want {
+    /// Select this packet in the main window.
+    Go { frame: u32, key: u64 }
+    /// A right click, in points of the window, and the place on the axis at the bottom.
+    Menu { x: f32, y: f32, area: Area, at: f64 }
+    /// The time origin is to be switched (T, or a click on the time axis of a TCP graph).
+    Origin
+    /// Relative and absolute sequence numbers are to be switched (a click on the value axis of a TCP graph).
+    Numbers
+    /// A line was switched on or off in the legend.
+    Shown { key: u64, on: bool }
+    /// A double click in the graph.
+    Double { at: f64, frame: u32 }
+}
+
+pub enum Act {
+    Down { pane: u64, area: Area, x: f64, y: f64, w: f64, h: f64, right: bool, clicks: u32 }
+    Move { pane: u64, area: Area, x: f64, y: f64, w: f64, h: f64 }
+    Up { pane: u64, area: Area, x: f64, y: f64, w: f64, h: f64, win_x: f32, win_y: f32 }
+    Cancel
+    Leave
+    Wheel { pane: u64, area: Area, x: f64, y: f64, w: f64, h: f64, dx: f64, dy: f64, only_x: bool, only_y: bool }
+    Run { what: Do, w: f64, h: f64 }
+    /// A click in the legend, and the pointer over it.
+    Toggle { key: u64 }
+    Light { key: Option<u64> }
+    Focus { on: bool }
+}
+
+/// One line with its points, ready to be drawn.
+pub struct Curve {
+    key: u64
+    name: str
+    mark: vamptap.data.Mark
+    ink: vamptap.data.Ink
+    shown: bool
+    dots: bool
+    right: bool
+    line: vamptap.mesh.Line
+    /// The values of a stacked bar before it was put on the others. Empty for all others.
+    raw: Vec<f64>
+}
+
+/// One graph of several under one another. Its own range counts only when the reader has moved it.
+pub struct Pane {
+    across: vamptap.data.Axis
+    up: vamptap.data.Axis
+    right: Option<vamptap.data.Axis>
+    note: str
+    curves: Vec<Curve>
+    view: vamptap.mesh.Range
+    view_right: vamptap.mesh.Range
+    free: bool
+}
+
+/// Wireshark's marker: a named upright line that can be dragged.
+pub struct Flag { at: f64, name: str }
+
+/// An upright line the screen draws: the packet that plays, the place where playing starts.
+pub struct Rule { at: f64, ink: vamptap.data.Ink, dashed: bool = false, width: f32 = 1.5 }
+
+@derive(Copy) pub struct Pointer { pane: u64, x: f64, y: f64 }
+
+pub enum Grab {
+    None
+    /// Something was pressed and has not moved yet.
+    Press { pane: u64, area: Area, x: f64, y: f64, right: bool, clicks: u32 }
+    Pan { pane: u64, area: Area, x: f64, y: f64, across: vamptap.mesh.Range, up: vamptap.mesh.Range, other: vamptap.mesh.Range }
+    Box { pane: u64, x: f64, y: f64, to_x: f64, to_y: f64 }
+    Flag { which: u64 }
+}
+
+pub struct State {
+    kind: Kind
+    panes: Vec<Pane>
+    /// Seconds since 1970 of zero on the time axis, in nanoseconds.
+    origin_ns: i64
+    zone_s: i32
+    /// Time of day on the axis. The screen may set it, or `run(.Clock)`.
+    clock: bool
+    log: bool
+    /// 15 k instead of 15,000.
+    short: bool
+    top_axis: bool
+    legend: bool
+    legend_at: Place
+    /// A free cross instead of one that sticks to the points.
+    crosshairs: bool
+    /// Dragging marks what to zoom to.
+    zooms: bool
+    /// Both value axes have the same range (Window Scaling).
+    same_scales: bool
+    /// Follow the end of a running capture: the last so many points stay in view. 0 for all.
+    follow: u64
+    flags: Vec<Flag>
+    rules: Vec<Rule>
+    flag_differences: bool
+    flag_values: bool
+    /// The packet selected in the main window. Set it with `pick`.
+    picked: u32
+    /// Points of that packet: pane, line, point.
+    picks: Vec<(u64, u64, u64)>
+
+    /// The range of the axis at the bottom, if `free`.
+    view: vamptap.mesh.Range
+    free: bool
+    lit: Option<u64>
+    pointer: Option<Pointer>
+    focused: bool
+    grab: Grab
+    /// The size of the plot when it was last touched.
+    w: f64
+    h: f64
+    wants: Vec<Want>
+}
+
+pub fn State.new(kind: Kind) -> State {
+    State {
+        kind, panes: Vec.new(), origin_ns: 0i64, zone_s: 0i32, clock: false, log: false, short: true, top_axis: false
+        legend: kind != .Player, legend_at: .TopLeft, crosshairs: false, zooms: false, same_scales: false, follow: 0u64
+        flags: Vec.new(), rules: Vec.new(), flag_differences: false, flag_values: false, picked: 0u32, picks: Vec.new()
+        view: vamptap.mesh.Range { lo: 0.0, hi: 1.0 }, free: false, lit: .None, pointer: .None, focused: false, grab: .None
+        w: 800.0, h: 400.0, wants: Vec.new()
+    }
+}
+
+/// Takes what the window has to do, and forgets it.
+pub fn State.wanted(mut s: State) -> Vec<Want> { std.mem.replace(mut s.wants, Vec.new()) }
+
+// ============================================================================
+// Data
+// ============================================================================
+
+/// Puts new data in part `part`. Costs one look at each point.
+pub fn State.put(mut s: State, part: u64, move g: vamptap.data.Graph) {
+    while s.panes.len() <= part { s.panes.push(Pane.none()) }
+    let vamptap.data.Graph { across, up, right, series, note } = move g
+    let curves: Vec<Curve> = Vec.new()
+    for one in move series {
+        let vamptap.data.Series { key, name, mark, ink, shown, dots, right: at_right, x, y, to, frame } = move one
+        let on = s.switched(part, key) ?? shown
+        curves.push(Curve { key, name, mark, ink, shown: on, dots, right: at_right, line: vamptap.mesh.Line.of(move x, move y, move to, move frame), raw: Vec.new() })
+    }
+    let old = s.panes[part]
+    let (view, view_right, free) = (old.view, old.view_right, old.free)
+    s.panes[part] = Pane { across, up, right, note, curves, view, view_right, free }
+    s.panes[part].stack()
+    s.find_picks()
+}
+
+/// Forgets all parts from `count` on.
+pub fn State.cut(mut s: State, count: u64) { s.panes.truncate(count); s.find_picks() }
+
+fn Pane.none() -> Pane {
+    let axis = vamptap.data.Axis { title: "" }
+    Pane { across: axis.clone(), up: axis, right: .None, note: "", curves: Vec.new(), view: vamptap.mesh.Range { lo: 0.0, hi: 1.0 }, view_right: vamptap.mesh.Range { lo: 0.0, hi: 1.0 }, free: false }
+}
+
+/// What the reader decided about a line that was there before.
+fn State.switched(s: State, part: u64, key: u64) -> Option<bool> {
+    for c in s.panes[part].curves { if c.key == key { return .Some(c.shown) } }
+    .None
+}
+
+/// Switches a line on or off, from the screen's own table.
+pub fn State.show(mut s: State, key: u64, on: bool) {
+    for p in 0u64..s.panes.len() {
+        let again = false
+        for k in 0u64..s.panes[p].curves.len() {
+            if s.panes[p].curves[k].key == key && s.panes[p].curves[k].shown != on {
+                s.panes[p].curves[k].shown = on
+                again = again || s.panes[p].curves[k].mark is .StackedBar
+            }
+        }
+        if again { s.panes[p].stack() }
+    }
+}
+
+/// The packet selected in the main window gets a ring.
+pub fn State.pick(mut s: State, frame: u32) { if s.picked != frame { s.picked = frame; s.find_picks() } }
+
+fn State.find_picks(mut s: State) {
+    s.picks.clear()
+    if s.picked == 0u32 { return }
+    for p in 0u64..s.panes.len() {
+        for k in 0u64..s.panes[p].curves.len() {
+            let f = s.panes[p].curves[k].line.frame.view_of()
+            for i in 0u64..f.len { if f[i] == s.picked { s.picks.push((p, k, i)); break } }
+        }
+    }
+}
+
+/// Puts stacked bars on one another, those above zero upwards and those below it downwards.
+fn Pane.stack(mut p: Pane) {
+    let any = false
+    for c in p.curves { any = any || c.mark is .StackedBar }
+    if !any { return }
+    let at: Vec<f64> = Vec.new()
+    let above: Vec<f64> = Vec.new()
+    let below: Vec<f64> = Vec.new()
+    for k in 0u64..p.curves.len() {
+        if !(p.curves[k].mark is .StackedBar) { continue }
+        let n = p.curves[k].line.x.len()
+        if p.curves[k].raw.len() != n { p.curves[k].raw = p.curves[k].line.y.clone() }
+        let on = p.curves[k].shown
+        let y: Vec<f64> = Vec.with_capacity(n)
+        let to: Vec<f64> = Vec.with_capacity(n)
+        let new_at: Vec<f64> = Vec.with_capacity(at.len() + n)
+        let new_above: Vec<f64> = Vec.with_capacity(at.len() + n)
+        let new_below: Vec<f64> = Vec.with_capacity(at.len() + n)
+        let j: u64 = 0u64
+        for i in 0u64..n {
+            let x = p.curves[k].line.x[i]
+            let v = p.curves[k].raw[i]
+            while j < at.len() && at[j] < x { new_at.push(at[j]); new_above.push(above[j]); new_below.push(below[j]); j += 1u64 }
+            let (a, b) = if j < at.len() && at[j] == x { j += 1u64; (above[j - 1u64], below[j - 1u64]) } else { (0.0f64, 0.0f64) }
+            let base = if v < 0.0 { b } else { a }
+            to.push(base)
+            y.push(base + v)
+            new_at.push(x)
+            new_above.push(if on && v > 0.0 { a + v } else { a })
+            new_below.push(if on && v < 0.0 { b + v } else { b })
+        }
+        while j < at.len() { new_at.push(at[j]); new_above.push(above[j]); new_below.push(below[j]); j += 1u64 }
+        at = new_at
+        above = new_above
+        below = new_below
+        p.curves[k].line.y = y
+        p.curves[k].line.to = to
+        p.curves[k].line.measure()
+    }
+}
+
+/// Whether there is anything to draw.
+pub fn State.empty(s: State) -> bool {
+    for p in s.panes { for c in p.curves { if c.line.len() > 0u64 { return false } } }
+    true
+}
+
+/// How many points all lines have together.
+pub fn State.points(s: State) -> u64 {
+    let n: u64 = 0u64
+    for p in s.panes { for c in p.curves { n += c.line.len() } }
+    n
+}

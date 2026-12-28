@@ -1,0 +1,586 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Open, merge and save as: a file chooser that knows captures. Ledger: D-FILE-01 to 13. Made of: files.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` is "open" (or nothing), "merge" or "save-as".
+//
+// Follows Wireshark's ui/qt/capture_file_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.open
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "CaptureFileDialog"
+
+@derive(Copy, Eq, Show)
+pub enum Job { Open, Merge, Save }
+
+/// A format to save in.
+pub struct Format {
+    /// Wireshark's name for it, and what is shown.
+    name: str
+    words: str
+    /// The end a name gets, and all that belong to this format.
+    ending: str = ""
+    ends: Vec<str> = []
+    comments: bool = false
+    packs: bool = false
+}
+
+pub struct State {
+    job: Job
+    c: vamptap.files.Chooser
+    /// Open: what a file can be read as, `NUMBER<tab>words`, and which it is.
+    reads: Vec<str> = []
+    read: u64 = 0u64
+    /// Merge: before, by time, behind.
+    how: u64 = 1u64
+    /// Save: formats, and the ways to make a file small: name, words and end.
+    formats: Vec<Format> = []
+    format: u64 = 0u64
+    packs: Vec<(str, str, str)> = []
+    pack: u64 = 0u64
+    /// This capture has comments, and some format in the list can hold them.
+    comments: bool = false
+    other: bool = false
+    /// Where to, while it is asked what shall become of the comments.
+    path: str = ""
+    ask: Option<vamptap.window.Question> = .None
+    menu: vamptap.menu.State
+    menu_of: str = ""
+    said: str = ""
+    trouble: str = ""
+}
+
+pub enum Act {
+    Files { act: vamptap.files.Act }
+    Foot { id: str }
+    /// The list behind a button of the lower line.
+    Drop { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    How { k: u64 }
+    Pack { k: u64 }
+    Ask { act: vamptap.window.Asked }
+}
+
+pub const HOWS: [str; 3] = ["prepend", "chronological", "append"]
+
+priv fn job_of(about: str) -> Job { match about { "merge" => .Merge, "save-as" => .Save, _ => .Open } }
+priv fn title_of(j: Job) -> str { match j { .Open => "Open Capture File", .Merge => "Merge with Capture File", .Save => "Save Capture File As" } }
+
+/// Where a chooser starts before the desk has said where: it is told right after.
+priv fn State.new(job: Job) -> State {
+    let c = vamptap.files.Chooser.new(if job is .Save { .Save } else { .Open }, "/", "/")
+    c.verb = match job { .Open => "Open", .Merge => "Merge", .Save => "Save" }
+    c.has_filter = !(job is .Save)
+    c.busy = true
+    State { job, c, menu: vamptap.menu.State.new() }
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let job = job_of(about)
+    let s = State.new(job)
+    vamptap.windows.Opened { state: move s, title: title_of(job), about: if job is .Open { "" } else { vamptap.files.leaf(here.file) }, w: 920.0, h: 600.0, report: if job is .Save { "save" } else { "open" } }
+}
+
+/// The lower line: what is special about captures.
+priv const LINE: f32 = 44.0
+
+priv fn State.fit(mut s: State, here: vamptap.windows.Here) { s.c.sized(here.w, vamptap.fmax(here.h - vamptap.window.TITLE_H - LINE - vamptap.window.FOOT_H, 120.0)) }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let foot = s.c.foot()
+    if s.said.len() > 0u64 { foot.facts = [s.said.clone()] }
+    if s.trouble.len() > 0u64 { foot.trouble = s.trouble.clone() }
+    vamptap.window.page(mut v, here, foot, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.scope("files", |move act: vamptap.files.Act| -> Act { .Files { act } }, |mut v: ui.View<vamptap.files.Act>| -> () { vamptap.files.draw(mut v, "files", s.c, l) })
+        draw_line(mut v, s, here)
+    }, |mut v: ui.View<Act>| -> () {
+        v.scope("files-over", |move act: vamptap.files.Act| -> Act { .Files { act } }, |mut v: ui.View<vamptap.files.Act>| -> () { vamptap.files.draw_over(mut v, "files", s.c, l) })
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("list", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+        if s.ask is .Some(q) { v.scope("question", |move act: vamptap.window.Asked| -> Act { .Ask { act } }, |mut v: ui.View<vamptap.window.Asked>| -> () { vamptap.window.ask(mut v, "ask", q, l) }) }
+    })
+}
+
+priv fn draw_line(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    let font = vamptap.face(12.0, ui.FACE_REGULAR)
+    v.row("line", ui.Box { w: .Fill, h: .Fixed(LINE), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(l.page), pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+        let label = v.style(ui.Style { color: .Some(l.soft), font })
+        match s.job {
+            .Open => {
+                v.text("label", "Read as", label)
+                vamptap.window.action(mut v, vamptap.window.menu("read", if s.read < s.reads.len() { vamptap.form.name_shown(s.reads[s.read]) } else { "Automatic" }, s.reads.len() > 1u64), l, |id, at| -> Act { .Drop { id: id.clone(), at } })
+            }
+            .Merge => {
+                v.text("label", "Its packets go", label)
+                vamptap.parts.segments(mut v, "how", ["Before", "By time", "After"], s.how, true, l) { k => .How { k } }
+                v.text("what", ["Its packets come before those that are open.", "Both are put in order by their time.", "Its packets come after those that are open."][s.how], label)
+            }
+            .Save => {
+                v.text("label", "Format", label)
+                vamptap.window.action(mut v, vamptap.window.menu("format", if s.format < s.formats.len() { s.formats[s.format].words.clone() } else { "" }, s.formats.len() > 1u64), l, |id, at| -> Act { .Drop { id: id.clone(), at } })
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                if s.packs.len() > 1u64 {
+                    v.text("small", "Compression", label)
+                    vamptap.parts.segments(mut v, "pack", [if x.0 == "none" { "None" } else { x.1.clone() } for x in s.packs], s.packing(), s.can_pack(), l) { k => .Pack { k } }
+                }
+            }
+        }
+    }
+}
+
+priv fn State.can_pack(s: State) -> bool { s.format < s.formats.len() && s.formats[s.format].packs }
+/// Which compression is used: none where the format does not allow it.
+priv fn State.packing(s: State) -> u64 { if s.can_pack() { s.pack } else { 0u64 } }
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = []
+    if s.menu_of == "read" { for k in 0u64..s.reads.len() { out.push(vamptap.menu.Entry { words: vamptap.form.name_shown(s.reads[k]), what: k.to_u32(), mark: .Dot, on: k == s.read }) } }
+    else { for k in 0u64..s.formats.len() { out.push(vamptap.menu.Entry { words: s.formats[k].words.clone(), what: k.to_u32(), mark: .Dot, on: k == s.format }) } }
+    out
+}
+
+/// The end that a name gets now, with the one of the compression: `pcapng.gz`.
+priv fn State.ending(s: State) -> str {
+    if s.format >= s.formats.len() { return "" }
+    let end = s.formats[s.format].ending.clone()
+    let pack = if s.packing() < s.packs.len() { s.packs[s.packing()].2.clone() } else { "" }
+    if end.len() == 0u64 || pack.len() == 0u64 { end } else { "$end.$pack" }
+}
+
+/// The name without an end that belongs to a capture.
+priv fn State.bare(s: State, name: str) -> str { bare_name(s.formats, s.packs, name) }
+pub fn bare_name(formats: Vec<Format>, packs: Vec<(str, str, str)>, name: str) -> str {
+    let out = name.clone()
+    for p in packs { if p.2.len() > 0u64 && vamptap.lower_case(out).ends_with(".${p.2}") { out = out[0u64..out.len() - p.2.len() - 1u64].clone(); break } }
+    let best = 0u64
+    for f in formats { for e in f.ends { if e.len() + 1u64 > best && vamptap.lower_case(out).ends_with(".${vamptap.lower_case(e)}") && out.len() > e.len() + 1u64 { best = e.len() + 1u64 } } }
+    out[0u64..out.len() - best].clone()
+}
+
+/// Whether a name has an end of the format chosen, and of its compression.
+priv fn State.ends_right(s: State, name: str) -> bool {
+    if s.format >= s.formats.len() { return true }
+    let low = vamptap.lower_case(name)
+    let pack = if s.packing() < s.packs.len() { s.packs[s.packing()].2.clone() } else { "" }
+    if pack.len() > 0u64 { if !low.ends_with(".$pack") { return false }; low = low[0u64..low.len() - pack.len() - 1u64].clone() }
+    for e in s.formats[s.format].ends { if low.ends_with(".${vamptap.lower_case(e)}") { return true } }
+    s.formats[s.format].ends.len() == 0u64
+}
+
+/// After the format was changed: the name gets the new end, if it had one.
+priv fn State.rename(mut s: State) {
+    s.c.ending = s.ending()
+    let name = s.c.name.value.trim()
+    let bare = s.bare(name)
+    if name.len() > 0u64 && bare != name && s.c.ending.len() > 0u64 { s.c.name.set("$bare.${s.c.ending}") }
+}
+
+/// The lines after `path` in the value of a question to the desk.
+priv fn State.ask_desk(s: State, here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+
+priv fn State.save(mut s: State, here: vamptap.windows.Here, path: str, drop: bool) -> Vec<vamptap.windows.Effect> {
+    if s.format >= s.formats.len() { return [] }
+    let f = s.formats[s.format].name.clone()
+    let pack = if s.packing() < s.packs.len() { s.packs[s.packing()].0.clone() } else { "none" }
+    s.said = "Saving…"
+    s.trouble = ""
+    [s.ask_desk(here, "open.save-as", "path: $path\ntype: $f\ncompression: $pack\ncomments: ${if drop { "discard" } else { "keep" }}")]
+}
+
+/// Does what the chooser wants.
+priv fn State.go(mut s: State, here: vamptap.windows.Here, move wants: Vec<vamptap.files.Want>) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move wants {
+        match move w {
+            .List { dir } => out.push(s.ask_desk(here, "open.list", dir))
+            .Look { path } => out.push(s.ask_desk(here, "open.look", path))
+            .Check { text } => { if text.trim().len() == 0u64 { s.c.judged(text, "") } else { out.push(.Ask { ask: .Check { win: here.win, text, capture: false } }) } }
+            .Focus { id } => out.push(.Focus { id: vamptap.files.id_of(vamptap.window.inside().child("files"), "files", id) })
+            .Cancel => out.push(.Close)
+            .Done { paths, filter } => {
+                if paths.len() == 0u64 { continue }
+                let path = paths[0u64].clone()
+                s.trouble = ""
+                match s.job {
+                    .Open => {
+                        let type_ = if s.read < s.reads.len() { vamptap.form.name_value(s.reads[s.read]) } else { "0" }
+                        out.push(s.ask_desk(here, "open.file", "path: $path\ntype: $type_\nfilter: $filter"))
+                        out.push(.Close)
+                    }
+                    .Merge => { s.said = "Merging…"; out.push(s.ask_desk(here, "open.merge", "path: $path\nfilter: $filter\nhow: ${HOWS[s.how]}")) }
+                    .Save => {
+                        if s.comments && s.format < s.formats.len() && !s.formats[s.format].comments { s.path = path; s.ask = .Some(vamptap.window.loses_comments(s.other)) }
+                        else { out.append_move(s.save(here, path, false)) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    // Once told to write, the window waits for what comes of it.
+    match move act {
+        .Files { act } => {
+            if act is .Choose || act is .Press { .. } { s.name_right() }
+            s.trouble = ""
+            let wants = s.c.hear(move act)
+            s.go(here, move wants)
+        }
+        .Foot { id } => {
+            if s.said.len() > 0u64 && id == "choose" { return [] }
+            if id == "choose" { s.name_right() }
+            s.trouble = ""
+            let wants = s.c.hear(.Foot { id })
+            s.go(here, move wants)
+        }
+        .Drop { id, at } => { s.menu_of = id; s.menu.open_under(at); [] }
+        .Menu { act } => {
+            let list = s.entries()
+            if s.menu.hear(list.view_of(), act) is .Some(k) { if s.menu_of == "read" { s.read = k.to_u64() } else { s.format = k.to_u64(); s.rename() } }
+            []
+        }
+        .How { k } => { s.how = k; [] }
+        .Pack { k } => { s.pack = k; s.rename(); [] }
+        .Ask { act } => {
+            let q = std.mem.replace(mut s.ask, Option<vamptap.window.Question>.None)
+            let .Some(q) = move q else { return [] }
+            let given = q.hear(move act)
+            let .Some(g) = given else { s.ask = .Some(move q); return [] }
+            match g.id {
+                "discard" => { let p = s.path.clone(); s.save(here, p, true) }
+                // The first format in the list that holds them all.
+                "other" => { for k in 0u64..s.formats.len() { if s.formats[k].comments { s.format = k; s.rename(); break } }; [] }
+                _ => []
+            }
+        }
+    }
+}
+
+/// Before saving: a name that has no end of this format gets it.
+priv fn State.name_right(mut s: State) {
+    if !(s.job is .Save) { return }
+    let name = s.c.name.value.trim()
+    let end = s.ending()
+    if name.len() > 0u64 && !name.ends_with("/") && end.len() > 0u64 && !s.ends_right(name) { s.c.name.set("${s.bare(name)}.$end") }
+}
+
+/// The value of an item of a form, and its names.
+pub fn value(f: vamptap.data.Form, id: str) -> str { if vamptap.form.item_at(f, id) is .Some(k) { f.items[k].value.clone() } else { "" } }
+pub fn names(f: vamptap.data.Form, id: str) -> Vec<str> { if vamptap.form.item_at(f, id) is .Some(k) && f.items[k].control is .Choice { names } { names.clone() } else { [] } }
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    match move t {
+        .Body { body, .. } => { if move body is .Form { of } { return s.learn(here, of) } }
+        .Text { verb, text, .. } => match verb {
+            // The window is open already, and is wanted for something else.
+            "about" => {
+                let job = job_of(text)
+                if job == s.job { return [] }
+                s = State.new(job)
+                s.fit(here)
+                return [.Title { title: title_of(job), about: if job is .Open { "" } else { vamptap.files.leaf(here.file) } }, .Ask { ask: .Watch { win: here.win, report: if job is .Save { "save" } else { "open" }, filter: "" } }]
+            }
+            "open.list" => { let (dir, got) = listing(text); s.c.listed(dir, move got) }
+            "open.look" => { let (path, facts, trouble) = looks(text); s.c.looked(path, move facts, trouble) }
+            "open.merge" | "open.save-as" => return [.Close]
+            _ => {}
+        }
+        .Verdict { of, .. } => { s.c.judged(of.text, if of.is is .Bad { of.why.clone() } else { "" }) }
+        .Trouble { title, text, .. } => { s.said = ""; s.trouble = if text.len() > 0u64 { text } else { title } }
+        _ => {}
+    }
+    []
+}
+
+/// The formats of a `save` or `export` report, and the place of the one that is offered first.
+pub fn formats_in(f: vamptap.data.Form) -> (Vec<Format>, u64) {
+    let out: Vec<Format> = []
+    let at = 0u64
+    let ends = value(f, "ends")
+    for n in names(f, "type") {
+        let g = Format { name: vamptap.form.name_value(n), words: vamptap.form.name_shown(n) }
+        for x in ends.split("\n") {
+            let p = x.split("\t")
+            if p.len() < 5u64 || p[0u64] != g.name { continue }
+            g.ending = p[1u64].clone()
+            g.ends = [e.clone() for e in p[2u64].split(" ") if e.len() > 0u64]
+            g.comments = p[3u64] == "1"
+            g.packs = p[4u64] == "1"
+        }
+        if g.name == value(f, "type") { at = out.len() }
+        out.push(move g)
+    }
+    (out, at)
+}
+
+/// The ways to make a file small: name, words and end.
+pub fn packs_in(f: vamptap.data.Form) -> (Vec<(str, str, str)>, u64) {
+    let out: Vec<(str, str, str)> = []
+    let at = 0u64
+    for n in names(f, "compression") {
+        let name = vamptap.form.name_value(n)
+        let end = ""
+        for x in value(f, "packed").split("\n") { let p = x.split("\t"); if p.len() > 1u64 && p[0u64] == name { end = p[1u64].clone() } }
+        if name == value(f, "compression") { at = out.len() }
+        out.push((name, vamptap.form.name_shown(n), end))
+    }
+    (out, at)
+}
+
+/// What the desk knows of formats, and where to begin.
+priv fn State.learn(mut s: State, here: vamptap.windows.Here, f: vamptap.data.Form) -> Vec<vamptap.windows.Effect> {
+    if s.job is .Save {
+        // The same file again: what is chosen stays.
+        if s.formats.len() > 0u64 { return [] }
+        let (formats, format) = formats_in(f)
+        let (packs, pack) = packs_in(f)
+        s.formats = formats
+        s.format = format
+        s.packs = packs
+        s.pack = pack
+        s.comments = value(f, "comments") == "1"
+        s.other = value(f, "other") == "1"
+        s.c.name.set(value(f, "name"))
+        s.c.ending = s.ending()
+    } else {
+        if s.reads.len() > 0u64 { return [] }
+        s.reads = names(f, "format")
+        for n in names(f, "types") { s.c.types.push(vamptap.files.Type { ends: [e.clone() for e in vamptap.form.name_value(n).split(" ") if e.len() > 0u64], words: vamptap.form.name_shown(n) }) }
+        if s.c.types.len() == 0u64 { s.c.types = [vamptap.files.Type { words: "All Files", ends: [] }] }
+    }
+    let old = std.mem.replace(mut s.c, vamptap.files.Chooser.new(.Open, "/", "/"))
+    let home = value(f, "home")
+    let dir = value(f, "dir")
+    let c = vamptap.files.Chooser.new(old.job, if dir.len() > 0u64 { dir } else { home }, home)
+    c.verb = old.verb.clone()
+    c.has_filter = old.has_filter
+    c.types = old.types.clone()
+    c.name = old.name.clone()
+    c.ending = old.ending.clone()
+    c.w = old.w
+    c.h = old.h
+    s.c = move c
+    let wants = s.c.start()
+    if s.job is .Save { s.c.name.select_all() }
+    s.go(here, move wants)
+}
+
+/// `open.list`: the folder, then what is wrong or a line for each file.
+priv fn listing(text: str) -> (str, Result<Vec<vamptap.files.File>, str>) {
+    let lines = text.split("\n")
+    let dir = if lines.len() > 0u64 { lines[0u64].clone() } else { "" }
+    let files: Vec<vamptap.files.File> = []
+    for k in 1u64..lines.len() {
+        if lines[k].starts_with("trouble: ") { return (dir, .Err(lines[k][9u64..lines[k].len()].clone())) }
+        let p = lines[k].split("\t")
+        if p.len() < 4u64 { continue }
+        files.push(vamptap.files.File { name: p[3u64].clone(), folder: p[0u64].starts_with("d"), hidden: p[0u64].ends_with("h"), size: std.num.parse_u64(p[1u64]) ?? 0u64, time: std.num.parse_i64(p[2u64]) ?? 0i64 })
+    }
+    (dir, .Ok(files))
+}
+
+/// `open.look`: the file, then `Name: value` lines or what is wrong.
+priv fn looks(text: str) -> (str, Vec<(str, str)>, str) {
+    let lines = text.split("\n")
+    let path = if lines.len() > 0u64 { lines[0u64].clone() } else { "" }
+    let facts: Vec<(str, str)> = []
+    for k in 1u64..lines.len() {
+        let x = lines[k]
+        let at = std.bytes.find(std.bytes.of_str(x), 0u64, x.len(), std.bytes.of_str(": "))
+        if at + 2u64 > x.len() { continue }
+        let name = x[0u64..at].clone()
+        let rest = x[at + 2u64..x.len()].clone()
+        if name == "trouble" { return (path, [], rest) }
+        facts.push((name, rest))
+    }
+    (path, facts, "")
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn item(id: str, move control: vamptap.data.Control, value: str) -> vamptap.data.Item { vamptap.data.Item { id: id.clone(), label: "", help: "", control, value: value.clone(), first: value.clone(), fault: "" } }
+
+/// What the desk says before anything can be opened.
+priv fn to_open() -> vamptap.data.Body {
+    .Form { of: vamptap.data.Form { title: "", ok: "", items: [
+        item("format", .Choice { names: ["0\tAutomatic", "1\tWireshark/tcpdump/... - pcap", "2\tWireshark/... - pcapng", "7\tEndace ERF capture"] }, "0")
+        item("types", .Choice { names: ["\tAll Files", "pcapng pcap cap erf gz\tAll Capture Files", "erf\tEndace ERF capture (*.erf)"] }, "")
+        item("dir", .Line, "/home/anna/Captures"), item("home", .Line, "/home/anna")
+    ] } }
+}
+
+priv fn to_save(comments: str, other: str) -> vamptap.data.Body {
+    .Form { of: vamptap.data.Form { title: "", ok: "", items: [
+        item("type", .Choice { names: ["pcapng\tWireshark/... - pcapng", "pcap\tWireshark/tcpdump/... - pcap", "k12text\tK12 text file"] }, "pcapng")
+        item("ends", .Lines, "pcapng\tpcapng\tpcapng ntar\t1\t1\npcap\tpcap\tpcap cap dmp\t0\t1\nk12text\ttxt\ttxt\t0\t0")
+        item("compression", .Choice { names: ["none\tUncompressed", "gzip\tgzip", "zstd\tzstd", "lz4\tLZ4"] }, "none"), item("packed", .Lines, "gzip\tgz\nzstd\tzst\nlz4\tlz4")
+        item("comments", .Line, comments), item("other", .Line, other), item("dir", .Line, "/home/anna/Captures"), item("home", .Line, "/home/anna"), item("name", .Line, "office.pcapng")
+    ] } }
+}
+
+priv const HERE: str = "/home/anna/Captures\nd\t0\t1766700000\tLab\nf\t48210\t1766790000\tmail.pcapng\nf\t8120331\t1766780000\toffice.pcapng\nf\t912\t1766770000\tnotes.txt\nfh\t10\t1766770000\t.secret"
+
+priv fn bench(about: str, move body: vamptap.data.Body) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Open, about)
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body })
+    b.told(.Text { win: b.id, verb: "open.list", text: HERE })
+    b
+}
+
+/// What the desk was asked to do last: the verb and the value.
+priv fn last_do(b: vamptap.windows.Bench) -> (str, str) {
+    let out = ("", "")
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { out = (verb.clone(), value.clone()) } }
+    out
+}
+priv fn closes(b: vamptap.windows.Bench) -> bool { for e in b.did { if e is .Close { return true } }; false }
+
+/// The middle of a line of files, from 0.
+priv fn file_y(n: f32) -> f32 { vamptap.window.TITLE_H + vamptap.files.LINE + vamptap.files.HEAD_H + vamptap.files.ROW * (n + 0.5) + 3.0 }
+
+/// The lower line.
+priv fn in_line(name: str) -> ui.Id { vamptap.window.inside().child("line").child(name) }
+
+/// Empties the field that has the keyboard.
+priv fn blank(mut b: vamptap.windows.Bench) { b.press(.End); for _ in 0u64..40u64 { b.press(.Backspace) } }
+
+test "a file is opened as what it is, or as what the reader says" {
+    let b = bench("", to_open())
+    assert b.asked("open") && b.shows("mail.pcapng") && b.shows("Automatic")
+    b.click(300.0, file_y(1.0))
+    let (verb, value) = last_do(b)
+    assert verb == "open.look" && value == "/home/anna/Captures/mail.pcapng"
+    b.told(.Text { win: b.id, verb: "open.look", text: "/home/anna/Captures/mail.pcapng\nFormat: Wireshark/... - pcapng\nPackets: 60" })
+    assert b.shows("60")
+    b.told(.Text { win: b.id, verb: "open.look", text: "/home/anna/Captures/mail.pcapng\ntrouble: The file isn’t a capture file." })
+    assert b.shows("isn’t a capture")
+    assert b.hit(in_line("act-read"))
+    b.press(.Char { ch: 'e' })
+    b.press(.Enter)
+    assert b.act("choose")
+    let (verb, value) = last_do(b)
+    assert verb == "open.file" && value == "path: /home/anna/Captures/mail.pcapng\ntype: 7\nfilter: "
+    assert closes(b)
+}
+
+test "the list of types says which files are shown" {
+    let b = bench("", to_open())
+    assert b.shows("notes.txt") && b.shows("mail.pcapng")
+    assert b.hit(vamptap.window.inside().child("files").child("files").child("reading").child("act-types"))
+    assert b.shows("All Capture Files")
+    b.press(.Down); b.press(.Down)
+    b.press(.Enter)
+    assert !b.shows("notes.txt") && b.shows("mail.pcapng") && b.shows("Lab")
+    assert b.hit(vamptap.window.inside().child("files").child("files").child("reading").child("act-types"))
+    b.press(.Char { ch: 'e' })
+    b.press(.Enter)
+    assert !b.shows("mail.pcapng") && b.shows("Lab")
+}
+
+test "a filter that is wrong keeps the file shut" {
+    let b = bench("", to_open())
+    b.click(300.0, file_y(1.0))
+    assert b.hit(vamptap.files.id_of(vamptap.window.inside().child("files"), "files", .Filter))
+    b.type("tcp.prt")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "tcp.prt", is: .Bad, why: "“tcp.prt” is no field." } })
+    let _ = b.act("choose")
+    let (verb, _) = last_do(b)
+    assert verb != "open.file" && !closes(b)
+    assert b.hit(vamptap.files.id_of(vamptap.window.inside().child("files"), "files", .Filter))
+    blank(mut b)
+    b.type("tcp")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "tcp", is: .Good } })
+    assert b.act("choose")
+    let (verb, value) = last_do(b)
+    assert verb == "open.file" && value.ends_with("filter: tcp")
+}
+
+test "merging says where the packets go, and waits" {
+    let b = bench("merge", to_open())
+    b.click(300.0, file_y(1.0))
+    assert b.hit(in_line("how"))
+    b.press(.Right)
+    assert b.act("choose")
+    let (verb, value) = last_do(b)
+    assert verb == "open.merge" && value.ends_with("how: append") && b.shows("Merging…") && !closes(b)
+    b.told(.Trouble { win: b.id, title: "", text: "The files can’t be merged." })
+    assert b.shows("can’t be merged") && !closes(b)
+    assert b.act("choose")
+    b.told(.Text { win: b.id, verb: "open.merge", text: "" })
+    assert closes(b)
+}
+
+test "the name gets the end of the format and of the compression" {
+    let b = bench("save-as", to_save("0", "1"))
+    assert b.asked("save") && b.shows("office.pcapng")
+    assert b.hit(vamptap.files.id_of(vamptap.window.inside().child("files"), "files", .Name))
+    blank(mut b)
+    b.type("new.v2.pcapng")
+    assert b.hit(in_line("act-format"))
+    b.press(.Char { ch: 'k' })
+    b.press(.Up)
+    b.press(.Enter)
+    assert b.shows("new.v2.pcap")
+    assert b.act("choose")
+    let (verb, value) = last_do(b)
+    assert verb == "open.save-as" && value == "path: /home/anna/Captures/new.v2.pcap\ntype: pcap\ncompression: none\ncomments: keep"
+    b.told(.Text { win: b.id, verb: "open.save-as", text: "/home/anna/Captures/new.v2.pcap" })
+    assert closes(b)
+}
+
+test "names and their ends" {
+    let s = State.new(.Save)
+    s.formats = [Format { name: "pcapng", words: "", ending: "pcapng", ends: ["pcapng", "ntar"], packs: true }, Format { name: "k12text", words: "", ending: "txt", ends: ["txt"] }]
+    s.packs = [("none", "", ""), ("gzip", "", "gz")]
+    assert s.bare("a.pcapng.gz") == "a" && s.bare("a.b") == "a.b" && s.bare(".pcapng") == ".pcapng" && s.bare("Lab.TXT") == "Lab"
+    assert s.ends_right("a.ntar") && !s.ends_right("a.v2") && s.ending() == "pcapng"
+    s.pack = 1u64
+    assert s.ending() == "pcapng.gz" && !s.ends_right("a.pcapng") && s.ends_right("a.pcapng.gz")
+    s.format = 1u64
+    assert s.ending() == "txt" && s.ends_right("a.txt")
+}
+
+test "comments that would be lost are asked about" {
+    let b = bench("save-as", to_save("1", "1"))
+    assert b.hit(in_line("act-format"))
+    b.press(.Char { ch: 'k' })
+    b.press(.Enter)
+    assert b.act("choose")
+    let (verb, _) = last_do(b)
+    assert verb != "open.save-as" && b.shows("This capture file contains comments.")
+    // Another format: the first that holds them.
+    b.press(.Enter)
+    assert !b.shows("contains comments") && b.shows("Wireshark/... - pcapng")
+    assert b.hit(in_line("act-format"))
+    b.press(.Char { ch: 'k' })
+    b.press(.Enter)
+    assert b.act("choose")
+    b.press(.Escape)
+    assert !b.shows("contains comments") && !closes(b)
+}
+
+test "the window that is open turns into another" {
+    let b = bench("", to_open())
+    for x in b.wins.open(b.here, .Open, "merge").1 { b.did.push(x.clone()) }
+    assert b.wins.list.len() == 1u64 && b.wins.list[0u64].title == "Merge with Capture File"
+    b.told(.Body { win: b.id, rev: 2u64, part: 0u16, body: to_open() })
+    b.told(.Text { win: b.id, verb: "open.list", text: "/home/anna/Captures\ntrouble: Permission denied" })
+    assert b.shows("Permission denied") && b.shows("By time")
+}

@@ -1,0 +1,155 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// How many packets go through each interface, once a second, as `dumpcap -S` counts them.
+//
+// Ported from Wireshark: ui/qt/manager/interface_statistics.cpp, interface_stats_worker.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+/// What the desk knows of the traffic.
+pub struct Traffic {
+    /// The windows that show it; 0 is the main one.
+    eyes: Vec<u32> = []
+    /// The pipe from `dumpcap -S` and its number; -1 while it does not run.
+    fd: i32 = -1
+    pid: i32 = -1
+    /// Received so far, by interface.
+    before: Map<str, u64> = Map.new<str, u64>()
+    /// Packets since the window was told last.
+    fresh: Map<str, u32> = Map.new<str, u32>()
+    /// When to tell what has come, or 0; and when to start it again after it ended by itself.
+    tell_at: u64 = 0
+    again_at: u64 = 0
+    /// How often in a row it ended without having counted anything.
+    vain: u32 = 0
+    /// Why it did not start.
+    why: str = ""
+}
+
+/// A report is one line for each interface, written one after the other: they are read together.
+const GATHER_NS: u64 = 40000000
+priv const AGAIN_NS: u64 = 1000000000
+/// There is nothing it may count on: no use in asking every second.
+priv const REST_NS: u64 = 15000000000
+
+pub fn Live.look(mut l: Live, win: u32) { if !l.traffic.eyes.contains(win) { l.traffic.eyes.push(win) } }
+pub fn Live.look_away(mut l: Live, win: u32) { l.traffic.eyes = [w for w in l.traffic.eyes if w != win] }
+
+/// Starts and stops the program as it is needed, and tells what it has counted. Called at each turn of the desk's loop.
+fn look_at_traffic(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    // A window that is gone looks no more.
+    let eyes: Vec<u32> = []
+    for w in s.live.traffic.eyes { if w == 0 || report_of(s, w) is .Some(_) { eyes.push(w) } }
+    s.live.traffic.eyes = move eyes
+    let wanted = !s.live.traffic.eyes.is_empty() && s.live.looked && !s.live.running
+    let t = now()
+    if !wanted { if s.live.traffic.pid != -1 { end_traffic(mut c, mut s)? }; return }
+    if s.live.traffic.pid == -1 {
+        if t < s.live.traffic.again_at { return }
+        begin_traffic(mut c, mut s)?
+        return
+    }
+    if s.live.traffic.tell_at != 0 && t >= s.live.traffic.tell_at { read_traffic(mut c, mut s, out)? }
+}
+
+/// When the traffic has to be looked at next, 0 for not at all.
+fn next_traffic(s: Lib) -> u64 {
+    if s.live.traffic.eyes.is_empty() || s.live.running || !s.live.looked { return 0 }
+    if s.live.traffic.pid == -1 { s.live.traffic.again_at } else { s.live.traffic.tell_at }
+}
+
+@overflow(wrap)
+priv fn begin_traffic(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_i32(fp, -1)
+    c.set_i32(fp + 4, -1)
+    c.set_u32(fp + 8, 0)
+    let r = c.sync_interface_stats_open(fp, fp + 4, 0, fp + 8, 0)?
+    let said = text_at(c, c.u32(fp + 8))
+    c.g_free(c.u32(fp + 8))?
+    if r == 0 {
+        s.live.traffic.fd = c.i32(fp)
+        s.live.traffic.pid = c.i32(fp + 4)
+        s.live.traffic.before = Map.new<str, u64>()
+        s.live.traffic.tell_at = 0
+    } else {
+        s.live.traffic.again_at = now() + REST_NS
+        s.live.traffic.why = said
+    }
+    c.leave(fp)
+}
+
+@overflow(wrap)
+fn end_traffic(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(16)?
+    c.set_i32(fp, s.live.traffic.fd)
+    c.set_i32(fp + 4, s.live.traffic.pid)
+    c.set_u32(fp + 8, 0)
+    let _ = c.sync_interface_stats_close(fp, fp + 4, fp + 8)?
+    c.g_free(c.u32(fp + 8))?
+    c.leave(fp)
+    s.live.traffic.fd = -1
+    s.live.traffic.pid = -1
+    s.live.traffic.tell_at = 0
+}
+
+/// Reads the lines that are there: `en0`, tab, received, tab, dropped.
+@overflow(wrap)
+priv fn read_traffic(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    s.live.traffic.tell_at = 0
+    let line = c.enter(608)?
+    let n = 0i32
+    let any = false
+    let nothing = false
+    while true {
+        n = c.sync_pipe_gets_nonblock(s.live.traffic.fd, line, 600)?
+        if n < 0 { break }
+        if n == 0 {
+            // Twice nothing, although something can be read: the other end is closed.
+            if !c.ws_pipe_data_available(s.live.traffic.fd)? { break }
+            if nothing { n = -1; break }
+            nothing = true
+            continue
+        }
+        nothing = false
+        let parts = text_at(c, line).trim().split("\t")
+        if parts.len() < 3 || parts[0].is_empty() { continue }
+        let count = std.num.parse_u64(parts[1]) ?? 0u64
+        // A first number says only where to count from.
+        let was = s.live.traffic.before.get(parts[0]) ?? count
+        s.live.traffic.before.insert(parts[0].clone(), count)
+        let more = if count >= was { count - was } else { 0u64 }
+        s.live.traffic.fresh.insert(parts[0].clone(), (s.live.traffic.fresh.get(parts[0]) ?? 0u32) + more.to_u32())
+        any = true
+    }
+    c.leave(line)
+    if any { s.live.traffic.vain = 0 }
+    if n < 0 {
+        // It ends when an interface goes away. The next one counts on those that are left.
+        end_traffic(mut c, mut s)?
+        // One that ends each time is started less and less often: after 1, 2, 4 … 64 seconds.
+        s.live.traffic.again_at = now() + (AGAIN_NS << std.num.min(s.live.traffic.vain, 6).to_u64())
+        s.live.traffic.vain = s.live.traffic.vain + 1
+        return
+    }
+    if any {
+        tell(mut c, out, .Traffic { counts: [s.live.traffic.fresh.get(x) ?? 0u32 for x in s.live.names] })
+        s.live.traffic.fresh = Map.new<str, u32>()
+    }
+}
+
+/// Tells the list if it is another one than was told last, and has the windows that show it drawn again.
+fn tell_interfaces(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    tell_toolbars(mut c, mut s, out)?
+    let (all, note) = interface_list(mut c, s.live.looked)
+    let of = [x.clone() for x in all if !x.name.is_empty()]
+    let sign = note.clone()
+    for x in of { sign = "$sign\n${x.name}\t${x.title}\t${x.filter}\t${x.hidden}"; for a in x.addresses { sign = "$sign\t$a" } }
+    if sign == s.live.sign { return }
+    s.live.sign = move sign
+    s.live.names = [x.name.clone() for x in of]
+    tell(mut c, out, .Interfaces { of: move of, note })
+    redraw_interfaces(mut s)
+}

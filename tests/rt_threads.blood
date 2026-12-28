@@ -1,0 +1,202 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+test "threads run when somebody waits for them" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        let t = c.malloc(16)
+        assert c.pthread_create(t, 0, ADD_ONE, 41) == 0
+        assert c.pthread_create(t + 4, 0, LEAVE, 5) == 0
+        assert c.pthread_create(t + 8, 0, NESTED, 10) == 0
+        assert ran(mut c) == ""
+        // The first is waited for last: they run in the order they were made.
+        assert c.pthread_join(c.u32(t + 8), t + 12)? == 0
+        assert c.u32(t + 12) == 111
+        assert ran(mut c) == "3(41) 4(5) 5(10) 3(10)"
+        assert c.pthread_join(c.u32(t), t + 12)? == 0 && c.u32(t + 12) == 42
+        assert c.pthread_join(c.u32(t + 4), t + 12)? == 0 && c.u32(t + 12) == 77
+        assert c.pthread_join(c.pthread_self(), 0)? == 11
+        assert c.pthread_join(0, 0)? == 3
+        // Nobody waits for one that is detached; it runs all the same.
+        assert c.pthread_create(t, 0, NOTE, 1) == 0
+        assert c.pthread_detach(c.u32(t)) == 0
+        assert c.sched_yield()? == 0
+        assert ran(mut c) == "12(1)"
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "keys belong to a thread, and their ends run with it" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        let t = c.malloc(16)
+        assert c.pthread_key_create(KEY, NOTE_TWO) == 0
+        let key = c.u32(KEY)
+        assert c.pthread_getspecific(key) == 0
+        assert c.pthread_setspecific(key, 1234) == 0
+        assert c.pthread_create(t, 0, USE_KEY, 5) == 0
+        assert c.pthread_create(t + 4, 0, USE_KEY, 0) == 0
+        assert c.pthread_join(c.u32(t), 0)? == 0
+        assert c.pthread_join(c.u32(t + 4), 0)? == 0
+        // A value of 0 has no end.
+        assert ran(mut c) == "6(5) 2(5) 6(0)"
+        assert c.pthread_getspecific(key) == 1234
+        assert c.pthread_key_delete(key) == 0
+        assert c.pthread_getspecific(key) == 0
+        assert c.pthread_setspecific(key, 1) == 22
+        // Once is once.
+        let once = c.calloc(1, 8)
+        for _ in 0u32..3 { assert c.pthread_once(once, NOTE)? == 0 }
+        assert ran(mut c) == "12(0)"
+        assert !c.fault
+    }
+}
+
+test "a pool of workers gets its work done" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        let list = c.calloc(1, 200)
+        assert c.pthread_mutex_init(list + 100, 0) == 0 && c.pthread_cond_init(list + 40, 0) == 0
+        let t = c.malloc(16)
+        // The workers are there before the work, and the owner waits until it is done.
+        assert c.pthread_create(t, 0, WORKER, list) == 0
+        assert c.pthread_create(t + 4, 0, WORKER, list) == 0
+        assert c.pthread_mutex_lock(list + 100) == 0
+        c.set_u32(list, 10)
+        assert c.pthread_cond_signal(list + 40) == 0
+        while c.u32(list) != 0 { assert c.pthread_cond_wait(list + 40, list + 100)? == 0 }
+        c.set_u32(list + 4, 1)
+        assert c.pthread_mutex_unlock(list + 100) == 0
+        assert c.u32(list + 8) == 55
+        // The time is up at once when nobody is left who could end the wait.
+        assert c.pthread_cond_timedwait(list + 40, list + 100, 0)? == 60
+        assert !c.fault
+    }
+}
+
+test "a wait that cannot end is stopped" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        let list = c.calloc(1, 200)
+        let t = c.malloc(16)
+        assert c.pthread_create(t, 0, STUCK, list) == 0
+        // Waiting for a thread that waits for ever is an exception, and so is waiting for nobody.
+        let lost = try { c.pthread_join(c.u32(t), t + 4)?; false } catch { rt.Thrown { .. } => true }
+        assert lost && get(c, c.exc_msg) == "waits for a thread that is not there"
+        assert ran(mut c) == "10($list)"
+        let threw = try { STUCK_HERE(mut c, list)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && get(c, c.exc_msg) == "waits for a thread that is not there"
+    }
+}
+fn STUCK_HERE(mut c: rt.Cx, list: u32) needs { rt.World } fails { rt.Thrown } { for _ in 0u32..1000 { let _ = c.pthread_cond_wait(list, list + 64)? } }
+
+test "exit runs what atexit was given" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        for f in [NOTE, NOTE_TWO, NOTE] { assert c.atexit(f) == 0 }
+        let threw = try { c.exit(3)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && c.exc_group == rt.EXIT_GROUP && c.exc_code == 3
+        assert ran(mut c) == "12(0) 2(0) 12(0)"
+        // From another thread it ends the program just the same, and the ends run once.
+        let t = c.malloc(8)
+        assert c.pthread_create(t, 0, QUIT, 9) == 0
+        let threw = try { c.pthread_join(c.u32(t), 0)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && c.exc_group == rt.EXIT_GROUP && c.exc_code == 9
+        assert ran(mut c) == "7(9)"
+        let threw = try { c._exit(255)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && c.exc_code == 255
+    }
+}
+
+test "longjmp, abort and assert" {
+    provide { rt.NoOs, Functions } {
+        let c = new_machine()
+        let env = c.malloc(200)
+        assert c.setjmp(env) == 0
+        let threw = try { rt.Calls.call(mut c, JUMP, [env.to_u64()])?; false } catch { rt.Thrown { .. } => true }
+        assert threw && c.jumped_to(env) && !c.jumped_to(env + 4) && c.exc_code == 5
+        // `setjmp` never returns 0 twice.
+        let threw = try { c.longjmp(env, 0)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && c.exc_code == 1
+        let threw = try { c.abort()?; false } catch { rt.Thrown { .. } => true }
+        assert threw && !c.jumped_to(env) && get(c, c.exc_msg) == "abort() was called"
+        let what = put(mut c, "x > 0")
+        let file = put(mut c, "a.c")
+        let name = put(mut c, "f")
+        let threw = try { c.__assert_rtn(name, file, 12, what)?; false } catch { rt.Thrown { .. } => true }
+        assert threw && get(c, c.exc_msg) == "Assertion failed: (x > 0), function f, file a.c, line 12."
+    }
+}
+
+test "a thread that waits for a file goes on when it is ready" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let p = c.calloc(1, 300)
+        let x = p + 100
+        assert c.pipe(p) == 0
+        c.set_i32(x, c.i32(p))
+        assert c.pthread_mutex_init(x + 100, 0) == 0 && c.pthread_cond_init(x + 40, 0) == 0
+        assert c.pthread_create(p + 8, 0, READER, x) == 0
+        let time = p + 16
+        c.set_i32(time + 8, 30000000)
+        // Nothing comes: the time is waited out.
+        let before = rt.Os.ticks()
+        let r = 0i32
+        while r == 0 { r = c.pthread_cond_timedwait_relative_np(x + 40, x + 100, time)? }
+        assert r == 60 && rt.Os.ticks() - before >= 30000000
+        // It gets what is there while others wait, whatever they wait for.
+        let abc = put(mut c, "abc")
+        assert c.write(c.i32(p + 4), abc, 1) == 1
+        assert c.pthread_mutex_lock(x + 100) == 0
+        while c.u32(x + 4) < 1 { assert c.pthread_cond_wait(x + 40, x + 100)? == 0 }
+        assert c.pthread_mutex_unlock(x + 100) == 0
+        assert c.write(c.i32(p + 4), abc, 2) == 2
+        assert c.usleep(20000)? == 0
+        assert c.u32(x + 4) == 3
+        // Another program writes while the main thread waits for that program.
+        let args = c.calloc(1, 16)
+        for (i, s) in [(0u32, "/bin/sh"), (1u32, "-c"), (2u32, "sleep 0.05; printf d; sleep 0.05; printf e")] {
+            let q = put(mut c, s)
+            c.set_u32(args + i * 4, q)
+        }
+        let pid = c.spawn_program(c.u32(args), false, args, 0, 0, [(c.i32(p + 4), 1)])
+        assert c.waitpid(pid, 0, 0)? == pid
+        assert c.usleep(20000)? == 0
+        assert c.u32(x + 4) == 5
+        assert c.close(c.i32(p + 4)) == 0
+        assert c.pthread_join(c.u32(p + 8), p + 12)? == 0
+        assert c.u32(p + 12) == 97 + 97 + 98 + 100 + 101
+        let _ = c.close(c.i32(p))
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "a program's end reaches the main thread through a handler and a thread" {
+    provide { std.sys.Host, rt.System, Functions } {
+        // As GLib watches its children: the handler writes to a pipe, which a thread reads.
+        let c = new_machine()
+        let p = c.calloc(1, 300)
+        let x = p + 100
+        assert c.pipe(p) == 0 && c.pipe(p + 8) == 0
+        c.set_i32(x, c.i32(p))
+        c.set_i32(KEY, c.i32(p + 4))
+        assert c.pthread_create(p + 24, 0, READER, x) == 0
+        let _ = c.signal(20, TELL)
+        let args = c.calloc(1, 8)
+        let path = put(mut c, "/usr/bin/true")
+        c.set_u32(args, path)
+        let pid = c.spawn_program(path, false, args, 0, 0, [])
+        assert pid > 0
+        // The main thread waits for a file that nobody writes to.
+        c.set_i32(p + 32, c.i32(p + 8))
+        c.set_u32(p + 36, 1)
+        for _ in 0u32..100 { if c.u32(x + 4) != 0 { break }; let _ = c.poll(p + 32, 1, 100)? }
+        assert c.u32(x + 4) == 1
+        assert c.waitpid(pid, p + 28, 1)? == pid && c.i32(p + 28) == 0
+        let _ = c.signal(20, 0)
+        for i in 0u32..4 { let _ = c.close(c.i32(p + i * 4)) }
+        assert !c.fault && c.heap_is_sound()
+    }
+}

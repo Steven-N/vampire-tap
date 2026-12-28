@@ -1,0 +1,159 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Rates, bursts and buffers of multicast streams. From Wireshark's ui/mcast_stream.c,
+//   Copyright 2006, Iskratel , Slovenia
+//   By Jakob Bratkovic <j.bratkovic@iskratel.si> and Miha Jemec <m.jemec@iskratel.si>
+//   based on rtp_stream.c, Copyright 2003, Alcatel Business Systems
+//
+// Nothing here knows the library, so it is tested below. The packets are on a tape, so other levels need no new run of them.
+
+namespace vamptap.desk
+
+/// The five levels, in the order of the window.
+pub struct McLevels {
+    /// How long a burst is measured, in ms.
+    interval: u32 = 100
+    /// Packets in that time that set off the burst alarm.
+    burst: u32 = 50
+    /// Bytes waiting that set off the buffer alarm.
+    buffer: u32 = 10000
+    /// How fast a stream empties its buffer, and all of them together, in kb/s.
+    speed: u32 = 5000
+    all_speed: u32 = 100000
+}
+
+/// Seconds and nanoseconds since the start of the capture.
+pub struct McPacket { secs: i64, nsecs: i32, bytes: u32 }
+
+/// The packets of the last moment; C has a ring of this size for each stream, and forgets the oldest when it is full.
+priv const MC_RING: u64 = 40000
+
+pub struct McStream {
+    packets: u32 = 0
+    per_second: f64 = 0.0
+    bytes: u64 = 0
+    average: f64 = 0.0
+    start: McPacket
+    /// Those not older than a burst, from `first` on, and the one before the last.
+    times: Vec<McPacket> = []
+    first: u64 = 0
+    /// The most packets in a burst, and how often there were too many.
+    top_burst: u32 = 1
+    in_burst: bool = false
+    bursts: u32 = 0
+    used: i64
+    top_used: i64
+    in_alarm: bool = false
+    alarms: u32 = 0
+    most: f64 = 0.0
+}
+
+fn mc_new(p: McPacket) -> McStream { McStream { start: p.clone(), used: p.bytes.to_i64(), top_used: p.bytes.to_i64() } }
+
+fn McStream.add(mut s: McStream, p: McPacket, l: McLevels, all: bool) {
+    s.packets += 1
+    s.bytes += p.bytes.to_u64()
+    let long = mc_seconds(s.start, p)
+    if long > 0.0 {
+        s.per_second = s.packets.to_f64() / long
+        s.average = (s.bytes * 8).to_f64() / long
+    } else if !all { s.per_second = 0.0; s.average = 0.0 }
+    // The window slides. `burst` counts the packets behind the first one in it.
+    s.times.push(p.clone())
+    let last = s.times.len() - 1
+    if last - s.first >= MC_RING - 2 { s.first += 1 }
+    while mc_apart(s.times[s.first], p) > l.interval.to_i64() { s.first += 1 }
+    let burst = (last - s.first).to_u32()
+    if burst > s.top_burst {
+        s.top_burst = burst
+        s.most = burst.to_f64() * 1000.0 / l.interval.to_f64() * p.bytes.to_f64() * 8.0
+    }
+    if burst >= l.burst { if !s.in_burst { s.in_burst = true; s.bursts += 1 } } else { s.in_burst = false }
+    // The buffer. Before the first packet stands the start of the capture, as the memory of C's ring is zero.
+    let before = if last > 0 { s.times[last - 1].clone() } else { McPacket { secs: 0, nsecs: 0, bytes: 0 } }
+    let gone = mc_seconds(before, p) * (if all { l.all_speed } else { l.speed } * 1000).to_f64() / 8.0
+    // More than 32 bits of bytes are gone after a long silence: then it is empty.
+    s.used += p.bytes.to_i64() - (if gone > 0.0 { std.f64.min(gone, 1000000000000.0).to_i64() } else { 0i64 })
+    if s.used < 0 { s.used = 0 }
+    if s.used > s.top_used { s.top_used = s.used }
+    if s.used >= l.buffer.to_i64() { if !s.in_alarm { s.in_alarm = true; s.alarms += 1 } } else { s.in_alarm = false }
+    // What is behind the window is thrown away now and then.
+    if s.first > 4096 && s.first * 2 > s.times.len() {
+        let rest: Vec<McPacket> = []
+        for k in s.first..s.times.len() { rest.push(s.times[k].clone()) }
+        s.times = move rest
+        s.first = 0
+    }
+}
+
+/// Seconds from one packet to another. Whole and broken seconds have the same sign, as in C, for the last digit of the double.
+priv fn mc_seconds(a: McPacket, b: McPacket) -> f64 {
+    let secs = b.secs - a.secs
+    let nsecs = b.nsecs - a.nsecs
+    if nsecs < 0 && secs > 0 { secs -= 1; nsecs += 1000000000 } else if nsecs > 0 && secs < 0 { secs += 1; nsecs -= 1000000000 }
+    secs.to_f64() + nsecs.to_f64() / 1000000000.0
+}
+
+/// Whole milliseconds from one packet to another, cut as C does it.
+priv fn mc_apart(a: McPacket, b: McPacket) -> i64 { (b.secs - a.secs) * 1000 + ((b.nsecs - a.nsecs) / 1000000).to_i64() }
+
+// ----------------------------------------------------------------------------
+// TCP segments that were captured more than once. From ui/qt/tcp_dedup_dialog.cpp,
+//   Copyright 2026, Mark Stout <mark.stout@markstout.com>
+// ----------------------------------------------------------------------------
+
+/// A packet of the stream: `count` is 0 for one that is there once, otherwise which copy of `first` it is.
+pub struct DedupPacket { frame: u32, count: u32, first: u32, time: i64, info: str }
+pub struct DedupRow { frame: u32, count: u32, time: i64, delta: Option<f64>, frames: Vec<u32>, info: str }
+
+/// One row for each segment, in the order of the first packets. `time` is nanoseconds.
+pub fn dedup_rows(packets: [DedupPacket]) -> Vec<DedupRow> {
+    let out: Vec<DedupRow> = []
+    let places: std.Map<u32, u64> = std.Map.new()
+    let before: Option<i64> = .None
+    for p in packets {
+        let first = if p.count > 0 { p.first } else { p.frame }
+        let count = if p.count > 0 { p.count } else { 1 }
+        let delta: Option<f64> = if before is .Some(t) { .Some((p.time - t).to_f64() / 1000000000.0) } else { .None }
+        before = .Some(p.time)
+        if places.lookup(first) is .Some(k) {
+            if count > out[k].count { out[k].count = count }
+            let there = false
+            for f in out[k].frames { if f == p.frame { there = true } }
+            if !there { out[k].frames.push(p.frame) }
+            continue
+        }
+        let _ = places.insert(first, out.len())
+        out.push(DedupRow { frame: first, count, time: p.time, delta, frames: [p.frame], info: p.info.clone() })
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+
+priv fn mc_at(ms: i64) -> McPacket { McPacket { secs: ms / 1000, nsecs: ((ms % 1000) * 1000000).to_i32(), bytes: 1000 } }
+
+test "a burst and a full buffer set off their alarms once" {
+    let l = McLevels { burst: 3, buffer: 3000 }
+    let s = mc_new(mc_at(1000))
+    // Five packets, 1 ms apart: 5,000 kb/s take 625 bytes away in between. The second before them has emptied the buffer.
+    for k in 0i64..5 { s.add(mc_at(1000 + k), l, false) }
+    assert s.packets == 5 && s.top_burst == 4 && s.bursts == 1 && s.used == 1500 && s.alarms == 0
+    assert s.most == 4.0 * 10.0 * 1000.0 * 8.0 && s.per_second == 5.0 / 0.004 && s.average == 40000.0 / 0.004
+    for k in 5i64..10 { s.add(mc_at(1000 + k), l, false) }
+    assert s.alarms == 1 && s.top_used == 3375
+    // A pause ends both, and the next ones begin anew.
+    s.add(mc_at(3000), l, false)
+    assert s.used == 0 && !s.in_alarm && !s.in_burst && s.top_burst == 9
+}
+
+test "copies of a segment are one row" {
+    let p = [
+        DedupPacket { frame: 4, count: 0, first: 0, time: 1000000000, info: "SYN" }, DedupPacket { frame: 6, count: 0, first: 0, time: 1500000000, info: "data" }
+        DedupPacket { frame: 7, count: 2, first: 6, time: 1500100000, info: "data [Dup]" }, DedupPacket { frame: 9, count: 3, first: 6, time: 1500200000, info: "data [Dup]" }
+    ]
+    let r = dedup_rows(p)
+    assert r.len() == 2 && r[0].delta is .None && r[1].count == 3 && r[1].frames.len() == 3 && r[1].info == "data"
+    assert r[1].delta is .Some(d) && d == 0.5
+}

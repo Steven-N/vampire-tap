@@ -1,0 +1,107 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The points of the RLC graph. From Wireshark's ui/tap-rlc-graph.c, originally from tcp_graph.c by Pavel Mores <pvl@uh.cz>,
+// and ui/qt/lte_rlc_graph_dialog.cpp, both
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// Nothing here knows the library, so it is tested below.
+
+namespace vamptap.desk
+
+/// One bearer of a terminal, in one direction: that of its data. Status PDUs about them go the other way.
+@derive(Copy, Eq) pub struct RlcBearer { nr: bool, ueid: u32, kind: u32, id: u32, mode: u32, down: bool }
+
+@derive(Copy, Eq) pub enum RlcIs { Data, Again, Status, Nack }
+
+/// A PDU, or one of the numbers a status PDU asks for: those stand right behind it.
+pub struct RlcSeen {
+    of: RlcBearer
+    is: RlcIs
+    frame: u32
+    time: f64
+    /// The number of a data PDU, the ACK of a status PDU, or a missing number.
+    n: u32
+    len: u32 = 0
+    /// How many bits the numbers have.
+    bits: u32 = 0
+}
+
+const RLC_AM: u32 = 4
+
+/// `compare_rlc_headers`.
+fn RlcBearer.has(g: RlcBearer, p: RlcSeen) -> bool {
+    if g.nr != p.of.nr || g.ueid != p.of.ueid || g.kind != p.of.kind || g.id != p.of.id { return false }
+    match p.is { .Data | .Again => g.down == p.of.down && g.mode == p.of.mode, _ => g.mode == RLC_AM && p.of.mode == RLC_AM && g.down != p.of.down }
+}
+
+/// The bearer of a PDU, in the direction of the data it belongs to.
+fn RlcSeen.about(p: RlcSeen) -> RlcBearer { match p.is { .Data | .Again => p.of, _ => RlcBearer { down: !p.of.down, ..p.of } } }
+
+pub const RLC_DATA: u64 = 1
+pub const RLC_AGAIN: u64 = 2
+pub const RLC_ACKS: u64 = 3
+pub const RLC_NACKS: u64 = 4
+
+/// Data, segments sent again, acknowledged numbers as steps, and what is missing.
+pub fn rlc_lines(seen: [RlcSeen], g: RlcBearer) -> vamptap.data.Graph {
+    let s: Vec<vamptap.data.Series> = [
+        vamptap.data.Series { key: RLC_DATA, name: "Data", mark: .Dot, ink: .Series { n: 0 }, x: [], y: [], to: [], frame: [] }, vamptap.data.Series { key: RLC_AGAIN, name: "Resegmented", mark: .Diamond, ink: .Series { n: 2 }, x: [], y: [], to: [], frame: [] }
+        vamptap.data.Series { key: RLC_ACKS, name: "ACKs", mark: .Steps, ink: .Series { n: 1 }, dots: true, x: [], y: [], to: [], frame: [] }, vamptap.data.Series { key: RLC_NACKS, name: "NACKs", mark: .Square, ink: .Series { n: 3 }, x: [], y: [], to: [], frame: [] }
+    ]
+    // The highest number is known from the first PDU of the bearer, whatever it is.
+    let most: u32 = 0
+    let last: Option<u32> = .None
+    // Status PDUs with the ACK of the one before were most likely sent again by MAC: they and their NACKs are left out.
+    let skip = false
+    for p in seen {
+        if !g.has(p) { continue }
+        if most == 0 { most = if p.bits >= 32 { 0xFFFFFFFF } else { 1u32 << p.bits } }
+        match p.is {
+            .Data => rlc_point(mut s[0], p, p.n)
+            .Again => rlc_point(mut s[1], p, p.n)
+            .Status => {
+                skip = last == .Some(p.n)
+                if skip { continue }
+                last = .Some(p.n)
+                rlc_point(mut s[2], p, (if p.n == 0 { 0xFFFFFFFFu32 } else { p.n - 1 }) % most)
+            }
+            .Nack => { if !skip { rlc_point(mut s[3], p, p.n) } }
+        }
+    }
+    vamptap.data.Graph { across: vamptap.data.Axis { title: "Time", unit: .Seconds }, up: vamptap.data.Axis { title: "Sequence Number", unit: .Count }, series: move s, note: "" }
+}
+priv fn rlc_point(mut s: vamptap.data.Series, p: RlcSeen, y: u32) { s.x.push(p.time); s.y.push(y.to_f64()); s.frame.push(p.frame) }
+
+// ----------------------------------------------------------------------------
+
+/// A bearer with ten numbers sent down; number 4 is lost, asked for twice with the same ACK, and comes in two pieces.
+fn rlc_made_up() -> (RlcBearer, Vec<RlcSeen>) {
+    let g = RlcBearer { nr: false, ueid: 1, kind: RLC_DRB, id: 3, mode: RLC_AM, down: true }
+    let up = RlcBearer { down: false, ..g }
+    let v: Vec<RlcSeen> = []
+    for k in 0u32..10 { if k != 4 { v.push(RlcSeen { of: g, is: .Data, frame: 10 + k, time: 1.0 + k.to_f64() * 0.01, n: k, len: 100, bits: 10 }) } }
+    // Data the other way, and another bearer: not in this graph.
+    v.push(RlcSeen { of: up, is: .Data, frame: 21, time: 1.1, n: 700, len: 40, bits: 10 })
+    v.push(RlcSeen { of: RlcBearer { id: 4, ..g }, is: .Data, frame: 22, time: 1.1, n: 800, len: 40, bits: 10 })
+    for f in 23u32..25 {
+        v.push(RlcSeen { of: up, is: .Status, frame: f, time: 1.12, n: 10, bits: 10 })
+        v.push(RlcSeen { of: up, is: .Nack, frame: f, time: 1.12, n: 4 })
+    }
+    for f in 25u32..27 { v.push(RlcSeen { of: g, is: .Again, frame: f, time: 1.13, n: 4, len: 50, bits: 10 }) }
+    v.push(RlcSeen { of: up, is: .Status, frame: 27, time: 1.2, n: 0, bits: 10 })
+    (g, move v)
+}
+
+test "data, pieces, ACKs and NACKs of one bearer" {
+    let (g, v) = rlc_made_up()
+    let r = rlc_lines(v, g)
+    assert r.series[0].x.len() == 9 && r.series[1].y.len() == 2 && r.series[1].y[0] == 4.0 && r.series[1].frame[1] == 26
+    // One ACK of two equal ones, with its NACK; and before 0 comes the highest number.
+    assert r.series[2].y.len() == 2 && r.series[2].y[0] == 9.0 && r.series[2].y[1] == 1023.0 && r.series[2].frame[0] == 23
+    assert r.series[3].y.len() == 1 && r.series[3].y[0] == 4.0
+    // The other way there is only the data.
+    let back = rlc_lines(v, RlcBearer { down: false, ..g })
+    assert back.series[0].y.len() == 1 && back.series[0].y[0] == 700.0 && back.series[2].y.is_empty()
+    assert v[11].about() == g && v[9].about() == RlcBearer { down: false, ..g }
+}

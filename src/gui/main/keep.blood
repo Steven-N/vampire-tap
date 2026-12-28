@@ -1,0 +1,196 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Where the windows are and how large, kept under Wireshark's own names
+// ============================================================================
+//
+// `gui.geometry_main_x`, `_y`, `_width`, `_height`, `_maximized`, and `gui.geom.NAME.x` and so on for the others, all in the file
+// recent_common. Sizes are those of what is inside a window; places are those of its frame.
+
+/// The settings folder, as Wireshark finds it (wsutil/filesystem.c).
+pub fn settings_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WIRESHARK_CONFIG_DIR") is .Some(d) && d.len() > 0u64 { return d }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let new = if base.len() > 0u64 { "$base/wireshark" } else { "$home/.config/wireshark" }
+    if read_text("$new/recent_common").len() == 0u64 && read_text("$home/.wireshark/recent_common").len() > 0u64 { return "$home/.wireshark" }
+    new
+}
+
+/// The main window as it was last time. It opens before the library has read anything.
+@derive(Copy, Eq, Show)
+pub struct Whereabouts { w: f32, h: f32, x: Option<i32> = .None, y: Option<i32> = .None, full: bool = false }
+
+pub fn kept_spot(recent: str) -> Option<Whereabouts> {
+    let s = Whereabouts { w: 0.0, h: 0.0 }
+    for line in recent.split("\n") {
+        if !line.starts_with("gui.geometry_main_") { continue }
+        let i = line.find(": ") ?? 0u64
+        if i == 0u64 { continue }
+        let v = line[i + 2u64..line.len()].trim()
+        match line[18u64..i] {
+            "x" => { s.x = .Some(whole(v)) }
+            "y" => { s.y = .Some(whole(v)) }
+            "width" => { s.w = whole(v).to_f64().to_f32() }
+            "height" => { s.h = whole(v).to_f64().to_f32() }
+            "maximized" => { s.full = v.lower() == "true" }
+            _ => {}
+        }
+    }
+    // Wireshark begins with a window that is smaller than ours can be.
+    if s.w < 820.0 || s.h < 520.0 || s.w > 10000.0 || s.h > 10000.0 { return .None }
+    .Some(s)
+}
+
+/// `gui.geometry.save.size` and the others.
+pub struct Keeps { place: bool = true, size: bool = true, full: bool = true }
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => { return "" } }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// The system became light or dark. True if the window follows it.
+pub fn Front.follow_system(mut f: Front, dark: bool) -> bool {
+    if f.app.system_dark == dark { return false }
+    f.app.system_dark = dark
+    if !(f.app.view.appearance is .System) { return false }
+    let _ = f.app.setting("gui.color_scheme", "system")
+    true
+}
+
+/// How long a place has to stay before it is written.
+priv const REST: u64 = 900000000
+
+pub struct Kept { name: str, at: Whereabouts, since: u64, done: bool }
+
+/// What the loop has to look for: the name under which it is kept, the title, and the size. The main window has no name.
+pub fn Front.open_ones(f: Front) -> Vec<(str, str, f32, f32)> {
+    let out: Vec<(str, str, f32, f32)> = [("", f.app.title(), f.app.w, f.app.h)]
+    for w in f.wins.list { out.push((vamptap.windows.place_of(w.kind, w.about), w.title.clone(), w.w, w.h)) }
+    out
+}
+
+/// Writes what was changed and rests now, or everything if this is the end. True while something does not rest yet.
+pub fn Front.keep_places(mut f: Front, now: Vec<(str, Whereabouts)>, end: bool) -> bool {
+    if !f.app.desk { return false }
+    let waits = false
+    for x in now {
+        if x.1.w < 1.0 { continue }
+        let at = f.sizes.len()
+        for k in 0u64..f.sizes.len() { if f.sizes[k].name == x.0 { at = k; break } }
+        // A window opens where it was, or in a place of its own: neither has to be written.
+        if at == f.sizes.len() { f.sizes.push(Kept { name: x.0.clone(), at: x.1, since: 0u64, done: true }); continue }
+        if f.sizes[at].at != x.1 { f.sizes[at] = Kept { name: x.0.clone(), at: x.1, since: f.now_ns, done: false } }
+        if f.sizes[at].done { continue }
+        if !end && f.now_ns < f.sizes[at].since + REST { waits = true; continue }
+        f.sizes[at].done = true
+        f.app.keep_spot(x.0, x.1)
+    }
+    waits
+}
+
+priv fn App.keep_spot(mut s: App, name: str, p: Whereabouts) {
+    let w = p.w.to_f64().to_u64()
+    let h = p.h.to_f64().to_u64()
+    if name.len() > 0u64 {
+        if !p.full { s.set("gui.geom.$name", if p.x is .Some(x) && p.y is .Some(y) { "$w $h $x $y" } else { "$w $h" }) }
+        return
+    }
+    if s.keeps.full { s.set("gui.geometry_main_maximized", if p.full { "TRUE" } else { "FALSE" }) }
+    // The size of a window that fills the screen is that of the screen.
+    if p.full { return }
+    if s.keeps.size { s.set("gui.geometry_main_width", "$w"); s.set("gui.geometry_main_height", "$h") }
+    if s.keeps.place && p.x is .Some(x) && p.y is .Some(y) { s.set("gui.geometry_main_x", "$x"); s.set("gui.geometry_main_y", "$y") }
+}
+
+/// Takes the places of the dialogs from the settings. Those of this run count more.
+pub fn vamptap.windows.Windows.know_places(mut s: vamptap.windows.Windows, all: Vec<vamptap.desk.Setting>) {
+    let had = s.places.len()
+    for x in all {
+        if !x.name.starts_with("gui.geom.") { continue }
+        let cut = x.name.len()
+        while cut > 9u64 && x.name.byte(cut - 1u64) != 46u8 { cut -= 1u64 }
+        if cut <= 10u64 { continue }
+        let who = x.name[9u64..cut - 1u64].clone()
+        let what = x.name[cut..x.name.len()].clone()
+        if !(what == "width" || what == "height" || what == "x" || what == "y") { continue }
+        let at = s.places.len()
+        for k in 0u64..s.places.len() { if s.places[k].name == who { at = k; break } }
+        if at < had { continue }
+        if at == s.places.len() { s.places.push(vamptap.windows.Place { name: who, w: 0.0, h: 0.0 }) }
+        let n = whole(x.value)
+        match what {
+            "width" => { s.places[at].w = n.to_f64().to_f32() }
+            "height" => { s.places[at].h = n.to_f64().to_f32() }
+            "x" => { s.places[at].x = .Some(n) }
+            _ => { s.places[at].y = .Some(n) }
+        }
+    }
+}
+
+priv fn kv(name: str, value: str) -> vamptap.desk.Setting { vamptap.desk.Setting { name: name.clone(), value: value.clone() } }
+
+test "places are read and kept" {
+    let raw = "a: b\ngui.geometry_main_x: -40\ngui.geometry_main_y: 60\ngui.geometry_main_width: 1200\ngui.geometry_main_height: 700\ngui.geometry_main_maximized: FALSE\n"
+    assert kept_spot(raw) == .Some(Whereabouts { w: 1200.0, h: 700.0, x: .Some(-40i32), y: .Some(60i32) })
+    assert kept_spot(raw.replace("1200", "750")) is .None
+    let w = vamptap.windows.Windows.new()
+    w.know_places([kv("gui.geom.ExpertInfoDialog.width", "900"), kv("gui.geom.ExpertInfoDialog.height", "500"), kv("gui.geom.ExpertInfoDialog.x", "-5"), kv("gui.zoom_level", "1")])
+    assert w.places.len() == 1u64 && w.places[0u64].name == "ExpertInfoDialog" && w.places[0u64].w == 900.0 && w.places[0u64].h == 500.0 && w.places[0u64].x == .Some(-5i32)
+    w.know_places([kv("gui.geom.ExpertInfoDialog.width", "300")])
+    assert w.places[0u64].w == 900.0
+
+}
+
+/// What is kept of the main window when only the setting `of` is on.
+priv fn kept_with(of: str) -> str {
+    let s = App.new(true)
+    s.desk = true
+    for n in ["position", "size", "maximized"] { let _ = s.setting("gui.geometry.save.$n", if n == of { "TRUE" } else { "FALSE" }) }
+    s.asks = []
+    s.keep_spot("", Whereabouts { w: 1200.0, h: 700.0, x: .Some(10i32), y: .Some(20i32) })
+    let out: Vec<str> = []
+    for a in s.asks { if a is .Set { name, value } { out.push("${name[18u64..name.len()]}=$value") } }
+    std.text.join(out, " ")
+}
+
+test "of the main window only what the settings allow is kept" {
+    assert kept_with("none") == ""
+    assert kept_with("position") == "x=10 y=20"
+    assert kept_with("size") == "width=1200 height=700"
+    assert kept_with("maximized") == "maximized=FALSE"
+}
+
+// ----------------------------------------------------------------------------
+// Files that are dropped, and a warning
+// ----------------------------------------------------------------------------
+
+/// More are not taken.
+priv const MOST_FILES: u64 = 100
+
+/// Files from the system. Those dropped on the window become one, by time; of those opened from elsewhere the last one stays.
+pub fn Front.take_files(mut f: Front, paths: Vec<str>, dropped: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if paths.len() == 0u64 { return }
+    if dropped && f.app.info.live { f.app.say("Unable to drop files during capture."); return }
+    if !dropped || paths.len() == 1u64 { f.leave(.Open { path: paths[paths.len() - 1u64].clone() }) }
+    else { f.leave(.Several { paths: paths[0u64..min64(paths.len(), MOST_FILES)].to_vec() }) }
+    f.settle()
+}
+
+pub fn said_no(all: Vec<vamptap.desk.Setting>, name: str) -> bool { for x in all { if x.name == name { return x.value == "FALSE" || x.value == "false" } }; false }
+
+/// `who`: the user and the group, when the program runs with the rights of root.
+pub fn Front.warn_of_rights(mut f: Front, who: str) {
+    if !(f.question is .None) { return }
+    let w = who.split("\n")
+    if w.len() < 2u64 { return }
+    f.question = .Some(vamptap.window.Question {
+        title: "Running as user “${w[0u64]}” and group “${w[1u64]}”.", text: "This could be dangerous. To capture packets there is a better way: see “CaptureSetup/CapturePrivileges” in the Wireshark Wiki."
+        tick: "Don’t show this message again.", answers: [vamptap.window.agree("ok", "OK")]
+    })
+    f.after = .Rights
+}

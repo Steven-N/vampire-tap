@@ -1,0 +1,114 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The whole capture as a picture over time.
+
+namespace vamptap
+
+/// The first and the last moment of a capture.
+pub fn Capture.times(c: Capture) -> (u64, u64) {
+    if c.count == 0u64 { return (0u64, 0u64) }
+    let lo = c.pkt(0u64).ts
+    (lo, max64(c.pkt(c.count - 1u64).ts, lo))
+}
+
+/// How many of the packets fall in each stretch of time.
+priv fn spread(c: Capture, picks: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(BUCKETS, 0u32)
+    let (lo, hi) = c.times()
+    let each = (hi - lo) / BUCKETS + 1u64
+    for i in picks {
+        let k = min64(sat_sub(c.pkt(i.to_u64()).ts, lo) / each, BUCKETS - 1u64)
+        out[k] += 1u32
+    }
+    out
+}
+
+/// Round lengths of time for the marks under the timeline, in nanoseconds.
+priv fn tick_step(total: u64) -> u64 {
+    let steps: [u64; 17] = [1u64, 2u64, 5u64, 10u64, 15u64, 30u64, 60u64, 120u64, 300u64, 600u64, 900u64, 1800u64, 3600u64, 7200u64, 14400u64, 43200u64, 86400u64]
+    if total < 6000000000u64 {
+        let v: u64 = 1000u64
+        while total / v > 8u64 {
+            if total / (v * 2u64) <= 8u64 { return v * 2u64 }
+            if total / (v * 5u64) <= 8u64 { return v * 5u64 }
+            v *= 10u64
+        }
+        return v
+    }
+    for x in steps { if total / (x * 1000000000u64) <= 8u64 { return x * 1000000000u64 } }
+    (total / 86400000000000u64 / 8u64 + 1u64) * 86400000000000u64
+}
+
+priv fn tick_text(ns: u64, step: u64) -> str {
+    if step < 1000000u64 { return "${ns / 1000u64} µs" }
+    if step < 1000000000u64 { return "${ns / 1000000u64} ms" }
+    let secs = ns / 1000000000u64
+    if step < 60000000000u64 && secs < 60u64 { return "$secs s" }
+    if secs >= 86400u64 && step >= 86400000000000u64 { return "${secs / 86400u64} d" }
+    if secs >= 3600u64 { return "${secs / 3600u64}:${pad_str(secs / 60u64 % 60u64, 2u64)}:${pad_str(secs % 60u64, 2u64)}" }
+    "${secs / 60u64}:${pad_str(secs % 60u64, 2u64)}"
+}
+
+priv const TIME_PAD: f32 = 12.0
+
+priv fn draw_time(s: App, l: Look, mut v: ui.View<Act>) {
+    let w = s.w - TIME_PAD * 2.0
+    let base: f32 = TIME_H - 19.0
+    v.col("time", ui.Box { h: .Fixed(TIME_H), style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v =>
+        let most: u64 = 1u64
+        for n in s.totals { most = max64(most, n.to_u64()) }
+        // What a filter found has its own scale. Otherwise a handful of packets would not show.
+        let most_hit: u64 = 1u64
+        for n in s.hits { most_hit = max64(most_hit, n.to_u64()) }
+        let each = w / pt(BUCKETS)
+        let thick = fmax(each - 0.9, 0.8)
+        let all = s.used.len() == 0u64
+        let high = base - 8.0
+        for k in 0u64..s.totals.len() {
+            let x = TIME_PAD + pt(k) * each
+            let t = s.totals[k].to_u64()
+            if t > 0u64 && !all {
+                let h = fmax(pt(t) / pt(most) * high, 1.0)
+                fill(mut v, x, base - h, thick, h, l.bars, 0.0)
+            }
+            let n = s.hits[k].to_u64()
+            if n > 0u64 {
+                let h = fmax(pt(n) / pt(most_hit) * high, 1.0)
+                fill(mut v, x, base - h, thick, h, l.accent, 0.0)
+            }
+        }
+        fill(mut v, TIME_PAD, base, w, 1.0, l.line, 0.0)
+        let (lo, hi) = s.span
+        let total = hi - lo
+        let small = face(10.0, ui.FACE_REGULAR)
+        if total > 0u64 {
+            let step = tick_step(total)
+            let t: u64 = 0u64
+            while t <= total {
+                let x = TIME_PAD + (t.to_f64() / total.to_f64()).to_f32() * w
+                fill(mut v, x, base, 1.0, 4.0, l.faint, 0.0)
+                if x < s.w - 50.0 { let _ = v.paint_text(tick_text(t, step), ui.PaintText { at: ui.Rect { x: x + 4.0, y: base + 2.0, w: 60.0, h: 14.0 }, color: l.soft, font: small }) }
+                t += step
+            }
+        }
+        // Where the selected packet is.
+        if s.shown_pkt() is .Some((_, p)) && total > 0u64 {
+            let x = TIME_PAD + (sat_sub(p.ts, lo).to_f64() / total.to_f64()).to_f32() * w
+            fill(mut v, x - 0.75, 4.0, 1.5, base - 3.0, l.text, 0.0)
+            fill(mut v, x - 3.0, 2.0, 6.0, 6.0, l.text, 3.0)
+        }
+        fill(mut v, 0.0, TIME_H - 1.0, s.w, 1.0, l.line, 0.0)
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        let share = ((e.x - TIME_PAD) / fmax(w, 1.0)).to_f64()
+        match e.kind {
+            .Down { .. } => .Send(.Grab { what: GRAB_TIME })
+            .Move => if s.grab == GRAB_TIME { .Send(.Seek { share }) } else { .Pass }
+            .Up { .. } => .Send(.Seek { share })
+            .Cancel | .Leave => if s.grab == GRAB_TIME { .Send(.Grab { what: GRAB_NONE }) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.describe(0u8, "Packets over time")
+}

@@ -1,0 +1,133 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// math.h and fenv.h
+// ============================================================================
+
+/// What `fetestexcept` tells: only `ldexp` and its like keep it.
+const FP_FLAGS: u32 = 0x1194u32
+priv const FE_OVERFLOW: u32 = 4
+priv const FE_UNDERFLOW: u32 = 8
+
+priv const TWO_1023: f64 = 8.98846567431158e307
+priv const NO_SIGN: u64 = 0x7fffffffffffffff
+
+@inline pub fn Cx.fabs(mut c: Cx, x: f64) -> f64 { x.abs() }
+@inline pub fn Cx.floor(mut c: Cx, x: f64) -> f64 { x.floor() }
+@inline pub fn Cx.ceil(mut c: Cx, x: f64) -> f64 { x.ceil() }
+@inline pub fn Cx.trunc(mut c: Cx, x: f64) -> f64 { x.trunc() }
+@inline pub fn Cx.sqrt(mut c: Cx, x: f64) -> f64 { x.sqrt() }
+@inline pub fn Cx.round(mut c: Cx, x: f64) -> f64 { round_half_away(x) }
+@inline pub fn Cx.rint(mut c: Cx, x: f64) -> f64 { x.round_ties_even() }
+@inline pub fn Cx.nearbyint(mut c: Cx, x: f64) -> f64 { x.round_ties_even() }
+@inline pub fn Cx.copysign(mut c: Cx, x: f64, y: f64) -> f64 { std.f64.copysign(x, y) }
+pub fn Cx.exp2(mut c: Cx, x: f64) -> f64 { x.exp2() }
+pub fn Cx.expm1(mut c: Cx, x: f64) -> f64 { x.expm1() }
+pub fn Cx.log1p(mut c: Cx, x: f64) -> f64 { x.log1p() }
+pub fn Cx.cbrt(mut c: Cx, x: f64) -> f64 { x.cbrt() }
+pub fn Cx.hypot(mut c: Cx, x: f64, y: f64) -> f64 { x.hypot(y) }
+pub fn Cx.sinh(mut c: Cx, x: f64) -> f64 { x.sinh() }
+pub fn Cx.cosh(mut c: Cx, x: f64) -> f64 { x.cosh() }
+pub fn Cx.tanh(mut c: Cx, x: f64) -> f64 { x.tanh() }
+pub fn Cx.fmod(mut c: Cx, x: f64, y: f64) -> f64 { x % y }
+pub fn Cx.fmin(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x < y { x } else { y } }
+pub fn Cx.fmax(mut c: Cx, x: f64, y: f64) -> f64 { if x != x { y } else if y != y { x } else if x > y { x } else { y } }
+
+@inline priv fn round_half_away(x: f64) -> f64 {
+    let whole = x.trunc()
+    if (x - whole).abs() >= 0.5 { whole + std.f64.copysign(1.0, x) } else { std.f64.copysign(whole, x) }
+}
+
+/// A 64-bit number, which stops at the ends.
+@inline priv fn to_whole(x: f64) -> i64 {
+    if x >= 9223372036854775808.0 { 0x7fffffffffffffff } else if x != x || x <= -9223372036854775808.0 { -0x7fffffffffffffff - 1 } else { x.to_i64() }
+}
+/// `long` has 32 bits here. The low half is what C gives when macOS's 64-bit `long` goes to an `int`.
+@inline priv fn to_long(x: f64) -> i32 { to_whole(x).to_u64().to_u32().to_i32() }
+pub fn Cx.lround(mut c: Cx, x: f64) -> i32 { to_long(round_half_away(x)) }
+pub fn Cx.llround(mut c: Cx, x: f64) -> i64 { to_whole(round_half_away(x)) }
+pub fn Cx.lrint(mut c: Cx, x: f64) -> i32 { to_long(x.round_ties_even()) }
+pub fn Cx.llrint(mut c: Cx, x: f64) -> i64 { to_whole(x.round_ties_even()) }
+
+/// x * 2^n, rounded once.
+@overflow(wrap) priv fn scale(mut c: Cx, x: f64, n: i32) -> f64 {
+    let y = x
+    let left = n
+    let i: u32 = 0
+    while left > 1023 && i < 2 { y = y * TWO_1023; left = left - 1023; i = i + 1 }
+    if left > 1023 { left = 1023 }
+    i = 0
+    while left < -1022 && i < 2 { y = y * std.f64.from_bits(0x0360000000000000); left = left + 969; i = i + 1 }
+    if left < -1022 { left = -1022 }
+    y = y * std.f64.from_bits((left.to_i64() + 1023).to_u64() << 52)
+    if x - x == 0.0 && x != 0.0 {
+        if y.abs() == INFINITY { c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) | FE_OVERFLOW) }
+        else if y.abs() < 2.2250738585072014e-308 {
+            // Tiny; it only counts if bits were lost.
+            let (m, e) = split(x)
+            let (k, f) = split(y)
+            if y == 0.0 || k != m || f != e + n { c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) | FE_UNDERFLOW) }
+        }
+    }
+    y
+}
+pub fn Cx.ldexp(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.scalbn(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+pub fn Cx.scalbln(mut c: Cx, x: f64, n: i32) -> f64 { scale(mut c, x, n) }
+
+/// A number from a half up to one and the power of two that goes with it.
+@overflow(wrap) priv fn split(x: f64) -> (f64, i32) {
+    if x == 0.0 || x - x != 0.0 { return (x, 0) }
+    let b = x.to_bits()
+    let e = ((b >> 52) & 0x7ff).to_i32()
+    if e == 0 { b = (x * 18014398509481984.0).to_bits(); e = ((b >> 52) & 0x7ff).to_i32() - 54 }
+    (std.f64.from_bits((b & 0x800fffffffffffff) | 0x3fe0000000000000), e - 1022)
+}
+pub fn Cx.frexp(mut c: Cx, x: f64, e: u32) -> f64 { let (m, n) = split(x); c.set_i32(e, n); m }
+pub fn Cx.modf(mut c: Cx, x: f64, whole: u32) -> f64 {
+    let w = x.trunc()
+    c.set_f64(whole, w)
+    if x - x != 0.0 && x == x { std.f64.copysign(0.0, x) } else { std.f64.copysign(x - w, x) }
+}
+pub fn Cx.logb(mut c: Cx, x: f64) -> f64 {
+    if x == 0.0 { -INFINITY } else if x - x != 0.0 { x * x } else { split(x).1.wrapping_sub(1).to_f64() }
+}
+pub fn Cx.ilogb(mut c: Cx, x: f64) -> i32 {
+    if x == 0.0 || x != x { -0x7fffffff - 1 } else if x - x != 0.0 { 0x7fffffff } else { split(x).1.wrapping_sub(1) }
+}
+
+pub fn Cx.floorf(mut c: Cx, x: f32) -> f32 { x.floor() }
+pub fn Cx.ceilf(mut c: Cx, x: f32) -> f32 { x.ceil() }
+pub fn Cx.truncf(mut c: Cx, x: f32) -> f32 { x.trunc() }
+pub fn Cx.fabsf(mut c: Cx, x: f32) -> f32 { x.abs() }
+pub fn Cx.sqrtf(mut c: Cx, x: f32) -> f32 { x.sqrt() }
+pub fn Cx.roundf(mut c: Cx, x: f32) -> f32 { round_half_away(x.to_f64()).to_f32() }
+pub fn Cx.ldexpf(mut c: Cx, x: f32, n: i32) -> f32 { scale(mut c, x.to_f64(), n).to_f32() }
+pub fn Cx.lrintf(mut c: Cx, x: f32) -> i32 { to_long(x.to_f64().round_ties_even()) }
+pub fn Cx.lroundf(mut c: Cx, x: f32) -> i32 { to_long(round_half_away(x.to_f64())) }
+
+// `long double` is a `double` here.
+pub fn Cx.floorl(mut c: Cx, x: f64) -> f64 { x.floor() }
+pub fn Cx.ceill(mut c: Cx, x: f64) -> f64 { x.ceil() }
+pub fn Cx.fabsl(mut c: Cx, x: f64) -> f64 { x.abs() }
+pub fn Cx.roundl(mut c: Cx, x: f64) -> f64 { round_half_away(x) }
+pub fn Cx.truncl(mut c: Cx, x: f64) -> f64 { x.trunc() }
+
+@inline pub fn Cx.__isnand(mut c: Cx, x: f64) -> i32 { if x != x { 1 } else { 0 } }
+@inline pub fn Cx.__isinfd(mut c: Cx, x: f64) -> i32 { if x.abs() == INFINITY { 1 } else { 0 } }
+@inline pub fn Cx.__isfinited(mut c: Cx, x: f64) -> i32 { if x - x == 0.0 { 1 } else { 0 } }
+@inline pub fn Cx.__signbitd(mut c: Cx, x: f64) -> i32 { (x.to_bits() >> 63).to_i32() }
+pub fn Cx.__isnormald(mut c: Cx, x: f64) -> i32 { if x - x == 0.0 && x.abs() >= 2.2250738585072014e-308 { 1 } else { 0 } }
+/// 1 not a number, 2 infinite, 3 zero, 4 normal, 5 subnormal.
+pub fn Cx.__fpclassifyd(mut c: Cx, x: f64) -> i32 {
+    if x != x { 1 } else if x.abs() == INFINITY { 2 } else if x == 0.0 { 3 } else if x.abs() >= 2.2250738585072014e-308 { 4 } else { 5 }
+}
+pub fn Cx.nan(mut c: Cx, tag: u32) -> f64 { NAN }
+
+pub fn Cx.feclearexcept(mut c: Cx, which: i32) -> i32 { c.set_u32(FP_FLAGS, c.u32(FP_FLAGS) & ~which.to_u32()); 0 }
+pub fn Cx.fetestexcept(mut c: Cx, which: i32) -> i32 { (c.u32(FP_FLAGS) & which.to_u32()).to_i32() }
+pub fn Cx.fegetround(mut c: Cx) -> i32 { 0 }
+pub fn Cx.fesetround(mut c: Cx, mode: i32) -> i32 { if mode == 0 { 0 } else { 1 } }

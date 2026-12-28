@@ -1,0 +1,196 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The window itself: files, focus, the clipboard, and the loop that runs it all
+// ============================================================================
+
+/// The file that is open: one, or none.
+pub fn bytes_in(book: Vec<std.ReadMap>) -> [u8] from { book } { if book.len() > 0u64 { book[0u64].view_of() } else { b"" } }
+
+pub fn close_book(move book: Vec<std.ReadMap>) needs { std.sys.Stdio } {
+    for rm in move book { try { std.ReadMap.close(move rm)? } catch { std.os.Errno { .. } => std.sys.Stdio.eprintln("vamptap: the capture could not be closed.") } }
+}
+
+/// Reads a capture and shows it. If that fails, whatever was open stays.
+pub fn open_file(mut s: App, mut book: Vec<std.ReadMap>, path: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let rm = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => { s.trouble = "${base_name(path)}: ${file_trouble(kind)}"; return }
+    }
+    match load(rm.view_of()) {
+        .Err(why) => { s.trouble = "${base_name(path)}: $why"; close_book([move rm]) }
+        .Ok(cap) => {
+            s.show(rm.view_of(), path, move cap, std.perf.now_ns() - t0)
+            close_book(std.mem.replace(mut book, [move rm]))
+        }
+    }
+}
+
+
+/// Opens the window, with the library behind it, and stays until it is closed. `args` begins with the name of the program.
+/// `todo` has steps to do without a screen: see src/gui/script.blood.
+pub fn run_window(mut desk: vamptap.desk.Desk, args: Vec<str>, move todo: Option<Plan>) -> u8 needs { vamptap.desk.DeskSys, std.sys.Env, ui.WindowHost, ui.desktop.Host, audio.Host, IconHost, vamptap.menu_bar.MenuHost, vamptap.opened.Finder, vamptap.native.Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let plan = move todo
+    // Pictures made by a script do not depend on the machine.
+    let dark = plan is .Some(_) || !(std.os.target() is .MacOs) || vamptap.native.system_dark()
+    let f = Front.new(dark)
+    f.app.system_dark = dark
+    f.app.framed = true
+    f.app.titles.home = std.sys.Env.var("HOME") ?? ""
+    // The library opens the file of the command line itself. Until then our own reader shows it.
+    if file_in(args) is .Some(path) { f.app.waits = true; f.look_at(path) }
+    let h = Hands.new(!(plan is .None))
+    if plan is .None && kept_spot(read_text("${settings_folder()}/recent_common")) is .Some(s) { h.w = s.w; h.h = s.h; h.spot = .Some(s) }
+    if plan is .Some(p) && p.steps.len() > 0u64 && p.steps[0u64].starts_with("size ") {
+        let n = [(number(x.trim()) ?? 0u64).to_f64().to_f32() for x in p.steps[0u64].split(" ")]
+        if n.len() > 2u64 { h.w = n[1u64]; h.h = n[2u64] }
+        h.twice = p.steps[0u64].trim().ends_with(" 2x")
+    }
+    let code = window_loop(mut f, mut desk, mut h, mut plan)
+    (move f).finish()
+    code
+}
+
+/// The capture that a command line names: behind `-r`, or alone. A read filter needs the library.
+priv fn file_in(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1u64
+    let found: Option<str> = .None
+    while i < args.len() {
+        let a = args[i]
+        if a == "-R" || a == "--read-filter" || a.starts_with("-X") { return .None }
+        if (a == "-r" || a == "--read-file") && i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+        if !a.starts_with("-") && i + 1u64 == args.len() && (i == 1u64 || !args[i - 1u64].starts_with("-")) { found = .Some(a.clone()) }
+        i += 1u64
+    }
+    found
+}
+
+priv const EVERY_FRAME: i64 = 33
+
+priv fn window_loop(mut f: Front, mut desk: vamptap.desk.Desk, mut h: Hands, mut plan: Option<Plan>) -> u8 needs { vamptap.desk.DeskSys, ui.WindowHost, ui.desktop.Host, audio.Host, IconHost, vamptap.menu_bar.MenuHost, vamptap.opened.Finder, vamptap.native.Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let r = if h.dry { ui.app.Runner.open_headless<u32, Event>(if h.twice { .Retina2x } else { .Scale1x }) } else { ui.app.Runner.open<u32, Event>() }
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    if !h.dry { vamptap.opened.watch() }
+    let bar = vamptap.menu_bar.Bar.new()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    f.settle()
+    while !r.should_exit() && !f.over {
+        // The menu bar, and files from the Finder.
+        if !h.dry {
+            let did = false
+            if f.question is .None { while bar.taken() is .Some(run) { let win = f.ahead; f.hear(.Run { win, run }); did = true } }
+            let paths: Vec<str> = []
+            while vamptap.opened.next() is .Some(p) { paths.push(p) }
+            if paths.len() > 0u64 { f.take_files(paths, vamptap.opened.dropped()); did = true }
+            if did { r.invalidate_all() }
+        }
+        f.now_ns = std.perf.now_ns()
+        let again = f.pass()
+        // Without a screen nothing changes by itself, so that a picture is always the same.
+        if f.app.clock(if h.dry && !f.app.flies() { 0u64 } else { f.now_ns }) { again = true }
+        if !h.dry && std.os.target() is .MacOs && f.follow_system(vamptap.native.system_dark()) { again = true }
+        if again { r.invalidate_all() }
+        h.restless = h.look_where(r, mut f, false)
+        if h.speaker is .Some(_) { f.heard = audio.done() }
+        carry_out(mut r, mut f, mut desk, mut h)
+        if h.dry && opened { if plan is .Some(_) { if play(mut r, mut f, mut desk, mut h, mut plan) { f.over = true } } }
+        clean = false
+        declare(mut r, f, desk, h)
+        r.reconcile_windows()
+        if !h.dry { h.put_back(r, f) }
+        if !opened {
+            if !r.is_open(0u32) {
+                clean = true
+                std.sys.Stdio.eprintln("vamptap: no window could be opened here. vamptap -r FILE prints a capture instead.")
+                return 2u8
+            }
+            opened = true
+            if !h.dry {
+                show_icon()
+                // Now that NSApp exists, install effectiveAppearance KVO before the first idle wait.
+                if std.os.target() is .MacOs && f.follow_system(vamptap.native.system_dark()) { r.invalidate_all() }
+            }
+        }
+        h.unhide(mut r)
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; h.last_look(r, mut f, mut desk); return 0u8 }
+                    let quit = r.maybe_queue_quit()
+                    if !(quit is .Done) { pump = move quit; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let win = r.slot_id(slot)
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        let size = lw.session.scene.draft.vp()
+                        if win == 0u32 { f.app.sized(size.w, size.h); f.settle_view() } else { f.window_sized(win, size.w, size.h) }
+                        f.draw(win, mut lw.session.scene.draft)
+                        if win == 0u32 { let _ = lw.sh.set_cursor(f.app.cursor) }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    let from = if slot is .Some(k) { r.slot_id(k) } else { 0xFFFFFFFFu32 }
+                    let all = msg is .Bell
+                    if msg is .Shut { let _ = h.look_where(r, mut f, true) }
+                    let was = f.looks()
+                    if all { while desk.hear() is .Some(t) { h.heard(t); f.told(move t) }; f.settle() } else { f.hear(move msg) }
+                    let want_full = f.app.want_full
+                    if want_full { f.app.want_full = false; f.app.full = !f.app.full; if from == 0u32 { sink.fullscreen() } }
+                    pump = r.end_on_any(slot, move sink)
+                    if want_full && from != 0u32 {
+                        if r.find_slot(0u32) is .Some(ms) { let fs = r.begin_on(ms); fs.fullscreen(); r.end_on(ms, move fs) }
+                    }
+                    if all { r.invalidate_all() } else if from != 0u32 || was != f.looks() { if slot is .Some(k) { r.invalidate_others(k) } else { r.invalidate_all() } }
+                    carry_out(mut r, mut f, mut desk, mut h)
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+        h.give_focus(mut r, mut f)
+        if !h.dry { bar.show(f.facts, f.live) }
+    }
+    h.last_look(r, mut f, mut desk)
+    0u8
+}
+
+/// Says which windows there are.
+priv fn declare(mut r: ui.app.Runner<u32, Event>, f: Front, desk: vamptap.desk.Desk, h: Hands) {
+    let theme: ui.tokens.Theme = if f.app.look.dark { .Dark } else { .Light }
+    r.sh.clear()
+    r.sh.window_with(0u32, f.app.title(), ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(h.w, h.h), min: .Some(ui.app.Size.new(820.0, 520.0)), close: .Ask }
+        theme, capacity: 1024u64
+    })
+    r.sh.on_close(.Shut { id: 0u32 })
+    for w in f.wins.list {
+        r.sh.window_with(w.id, if w.title.len() > 0u64 { w.title.clone() } else { "Vampire Tap" }, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(w.w, w.h), min: .Some(ui.app.Size.new(360.0, 200.0)), visible: !h.hides(w.id) }
+            theme, capacity: 512u64
+        })
+        r.sh.on_close(.Shut { id: w.id })
+    }
+    if !h.dry { r.sh.fd(desk.bell(), .Bell) }
+    if f.wins.wants_ticks() || h.speaker is .Some(_) { r.sh.every("tick", std.time.millis(EVERY_FRAME), .Tick) }
+    if f.app.flies() { r.sh.every("bat", std.time.millis(EVERY_FRAME), .Wake) }
+    if !h.dry && f.app.has_tips() { r.sh.every("tip", std.time.millis(1000), .Wake) }
+    if h.restless { r.sh.every("place", std.time.millis(1000), .Wake) }
+    if f.said.len() > 0u64 { r.sh.every("said", std.time.millis(500), .Wake) }
+    if h.focus.len() > 0u64 { r.sh.every("focus", std.time.millis(1), .Wake) }
+}
+

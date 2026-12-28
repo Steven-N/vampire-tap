@@ -1,0 +1,678 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Pure-Blood Linux AF_PACKET backend for libpcap-1.10.1 (`pcap_create_interface`,
+// `pcap_platform_finddevs`, and `pcap_t` operation callbacks).
+//
+// Dispatched via reserved function slots `ws.at.libpcap_1_10_1_pcap_bpf_fn + 100..112`
+// only when `std.os.linux()` is true, leaving macOS BPF paths 100% untouched and
+// avoiding any change to `share/vamptap/image.bin.gz`.
+
+namespace rt
+
+// ---------------------------------------------------------------------------
+// libpcap status codes, flags, and pcap_t layout constants
+// ---------------------------------------------------------------------------
+
+priv const PCAP_WARNING_PROMISC_NOTSUP: i32 = 2i32
+priv const PCAP_ERROR: i32 = -1i32
+priv const PCAP_ERROR_BREAK: i32 = -2i32
+priv const PCAP_ERROR_NO_SUCH_DEVICE: i32 = -5i32
+priv const PCAP_ERROR_RFMON_NOTSUP: i32 = -6i32
+priv const PCAP_ERROR_PERM_DENIED: i32 = -8i32
+priv const PCAP_ERROR_IFACE_NOT_UP: i32 = -9i32
+priv const PCAP_ERROR_PROMISC_PERM_DENIED: i32 = -11i32
+
+priv const PCAP_MAXIMUM_SNAPLEN: i32 = 262144i32
+priv const PCAP_D_INOUT: u32 = 0u32
+priv const PCAP_D_IN: u32 = 1u32
+priv const PCAP_D_OUT: u32 = 2u32
+
+priv const PCAP_IF_LOOPBACK: u32 = 1u32
+priv const PCAP_IF_UP: u32 = 2u32
+priv const PCAP_IF_RUNNING: u32 = 4u32
+priv const PCAP_IF_CONNECTION_STATUS_CONNECTED: u32 = 16u32
+priv const PCAP_IF_CONNECTION_STATUS_DISCONNECTED: u32 = 32u32
+priv const PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE: u32 = 48u32
+
+priv const ENODEV_CODE: i32 = 19i32
+priv const ENETDOWN_CODE: i32 = 50i32
+priv const EOPNOTSUPP_CODE: i32 = 102i32
+
+// Function-table slots in `ws.libpcap_1_10_1_pcap_bpf.dispatch` (base + 100..112).
+priv const LINUX_FN_BASE: u32 = ws.at.libpcap_1_10_1_pcap_bpf_fn + 100u32
+priv const FN_LINUX_ACTIVATE: u32 = LINUX_FN_BASE + 0u32
+priv const FN_LINUX_CAN_SET_RFMON: u32 = LINUX_FN_BASE + 1u32
+priv const FN_LINUX_CAN_BE_BOUND: u32 = LINUX_FN_BASE + 2u32
+priv const FN_LINUX_GET_IF_FLAGS: u32 = LINUX_FN_BASE + 3u32
+priv const FN_LINUX_READ: u32 = LINUX_FN_BASE + 4u32
+priv const FN_LINUX_INJECT: u32 = LINUX_FN_BASE + 5u32
+priv const FN_LINUX_SETFILTER: u32 = LINUX_FN_BASE + 6u32
+priv const FN_LINUX_SETDIRECTION: u32 = LINUX_FN_BASE + 7u32
+priv const FN_LINUX_SET_DATALINK: u32 = LINUX_FN_BASE + 8u32
+priv const FN_LINUX_GETNONBLOCK: u32 = LINUX_FN_BASE + 9u32
+priv const FN_LINUX_SETNONBLOCK: u32 = LINUX_FN_BASE + 10u32
+priv const FN_LINUX_STATS: u32 = LINUX_FN_BASE + 11u32
+priv const FN_LINUX_CLEANUP: u32 = LINUX_FN_BASE + 12u32
+
+// `pcap_t` offsets (32-bit translated layout, 512-byte header + 64-byte `pcap_linux` private).
+priv const PCAP_T_SIZE: u32 = 512u32
+priv const PCAP_LINUX_PRIV_SIZE: u32 = 64u32
+priv const PCAP_TOTAL_SIZE: u32 = PCAP_T_SIZE + PCAP_LINUX_PRIV_SIZE
+
+// Private `pcap_linux` struct offsets (from `p->priv` at `c.u32(p + 32)`).
+priv const PL_IFINDEX: u32 = 0u32
+priv const PL_COOKED: u32 = 4u32
+priv const PL_FILTER_KERNEL: u32 = 8u32
+priv const PL_PROMISC_ADDED: u32 = 12u32
+priv const PL_DIRECTION: u32 = 16u32
+priv const PL_PACKETS_READ: u32 = 20u32
+priv const PL_STAT_RECV: u32 = 24u32
+priv const PL_STAT_DROP: u32 = 28u32
+priv const PL_STAT_IFDROP: u32 = 32u32
+priv const PL_NONBLOCK: u32 = 36u32
+priv const PL_IS_LOOPBACK: u32 = 40u32
+priv const PL_DLT_ORIG: u32 = 44u32
+
+/// Maximum packets delivered per unbounded (`cnt <= 0`) `pcap_dispatch` batch so `dumpcap`
+/// can promptly re-check autostop duration/packet limits and signals.
+priv const LINUX_DISPATCH_BATCH: i32 = 64i32
+
+@overflow(wrap)
+priv fn write_errbuf(mut c: Cx, errbuf: u32, msg: str) {
+    if errbuf == 0u32 { return }
+    let b = std.bytes.of_str(msg)
+    let n = std.num.min(b.len(), 255u64)
+    put_bytes(mut c, errbuf, b[0u64..n])
+    c.set_u8(errbuf + n.to_u32(), 0u8)
+}
+
+@overflow(wrap)
+priv fn err_text(mut c: Cx, code: i32) -> str { str_at(c, c.strerror(code)) }
+
+// ---------------------------------------------------------------------------
+// Entry hooks called from `ws.libpcap_1_10_1_pcap_bpf` on Linux
+// ---------------------------------------------------------------------------
+
+/// Linux replacement for `pcap_create_interface`: allocates `pcap_t` + `pcap_linux` private state
+/// and wires `activate_op` / `can_set_rfmon_op` to the `AF_PACKET` backend.
+@overflow(wrap)
+pub fn Cx.linux_pcap_create_interface(mut c: Cx, device: u32, ebuf: u32) -> u32 needs { World } fails { Thrown } {
+    let _ = device
+    let p = c.pcap_create_common(ebuf, PCAP_TOTAL_SIZE, PCAP_T_SIZE)?
+    if p == 0u32 { return 0u32 }
+    c.set_u32(p + 456u32, FN_LINUX_ACTIVATE)
+    c.set_u32(p + 460u32, FN_LINUX_CAN_SET_RFMON)
+    p
+}
+
+/// Linux replacement for `pcap_platform_finddevs`: enumerates interfaces via `getifaddrs`
+/// and appends the standard Linux `"any"` pseudo-device.
+@overflow(wrap)
+pub fn Cx.linux_pcap_platform_finddevs(mut c: Cx, devlistp: u32, errbuf: u32) -> i32 needs { World } fails { Thrown } {
+    if c.pcap_findalldevs_interfaces(devlistp, errbuf, FN_LINUX_CAN_BE_BOUND, FN_LINUX_GET_IF_FLAGS)? == -1i32 {
+        return -1i32
+    }
+    let any_name = new_text(mut c, b"any")
+    let any_descr = new_text(mut c, b"Pseudo-device that captures on all interfaces")
+    if any_name == 0u32 || any_descr == 0u32 {
+        if any_name != 0u32 { c.free(any_name) }
+        if any_descr != 0u32 { c.free(any_descr) }
+        write_errbuf(mut c, errbuf, "malloc: out of memory")
+        return -1i32
+    }
+    let flags = PCAP_IF_UP | PCAP_IF_RUNNING | PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE
+    let dev = c.add_dev(devlistp, any_name, flags, any_descr, errbuf)?
+    c.free(any_name)
+    c.free(any_descr)
+    if dev == 0u32 { return -1i32 }
+    0i32
+}
+
+/// Dispatches reserved Linux `AF_PACKET` function IDs (`k = 0..12`, mapped from `F + 100..112`).
+@overflow(wrap)
+pub fn Cx.linux_pcap_dispatch(mut c: Cx, k: u32, a: [u64]) -> u64 needs { World } fails { Thrown } {
+    match k {
+        0u32 => linux_activate(mut c, arg(a, 0u64).to_u32())?.to_u64()
+        1u32 => linux_can_set_rfmon(mut c, arg(a, 0u64).to_u32()).to_u64()
+        2u32 => linux_can_be_bound(mut c, arg(a, 0u64).to_u32()).to_u64()
+        3u32 => linux_get_if_flags(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32(), arg(a, 2u64).to_u32()).to_u64()
+        4u32 => linux_read(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32(), arg(a, 2u64).to_u32(), arg(a, 3u64).to_u32())?.to_u64()
+        5u32 => linux_inject(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32(), arg(a, 2u64).to_i32()).to_u64()
+        6u32 => linux_setfilter(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32())?.to_u64()
+        7u32 => linux_setdirection(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32()).to_u64()
+        8u32 => linux_set_datalink(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32()).to_u64()
+        9u32 => linux_getnonblock(mut c, arg(a, 0u64).to_u32())?.to_u64()
+        10u32 => linux_setnonblock(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_i32())?.to_u64()
+        11u32 => linux_stats(mut c, arg(a, 0u64).to_u32(), arg(a, 1u64).to_u32()).to_u64()
+        12u32 => { linux_cleanup(mut c, arg(a, 0u64).to_u32())?; 0u64 }
+        _ => c.bad_call()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interface enumeration helpers
+// ---------------------------------------------------------------------------
+
+priv fn linux_can_set_rfmon(mut c: Cx, p: u32) -> i32 {
+    let _ = (c.brk, p)
+    0i32
+}
+
+priv fn linux_can_be_bound(mut c: Cx, name: u32) -> i32 {
+    if name == 0u32 { return 0i32 }
+    let s = text(c, name)
+    if s.len() == 0u64 || s.len() >= 16u64 { return 0i32 }
+    1i32
+}
+
+@overflow(wrap)
+priv fn linux_get_if_flags(mut c: Cx, name: u32, flags_ptr: u32, errbuf: u32) -> i32 {
+    let _ = (name, errbuf)
+    let f = c.u32(flags_ptr)
+    let status = if (f & PCAP_IF_LOOPBACK) != 0u32 {
+        PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE
+    } else if (f & PCAP_IF_RUNNING) != 0u32 {
+        PCAP_IF_CONNECTION_STATUS_CONNECTED
+    } else if (f & PCAP_IF_UP) != 0u32 {
+        PCAP_IF_CONNECTION_STATUS_DISCONNECTED
+    } else {
+        PCAP_IF_CONNECTION_STATUS_NOT_APPLICABLE
+    }
+    c.set_u32(flags_ptr, f | status)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Activation (AF_PACKET open, SIOCGIFINDEX/SIOCGIFHWADDR, bind, promisc, rcvbuf)
+// ---------------------------------------------------------------------------
+
+priv fn map_socket_open_error(mut c: Cx, errbuf: u32, errnum: i32) -> i32 {
+    if errnum == EPERM || errnum == EACCES {
+        write_errbuf(mut c, errbuf, "socket: ${err_text(mut c, errnum)} (grant cap_net_raw,cap_net_admin=eip to vamptap-dumpcap or run as root)")
+        return PCAP_ERROR_PERM_DENIED
+    }
+    write_errbuf(mut c, errbuf, "socket(AF_PACKET): ${err_text(mut c, errnum)}")
+    PCAP_ERROR
+}
+
+@overflow(wrap)
+priv fn linux_activate(mut c: Cx, p: u32) -> i32 needs { World } fails { Thrown } {
+    let errbuf = p + 148u32
+    let pl = c.u32(p + 32u32)
+    let dev_ptr = c.u32(p + 84u32)
+    if dev_ptr == 0u32 {
+        write_errbuf(mut c, errbuf, "No capture device specified")
+        return PCAP_ERROR_NO_SUCH_DEVICE
+    }
+    let dev_name = str_at(c, dev_ptr)
+    if c.i32(p + 100u32) != 0i32 {
+        write_errbuf(mut c, errbuf, "$dev_name: Monitor mode is not supported on this device")
+        return PCAP_ERROR_RFMON_NOTSUP
+    }
+
+    // Clamp snapshot length to libpcap's valid range.
+    if c.i32(p + 60u32) <= 0i32 || c.i32(p + 60u32) > PCAP_MAXIMUM_SNAPLEN {
+        c.set_i32(p + 60u32, PCAP_MAXIMUM_SNAPLEN)
+    }
+    let snaplen = c.i32(p + 60u32).to_u32()
+
+    let is_any = dev_name == "any"
+    let cooked = is_any
+    let ifindex: i32 = 0i32
+    let dlt: i32 = LINUX_DLT_LINUX_SLL
+    let is_loopback: i32 = 0i32
+
+    let fd = linux_open_packet_socket(cooked)
+    if fd < 0i32 {
+        return map_socket_open_error(mut c, errbuf, 0i32 - fd)
+    }
+
+    if !is_any {
+        let name_bytes = std.bytes.of_str(dev_name)
+        let idx = linux_if_index(fd, name_bytes)
+        if idx <= 0i32 {
+            let errnum = if idx < 0i32 { 0i32 - idx } else { ENODEV_CODE }
+            let _ = Os.close(fd)
+            if errnum == ENODEV_CODE || errnum == ENXIO || errnum == EINVAL {
+                write_errbuf(mut c, errbuf, "$dev_name: No such device exists")
+                return PCAP_ERROR_NO_SUCH_DEVICE
+            }
+            write_errbuf(mut c, errbuf, "SIOCGIFINDEX($dev_name): ${err_text(mut c, errnum)}")
+            return PCAP_ERROR
+        }
+        ifindex = idx
+
+        let hw = linux_if_hwaddr_type(fd, name_bytes)
+        if hw < 0i32 {
+            let errnum = 0i32 - hw
+            let _ = Os.close(fd)
+            if errnum == ENODEV_CODE || errnum == ENXIO {
+                write_errbuf(mut c, errbuf, "$dev_name: No such device exists")
+                return PCAP_ERROR_NO_SUCH_DEVICE
+            }
+            write_errbuf(mut c, errbuf, "SIOCGIFHWADDR($dev_name): ${err_text(mut c, errnum)}")
+            return PCAP_ERROR
+        }
+        let arphrd = hw.to_u16()
+        is_loopback = if arphrd == LINUX_ARPHRD_LOOPBACK { 1i32 } else { 0i32 }
+        let mapped = map_arphrd_to_dlt(arphrd)
+        dlt = mapped.0
+        cooked = mapped.1
+        if cooked {
+            // Re-open as SOCK_DGRAM for cooked DLT_LINUX_SLL framing.
+            let _ = Os.close(fd)
+            fd = linux_open_packet_socket(true)
+            if fd < 0i32 {
+                return map_socket_open_error(mut c, errbuf, 0i32 - fd)
+            }
+        }
+    }
+
+    let br = linux_bind_packet(fd, LINUX_ETH_P_ALL, ifindex)
+    if br < 0i32 {
+        let errnum = 0i32 - br
+        let _ = Os.close(fd)
+        if errnum == ENODEV_CODE || errnum == ENXIO {
+            write_errbuf(mut c, errbuf, "$dev_name: No such device exists")
+            return PCAP_ERROR_NO_SUCH_DEVICE
+        }
+        if errnum == ENETDOWN_CODE {
+            write_errbuf(mut c, errbuf, "$dev_name: That device is not up")
+            return PCAP_ERROR_IFACE_NOT_UP
+        }
+        if errnum == EPERM || errnum == EACCES {
+            write_errbuf(mut c, errbuf, "bind($dev_name): ${err_text(mut c, errnum)}")
+            return PCAP_ERROR_PERM_DENIED
+        }
+        write_errbuf(mut c, errbuf, "bind($dev_name): ${err_text(mut c, errnum)}")
+        return PCAP_ERROR
+    }
+
+    let status: i32 = 0i32
+    let promisc_added: i32 = 0i32
+    if c.i32(p + 96u32) != 0i32 {
+        if is_any {
+            write_errbuf(mut c, errbuf, "Promiscuous mode is not supported on the \"any\" device")
+            status = PCAP_WARNING_PROMISC_NOTSUP
+        } else if ifindex > 0i32 {
+            let pr = linux_set_promisc(fd, ifindex, true)
+            if pr == 0i32 {
+                promisc_added = 1i32
+            } else {
+                let errnum = 0i32 - pr
+                if errnum == EPERM || errnum == EACCES {
+                    let _ = Os.close(fd)
+                    write_errbuf(mut c, errbuf, "PACKET_ADD_MEMBERSHIP($dev_name): ${err_text(mut c, errnum)}")
+                    return PCAP_ERROR_PROMISC_PERM_DENIED
+                }
+                write_errbuf(mut c, errbuf, "PACKET_ADD_MEMBERSHIP($dev_name): ${err_text(mut c, errnum)}")
+                status = PCAP_WARNING_PROMISC_NOTSUP
+            }
+        }
+    }
+
+    let req_buf = c.u32(p + 92u32)
+    if req_buf > 0u32 {
+        let clamped = std.num.min(req_buf, 0x7fffffffu32).to_i32()
+        let _ = linux_set_rcvbuf(fd, clamped)
+    }
+
+    let bufsize = std.num.max(snaplen + 64u32, 2048u32)
+    let buf = c.malloc(bufsize)
+    if buf == 0u32 {
+        if promisc_added != 0i32 { let _ = linux_set_promisc(fd, ifindex, false) }
+        let _ = Os.close(fd)
+        write_errbuf(mut c, errbuf, "malloc: out of memory")
+        return PCAP_ERROR
+    }
+
+    c.set_i32(p + 8u32, fd)
+    c.set_i32(p + 132u32, fd)
+    c.set_u32(p + 12u32, bufsize)
+    c.set_u32(p + 16u32, buf)
+    c.set_u32(p + 44u32, 0u32)
+    c.set_i32(p + 64u32, dlt)
+
+    let dlts = c.malloc(4u32)
+    if dlts != 0u32 {
+        c.set_i32(dlts, dlt)
+        c.set_i32(p + 408u32, 1i32)
+        c.set_u32(p + 412u32, dlts)
+    }
+
+    c.set_i32(pl + PL_IFINDEX, ifindex)
+    c.set_i32(pl + PL_COOKED, if cooked { 1i32 } else { 0i32 })
+    c.set_i32(pl + PL_FILTER_KERNEL, 0i32)
+    c.set_i32(pl + PL_PROMISC_ADDED, promisc_added)
+    c.set_u32(pl + PL_DIRECTION, PCAP_D_INOUT)
+    c.set_u32(pl + PL_PACKETS_READ, 0u32)
+    c.set_u32(pl + PL_STAT_RECV, 0u32)
+    c.set_u32(pl + PL_STAT_DROP, 0u32)
+    c.set_u32(pl + PL_STAT_IFDROP, 0u32)
+    c.set_i32(pl + PL_NONBLOCK, 0i32)
+    c.set_i32(pl + PL_IS_LOOPBACK, is_loopback)
+    c.set_i32(pl + PL_DLT_ORIG, dlt)
+
+    c.set_u32(p, FN_LINUX_READ)
+    c.set_u32(p + 464u32, FN_LINUX_INJECT)
+    c.set_u32(p + 472u32, FN_LINUX_SETFILTER)
+    c.set_u32(p + 476u32, FN_LINUX_SETDIRECTION)
+    c.set_u32(p + 480u32, FN_LINUX_SET_DATALINK)
+    c.set_u32(p + 484u32, FN_LINUX_GETNONBLOCK)
+    c.set_u32(p + 488u32, FN_LINUX_SETNONBLOCK)
+    c.set_u32(p + 492u32, FN_LINUX_STATS)
+    c.set_u32(p + 504u32, FN_LINUX_CLEANUP)
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Kernel BPF filter attachment (SO_ATTACH_FILTER + userland fcode copy)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn linux_setfilter(mut c: Cx, p: u32, fp_: u32) -> i32 needs { World } fails { Thrown } {
+    let errbuf = p + 148u32
+    let pl = c.u32(p + 32u32)
+    let fd = c.i32(p + 8u32)
+    if fp_ == 0u32 {
+        write_errbuf(mut c, errbuf, "Null BPF filter program")
+        return -1i32
+    }
+    // Validate and store a copy in p->fcode (always freed by pcap_cleanup_live_common).
+    if c.install_bpf_program(p, fp_)? < 0i32 {
+        return -1i32
+    }
+
+    let cooked = c.i32(pl + PL_COOKED) != 0i32
+    if cooked {
+        // On SOCK_DGRAM ("any" / DLT_LINUX_SLL), translated libpcap compiles offsets against the
+        // 16-byte SLL header prepended in userland, whereas the Linux kernel filter sees the
+        // network header at offset 0. Detach any kernel filter and filter accurately in userland.
+        let _ = linux_detach_bpf(fd)
+        c.set_i32(pl + PL_FILTER_KERNEL, 0i32)
+        return 0i32
+    }
+
+    let bf_len = c.u32(fp_)
+    let bf_insns = c.u32(fp_ + 4u32)
+    match translate_bpf_program_insns(c, bf_len, bf_insns) {
+        .Some(insns) => {
+            let r = linux_attach_bpf(fd, insns.view_of())
+            if r == 0i32 {
+                c.set_i32(pl + PL_FILTER_KERNEL, 1i32)
+                return 0i32
+            }
+            let errnum = 0i32 - r
+            if errnum != EINVAL && errnum != EOPNOTSUPP_CODE && errnum != ENOSYS {
+                write_errbuf(mut c, errbuf, "SO_ATTACH_FILTER: ${err_text(mut c, errnum)}")
+                return -1i32
+            }
+            // Kernel rejected filter (e.g. too long / backward jump): fall back to userland p->fcode.
+            let _ = linux_detach_bpf(fd)
+            c.set_i32(pl + PL_FILTER_KERNEL, 0i32)
+            0i32
+        }
+        .None => {
+            let _ = linux_detach_bpf(fd)
+            c.set_i32(pl + PL_FILTER_KERNEL, 0i32)
+            0i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packet read loop (poll with timeout + MSG_TRUNC recvfrom + SLL + BPF)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn linux_read(mut c: Cx, p: u32, cnt: i32, callback: u32, user: u32) -> i32 needs { World } fails { Thrown } {
+    if c.i32(p + 28u32) != 0i32 {
+        c.set_i32(p + 28u32, 0i32)
+        return PCAP_ERROR_BREAK
+    }
+
+    let fd = c.i32(p + 8u32)
+    let buf = c.u32(p + 16u32)
+    let bufsize = c.u32(p + 12u32)
+    let snaplen = c.i32(p + 60u32).to_u32()
+    let pl = c.u32(p + 32u32)
+    let errbuf = p + 148u32
+    if fd < 0i32 || buf == 0u32 || snaplen == 0u32 || bufsize < snaplen {
+        write_errbuf(mut c, errbuf, "Invalid Linux capture handle state")
+        return PCAP_ERROR
+    }
+
+    let cooked = c.i32(pl + PL_COOKED) != 0i32
+    let nonblock = c.i32(pl + PL_NONBLOCK) != 0i32
+    let direction = c.u32(pl + PL_DIRECTION)
+    let timeout_ms = c.i32(p + 88u32)
+    let nano = c.i32(p + 116u32) == 1i32
+    let max_pkts = if cnt > 0i32 { cnt } else { LINUX_DISPATCH_BATCH }
+
+    let has_deadline = !nonblock && timeout_ms > 0i32
+    let deadline_ns = if has_deadline { Os.ticks() + timeout_ms.to_i64() * 1000000i64 } else { 0i64 }
+
+    let fp = c.enter(32u32)?
+    let pkthdr = fp
+    let pfd = fp + 24u32
+    let from: Vec<u8> = []
+    let n: i32 = 0i32
+
+    while n < max_pkts {
+        if c.i32(p + 28u32) != 0i32 {
+            if n == 0i32 {
+                c.set_i32(p + 28u32, 0i32)
+                c.leave(fp)
+                return PCAP_ERROR_BREAK
+            }
+            break
+        }
+
+        // Wait for readability on the first packet of a blocking call.
+        if n == 0i32 && !nonblock {
+            let wait_ms: i32 = if has_deadline {
+                let left = deadline_ns - Os.ticks()
+                if left <= 0i64 { break }
+                std.num.min((left + 999999i64) / 1000000i64, 2147483647i64).to_i32()
+            } else {
+                -1i32
+            }
+            c.set_i32(pfd, fd)
+            c.set_u16(pfd + 4u32, 1u16)  // POLLIN
+            c.set_u16(pfd + 6u32, 0u16)
+            let pr = c.poll(pfd, 1u32, wait_ms)?
+            if pr < 0i32 {
+                if c.errno() == EINTR {
+                    if c.i32(p + 28u32) != 0i32 {
+                        c.set_i32(p + 28u32, 0i32)
+                        c.leave(fp)
+                        return PCAP_ERROR_BREAK
+                    }
+                    c.leave(fp)
+                    return 0i32
+                }
+                write_errbuf(mut c, errbuf, "poll: ${err_text(mut c, c.errno())}")
+                c.leave(fp)
+                return PCAP_ERROR
+            }
+            if pr == 0i32 {
+                // Read timeout expired with 0 packets.
+                c.leave(fp)
+                return 0i32
+            }
+            let revents = c.u16(pfd + 6u32)
+            if (revents & 0x20u16) != 0u16 {
+                write_errbuf(mut c, errbuf, "Capture descriptor closed")
+                c.leave(fp)
+                return PCAP_ERROR
+            }
+            if (revents & 0x08u16) != 0u16 && (revents & 0x01u16) == 0u16 {
+                let soerr: Vec<u8> = []
+                let _ = Os.option(fd, 0xffffi32, 0x1007i32, mut soerr)
+                let code = if soerr.len() >= 4u64 { soerr[0..4].load_i32_le(0u64) } else { ENETDOWN_CODE }
+                if code == ENETDOWN_CODE || code == ENXIO || code == ENODEV_CODE {
+                    write_errbuf(mut c, errbuf, "The interface went down")
+                } else {
+                    write_errbuf(mut c, errbuf, "Socket error: ${err_text(mut c, code)}")
+                }
+                c.leave(fp)
+                return PCAP_ERROR
+            }
+        }
+
+        // Drain one queued packet without blocking so batched packets return promptly.
+        let recv_off: u32 = if cooked { LINUX_SLL_HDR_LEN } else { 0u32 }
+        let recv_room: u32 = if snaplen > recv_off { snaplen - recv_off } else { 0u32 }
+        let dst = (buf + recv_off).to_u64()
+        let got = linux_recv_packet(fd, mut c.m[dst..dst + recv_room.to_u64()], LINUX_MSG_TRUNC | LINUX_MSG_DONTWAIT, mut from)
+        if got < 0i64 {
+            let errnum = (0i64 - got).to_i32()
+            if errnum == EAGAIN {
+                if n > 0i32 || nonblock { break }
+                if has_deadline && Os.ticks() >= deadline_ns { break }
+                continue
+            }
+            if errnum == EINTR {
+                if c.i32(p + 28u32) != 0i32 {
+                    if n == 0i32 {
+                        c.set_i32(p + 28u32, 0i32)
+                        c.leave(fp)
+                        return PCAP_ERROR_BREAK
+                    }
+                    break
+                }
+                continue
+            }
+            if errnum == ENETDOWN_CODE || errnum == ENXIO || errnum == ENODEV_CODE {
+                write_errbuf(mut c, errbuf, "The interface went down")
+            } else {
+                write_errbuf(mut c, errbuf, "recvfrom: ${err_text(mut c, errnum)}")
+            }
+            c.leave(fp)
+            return PCAP_ERROR
+        }
+
+        let sll = decode_sockaddr_ll(from.view_of()) ?? LinuxSockAddrLL {}
+        if direction == PCAP_D_IN && sll.pkttype == LINUX_PACKET_OUTGOING { continue }
+        if direction == PCAP_D_OUT && sll.pkttype != LINUX_PACKET_OUTGOING { continue }
+
+        let raw_wire = std.num.min(got.to_u64(), 0x7fffffffu64).to_u32()
+        let raw_cap = std.num.min(raw_wire, recv_room)
+        let caplen: u32 = raw_cap
+        let wirelen: u32 = raw_wire
+        if cooked {
+            let hdr = encode_linux_sll_header(sll)
+            put_bytes(mut c, buf, hdr[0..16])
+            caplen = std.num.min(LINUX_SLL_HDR_LEN + raw_cap, snaplen)
+            wirelen = LINUX_SLL_HDR_LEN + raw_wire
+        }
+
+        // Apply userland BPF filter when configured (mandatory on cooked DLT_LINUX_SLL and also
+        // prevents any pre-filter packets buffered between bind() and SO_ATTACH_FILTER from leaking).
+        let fcode = c.u32(p + 144u32)
+        if fcode != 0u32 {
+            let fret = c.pcap_filter(fcode, buf, wirelen, caplen)?
+            if fret == 0u32 { continue }
+            if fret < caplen { caplen = fret }
+        }
+
+        let (ts_sec, ts_sub) = linux_socket_timestamp(fd, nano)
+        c.set_i64(pkthdr, ts_sec)
+        c.set_i32(pkthdr + 8u32, ts_sub)
+        c.set_i32(pkthdr + 12u32, 0i32)
+        c.set_u32(pkthdr + 16u32, caplen)
+        c.set_u32(pkthdr + 20u32, wirelen)
+
+        c.set_u32(pl + PL_PACKETS_READ, c.u32(pl + PL_PACKETS_READ) + 1u32)
+        let _ = c.call(callback, [user.to_u64(), pkthdr.to_u64(), buf.to_u64()])?
+        n += 1i32
+    }
+
+    c.leave(fp)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Inject, direction, datalink, nonblock, stats, cleanup
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn linux_inject(mut c: Cx, p: u32, buf: u32, size: i32) -> i32 needs { Os } {
+    let pl = c.u32(p + 32u32)
+    let errbuf = p + 148u32
+    if c.i32(pl + PL_COOKED) != 0i32 {
+        write_errbuf(mut c, errbuf, "Sending packets isn't supported on cooked/\"any\" devices")
+        return PCAP_ERROR
+    }
+    let ret = c.write(c.i32(p + 8u32), buf, size.to_u32())
+    if ret < 0i32 {
+        write_errbuf(mut c, errbuf, "send: ${err_text(mut c, c.errno())}")
+        return PCAP_ERROR
+    }
+    ret
+}
+
+@overflow(wrap)
+priv fn linux_setdirection(mut c: Cx, p: u32, d: u32) -> i32 {
+    let pl = c.u32(p + 32u32)
+    c.set_u32(pl + PL_DIRECTION, d)
+    0i32
+}
+
+@overflow(wrap)
+priv fn linux_set_datalink(mut c: Cx, p: u32, dlt: i32) -> i32 {
+    if c.i32(p + 64u32) == dlt { return 0i32 }
+    write_errbuf(mut c, p + 148u32, "Cannot set DLT $dlt on this Linux device")
+    -1i32
+}
+
+@overflow(wrap)
+priv fn linux_getnonblock(mut c: Cx, p: u32) -> i32 needs { World } fails { Thrown } {
+    c.pcap_getnonblock_fd(p)?
+}
+
+@overflow(wrap)
+priv fn linux_setnonblock(mut c: Cx, p: u32, nonblock: i32) -> i32 needs { World } fails { Thrown } {
+    let r = c.pcap_setnonblock_fd(p, nonblock)?
+    if r == 0i32 {
+        let pl = c.u32(p + 32u32)
+        c.set_i32(pl + PL_NONBLOCK, if nonblock != 0i32 { 1i32 } else { 0i32 })
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn linux_stats(mut c: Cx, p: u32, ps: u32) -> i32 needs { Os } {
+    let pl = c.u32(p + 32u32)
+    let fd = c.i32(p + 8u32)
+    let errbuf = p + 148u32
+    let pkts: u32 = 0u32
+    let drops: u32 = 0u32
+    let r = linux_packet_stats(fd, mut pkts, mut drops)
+    if r < 0i32 {
+        write_errbuf(mut c, errbuf, "getsockopt(PACKET_STATISTICS): ${err_text(mut c, 0i32 - r)}")
+        return PCAP_ERROR
+    }
+    // Linux PACKET_STATISTICS resets kernel counters on every getsockopt; accumulate for libpcap.
+    let total_recv = c.u32(pl + PL_STAT_RECV) + pkts
+    let total_drop = c.u32(pl + PL_STAT_DROP) + drops
+    c.set_u32(pl + PL_STAT_RECV, total_recv)
+    c.set_u32(pl + PL_STAT_DROP, total_drop)
+    c.set_u32(ps, total_recv)
+    c.set_u32(ps + 4u32, total_drop)
+    c.set_u32(ps + 8u32, c.u32(pl + PL_STAT_IFDROP))
+    0i32
+}
+
+@overflow(wrap)
+priv fn linux_cleanup(mut c: Cx, p: u32) needs { World } fails { Thrown } {
+    let pl = c.u32(p + 32u32)
+    let fd = c.i32(p + 8u32)
+    if fd >= 0i32 && pl != 0u32 && c.i32(pl + PL_PROMISC_ADDED) != 0i32 {
+        let ifindex = c.i32(pl + PL_IFINDEX)
+        if ifindex > 0i32 { let _ = linux_set_promisc(fd, ifindex, false) }
+        c.set_i32(pl + PL_PROMISC_ADDED, 0i32)
+    }
+    c.pcap_cleanup_live_common(p)?
+}

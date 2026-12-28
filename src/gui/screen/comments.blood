@@ -1,0 +1,388 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Comments on packets and files, and decryption secrets. Ledger: D-EDIT-01 to 07. Made of: Pad, Table.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// `about` says what the window is for:
+//
+//     packet      a new comment for all packets selected
+//     packet,N    comment N of the packet selected, from 0
+//     file        the comments of the capture, for each of its sections
+//     tls, esp    puts the keys in use into the file, at once
+//
+// Follows Wireshark's ui/qt/packet_comment_dialog.cpp, capture_comment_dialog.cpp and wireshark_main_window_slots.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.comments
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "PacketCommentDialog"
+
+@derive(Eq)
+priv enum What { New, One { n: u64 }, File, Keys { name: str } }
+
+/// A comment of the capture.
+priv struct Said { section: u64, text: str }
+
+pub struct State {
+    what: What
+    /// The packets it is about, as they were selected when the window opened.
+    frames: Vec<u32>
+    pad: vamptap.lines.Pad
+    /// What the text was at first.
+    was: str = ""
+    came: bool = false
+    /// Answers still to come before the window closes.
+    waits: u64 = 0u64
+    trouble: str = ""
+    /// How many keys went into the file.
+    keys: Option<u64> = .None
+    // The comments of the capture, in the order of its sections, and as they were.
+    said: Vec<Said> = []
+    old: Vec<Said> = []
+    sections: u64 = 0u64
+    at: u64 = 0u64
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+}
+
+pub enum Act {
+    Pad { act: vamptap.lines.Act }
+    Table { act: vamptap.table.Act }
+    Foot { id: str }
+    Save
+}
+
+/// How wide the list of comments is, when there is more than one.
+priv const LIST_W: f32 = 270.0
+/// Above and below the text.
+priv const GAP: f32 = 12.0
+/// More does not fit into an option of pcapng.
+priv const MOST: u64 = 65535u64
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let what: What = match about {
+        "file" => .File
+        "tls" => .Keys { name: "TLS" }
+        "esp" => .Keys { name: "ESP" }
+        _ => if about.starts_with("packet,") { .One { n: std.num.parse_u64(about[7u64..about.len()]) ?? 0u64 } } else { .New }
+    }
+    let frames: Vec<u32> = here.picked.clone()
+    if frames.len() == 0u64 && here.frame > 0u32 { frames.push(here.frame) }
+    let t = vamptap.table.Table.new()
+    t.wide = "comment"
+    t.shows_word = false
+    t.many = false
+    let s = State { what: what.clone(), frames: frames.clone(), pad: vamptap.lines.Pad.new(), sheet: vamptap.data.Sheet.new([]), table: move t }
+    s.came = what == .New
+    s.fit(here)
+    let of = if frames.len() == 1u64 { "Packet ${vamptap.commas(frames[0u64].to_u64())}" } else { "${vamptap.commas(frames.len())} packets" }
+    match what {
+        .New => vamptap.windows.Opened { state: move s, title: "Add Packet Comment", about: of, w: 600.0, h: 320.0, first: [.Focus { id: pad_id() }] }
+        .One { .. } => vamptap.windows.Opened { state: move s, title: "Edit Packet Comment", about: of, w: 600.0, h: 320.0, report: if frames.len() > 0u64 { "comments,${frames[0u64]}" } else { "" } }
+        .File => vamptap.windows.Opened { state: move s, title: "Edit Capture Comments", about: here.file.clone(), w: 760.0, h: 420.0, report: "comments,file" }
+        .Keys { name } => vamptap.windows.Opened { state: move s, title: "Inject $name Secrets", about: here.file.clone(), w: 560.0, h: 260.0
+            first: if here.file.len() > 0u64 { [.Ask { ask: .Do { win: here.win, verb: "secrets.add", keys: [], value: name } }] } else { [] } }
+    }
+}
+
+priv fn pad_id() -> ui.Id { vamptap.window.inside().child("in").child("well").child("text").child("pad") }
+
+/// Whether the list of comments shows.
+priv fn State.lists(s: State) -> bool { s.what == .File && (s.said.len() > 1u64 || s.sections > 1u64) }
+
+priv fn State.pad_size(s: State, here: vamptap.windows.Here) -> (f32, f32) {
+    let r = vamptap.window.room(here)
+    let left = if s.lists() { LIST_W } else { vamptap.window.SIDE }
+    (vamptap.fmax(r.w - left - vamptap.window.SIDE, 80.0), vamptap.fmax(r.h - GAP * 2.0, 40.0))
+}
+
+priv fn State.fit(mut s: State, here: vamptap.windows.Here) {
+    let (w, h) = s.pad_size(here)
+    s.pad.sized(w)
+    s.pad.shows = vamptap.max64(((h - 16.0) / vamptap.lines.LINE).to_f64().to_u64(), 1u64)
+    s.table.sized(LIST_W - vamptap.window.SIDE, h + GAP * 2.0)
+}
+
+/// What the list has room for.
+priv fn first_line(t: str) -> str {
+    let long = t.len()
+    let end = std.num.min(std.bytes.find(std.bytes.of_str(t), 0u64, long, b"\n"), long)
+    let n: u64 = 0u64
+    for i in 0u64..end { if t.is_char_boundary(i) { if n == 22u64 { end = i; break }; n = n + 1u64 } }
+    if end < long { "${t[0u64..end].trim()}…" } else { t.clone() }
+}
+
+/// The list anew, with the comment `at` selected.
+priv fn State.list(mut s: State) {
+    let many = s.sections > 1u64
+    let t = vamptap.data.Sheet.new([vamptap.data.Column { id: "section", title: "Section", unit: .Real { digits: 0u8 }, shown: many }, vamptap.data.Column { id: "comment", title: "Comment" }])
+    for k in 0u64..s.said.len() {
+        t.keys.push(k)
+        t.frame.push(0u32)
+        t.cells[0u64].num.push(s.said[k].section.to_f64() + 1.0)
+        t.cells[1u64].push_text(if s.said[k].text.trim().len() == 0u64 { "(empty)" } else { first_line(s.said[k].text) })
+    }
+    s.sheet = move t
+    s.table.fill(s.sheet)
+    if s.said.len() > 0u64 { s.table.select(s.sheet, s.at) }
+}
+
+/// Puts the comment `k` into the pad.
+priv fn State.turn(mut s: State, k: u64) {
+    s.at = vamptap.min64(k, s.said.len().saturating_sub(1u64))
+    s.pad.set(if s.at < s.said.len() { s.said[s.at].text.clone() } else { "" })
+}
+
+/// The comments of a section, without the empty ones.
+priv fn of_section(all: Vec<Said>, n: u64) -> Vec<str> { [x.text.clone() for x in all if x.section == n && x.text.trim().len() > 0u64] }
+
+priv fn joined(all: Vec<str>, between: str) -> str { let out = ""; for k in 0u64..all.len() { out = if k == 0u64 { all[k].clone() } else { "$out$between${all[k]}" } }; out }
+
+priv fn put_in(all: Vec<Said>, at: u64, x: Said) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for k in 0u64..all.len() + 1u64 {
+        if k == at { out.push(x.clone()) }
+        if k < all.len() { out.push(all[k].clone()) }
+    }
+    out
+}
+
+/// The sections whose comments are not what they were.
+priv fn State.changed(s: State) -> Vec<u64> { [n for n in 0u64..s.sections if of_section(s.said, n) != of_section(s.old, n)] }
+
+priv fn State.esp(s: State) -> bool { if s.what is .Keys { name } { name == "ESP" } else { false } }
+
+priv fn State.can_save(s: State) -> bool {
+    if s.waits > 0u64 || !s.came { return false }
+    match s.what {
+        .New => s.frames.len() > 0u64 && s.pad.text.len() > 0u64 && s.pad.text.len() <= MOST
+        .One { .. } => s.pad.text != s.was && s.pad.text.len() <= MOST
+        .File => s.changed().len() > 0u64 && s.pad.text.len() <= MOST
+        .Keys { .. } => false
+    }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let foot: vamptap.window.Foot = match s.what {
+        .Keys { name } => vamptap.window.Foot { facts: [], trouble: s.trouble.clone(), actions: if s.keys == .Some(0u64) { [vamptap.window.press("help", "How to Set Up $name Keys"), vamptap.window.main("done", "Close")] } else { [vamptap.window.main("done", "Close")] } }
+        .File => vamptap.window.Foot {
+            facts: if s.came { [match s.said.len() { 0u64 => "No comments", 1u64 => "1 comment", n => "${vamptap.commas(n)} comments" }, if s.sections > 1u64 { "${vamptap.commas(s.sections)} sections" } else { "" }] } else { [] }
+            trouble: s.told_long()
+            actions: [vamptap.window.press("add", "Add Comment", s.came && s.sections > 0u64), vamptap.window.press("drop", "Delete", s.said.len() > 0u64), vamptap.window.main("save", "Save Comments", s.can_save())]
+        }
+        _ => vamptap.window.Foot { facts: if s.what == .New && s.frames.len() > 1u64 { ["Goes to all ${vamptap.commas(s.frames.len())} packets selected"] } else { [] }, trouble: s.told_long()
+            actions: [vamptap.window.press("cancel", "Cancel"), vamptap.window.main("save", if s.what == .New { "Add Comment" } else if s.pad.text.len() == 0u64 { "Delete Comment" } else { "Save Comment" }, s.can_save())] }
+    }
+    let (w, h) = s.pad_size(here)
+    vamptap.window.page(mut v, here, foot, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        if s.what is .Keys { name } {
+            let (words, more) = match s.keys {
+                .None => (if here.file.len() == 0u64 { "No capture is open." } else if s.trouble.len() > 0u64 { "No secrets were added." } else { "Looking for $name secrets…" }, "")
+                .Some(0u64) => ("There are no available secrets used to decrypt $name traffic in the capture file.", "")
+                .Some(n) => (if n == 1u64 { "1 $name secret is in the capture now." } else { "${vamptap.commas(n)} $name secrets are in the capture now." }, "Save it as pcapng to keep them. Whoever has the file can then read the traffic.")
+            }
+            vamptap.window.empty(mut v, "keys", l, words, more)
+            return
+        }
+        if s.what == .File && s.came && s.said.len() == 0u64 {
+            vamptap.window.empty(mut v, "none", l, if here.file.len() == 0u64 { "No capture is open." } else { "This capture has no comments." })
+            return
+        }
+        if !s.came { vamptap.window.empty(mut v, "wait", l, if here.file.len() == 0u64 { "No capture is open." } else { "Reading…" }); return }
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Save)
+        v.row("in", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.lists() { v.col("list", ui.Box { w: .Fixed(LIST_W - vamptap.window.SIDE), h: .Fill, style: v.style(ui.Style { bg: .Some(l.bar) }) }) { mut v => vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) } }
+            v.stack("gap", ui.Box { w: .Fixed(vamptap.window.SIDE), h: .Fill }) { mut v => if s.lists() { vamptap.parts.fill(mut v, 0.0, 0.0, 1.0, here.h, vamptap.parts.edge(l), 0.0) } }
+            v.col("well", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { top: GAP } }) { mut v =>
+                v.scope("text", |move act: vamptap.lines.Act| -> Act { .Pad { act } }, |mut v: ui.View<vamptap.lines.Act>| -> () {
+                vamptap.lines.draw(mut v, "pad", s.pad, w, h, s.pad.text.len() > MOST, "Write a comment", l)
+                })
+            }
+        }
+    }, |mut v: ui.View<Act>| -> () { if s.lists() { vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } }) } })
+}
+
+priv fn State.told_long(s: State) -> str { if s.pad.text.len() > MOST { "That comment is too large to save in a capture file." } else { s.trouble.clone() } }
+
+priv fn State.save(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if !s.can_save() { return [] }
+    s.trouble = ""
+    let keys: Vec<u64> = [f.to_u64() for f in s.frames]
+    match s.what {
+        .New => { s.waits = 1u64; [.Ask { ask: .Do { win: here.win, verb: "comments.add", keys, value: s.pad.text.clone() } }] }
+        .One { n } => { s.waits = 1u64; [.Ask { ask: .Do { win: here.win, verb: "comments.set", keys: [keys[0u64]], value: "$n\n${s.pad.text}" } }] }
+        .File => {
+            let out: Vec<vamptap.windows.Effect> = []
+            for n in s.changed() { out.push(.Ask { ask: .Do { win: here.win, verb: "comments.file", keys: [], value: "$n\n${joined(of_section(s.said, n), vamptap.desk.COMMENT_END)}" } }) }
+            s.waits = out.len()
+            out
+        }
+        .Keys { .. } => []
+    }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    if act is .Pad { act: x } { if !(x is .Live { .. }) { s.trouble = "" } } else { s.trouble = "" }
+    match move act {
+        .Pad { act } => {
+            for w in move s.pad.hear(move act) {
+                match move w {
+                    .Copy { text } => out.push(.Copy { text })
+                    .Paste => out.push(.Paste { verb: "paste" })
+                    .Came => {}
+                }
+            }
+            if s.what == .File && s.at < s.said.len() && s.said[s.at].text != s.pad.text { s.said[s.at].text = s.pad.text.clone(); if s.lists() { s.list() } }
+        }
+        .Table { act } => {
+            for w in move s.table.hear(mut s.sheet, move act) {
+                match move w {
+                    .Copy { text } => out.push(.Copy { text })
+                    .Selected => { if s.table.current is .Some(k) && k != s.at { s.turn(k) } }
+                    .Open { .. } => out.push(.Focus { id: pad_id() })
+                    _ => {}
+                }
+            }
+        }
+        .Save => out.append_move(s.save(here))
+        .Foot { id } => match id {
+            "cancel" | "done" => out.push(.Close)
+            "help" => out.push(.Page { url: if s.esp() { "https://wiki.wireshark.org/ESP_Preferences#esp-preferences" } else { "https://wiki.wireshark.org/TLS#tls-decryption" } })
+            "save" => out.append_move(s.save(here))
+            "add" => {
+                // Behind the last one of the section that is being looked at.
+                let n = if s.at < s.said.len() { s.said[s.at].section } else { 0u64 }
+                let to: u64 = 0u64
+                for k in 0u64..s.said.len() { if s.said[k].section <= n { to = k + 1u64 } }
+                s.said = put_in(s.said, to, Said { section: n, text: "" })
+                s.turn(to)
+                s.list()
+                out.push(.Focus { id: pad_id() })
+            }
+            "drop" => { if s.at < s.said.len() { let at = s.at; s.said = [s.said[k].clone() for k in 0u64..s.said.len() if k != at]; s.turn(s.at); s.list(); if s.said.len() > 0u64 { out.push(.Focus { id: pad_id() }) } } }
+            _ => {}
+        }
+    }
+    s.fit(here)
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    match move t {
+        // What the reader has begun to write stays, whatever changes in the file.
+        .Body { body, .. } => {
+            if !s.came && move body is .Form { of } {
+                s.came = true
+                if s.what is .One { n } {
+                    if n < of.items.len() { s.was = of.items[n].value.clone(); s.pad.set(s.was) } else { s.trouble = "The packet has no such comment." }
+                } else if s.what == .File {
+                    for i in of.items {
+                        if i.control is .Heading { s.sections = s.sections + 1u64 }
+                        else { s.said.push(Said { section: s.sections.saturating_sub(1u64), text: i.value.clone() }); s.old.push(Said { section: s.sections.saturating_sub(1u64), text: i.value.clone() }) }
+                    }
+                    // Nothing there yet: the first one can be written at once.
+                    if s.said.len() == 0u64 && s.sections > 0u64 { s.said.push(Said { section: 0u64, text: "" }) }
+                    s.turn(0u64)
+                    s.list()
+                }
+                out.push(.Focus { id: pad_id() })
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb == "paste" {
+                s.pad.insert(text)
+                if s.what == .File && s.at < s.said.len() { s.said[s.at].text = s.pad.text.clone(); s.list() }
+            }
+            else if verb == "secrets.add" { s.keys = .Some(std.num.parse_u64(text) ?? 0u64) }
+            else if verb.starts_with("comments.") && s.waits > 0u64 { s.waits = s.waits - 1u64; if s.waits == 0u64 && s.trouble.len() == 0u64 { out.push(.Close) } }
+        }
+        .Trouble { title, text, .. } => { s.waits = 0u64; s.trouble = if text.len() > 0u64 { text } else { title }; if s.came { out.push(.Focus { id: pad_id() }) } }
+        _ => {}
+    }
+    s.fit(here)
+    out
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn item(id: str, control: vamptap.data.Control, v: str) -> vamptap.data.Item { vamptap.data.Item { id: id.clone(), label: id.clone(), help: "", control: control.clone(), value: v.clone(), first: v.clone(), fault: "" } }
+
+priv fn form(b: vamptap.windows.Bench, items: Vec<vamptap.data.Item>) -> vamptap.desk.Told { .Body { win: b.id, rev: 1u64, part: 0u16, body: .Form { of: vamptap.data.Form { title: "", items: items.clone(), ok: "" } } } }
+
+/// The verb, packets and value that were asked for last.
+priv fn sent(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, keys, value, .. } { let ks = ["$k" for k in keys]; out = "$verb ${joined(ks, " ")}: $value" } }
+    out
+}
+
+priv fn closed(b: vamptap.windows.Bench) -> bool { for e in b.did { if e is .Close { return true } }; false }
+
+test "a new comment goes to all packets selected, and the window closes when it is there" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", frame: 7u32, picked: [7u32, 9u32] }, .Comments, "packet")
+    assert b.shows("Add Packet Comment") && b.shows("Goes to all 2 packets selected")
+    let _ = b.act("save")
+    assert sent(b) == ""
+    b.click(200.0, 120.0)
+    b.type("late again")
+    let _ = b.act("save")
+    assert sent(b) == "comments.add 7 9: late again" && !closed(b)
+    b.told(.Text { win: b.id, verb: "comments.add", text: "" })
+    assert closed(b)
+}
+
+test "a comment of a packet is changed, and an empty one deleted" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", frame: 7u32, picked: [7u32] }, .Comments, "packet,1")
+    assert b.asked("comments,7")
+    b.told(form(b, [item("0", .Lines, "one"), item("1", .Lines, "two")]))
+    assert b.shows("two") && !b.shows("one")
+    b.click(200.0, 160.0)
+    b.press(.End)
+    b.type("!")
+    let _ = b.act("save")
+    assert sent(b) == "comments.set 7: 1\ntwo!"
+    b.told(.Trouble { win: b.id, title: "", text: "No room." })
+    assert b.shows("No room.") && !closed(b)
+    b.click(200.0, 160.0)
+    b.press(.End)
+    for _ in 0u64..4u64 { b.press(.Backspace) }
+    assert b.shows("Delete Comment")
+    let _ = b.act("save")
+    assert sent(b) == "comments.set 7: 1\n"
+}
+
+test "the comments of a capture are added, changed and deleted in each section" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng" }, .Comments, "file")
+    b.told(form(b, [item("0", .Heading, ""), item("0,0", .Lines, "first"), item("0,1", .Lines, "second"), item("1", .Heading, ""), item("1,0", .Lines, "other")]))
+    assert b.shows("3 comments") && b.shows("2 sections")
+    let _ = b.act("add")
+    b.click(500.0, 120.0)
+    b.type("new")
+    assert b.shows("4 comments")
+    let _ = b.act("save")
+    assert sent(b) == "comments.file : 0\nfirst\x1esecond\x1enew"
+    b.told(.Trouble { win: b.id, title: "", text: "No room." })
+    let _ = b.act("drop")
+    let _ = b.act("save")
+    // Nothing is changed any more.
+    assert sent(b) == "comments.file : 0\nfirst\x1esecond\x1enew" && b.shows("3 comments")
+}
+
+test "keys go into the file at once, and the window says how many" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng" }, .Comments, "tls")
+    assert sent(b) == "secrets.add : TLS"
+    b.told(.Text { win: b.id, verb: "secrets.add", text: "3" })
+    assert b.shows("3 TLS secrets are in the capture now.")
+    let c = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng" }, .Comments, "esp")
+    c.told(.Text { win: c.id, verb: "secrets.add", text: "0" })
+    assert c.shows("There are no available secrets used to decrypt ESP traffic in the capture file.") && c.act("help")
+}

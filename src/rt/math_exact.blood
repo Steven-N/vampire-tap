@@ -1,0 +1,307 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Powers, logarithms and angles
+// ============================================================================
+//
+// What a capture shows must not depend on whose math.h it was made with: people compare it digit by digit. Apple's and
+// GNU's functions nearly always give the number next to the true value, so these do too.
+//
+// All go the same way. A table gives the value at a point close by, a short series the rest. The result is kept as a pair, a
+// number and what it lacks, which together have about 68 bits, and is rounded once at the end. Then about one in 10,000 is
+// not the nearest number, and it is the next one.
+//
+// Everything is made of single additions and multiplications, so every machine gives the same.
+
+@inline priv fn number(bits: u64) -> f64 { std.f64.from_bits(bits) }
+
+// ---------------------------------------------------------------------------
+// Pairs
+// ---------------------------------------------------------------------------
+
+/// The upper 26 bits. A product of two such numbers is exact, and so is one with the 27 bits that are left.
+@inline priv fn high_bits(x: f64) -> f64 { number(x.to_bits() & 0xfffffffff8000000) }
+/// a + b, and what the rounding took away.
+@inline priv fn sum(a: f64, b: f64) -> (f64, f64) { let s = a + b; let t = s - a; (s, (a - (s - t)) + (b - t)) }
+/// The same if a is the larger one.
+@inline priv fn sum_down(a: f64, b: f64) -> (f64, f64) { let s = a + b; (s, b - (s - a)) }
+/// a * b, and what the rounding took away.
+@inline priv fn product(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let (ah, bh) = (high_bits(a), high_bits(b))
+    let (al, bl) = (a - ah, b - bh)
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+@inline priv fn pair_times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) { let p = product(a.0, b.0); (p.0, p.1 + (a.0 * b.1 + a.1 * b.0)) }
+@inline priv fn pair_plus(a: (f64, f64), b: (f64, f64)) -> (f64, f64) { let s = sum(a.0, b.0); (s.0, s.1 + (a.1 + b.1)) }
+@inline priv fn pair_over(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let q = a.0 / b.0
+    let p = product(q, b.0)
+    (q, ((a.0 - p.0) - p.1 + a.1 - q * b.1) / b.0)
+}
+
+// ---------------------------------------------------------------------------
+// exp, log, pow
+// ---------------------------------------------------------------------------
+
+/// e to the power h + l, as a pair times 2^n.
+@inline @overflow(wrap) priv fn exp_pair(h: f64, l: f64) -> (f64, f64, i32) {
+    let k = (h * 184.6649652337873).round_ties_even()
+    let n = k.to_i32()
+    let j = (n & 127).to_u64()
+    // What is left, at most ln(2) / 256.
+    let (r, s) = sum(h - k * number(0x3f762e42ff000000), l - k * number(0xbd5718432a1b0e26))
+    let (th, tl) = (number(POWERS_OF_TWO[j * 2]), number(POWERS_OF_TWO[j * 2 + 1]))
+    let q = r * r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * 0.001388888888888889))))
+    let ru = high_bits(r)
+    let (v, e) = sum_down(th, th * ru)
+    (v, e + ((th * (r - ru) + tl) + (tl * (r + q) + th * (q + s))), n >> 7)
+}
+@inline @overflow(wrap) priv fn two_to(n: i32) -> f64 { number((n.to_i64() + 1023).to_u64() << 52) }
+/// (h + l) * 2^n, rounded once. h is about 1 to 2.
+@inline @overflow(wrap) priv fn finish(h: f64, l: f64, n: i32) -> f64 { if n >= -1021 && n <= 1022 { (h + l) * two_to(n) } else { finish_far(h, l, n) } }
+@cold @overflow(wrap) priv fn finish_far(h: f64, l: f64, n: i32) -> f64 {
+    if n > 1024 { return INFINITY }
+    if n > 1022 { return (h + l) * two_to(n - 1) * 2.0 }
+    if n == -1022 && h + l >= 1.0 { return (h + l) * two_to(n) }
+    if n < -1080 { return 0.0 }
+    // The result has fewer bits: adding 1 rounds it at the right place.
+    let u = two_to(n + 1022)
+    let (s, e) = sum_down(1.0, h * u)
+    ((s + (e + l * u)) - 1.0) * two_to(-1022)
+}
+pub fn Cx.exp(mut c: Cx, x: f64) -> f64 { exp_of(x) }
+priv fn exp_of(x: f64) -> f64 {
+    if !(x.abs() < 708.0) {
+        if x != x { return x }
+        if x > 709.782712893384 { return INFINITY }
+        if x < -745.1332191019412 { return 0.0 }
+    }
+    let (h, l, n) = exp_pair(x, 0.0)
+    finish(h, l, n)
+}
+
+/// ln(x) of a number that is not a special one and more than 0.
+@inline @overflow(wrap) priv fn log_pair(x: f64) -> (f64, f64) {
+    let b = x.to_bits()
+    let e = (b >> 52).to_i32() - 1023
+    if e == -1023 { b = (x * 18014398509481984.0).to_bits(); e = (b >> 52).to_i32() - 1077 }
+    let j = (b >> 44) & 255
+    // From the square root of 2 on, half of it is closer to 1.
+    if j >= 106 { e = e + 1 }
+    let m = number((b & 0xfffffffffffff) | 0x3ff0000000000000)
+    let c = number(LOGARITHMS[j * 3])
+    // m * c = 1 + r + s, exact because c is short.
+    let mu = high_bits(m)
+    let (r, s) = sum(mu * c - 1.0, (m - mu) * c)
+    let k = e.to_f64()
+    let (h1, e1) = sum(k * number(0x3fe62e42fefa3800) + number(LOGARITHMS[j * 3 + 1]), r)
+    // r - r^2 / 2 + r^3 / 3 ...
+    let ru = high_bits(r)
+    let rl = r - ru
+    let (h2, e2) = sum(h1, -0.5 * ru * ru)
+    let cube = r * r * r * (0.3333333333333333 - r * (0.25 - r * (0.2 - r * (0.16666666666666666 - r * (0.14285714285714285 - r * 0.125)))))
+    let l = (e1 + e2) + ((k * number(0x3d2ef35793c76730) + number(LOGARITHMS[j * 3 + 2])) + (cube + (s - rl * (ru + 0.5 * rl) - r * s)))
+    sum_down(h2, l)
+}
+/// The logarithm of 0, of a number below 0, of infinity, or of what is no number.
+@cold priv fn log_special(x: f64) -> f64 { if x == 0.0 { -INFINITY } else if x < 0.0 { NAN } else { x } }
+@inline priv fn is_usual(x: f64) -> bool { x > 0.0 && x < INFINITY }
+
+pub fn Cx.log(mut c: Cx, x: f64) -> f64 {
+    if !is_usual(x) { return log_special(x) }
+    let (h, l) = log_pair(x)
+    h + l
+}
+pub fn Cx.log2(mut c: Cx, x: f64) -> f64 {
+    if !is_usual(x) { return log_special(x) }
+    let (h, l) = pair_times(log_pair(x), (number(0x3ff71547652b82fe), number(0x3c7777d0ffda0d24)))
+    h + l
+}
+pub fn Cx.log10(mut c: Cx, x: f64) -> f64 {
+    if !is_usual(x) { return log_special(x) }
+    let (h, l) = pair_times(log_pair(x), (number(0x3fdbcb7b1526e50e), number(0x3c695355baaafad3)))
+    h + l
+}
+pub fn Cx.pow(mut c: Cx, x: f64, y: f64) -> f64 { pow_of(x, y) }
+@overflow(wrap) priv fn pow_of(x: f64, y: f64) -> f64 {
+    // The machine itself is exact here.
+    if y == 2.0 { return x * x }
+    if y == 1.0 { return x }
+    if y == -1.0 { return 1.0 / x }
+    let a = x.abs()
+    if !is_usual(a) || x == 1.0 || y == 0.0 || y - y != 0.0 { return x.pow(y) }
+    if x == 2.0 && y.abs() < 1000.0 && y == y.trunc() { return two_to(y.to_i32()) }
+    let sign: f64 = 1.0
+    if x < 0.0 {
+        if y != y.trunc() { return NAN }
+        if y.abs() < 9007199254740992.0 && (y * 0.5) != (y * 0.5).trunc() { sign = -1.0 }
+    }
+    let (h, l) = log_pair(a)
+    let all = y * h
+    // Too large or too small.
+    if !(all.abs() < 745.2) { return sign * (if all > 0.0 { INFINITY } else { 0.0 }) }
+    let (p, q) = product(y, h)
+    let (v, w, n) = exp_pair(p, q + y * l)
+    sign * finish(v, w, n)
+}
+pub fn Cx.powf(mut c: Cx, x: f32, y: f32) -> f32 { pow_of(x.to_f64(), y.to_f64()).to_f32() }
+pub fn Cx.expf(mut c: Cx, x: f32) -> f32 { exp_of(x.to_f64()).to_f32() }
+pub fn Cx.logf(mut c: Cx, x: f32) -> f32 { c.log(x.to_f64()).to_f32() }
+
+// ---------------------------------------------------------------------------
+// sin, cos, tan
+// ---------------------------------------------------------------------------
+
+/// x = n * pi / 128 + a pair of at most pi / 256. Of n only the last 8 bits count.
+@inline @overflow(wrap) priv fn turn(x: f64) -> (u32, f64, f64) {
+    if !(x.abs() < 25000.0) { return turn_far(x) }
+    let k = (x * 40.74366543152521).round_ties_even()
+    // Three parts of 33 bits, whose products with k are exact, and the rest.
+    let (h1, e1) = sum(x - k * number(0x3f9921fb54400000), -k * number(0x3d70b4611a600000))
+    let (h2, e2) = sum(h1, -k * number(0x3b43198a2e000000))
+    let (h, l) = sum(h2, (e1 + e2) - k * number(0x391b839a252049c1))
+    (k.to_i32().to_u32(), h, l)
+}
+/// For large x: its whole number times those bits of 1 / pi that matter.
+@cold @overflow(wrap) priv fn turn_far(x: f64) -> (u32, f64, f64) {
+    let b = x.to_bits()
+    let m = (b & 0xfffffffffffff) | 0x10000000000000
+    // The place in the table: whole turns are left out.
+    let start = ((b >> 52) & 0x7ff) + 64 - 1076
+    let (i, by) = (start / 64, start % 64)
+    let w = [0u64; 4]
+    for t in 0u64..4 {
+        w[t] = PER_PI[i + t] << by
+        if by != 0 && i + t + 1 < 21 { w[t] = w[t] | (PER_PI[i + t + 1] >> (64 - by)) }
+    }
+    // m * w, of which the first 256 bits after the point are kept.
+    let r3 = m * w[3]
+    let r2 = m * w[2] + m.mul_hi(w[3])
+    let up: u64 = if r2 < m * w[2] { 1 } else { 0 }
+    let r1 = m * w[1] + up
+    up = if r1 < up { 1 } else { 0 }
+    r1 = r1 + m.mul_hi(w[2])
+    if r1 < m.mul_hi(w[2]) { up = up + 1 }
+    let r0 = m * w[0] + m.mul_hi(w[1]) + up
+    let n = (r0 >> 56).to_u32()
+    let f0 = (r0 << 8) | (r1 >> 56)
+    let f1 = (r1 << 8) | (r2 >> 56)
+    let f2 = (r2 << 8) | (r3 >> 56)
+    let sign: f64 = 1.0
+    if f0 >> 63 != 0 {
+        n = n + 1
+        sign = -1.0
+        f2 = ~f2 + 1
+        f1 = ~f1 + (if f2 == 0 { 1u64 } else { 0u64 })
+        f0 = ~f0 + (if f2 == 0 && f1 == 0 { 1u64 } else { 0u64 })
+    }
+    let (h, l) = ((f0 >> 32).to_f64() * number(0x3df0000000000000), 0.0f64)
+    for (part, unit) in [(f0 & 0xffffffff, 0x3bf0000000000000u64), (f1 >> 32, 0x39f0000000000000u64), (f1 & 0xffffffff, 0x37f0000000000000u64), (f2 >> 32, 0x35f0000000000000u64)] {
+        let (s, e) = sum(h, part.to_f64() * number(unit))
+        h = s
+        l = l + e
+    }
+    let (p, q) = pair_times(sum(h, l), (number(0x3f9921fb54442d18), number(0x3c31a62633145c07)))
+    if x < 0.0 { n = 0 - n; sign = -sign }
+    (n, sign * p, sign * q)
+}
+/// The sine of n * pi / 128 + d + dl.
+@inline @overflow(wrap) priv fn sine_pair(n: u32, d: f64, dl: f64) -> (f64, f64) {
+    let j = (n & 63).to_u64()
+    let s = (number(SINES[j * 2]), number(SINES[j * 2 + 1]))
+    let o = (number(SINES[128 - j * 2]), number(SINES[129 - j * 2]))
+    // sin(a + d) = sin a * cos d + cos a * sin d, and a quarter further cos a * cos d - sin a * sin d.
+    let (a, b) = if (n >> 6) & 1 == 0 { (s, o) } else { (o, (-s.0, -s.1)) }
+    let z = d * d
+    // cos d - 1 and sin d - d.
+    let c1 = z * (-0.5 + z * (0.041666666666666664 - z * (0.001388888888888889 - z * 2.48015873015873e-05))) - d * dl
+    let s1 = d * z * (-0.16666666666666666 + z * (0.008333333333333333 - z * (0.0001984126984126984 - z * 2.7557319223985893e-06)))
+    let (p, q) = product(b.0, d)
+    let (h, e) = sum(a.0, p)
+    let l = e + ((a.1 + q) + (b.1 * d + b.0 * dl + (a.0 * c1 + b.0 * s1)))
+    if (n >> 7) & 1 == 0 { (h, l) } else { (-h, -l) }
+}
+pub fn Cx.sin(mut c: Cx, x: f64) -> f64 {
+    if x == 0.0 { return x }
+    if x - x != 0.0 { return NAN }
+    let (n, d, dl) = turn(x)
+    let (h, l) = sine_pair(n, d, dl)
+    h + l
+}
+@overflow(wrap) pub fn Cx.cos(mut c: Cx, x: f64) -> f64 {
+    if x - x != 0.0 { return NAN }
+    let (n, d, dl) = turn(x)
+    let (h, l) = sine_pair(n + 64, d, dl)
+    h + l
+}
+@overflow(wrap) pub fn Cx.tan(mut c: Cx, x: f64) -> f64 {
+    if x == 0.0 { return x }
+    if x - x != 0.0 { return NAN }
+    let (n, d, dl) = turn(x)
+    let (a, b) = (sine_pair(n, d, dl), sine_pair(n + 64, d, dl))
+    let (h, l) = pair_over(sum_down(a.0, a.1), sum_down(b.0, b.1))
+    h + l
+}
+
+// ---------------------------------------------------------------------------
+// Their opposites
+// ---------------------------------------------------------------------------
+
+priv const HALF_PI: (f64, f64) = (1.5707963267948966, 6.123233995736766e-17)
+priv const WHOLE_PI: (f64, f64) = (3.141592653589793, 1.2246467991473532e-16)
+
+/// The angle from 0 to half of pi whose tangent is y / x. Both are 0 or more, and not both 0.
+@overflow(wrap) priv fn angle(y: (f64, f64), x: (f64, f64)) -> (f64, f64) {
+    if y.0 > x.0 { let r = angle(x, y); return pair_plus(HALF_PI, (-r.0, -r.1)) }
+    let k = (y.0 / x.0 * 64.0).round_ties_even()
+    let a = k * 0.015625
+    // The angle less atan(a) has the tangent (y - a * x) / (x + a * y).
+    let (p, q) = product(a, x.0)
+    let (n, e) = sum(y.0, -p)
+    let (r, s) = product(a, y.0)
+    let (m, f) = sum(x.0, r)
+    let (u, v) = pair_over((n, e - q + y.1 - a * x.1), (m, f + s + x.1 + a * y.1))
+    let z = u * u
+    let rest = u * z * (-0.3333333333333333 + z * (0.2 - z * (0.14285714285714285 - z * (0.1111111111111111 - z * 0.09090909090909091))))
+    let j = k.to_i32().to_u64()
+    let (h, g) = sum(number(ARC_TANGENTS[j * 2]), u)
+    (h, g + (number(ARC_TANGENTS[j * 2 + 1]) + v + rest))
+}
+/// The square root of 1 - x^2.
+@inline priv fn other_side(x: f64) -> (f64, f64) {
+    let (p, q) = product(x, x)
+    let (r, e) = sum(1.0, -p)
+    let (h, l) = sum_down(r, e - q)
+    let s = h.sqrt()
+    if s == 0.0 { return (0.0, 0.0) }
+    let (t, u) = product(s, s)
+    (s, ((h - t) - u + l) / (2.0 * s))
+}
+pub fn Cx.asin(mut c: Cx, x: f64) -> f64 {
+    let a = x.abs()
+    if !(a <= 1.0) { return NAN }
+    if a < 1e-9 { return x + x * x * x * 0.16666666666666666 }
+    let (h, l) = angle((a, 0.0), other_side(a))
+    std.f64.copysign(h + l, x)
+}
+pub fn Cx.acos(mut c: Cx, x: f64) -> f64 {
+    let a = x.abs()
+    if !(a <= 1.0) { return NAN }
+    if x == 1.0 { return 0.0 }
+    let r = angle(other_side(a), (a, 0.0))
+    let (h, l) = if x < 0.0 { pair_plus(WHOLE_PI, (-r.0, -r.1)) } else { r }
+    h + l
+}
+pub fn Cx.atan(mut c: Cx, x: f64) -> f64 { c.atan2(x, 1.0) }
+pub fn Cx.atan2(mut c: Cx, y: f64, x: f64) -> f64 {
+    let (a, b) = (y.abs(), x.abs())
+    // Zero, infinity, and numbers so far from 1 that a product would not fit.
+    if !(a > 1e-140 && a < 1e140 && b > 1e-140 && b < 1e140) { return y.atan2(x) }
+    let r = angle((a, 0.0), (b, 0.0))
+    if x < 0.0 { r = pair_plus(WHOLE_PI, (-r.0, -r.1)) }
+    std.f64.copysign(r.0 + r.1, y)
+}

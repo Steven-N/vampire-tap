@@ -1,0 +1,441 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Turns protocols on and off. Ledger: D-ANA-14 to 22, D-ANA-66. Made of: Table.
+//
+// `all` is the whole list with what was ticked so far, `sheet` the part of it that is looked for. A row that was ticked stays until
+// something else is looked for, also when it no longer belongs to what is shown: a slip can be taken back.
+//
+// What is found and what the buttons change is from Wireshark's ui/qt/enabled_protocols_dialog.cpp and
+//   ui/qt/models/enabled_protocols_model.cpp, Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.enabled
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "EnabledProtocolsDialog"
+
+pub struct State {
+    /// The protocol to open at, by its name in filters.
+    about: str
+    all: vamptap.data.Sheet
+    /// For each row of `all`: on or off, as the library has it and as it is ticked.
+    was: Vec<bool>
+    now: Vec<bool>
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    filled: bool
+    menu: vamptap.menu.State
+    /// The open menu is the one of the pills that have no room.
+    more: bool
+    find: ui.TextField
+    /// The search is not a regular expression: why.
+    bad: str
+    /// "all", "on" or "off".
+    show: str
+    /// 0 everything, 1 without heuristics, 2 heuristics only.
+    kind: u32
+    /// Searched: 0 both columns, 1 the names, 2 the descriptions.
+    place: u32
+    /// How many are looked for, and how many of them are on.
+    found: u64
+    lit: u64
+    /// OK was pressed, and the library is at it.
+    sent: bool
+    trouble: str
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Line { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Find { change: ui.FieldChange }
+    Escape
+}
+
+pub fn open(about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let t = vamptap.table.Table.new()
+    t.copies = .Report
+    t.title = "Enabled Protocols"
+    t.wide = "about"
+    t.shows_word = false
+    t.open_to = .Some(255u8)
+    t.empty = "No protocol matches."
+    t.sort = [vamptap.table.Sort { column: "name", down: false }]
+    t.use_layout("on=0,name=0,about=0")
+    vamptap.windows.Opened {
+        state: State {
+            about: about.clone(), all: vamptap.data.Sheet.new([]), was: [], now: [], sheet: vamptap.data.Sheet.new([]), table: move t, filled: false
+            menu: vamptap.menu.State.new(), more: false, find: ui.TextField {}, bad: "", show: "all", kind: 0u32, place: 0u32, found: 0u64, lit: 0u64, sent: false, trouble: ""
+        }
+        title: "Enabled Protocols", about: "", w: 760.0, h: 620.0, report: "enabled"
+    }
+}
+
+// ============================================================================
+// Which rows
+// ============================================================================
+
+fn State.wants(s: State, row: u64, p: Option<vamptap.Pattern>) -> bool {
+    let deep = s.all.deep(row) > 0u64
+    if (s.kind == 1u32 && deep) || (s.kind == 2u32 && !deep) { return false }
+    let .Some(p) = p else { return true }
+    (s.place != 2u32 && p.finds(s.all.bytes(row, 0u64))) || (s.place != 1u32 && p.finds(s.all.bytes(row, 2u64)))
+}
+
+/// Fills the table anew with what is looked for.
+fn State.look(mut s: State) {
+    let word = s.find.value.clone()
+    s.bad = ""
+    let p: Option<vamptap.Pattern> = .None
+    if word.len() > 0u64 { match vamptap.read_pattern(std.bytes.of_str(word)) { .Ok(q) => { p = .Some(move q) }, .Err(why) => { s.bad = why } } }
+    let n = s.all.len()
+    let hit: Vec<bool> = Vec.with_capacity(n)
+    s.found = 0u64
+    s.lit = 0u64
+    for r in 0u64..n {
+        let ok = s.bad.is_empty() && s.wants(r, p)
+        if ok { s.found += 1u64; if s.now[r] { s.lit += 1u64 } }
+        hit.push(ok && (s.show == "all" || (s.show == "on") == s.now[r]))
+    }
+    let out = vamptap.data.Sheet.new(s.all.columns.clone())
+    for r in 0u64..n {
+        let below = false
+        if !hit[r] && s.all.deep(r) == 0u64 {
+            let k = r + 1u64
+            while k < n && s.all.deep(k) > 0u64 { if hit[k] { below = true; break }; k += 1u64 }
+        }
+        if !hit[r] && !below { continue }
+        out.add_at(s.all.keys[r], s.all.depth[r])
+        for c in 0u64..s.all.columns.len() { out.push_text(c, if c == 1u64 { if s.now[r] { "1" } else { "0" } } else { s.all.words(r, c) }) }
+        // Shown only for what is below it.
+        out.fixed.push(!hit[r])
+    }
+    s.sheet = move out
+    s.table.fill(s.sheet)
+}
+
+/// Where a key is in the whole list.
+fn State.row_of(s: State, key: u64) -> Option<u64> { for r in 0u64..s.all.len() { if s.all.keys[r] == key { return .Some(r) } }; .None }
+
+/// Takes over what the table says, for the rows on show.
+fn State.learn(mut s: State) {
+    // Both are in the order of the library, so one walk is enough.
+    let r: u64 = 0
+    for k in 0u64..s.sheet.len() {
+        while r < s.all.len() && s.all.keys[r] != s.sheet.keys[k] { r += 1u64 }
+        if r == s.all.len() { break }
+        let on = vamptap.table.is_on(s.sheet.bytes(k, 1u64))
+        if on != s.now[r] { s.now[r] = on; if !s.sheet.fixed[k] { s.lit = if on { s.lit + 1u64 } else { s.lit - 1u64 } } }
+    }
+}
+
+/// All rows on show that match, not those that are there only for what is below them.
+fn State.turn_all(mut s: State, how: str) {
+    // The column is made anew: to set one cell moves all behind it.
+    let fresh = vamptap.data.Cells.new()
+    for k in 0u64..s.sheet.len() {
+        let was = vamptap.table.is_on(s.sheet.bytes(k, 1u64))
+        let on = if s.sheet.fixed[k] { was } else { match how { "enable" => true, "disable" => false, _ => !was } }
+        fresh.push_text(if on { "1" } else { "0" })
+    }
+    s.sheet.cells[1] = move fresh
+    s.learn()
+    s.table.fill(s.sheet)
+}
+
+fn State.changes(s: State) -> u64 { let n: u64 = 0; for r in 0u64..s.now.len() { if s.now[r] != s.was[r] { n += 1u64 } }; n }
+
+/// Opens at a protocol: everything is shown, and it is selected.
+fn State.go_to(mut s: State, name: str) {
+    if name.is_empty() || !s.filled { return }
+    let c = s.all.column("filter") ?? 0u64
+    for r in 0u64..s.all.len() {
+        if s.all.words(r, c) != name { continue }
+        s.find = ui.TextField {}
+        s.show = "all"
+        s.kind = 0u32
+        s.look()
+        s.table.select(s.sheet, s.all.keys[r])
+        s.table.want_focus()
+        return
+    }
+}
+
+// ============================================================================
+// The window
+// ============================================================================
+
+/// The width of the field.
+priv fn find_w(w: f32) -> f32 { vamptap.fclamp(w - 550.0, 120.0, 210.0) }
+
+priv fn counted(k: u64) -> str { vamptap.data.Unit.words(.Count, k.to_f64()) }
+
+priv fn pills_of(s: State) -> Vec<vamptap.window.Pill> {
+    [vamptap.window.Pill { id: "all", words: "All", count: counted(s.found) }, vamptap.window.Pill { id: "on", words: "Enabled", count: counted(s.lit) }, vamptap.window.Pill { id: "off", words: "Disabled", count: counted(s.found - s.lit) }]
+}
+
+priv const KINDS: [str; 3] = ["All Kinds", "Protocols", "Heuristics"]
+priv const PLACES: [str; 3] = ["Everywhere", "Only Protocol", "Only Description"]
+priv const HINTS: [str; 3] = ["Search", "Search protocols", "Search descriptions"]
+
+priv fn kinds_menu(s: State) -> Vec<vamptap.menu.Entry> {
+    let out: Vec<vamptap.menu.Entry> = [vamptap.menu.heading("Show")]
+    for k in 0u32..3u32 { out.push(vamptap.menu.Entry { words: KINDS[k.to_u64()], what: k, mark: .Dot, on: s.kind == k }) }
+    out.push(vamptap.menu.line())
+    out.push(vamptap.menu.heading("Search"))
+    for k in 0u32..3u32 { out.push(vamptap.menu.Entry { words: PLACES[k.to_u64()], what: 10u32 + k, mark: .Dot, on: s.place == k }) }
+    out
+}
+
+priv fn menu_of(s: State) -> Vec<vamptap.menu.Entry> { if s.more { vamptap.window.behind(pills_of(s).view_of(), s.show) } else { kinds_menu(s) } }
+
+priv fn facts(s: State, w: f32) -> Vec<str> {
+    let n = s.changes()
+    let off: u64 = 0
+    for on in s.now { if !on { off += 1u64 } }
+    let out: Vec<str> = []
+    if n > 0u64 { out.push("${counted(n)} changed") }
+    out.push("${counted(off)} disabled")
+    if n == 0u64 && w >= 740.0 { out.push("Disabling a protocol also hides those above it") }
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = s.sheet.len() > 0u64
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: if s.filled { facts(s, here.w) } else { [] }, trouble: if s.bad.is_empty() { s.trouble.clone() } else { "Not a regular expression: ${s.bad}" }
+        actions: [
+            vamptap.window.press("enable", "Enable All", some), vamptap.window.press("disable", "Disable All", some), vamptap.window.press("invert", "Invert", some)
+            vamptap.window.press("cancel", "Cancel"), vamptap.window.main("ok", "OK", s.filled && !s.sent)
+        ]
+    }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if !s.menu.is_open() && s.table.menu is .None {
+            v.key(.Enter, ui.Mods {}, .Foot { id: "ok", at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } })
+            v.key(.Escape, ui.Mods {}, .Escape)
+        }
+        let kind = vamptap.window.menu("kind", KINDS[s.kind.to_u64()])
+        vamptap.window.pills(mut v, "line", l, here.w, pills_of(s).view_of(), s.show, find_w(here.w) + 116.0, |id, at| -> Act { .Line { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+            vamptap.window.action(mut v, kind, l, |id, at| -> Act { .Line { id: id.clone(), at } })
+            vamptap.window.field(mut v, "find", HINTS[s.place.to_u64()], s.find, find_w(here.w), l, |move change| -> Act { .Find { change } }, !s.bad.is_empty())
+        })
+        if !s.filled { vamptap.window.empty(mut v, "none", l, "Reading the protocols …"); return }
+        let box = vamptap.window.room(here, 1u32)
+        if s.table.w != box.w || s.table.h != box.h {
+            let t = s.table.clone()
+            t.sized(box.w, box.h)
+            vamptap.table.draw(mut v, "rows", s.sheet, t, l, |move act| -> Act { .Table { act } })
+        } else { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        v.scope("kinds", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", menu_of(s), s.menu, l) })
+    })
+}
+
+fn State.focus(mut s: State, mut out: Vec<vamptap.windows.Effect>) { if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { out.push(.Focus { id }) } }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here, 1u32)
+    s.table.sized(box.w, box.h)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move act {
+        .Table { act } => {
+            let changed = false
+            for w in move s.table.hear(mut s.sheet, move act) {
+                match move w { .Copy { text } => out.push(.Copy { text }), .Changed { .. } => { changed = true }, _ => {} }
+            }
+            if changed { s.learn() }
+            s.focus(mut out)
+        }
+        .Line { id, at } => {
+            if id == "kind" || id == "more" { s.more = id == "more"; s.menu.open_under(at) } else { s.show = id; s.look() }
+        }
+        .Menu { act } => {
+            let .Some(what) = s.menu.hear(menu_of(s), act) else { return out }
+            if s.more { s.show = pills_of(s)[what.to_u64()].id.clone(); s.look(); return out }
+            if what < 10u32 { s.kind = what } else { s.place = what - 10u32 }
+            s.look()
+        }
+        .Find { change } => {
+            let old = s.find.value.clone()
+            let _ = s.find.apply_change(change)
+            if s.find.value != old { s.look() }
+        }
+        // The word goes first, then the window.
+        .Escape => { if s.find.value.is_empty() { return [.Close] }; s.find = ui.TextField {}; s.look() }
+        .Foot { id, .. } => {
+            if id == "ok" && (s.sent || !s.filled) { return out }
+            if id == "cancel" { return [.Close] }
+            if id != "ok" { s.turn_all(id); return out }
+            let keys: Vec<u64> = []
+            let value: str = ""
+            for r in 0u64..s.now.len() { if s.now[r] != s.was[r] { keys.push(s.all.keys[r]); value.push(if s.now[r] { "1" } else { "0" }) } }
+            if keys.is_empty() { return [.Close] }
+            s.sent = true
+            s.trouble = ""
+            out.push(.Ask { ask: .Do { win: here.win, verb: "apply", keys, value } })
+        }
+    }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    let box = vamptap.window.room(here, 1u32)
+    s.table.sized(box.w, box.h)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                let on: Vec<bool> = Vec.with_capacity(of.len())
+                for r in 0u64..of.len() { on.push(vamptap.table.is_on(of.bytes(r, 1u64))) }
+                // The same list once more, as after new packets: what was ticked stays.
+                if s.filled && on == s.was && of.keys == s.all.keys { return out }
+                let first = !s.filled
+                s.now = on.clone()
+                s.was = move on
+                s.all = move of
+                while s.all.depth.len() < s.all.len() { s.all.depth.push(0u8) }
+                s.filled = true
+                s.look()
+                if first {
+                    let name = s.about.clone()
+                    s.go_to(name)
+                    s.focus(mut out)
+                    if out.is_empty() { out.push(.Focus { id: vamptap.window.inside().child("line").child("find") }) }
+                }
+            }
+        }
+        .Text { verb, text, .. } => {
+            match verb {
+                "applied" => return [.Close]
+                "fault" => { s.sent = false; s.trouble = text }
+                "about" => { s.go_to(text); s.focus(mut out) }
+                _ => {}
+            }
+        }
+        .Trouble { title, text, .. } => { s.sent = false; s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    out
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn put(mut s: vamptap.data.Sheet, key: u64, depth: u8, name: str, on: str, about: str, filter: str) {
+    s.add_at(key, depth)
+    s.push_text(0u64, name)
+    s.push_text(1u64, on)
+    s.push_text(2u64, about)
+    s.push_text(3u64, filter)
+}
+
+/// Four protocols and three heuristics, as the desk sends them.
+fn made_up(b: vamptap.windows.Bench, more: u64 = 0u64) -> vamptap.desk.Told {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "name", title: "Protocol" }, vamptap.data.Column { id: "on", title: "On", cell: .Switch }
+        vamptap.data.Column { id: "about", title: "Description" }, vamptap.data.Column { id: "filter", title: "Filter", shown: false }
+    ])
+    put(mut s, 7u64, 0u8, "TCP", "1", "Transmission Control Protocol", "tcp")
+    put(mut s, 3u64, 0u8, "HTTP", "1", "Hypertext Transfer Protocol", "http")
+    put(mut s, 100u64, 1u8, "http_tcp", "1", "HTTP over TCP", "http_tcp")
+    put(mut s, 101u64, 1u8, "http_tls", "0", "HTTP over TLS", "http_tls")
+    put(mut s, 4u64, 0u8, "DNS", "1", "Domain Name System", "dns")
+    put(mut s, 102u64, 1u8, "dns_udp", "0", "DNS over UDP", "dns_udp")
+    put(mut s, 9u64, 0u8, "ARP/RARP", "0", "Address Resolution Protocol", "arp")
+    for k in 0u64..more { put(mut s, 1000u64 + k, 0u8, "Made up $k", if k % 5u64 == 0u64 { "0" } else { "1" }, "The protocol with the number $k", "made$k") }
+    .Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: s } }
+}
+
+/// The middle of a row of the table.
+fn row_y(k: u64) -> f32 { vamptap.window.TITLE_H + vamptap.window.LINE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (k.to_f32() + 0.5) }
+
+test "protocols are ticked, and only what changed is sent" {
+    let b = vamptap.windows.Bench.open(.Enabled, "")
+    assert b.asked("enabled") && b.shows("Reading the protocols")
+    b.told(made_up(b))
+    // By name: ARP, DNS, dns_udp, HTTP, http_tcp, http_tls, TCP.
+    assert b.shows("ARP/RARP") && b.shows("3 disabled") && !b.shows("changed")
+    b.click(20.0, row_y(0u64))
+    b.click(20.0, row_y(5u64))
+    b.click(20.0, row_y(6u64))
+    assert b.shows("3 changed") && b.shows("2 disabled")
+    // Turned back: no change.
+    b.click(20.0, row_y(5u64))
+    assert b.shows("2 changed")
+    b.press_at(["foot", "ok"])
+    assert b.last_do() == "apply 7,9 01"
+    b.told(.Text { win: b.id, verb: "fault", text: "The file cannot be written." })
+    assert b.shows("cannot be written") && !b.closed()
+    b.press_at(["foot", "ok"])
+    b.told(.Text { win: b.id, verb: "applied", text: "" })
+    assert b.closed()
+}
+
+test "a search finds what Wireshark finds" {
+    let b = vamptap.windows.Bench.open(.Enabled, "")
+    b.told(made_up(b))
+    b.press_at(["line", "find"])
+    // A regular expression, in either case; the protocol of a heuristic that is found is there too.
+    b.type("OVER t.s")
+    assert b.shows("http_tls") && b.shows("HTTP") && !b.shows("http_tcp") && !b.shows("ARP/RARP")
+    // The protocol itself does not match, so it stays as it is.
+    b.click(20.0, row_y(0u64))
+    assert !b.shows("changed")
+    b.click(20.0, row_y(1u64))
+    assert b.shows("1 changed")
+    b.press_at(["line", "find"])
+    b.type("(")
+    assert b.shows("Not a regular expression")
+}
+
+test "in a narrow window the pills are in a menu" {
+    let b = vamptap.windows.Bench.open(.Enabled, "")
+    b.told(made_up(b))
+    b.size(400.0, 400.0)
+    b.press_at(["line", "act-more"])
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    // Only what is off, with the protocols it belongs to.
+    assert b.shows("dns_udp") && b.shows("ARP/RARP") && b.shows("HTTP") && !b.shows("http_tcp") && !b.closed()
+    b.press_at(["foot", "enable"])
+    b.press_at(["foot", "ok"])
+    assert b.last_do() == "apply 101,102,9 111"
+    b.press(.Escape)
+    assert b.closed()
+}
+
+test "it opens at a protocol" {
+    let b = vamptap.windows.Bench.open(.Enabled, "dns")
+    b.told(made_up(b, 300u64))
+    b.give_focus()
+    b.press(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert b.copied() is .Some(text) && text.contains("Domain Name System")
+    b.told(.Text { win: b.id, verb: "about", text: "made299" })
+    b.give_focus()
+    b.press(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert b.copied() is .Some(text) && text.contains("number 299")
+}
+
+test "all are turned off, or the other way round, but only those on show" {
+    let b = vamptap.windows.Bench.open(.Enabled, "")
+    b.told(made_up(b))
+    b.press_at(["foot", "disable"])
+    assert b.shows("7 disabled") && b.shows("4 changed")
+    b.press_at(["foot", "invert"])
+    assert b.shows("3 changed") && b.shows("0 disabled")
+    b.press_at(["line", "find"])
+    b.type("ARP")
+    b.press_at(["foot", "disable"])
+    b.press_at(["foot", "ok"])
+    // ARP was off before, so it has not changed.
+    assert b.last_do() == "apply 101,102 11"
+}

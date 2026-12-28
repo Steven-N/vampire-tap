@@ -1,0 +1,696 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// The desk: one thread with the one machine that Wireshark's library runs in
+// ============================================================================
+//
+//     window                                              desk
+//     d.ask(.Filter {..})   ── channel, and a knock ──▶   answers one question after the other
+//     d.hear()              ◀── channel, and the bell ──  tells what came of it
+//
+// The door and the bell are pipes. The window's loop watches `d.bell()` like any other file, so nothing has to
+// look at a clock: when nothing happens, both sides sleep. What the library says in the middle of its work (progress,
+// messages) goes through the bell itself, see src/over/window.blood. The bell's order is the order of all answers.
+//
+// How to use it:
+//
+//     provide { std.sys.Host, rt.System, ws.call.All, std.tasks.PoolTasks } {
+//         vamptap.desk.with_desk(image, environ, ["/path/of/vamptap", "-r", "x.pcap"]) { mut d => run_window(mut d) }
+//     }
+//
+// The arguments are Wireshark's. With one that only prints something, `-v`, there is no window: the body is not run, and
+// the status comes back. See src/gui/desk/command.blood.
+//
+// Blood makes one copy of the library for each stack of layers, and one copy takes minutes. So the programs for the
+// command line ([[run_program]]) must run under the same `provide`.
+
+/// The window's side.
+pub struct Desk {
+    asks: view std.sync.Channel<Order>
+    told: view std.sync.Channel<Told>
+    bell_from: i32
+    door_to: i32
+    /// The number of the last question.
+    no: u32 = 0
+    /// Bytes of the bell that are not a whole message yet.
+    rest: Vec<u8> = []
+    gone: bool = false
+    /// Not 0: a Lua script stands still, and this window can let it go on. Nothing else is answered meanwhile.
+    stands: u32 = 0
+}
+
+/// The file to watch for answers.
+pub fn Desk.bell(d: Desk) -> i32 { d.bell_from }
+
+/// Asks. The answers come one by one, through [[Desk.hear]].
+pub fn Desk.ask(mut d: Desk, move a: Ask) needs { rt.Os } {
+    if d.stands != 0 {
+        if a is .Do { verb, value, .. } && verb.starts_with("debugger.") { vamptap.over.push_slip(d.door_to, verb, value); return }
+        if a is .Unwatch { win } && win == d.stands { vamptap.over.push_slip(d.door_to, "debugger.close", "") }
+    }
+    d.no = d.no + 1
+    let _ = d.asks.send(Order { no: d.no, ask: move a })
+    knock(d.door_to, 0)
+}
+/// Gives up what the desk is doing, and all that was asked and is not answered yet. A question asked after this counts.
+pub fn Desk.stop(mut d: Desk) needs { rt.Os } { knock(d.door_to, d.no) }
+
+priv fn knock(to: i32, no: u32) needs { rt.Os } {
+    let b = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b[0..4], 0, no)
+    let _ = rt.Os.write(to, b[0..4])
+}
+
+/// The next answer that has arrived.
+pub fn Desk.hear(mut d: Desk) -> Option<Told> needs { rt.Os } {
+    while true {
+        if next_ring(mut d.rest) is .Some(r) {
+            let (kind, body) = r
+            match kind {
+                vamptap.over.BELL_LOOK => { match d.told.try_recv() { .Ok(t) => { return .Some(move t) }, .Err(_) => {} } }
+                vamptap.over.BELL_PROGRESS => { return .Some(.Progress { share: std.f32.from_bits(body[0..4].load_u32_le(0)), what: std.text.from_utf8_lossy(body[4..body.len()]) }) }
+                vamptap.over.BELL_TROUBLE => {
+                    let mid = std.bytes.find_byte(body, 1, body.len(), 0)
+                    return .Some(.Trouble { win: 0, title: std.text.from_utf8_lossy(body[1..mid]), text: std.text.from_utf8_lossy(body[std.num.min(mid + 1, body.len())..body.len()]) })
+                }
+                vamptap.over.BELL_FOOT => { return .Some(.Trouble { win: 0, title: "", text: std.text.from_utf8_lossy(body) }) }
+                vamptap.over.BELL_STANDS => {
+                    let was = std.mem.replace(mut d.stands, body[0..4].load_u32_le(0))
+                    // What was wanted just before it went on is still in the door: this makes the desk look.
+                    if d.stands == 0 { d.ask(.Do { win: was, verb: "debugger.none", keys: [], value: "" }) }
+                    return .Some(.Text { win: 0, verb: "debugger.stands", text: if d.stands == 0 { "" } else { "1" } })
+                }
+                vamptap.over.BELL_TEXT => {
+                    let mid = std.bytes.find_byte(body, 4, body.len(), 0)
+                    return .Some(.Text { win: body[0..4].load_u32_le(0), verb: std.text.from_utf8_lossy(body[4..mid]), text: std.text.from_utf8_lossy(body[std.num.min(mid + 1, body.len())..body.len()]) })
+                }
+                vamptap.over.BELL_QUIT => { return .Some(.Quit) }
+                _ => { d.gone = true }
+            }
+            continue
+        }
+        let b = [0u8; 4096]
+        let n = rt.Os.read(d.bell_from, mut b[0..4096])
+        if n <= 0 { return .None }
+        d.rest.push_bytes(b[0..n.to_u64()])
+    }
+    .None
+}
+
+/// Sleeps until there may be something to hear; at most `ms`, -1 for as long as it takes.
+pub fn Desk.wait(d: Desk, ms: i32) needs { rt.Os } { let _ = sleep_on([d.bell_from], ms) }
+
+/// Takes one message out of the bytes that came through the bell.
+fn next_ring(mut rest: Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if rest.len() < 5 { return .None }
+    let n = rest[1..5].load_u32_le(0).to_u64()
+    if rest.len() < 5 + n { return .None }
+    let kind = rest[0]
+    let body = rest[5..5 + n].to_vec()
+    rest = rest[5 + n..rest.len()].to_vec()
+    .Some((kind, move body))
+}
+
+/// Waits until one of the files can be read. The answer says for each whether it can.
+///
+/// The mark 0x80 asks as `select` does, and GLib on macOS too: `poll` does not tell there that the last one who wrote to
+/// a named pipe has gone. See `BY_SELECT` in src/rt/host_sys.blood.
+fn sleep_on(files: [i32], ms: i32) -> Vec<bool> needs { rt.Os } {
+    let list = Vec.filled<u8>(files.len() * 8, 0)
+    for i in 0..files.len() {
+        std.bytes.store_u32_le_slice(mut list[0..], i * 8, files[i].to_u32())
+        list[i * 8 + 4] = 1
+        if files[i] >= 0 && files[i] < 1024 { list[i * 8 + 5] = 0x80 }
+    }
+    let _ = rt.Os.poll(mut list[0..], ms)
+    let v: Vec<bool> = []
+    for i in 0..files.len() { v.push(list[i * 8 + 6] != 0 || list[i * 8 + 7] != 0) }
+    v
+}
+
+/// Runs the desk on a thread of its own for as long as `body` takes, and gives the status for the end of the program.
+/// `image` is what the linker made, `environ` as [[rt.host_environ]] has it. `args` begins with the path of the program:
+/// the library looks for its files from there.
+@inline pub fn with_desk(image: rt.Image, environ: [u8], args: Vec<str>, body: |mut Desk| -> u8) -> u8 needs { rt.World, std.tasks.Tasks } {
+    with_desk_snap(image, .None, environ, args, body)
+}
+
+/// Like [[with_desk]], restoring from `snap` when present and falling back silently to `image`.
+@inline pub fn with_desk_snap(image: rt.Image, snap: Option<rt.Snap>, environ: [u8], args: Vec<str>, body: |mut Desk| -> u8) -> u8 needs { rt.World, std.tasks.Tasks } {
+    let bell = (-1i32, -1i32)
+    let door = (-1i32, -1i32)
+    let _ = rt.Os.pipe(mut bell)
+    let _ = rt.Os.pipe(mut door)
+    let _ = rt.Os.set_flags(bell.0, 4)
+    let _ = rt.Os.set_flags(door.0, 4)
+    let asks = std.sync.Channel.unbounded<Order>()
+    let told = std.sync.Channel.unbounded<Told>()
+    let sort = std.sync.Channel.unbounded<NameList>()
+    let sorted = std.sync.Channel.unbounded<NameList>()
+    let gate = std.sync.Channel.unbounded<bool>()
+    let r = scope {
+        let t = fork { work(image, snap, environ, args, Post { asks: asks, told: told, sort: sort, sorted: sorted, gate: gate }, bell.1, door.0) }
+        let sorter = fork { sort_names(sort, sorted, door.1) }
+        let d = Desk { asks: asks, told: told, bell_from: bell.0, door_to: door.1 }
+        let open = try { gate.recv()? } catch { std.sync.ChannelClosed => false }
+        let r = if open { body(mut d) } else { 0u8 }
+        d.stop()
+        d.ask(.Quit)
+        while !d.gone { d.wait(-1); while d.hear() is .Some(m) { if !open { say_without_window(m) } } }
+        let status = match std.tasks.Task.join(move t) { .Ok(n) => n, .Err(_) => 1u8 }
+        sort.close()
+        let _ = std.tasks.Task.join(move sorter)
+        if r != 0 { r } else { status }
+    }
+    for fd in [bell.0, bell.1, door.0, door.1] { let _ = rt.Os.close(fd) }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move told)
+    std.sync.Channel.release(move sort)
+    std.sync.Channel.release(move sorted)
+    std.sync.Channel.release(move gate)
+    r
+}
+
+/// When the command line only prints, there is no window that could show a message box.
+priv fn say_without_window(m: Told) needs { rt.Os } {
+    if m is .Trouble { title, text, .. } {
+        let _ = rt.Os.write(2, std.bytes.of_str(if title == "" { "vamptap: $text\n" } else { "vamptap: $title $text\n" }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The library's side
+// ---------------------------------------------------------------------------
+
+/// What the desk knows beside what is in the machine.
+/// Where the desk hears and speaks.
+pub struct Post {
+    asks: view std.sync.Channel<Order>
+    told: view std.sync.Channel<Told>
+    /// Names on their way to the thread that sorts them, and back: src/gui/desk/names.blood.
+    sort: view std.sync.Channel<NameList>
+    sorted: view std.sync.Channel<NameList>
+    /// Whether there is to be a window: told once.
+    gate: view std.sync.Channel<bool>
+}
+
+pub struct Lib {
+    queue: Queue = Queue {}
+    /// The packets shown, in the order shown: `picks`.
+    shown: Vec<u32> = []
+    /// How many packets of the file were looked at for `shown`.
+    walked: u32 = 0
+    /// Lines made before, by frame.
+    lines: Map<u32, Line> = Map.new<u32, Line>()
+    /// The file is being read; see src/gui/desk/file.blood.
+    reading: Option<Reading> = .None
+    /// Protocols whose settings the window knows: proto_settings.blood.
+    menus_told: Vec<str> = []
+    /// The fields of the packet in the main window, one for each line of its tree.
+    fields: Vec<u32> = []
+    /// How many stretches the time line has, 0 while nobody wants one.
+    times: u32 = 0
+    /// The order of the list, if it is not that of the file.
+    order: Option<(u16, bool)> = .None
+    reports: Vec<Report> = []
+    /// A report was started after its packets had gone by: they all go by again when there is nothing else to do.
+    retap: bool = false
+    /// The columns of the user by their `id`, as the settings write them: `%Cus:tcp.stream:0:R`.
+    formats: Map<str, str> = Map.new<str, str>()
+    /// The settings as the window was told them.
+    told: Map<str, str> = Map.new<str, str>()
+    /// Settings were changed and are not in the files yet.
+    unsaved: bool = false
+    /// The files or filters used before are not in their file yet.
+    unsaved_list: bool = false
+    /// The names for the filter field are being collected.
+    naming: Naming = Naming {}
+    live: Live = Live {}
+    /// The fields the rows are grouped by, and the row of each group; see grouping.blood.
+    grouping: str = ""
+    groups: Map<str, u32> = Map.new<str, u32>()
+    /// Room for C's little results: 64 bytes.
+    room: u32 = 0
+    busy: bool = false
+    quit: bool = false
+    /// With what the program ends.
+    status: i32 = 0
+    /// Whether the window was let in.
+    open: bool = false
+    /// What the command line wants done when its file was read.
+    then: Option<Then> = .None
+    /// Async DNS/GeoIP polling: fast until `resolve_fast`, next check at `resolve_next`.
+    resolve_fast: u64 = 0
+    resolve_next: u64 = 0
+    /// Previous capture path and whether profile auto-switching is suppressed until another file opens.
+    prev_file: str = ""
+    profile_switched: bool = false
+    /// 802.11 wireless timeline tap state (`wlan_radio_timeline`).
+    radio_tap: u32 = 0
+}
+
+pub fn tell(mut c: rt.Cx, out: Post, move t: Told) needs { rt.Os } {
+    let _ = out.told.send(move t)
+    vamptap.over.ring(mut c, vamptap.over.BELL_LOOK, b"")
+}
+pub fn tell_progress(mut c: rt.Cx, out: Post, share: f32, what: str) needs { rt.Os } { tell(mut c, out, .Progress { share, what: what.clone() }) }
+
+fn work(image: rt.Image, snap: Option<rt.Snap>, environ: [u8], args: Vec<str>, move out: Post, bell: i32, door: i32) -> u8 needs { rt.World } {
+    let begun = now()
+    let use_snap: Option<rt.Snap> = if env_allows_snapshot(environ) && !args_skip_epan_snapshot(args.view_of()) { snap } else { if snap is .Some(s) { s.close() }; .None }
+    let c = rt.Cx.machine_from_snap_or_image(use_snap, image)
+    if c.restored { vamptap.over.wake_ws_caches(mut c) }
+    c.load_environ(environ)
+    c.set_u32(vamptap.over.BELL, bell.to_u32() + 1)
+    c.set_u32(vamptap.over.DOOR, door.to_u32() + 1)
+    let s = Lib {}
+    let ok = try { start(mut c, mut s, out, args, begun)? } catch { rt.Thrown { .. } => { failed(mut c, mut s, out); false } }
+    while ok && !s.quit {
+        while out.asks.try_recv() is .Ok(o) { s.queue.put(move o) }
+        if s.queue.next(s.reading is .Some(_)) is .Some(o) {
+            s.busy = true
+            answer(mut c, mut s, out, move o)
+            continue
+        }
+        tell_names(mut c, out)
+        if s.reading is .Some(_) { look_at_library(mut c, mut s, out); guarded_read(mut c, mut s, out); continue }
+        if s.retap { look_at_library(mut c, mut s, out); guarded_taps(mut c, mut s, out); continue }
+        if s.unsaved || s.unsaved_list { guarded_save(mut c, mut s, out); continue }
+        if s.busy { s.busy = false; tell(mut c, out, .Idle) }
+        if s.resolve_next != 0 && now() >= s.resolve_next { guarded_poll_names(mut c, mut s, out) }
+        // Nobody waits for these.
+        if s.naming.on { look_at_library(mut c, mut s, out); guarded_names(mut c, mut s, out); continue }
+        sleep_desk(mut c, mut s, out, door)
+        // what came through the door only woke us, or is remembered for the job it belongs to
+        let _ = vamptap.over.is_halted(mut c)
+        if s.resolve_next != 0 && now() >= s.resolve_next { guarded_poll_names(mut c, mut s, out) }
+    }
+    try { finish(mut c, mut s)? } catch { rt.Thrown { .. } => {} }
+    if !s.open { let _ = out.gate.send(false) }
+    vamptap.over.ring(mut c, vamptap.over.BELL_GONE, b"")
+    s.status.to_u8()
+}
+
+/// The window may open.
+fn let_in(mut s: Lib, out: Post) { s.open = true; let _ = out.gate.send(true) }
+
+/// Answers one question. Whatever is thrown on the way ends the question, not the desk.
+fn answer(mut c: rt.Cx, mut s: Lib, out: Post, move o: Order) needs { rt.World } {
+    c.set_u32(vamptap.over.JOB, o.no)
+    let k = c.mark()
+    let no = o.no
+    try {
+        lua_hear(mut c, o.ask)?
+        match move o.ask {
+            .Quit => { s.quit = true }
+            .Open { path, as_type } => { let _ = open_path(mut c, mut s, out, path, as_type, "", false)? }
+            .Check { win, text, capture } => answer_check(mut c, s, out, win, text, capture)?
+            .Values { win, field } => answer_values(mut c, out, win, field)?
+            .Count { win, selected, typed } => answer_count(mut c, out, win, selected, typed)?
+            .Close => close_file(mut c, mut s, out)?
+            .Reload => reload_file(mut c, mut s, out)?
+            .Filter { text } => filter_file(mut c, mut s, out, text)?
+            .Lines { win, first, count } => answer_lines(mut c, mut s, out, no, win, first, count)?
+            .Packet { win, frame } => answer_packet(mut c, mut s, out, win, frame)?
+            .Watch { win, report, filter } => watch(mut c, mut s, out, win, report, filter)?
+            .Unwatch { win } => unwatch(mut c, mut s, win)?
+            .Do { win, verb, keys, value } => { if act(mut c, mut s, out, win, verb, keys, value)? {} else if win != 0 { do_report(mut c, mut s, out, win, verb, keys, value)? } else { do_main(mut c, mut s, out, verb, keys, value)? } }
+            .Capture { args } => { let v = ""; for a in args { v = "$v$a\n" }; capture_act(mut c, mut s, out, 0, "capture.start", [], v)? }
+            .Set { name, value } => answer_set(mut c, mut s, out, name, value)?
+            .Order { column, down } => order_list(mut c, mut s, out, column, down)?
+            .Mark { frames, what, on } => mark_frames(mut c, mut s, out, frames, what, on)?
+            .LinesOf { win, frames } => answer_lines_of(mut c, mut s, out, win, frames)?
+            .Find { text, place, how, wide, case, back, many, inside } => find_packet(mut c, mut s, out, text, place, how, wide, case, back, many, inside)?
+            .Times { count } => { s.times = std.num.min(count, 100000); tell_times(mut c, s, out)? }
+        }
+        after_library(mut c, mut s, out)?
+    } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        failed(mut c, mut s, out)
+    } }
+}
+/// What the main window wants done that has no question of its own.
+fn do_main(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "check-filter" => check_filter(mut c, s, out, value)?
+        "profile" => change_profile(mut c, mut s, out, value)?
+        // A line of the details was selected: finding goes on from there.
+        "select-field" => {
+            let at = if keys.is_empty() { s.fields.len() } else { keys[0] }
+            c.set_u32(CF + ws.at_of.capture_file_finfo_selected, if at < s.fields.len() { s.fields[at] } else { 0 })
+        }
+        _ => main_act(mut c, mut s, out, verb, keys, value)?
+    }
+}
+fn guarded_read(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
+    let k = c.mark()
+    try { read_on(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        s.reading = .None
+        failed(mut c, mut s, out)
+    } }
+}
+
+fn guarded_taps(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
+    let k = c.mark()
+    try { run_taps(mut c, mut s, out)?; after_library(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        failed(mut c, mut s, out)
+    } }
+}
+
+fn guarded_names(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
+    let k = c.mark()
+    try { name_on(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        s.naming = Naming {}
+        failed(mut c, mut s, out)
+    } }
+}
+
+fn guarded_save(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
+    let k = c.mark()
+    try { save_settings(mut c, mut s)? } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        failed(mut c, mut s, out)
+    } }
+}
+
+/// Something was thrown that nobody caught. `exit` is thrown as well: then the program ends.
+fn failed(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.Os } {
+    // A job that was cut off leaves its lock behind.
+    c.set_bool(ws.g.cfile + ws.at_of.capture_file_read_lock, false)
+    if c.exc_group == rt.EXIT_GROUP { s.quit = true; s.status = c.exc_code.to_i32(); tell(mut c, out, .Quit); return }
+    if !s.open { s.status = 1 }
+    tell(mut c, out, .Trouble { win: 0, title: "The library could not finish that.", text: "${text_at(c, c.exc_msg)} (${c.exc_group}, ${c.exc_code})" })
+}
+
+/// Passes on what the library noted for the window.
+fn after_library(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(vamptap.over.GO_FRAME) != 0 {
+        let fi = c.u32(vamptap.over.GO_FIELD)
+        let name = if fi == 0 { "" } else { text_at(c, c.u32(c.u32(fi) + ws.at_of.header_field_info_abbrev)) }
+        let at = c.u32(CF + ws.at_of.capture_file_search_pos)
+        let len = c.u32(CF + ws.at_of.capture_file_search_len)
+        let field = if fi != 0 || len > 0 {
+            let line = if fi != 0 { fi_line_of(c, fi) } else { 0xFFFFFFFFu64 }
+            "$name#$line${if len > 0 { "@$at+$len" } else { "" }}"
+        } else { "" }
+        tell(mut c, out, .Go { frame: c.u32(vamptap.over.GO_FRAME), field: move field })
+        c.set_u32(vamptap.over.GO_FRAME, 0)
+        c.set_u32(vamptap.over.GO_FIELD, 0)
+    }
+    lua_after(mut c, mut s, out)?
+    tell_radio_timeline(mut c, mut s, out)?
+    tell_reports(mut c, mut s, out)?
+    if state_of(c) != ws.at_of.FILE_CLOSED && can_resolve_async(c) { note_resolve_work(mut s) }
+}
+
+/// 0-based DFS index of `want` in the current packet's proto tree, or 0xFFFFFFFF if not found.
+@overflow(wrap)
+priv fn fi_line_of(c: rt.Cx, want: u32) -> u64 {
+    let edt = c.u32(CF + ws.at_of.capture_file_edt)
+    if edt == 0 { return 0xFFFFFFFFu64 }
+    let tree = c.u32(edt + ws.at_of.epan_dissect_tree)
+    if tree == 0 { return 0xFFFFFFFFu64 }
+    let idx: u64 = 0
+    fi_walk(c, tree, want, mut idx) ?? 0xFFFFFFFFu64
+}
+
+@overflow(wrap)
+priv fn fi_walk(c: rt.Cx, parent: u32, want: u32, mut idx: u64) -> Option<u64> {
+    let node = c.u32(parent + ws.at_of._proto_node_first_child)
+    while node != 0 {
+        let fi = c.u32(node + ws.at_of._proto_node_finfo)
+        if fi != 0 {
+            if fi == want { return .Some(idx) }
+            idx = idx + 1
+            if fi_walk(c, node, want, mut idx) is .Some(found) { return .Some(found) }
+        }
+        node = c.u32(node + ws.at_of._proto_node_next)
+    }
+    .None
+}
+
+/// Fast poll interval while async DNS/GeoIP lookups are fresh (25 ms), burst duration (2 s), and idle interval (1 s, as Qt).
+priv const RESOLVE_FAST_NS: u64 = 25000000
+priv const RESOLVE_BURST_NS: u64 = 2000000000
+priv const RESOLVE_IDLE_NS: u64 = 1000000000
+
+@overflow(wrap)
+priv fn can_resolve_async(c: rt.Cx) -> bool {
+    c.bool(ws.g.gbl_resolv_flags + ws.at_of.e_addr_resolve_maxmind_geoip) ||
+        (c.bool(ws.g.gbl_resolv_flags + ws.at_of.e_addr_resolve_network_name) && c.bool(ws.g.gbl_resolv_flags + ws.at_of.e_addr_resolve_use_external_net_name_resolver))
+}
+
+fn note_resolve_work(mut s: Lib) needs { rt.Os } {
+    let t = now()
+    s.resolve_fast = t + RESOLVE_BURST_NS
+    s.resolve_next = t
+}
+
+/// Polls async DNS (c-ares) and MaxMind GeoIP (mmdbresolve) lookups, matching Qt's MainApplication::refreshPacketData.
+priv fn poll_names(mut c: rt.Cx, mut s: Lib, out: Post) -> bool needs { rt.World } fails { rt.Thrown } {
+    let t = now()
+    s.resolve_next = if state_of(c) != ws.at_of.FILE_CLOSED && can_resolve_async(c) {
+        t + if t < s.resolve_fast { RESOLVE_FAST_NS } else { RESOLVE_IDLE_NS }
+    } else { 0u64 }
+    if !can_resolve_async(c) { return false }
+    // Cooperative pthreads (mmdbresolve stdin/stdout workers) run on yield.
+    let _ = c.sched_yield()?
+    // host_name_lookup_process reads new_resolved_objects before ares_process sets it, so a second call picks up immediate replies.
+    let a = c.host_name_lookup_process()?
+    let b = c.host_name_lookup_process()?
+    if !(a || b) { return false }
+    let after = now()
+    s.resolve_fast = after + RESOLVE_BURST_NS
+    s.resolve_next = after + RESOLVE_FAST_NS
+    if state_of(c) != ws.at_of.FILE_CLOSED {
+        forget(mut s)
+        if s.reading is .None { tell_shown(mut c, mut s, out)? }
+    }
+    for i in 0..s.reports.len() {
+        if !(s.reports[i].heed is .Nothing) && s.reports[i].group is .Conversations | .Endpoints | .Addresses {
+            s.reports[i].drawn = false
+        }
+    }
+    tell_reports(mut c, mut s, out)?
+    true
+}
+
+priv fn guarded_poll_names(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
+    let k = c.mark()
+    try { let _ = poll_names(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        failed(mut c, mut s, out)
+    } }
+}
+
+/// Sleeps until there is a question, traffic stats, a live capture event, or an async DNS/GeoIP check due.
+priv fn sleep_desk(mut c: rt.Cx, mut s: Lib, out: Post, door: i32) needs { rt.World } {
+    if s.live.running { sleep_on_library(mut c, mut s, out, door); return }
+    look_at_library(mut c, mut s, out)
+    if s.busy || s.live.running { return }
+    let files: Vec<i32> = [door]
+    let (count, scan) = (next_traffic(s), s.live.adapters.scan_at)
+    let until = if count == 0 || (scan != 0 && scan < count) { scan } else { count }
+    if s.live.bpf_check_at != 0 && (until == 0 || s.live.bpf_check_at < until) { until = s.live.bpf_check_at }
+    if state_of(c) != ws.at_of.FILE_CLOSED && can_resolve_async(c) {
+        if s.resolve_next == 0 { s.resolve_next = now() + RESOLVE_IDLE_NS }
+        if until == 0 || s.resolve_next < until { until = s.resolve_next }
+    }
+    let counts = s.live.traffic.fd != -1 && s.live.traffic.tell_at == 0
+    if counts { files.push(s.live.traffic.fd) }
+    if s.live.adapters.fd > 0 { files.push(s.live.adapters.fd) }
+    let t = now()
+    let ms: i32 = if until == 0 { -1 } else if until <= t { 0 } else { ((until - t) / 1000000 + 1).to_i32() }
+    let ready = sleep_on_machine(mut c, mut s, out, files.view_of(), ms)
+    if counts && ready[1] { s.live.traffic.tell_at = now() + GATHER_NS }
+    if s.live.adapters.fd > 0 && ready[ready.len() - 1] { s.live.adapters.stirred = true }
+}
+
+/// Like [[sleep_on]], but through the machine's `poll` so its cooperative pthreads (e.g. mmdbresolve readers) wake too.
+@overflow(wrap)
+priv fn sleep_on_machine(mut c: rt.Cx, mut s: Lib, out: Post, files: [i32], ms: i32) -> Vec<bool> needs { rt.World } {
+    let k = c.mark()
+    try {
+        let n = files.len().to_u32()
+        let fp = c.enter(n * 8 + 8)?
+        for i in 0..n {
+            c.set_i32(fp + i * 8, files[i.to_u64()])
+            c.set_u16(fp + i * 8 + 4, 1)
+            c.set_u16(fp + i * 8 + 6, 0)
+        }
+        let _ = c.poll(fp, n, ms)?
+        let v: Vec<bool> = []
+        for i in 0..n { v.push(c.u16(fp + i * 8 + 6) != 0) }
+        c.leave(fp)
+        v
+    } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        failed(mut c, mut s, out)
+        Vec.filled<bool>(files.len(), false)
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot selection helpers
+// ---------------------------------------------------------------------------
+
+/// Only programs that call `epan_init` benefit from the post-`epan_init` snapshot; wiretap-only
+/// utilities (`capinfos`, `dumpcap`, `editcap`, `mergecap`, etc.) stay on `image.bin`.
+pub fn program_uses_epan(name: str) -> bool {
+    name == "tshark" || name == "dftest" || name == "rawshark" || name == "sharkd"
+}
+
+/// True when `args` only asks for version or help output (exits before `epan_init` in Wireshark).
+pub fn args_skip_epan_snapshot(args: [str]) -> bool {
+    let take_val = false
+    for a in args {
+        if take_val { take_val = false; continue }
+        if a == "--" { break }
+        if a == "-v" || a == "--version" || a == "-h" || a == "--help" { return true }
+        if a == "-r" || a == "-w" || a == "-Y" || a == "-R" || a == "-f" || a == "-o" || a == "-C" ||
+           a == "-e" || a == "-X" || a == "-z" || a == "-K" || a == "-H" || a == "-d" || a == "-G" ||
+           a == "-T" || a == "-O" || a == "-i" || a == "-F" || a == "-t" || a == "-u" || a == "-c" ||
+           a == "-a" || a == "-b" || a == "-N" || a == "-M" || a == "-E" || a == "-J" || a == "-j" ||
+           a == "-s" || a == "-B" || a == "-y" {
+            take_val = true
+        }
+    }
+    false
+}
+
+/// False when `VAMPTAP_NO_SNAPSHOT` is set (non-empty and not `"0"`) or `WIRESHARK_DEBUG_WMEM_OVERRIDE`
+/// is present in `environ` (since `wmem_init_scopes` reads it before protocol registration).
+pub fn env_allows_snapshot(environ: [u8]) -> bool {
+    let from = 0u64
+    for i in 0u64..environ.len() {
+        if environ[i] != 0u8 { continue }
+        let entry = std.text.from_utf8_lossy(environ[from..i])
+        if entry.starts_with("VAMPTAP_NO_SNAPSHOT=") {
+            let val = entry[20u64..entry.len()]
+            if val.len() > 0u64 && val != "0" { return false }
+        } else if entry.starts_with("WIRESHARK_DEBUG_WMEM_OVERRIDE=") {
+            return false
+        }
+        from = i + 1u64
+    }
+    true
+}
+
+/// Derives the sibling `epan.snap` path in the same directory as `image_path`.
+pub fn snapshot_path_for(image_path: str) -> str {
+    let base = vamptap.last_part(image_path)
+    let dir = image_path[0u64..image_path.len() - base.len()].clone()
+    "${dir}epan.snap"
+}
+
+/// Compile-time layout tag for snapshot compatibility: mixes `engine_image_min_size()` with key
+/// `ws.at`/`ws.f` addresses so any relink or ABI shift invalidates a stale `epan.snap`.
+@overflow(wrap)
+pub fn engine_layout_tag() -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for v in [
+        engine_image_min_size(),
+        ws.at.epan_epan_rw.to_u64(),
+        ws.at.wsutil_filesystem_rw.to_u64(),
+        ws.at.glib_2_88_3_glib_gutils_rw.to_u64(),
+        ws.at.glib_2_88_3_glib_grand_rw.to_u64(),
+        ws.at.wsutil_wmem_wmem_map_rw.to_u64(),
+        ws.at.epan_uat_rw.to_u64(),
+        ws.f.register_all_protocols.to_u64(),
+        ws.f.register_all_protocol_handoffs.to_u64(),
+    ] {
+        h = (h ^ v) * 0x100000001b3u64
+    }
+    h
+}
+
+/// Opens and validates the sibling `epan.snap` beside `image_path`, returning `.None` if disabled,
+/// missing, stale, or corrupt (silent fallback to `Cx.machine_of(image)`).
+pub fn open_snapshot_for(image_path: str, image: rt.Image, environ: [u8]) -> Option<rt.Snap> needs { rt.Os } {
+    if !env_allows_snapshot(environ) { return .None }
+    let fp = rt.image_fingerprint(image, engine_layout_tag())
+    rt.Snap.open_checked(snapshot_path_for(image_path), fp)
+}
+
+// ---------------------------------------------------------------------------
+// The programs for the command line
+// ---------------------------------------------------------------------------
+
+/// Runs one of Wireshark's programs, `args` without its name, and gives its status.
+pub fn run_program(image: rt.Image, environ: [u8], name: str, me: str, args: Vec<str>) -> u8 needs { rt.World, std.sys.Env, std.tasks.Tasks } {
+    run_program_with_snap(image, .None, environ, name, me, args)
+}
+
+/// Like [[run_program]], using `snap` for `tshark`, `dftest`, `rawshark`, and `sharkd` when enabled.
+pub fn run_program_with_snap(image: rt.Image, snap: Option<rt.Snap>, environ: [u8], name: str, me: str, args: Vec<str>) -> u8 needs { rt.World, std.sys.Env, std.tasks.Tasks } {
+    if name == "tshark" && env_allows_snapshot(environ) && !args_skip_epan_snapshot(args.view_of()) {
+        if snap is .Some(s) {
+            if vamptap.over.try_parallel_tshark(s, environ, me, args.view_of()) is .Some(rc) {
+                s.close()
+                image.close()
+                return rc
+            }
+        }
+    }
+    let use_snap: Option<rt.Snap> = if program_uses_epan(name) && env_allows_snapshot(environ) && !args_skip_epan_snapshot(args.view_of()) { snap } else { if snap is .Some(s) { s.close() }; .None }
+    let c = rt.Cx.machine_from_snap_or_image(use_snap, image)
+    if c.restored { vamptap.over.wake_ws_caches(mut c) }
+    c.load_environ(environ)
+    if std.sys.Env.var("VAMPTAP_TRAP") is .Some(v) { c.set_u32(rt.TRAP_AT_THROW, if v == "2" { 2u32 } else { 1u32 }) }
+    let all: Vec<str> = [if vamptap.last_part(me) == name { me.clone() } else { name.clone() }]
+    for a in args { all.push(a.clone()) }
+    let n = all.len().to_i32()
+    let argv = c.load_args(all)
+    let r = try {
+        if !c.restored { c.run_constructors()? }
+        let r = program(mut c, name, n, argv)?
+        c.run_at_exit()?
+        r
+    } catch { rt.Thrown { .. } => if c.exc_group == rt.EXIT_GROUP { c.exc_code.to_i32() } else {
+        // abort() and a failed assertion have said theirs. The rest as unhandled_catcher in Wireshark's epan/except.c.
+        if c.exc_msg != rt.LAST_WORDS {
+            let what = if c.exc_msg == 0 { "" } else { "\"${text_at(c, c.exc_msg)}\", " }
+            let _ = rt.Os.write(2, std.bytes.of_str("Unhandled exception (${what}group=${c.exc_group}, code=${c.exc_code})\n"))
+        }
+        134i32
+    } }
+    r.to_u8()
+}
+
+fn program(mut c: rt.Cx, name: str, n: i32, argv: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    match name {
+        "tshark" => c.tshark_main(n, argv)?
+        "capinfos" => c.capinfos_main(n, argv)?
+        "captype" => c.captype_main(n, argv)?
+        "editcap" => c.editcap_main(n, argv)?
+        "mergecap" => c.mergecap_main(n, argv)?
+        "reordercap" => c.reordercap_main(n, argv)?
+        "text2pcap" => c.text2pcap_main(n, argv)?
+        "randpkt" => c.randpkt_main(n, argv)?
+        "rawshark" => c.rawshark_main(n, argv)?
+        "sharkd" => c.sharkd_main(n, argv)?
+        "dftest" => c.dftest_main(n, argv)?
+        "mmdbresolve" => c.mmdbresolve_main(n, argv)?
+        "dumpcap" => c.dumpcap_main(n, argv)?
+        "androiddump" => c.extcap_androiddump_main(n, argv)?
+        "ciscodump" => c.extcap_ciscodump_main(n, argv)?
+        "randpktdump" => c.extcap_randpktdump_main(n, argv)?
+        "sshdump" => c.extcap_sshdump_main(n, argv)?
+        "udpdump" => c.extcap_udpdump_main(n, argv)?
+        "wifidump" => c.extcap_wifidump_main(n, argv)?
+        _ => 2i32
+    }
+}

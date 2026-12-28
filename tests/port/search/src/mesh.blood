@@ -1,0 +1,178 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace search
+
+// ============================================================================
+// Bluetooth Mesh: a message is encrypted twice, with the application's and the network's key
+// ============================================================================
+//
+// The keys are fixed: see `mesh` in carriers.awk, which tells them to tshark. Only for test captures.
+
+priv const NETWORK_KEY: u64 = 0x00u64
+priv const APPLICATION_KEY: u64 = 0x10u64
+
+@overflow(wrap)
+priv fn twice(x: u8) -> u8 { (x << 1u8) ^ (if x >= 128u8 { 0x1bu8 } else { 0u8 }) }
+
+/// The table of AES that replaces bytes: the inverse in GF(256), then a turn of its bits
+@overflow(wrap)
+priv fn aes_table() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let p = 1u8
+    let q = 1u8
+    while true {
+        // p goes through all by times 3, q by divided by 3: q is always the inverse of p.
+        p = p ^ twice(p)
+        q = q ^ (q << 1u8)
+        q = q ^ (q << 2u8)
+        q = q ^ (q << 4u8)
+        if q >= 128u8 { q = q ^ 9u8 }
+        let x = q ^ ((q << 1u8) | (q >> 7u8)) ^ ((q << 2u8) | (q >> 6u8)) ^ ((q << 3u8) | (q >> 5u8)) ^ ((q << 4u8) | (q >> 4u8))
+        t[p.to_u64()] = x ^ 0x63u8
+        if p == 1u8 { break }
+    }
+    t[0] = 0x63u8
+    t
+}
+
+/// AES-128 of one block
+@overflow(wrap)
+priv fn aes(t: [u8; 256], key: [u8; 16], block: [u8; 16]) -> [u8; 16] {
+    let k = key
+    let s = block
+    let more = 1u8
+    for i in 0u64..16u64 { s[i] = s[i] ^ k[i] }
+    for round in 1u64..11u64 {
+        // Bytes replaced and rows moved
+        let n: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { n[i] = t[s[(i + 4u64 * (i % 4u64)) % 16u64].to_u64()] }
+        if round < 10u64 {
+            for c in 0u64..4u64 {
+                let a = n[4u64 * c]
+                let b = n[4u64 * c + 1u64]
+                let d = n[4u64 * c + 2u64]
+                let e = n[4u64 * c + 3u64]
+                let all = a ^ b ^ d ^ e
+                n[4u64 * c] = a ^ all ^ twice(a ^ b)
+                n[4u64 * c + 1u64] = b ^ all ^ twice(b ^ d)
+                n[4u64 * c + 2u64] = d ^ all ^ twice(d ^ e)
+                n[4u64 * c + 3u64] = e ^ all ^ twice(e ^ a)
+            }
+        }
+        // The next round's key
+        k[0] = k[0] ^ t[k[13].to_u64()] ^ more
+        k[1] = k[1] ^ t[k[14].to_u64()]
+        k[2] = k[2] ^ t[k[15].to_u64()]
+        k[3] = k[3] ^ t[k[12].to_u64()]
+        for i in 4u64..16u64 { k[i] = k[i] ^ k[i - 4u64] }
+        more = twice(more)
+        for i in 0u64..16u64 { s[i] = n[i] ^ k[i] }
+    }
+    s
+}
+
+/// AES-CMAC
+@overflow(wrap)
+priv fn cmac(t: [u8; 256], key: [u8; 16], m: [u8]) -> [u8; 16] {
+    let zero: [u8; 16] = [0u8; 16]
+    let sub = aes(t, key, zero)
+    let whole = m.len() > 0u64 && m.len() % 16u64 == 0u64
+    for _r in 0u64..(if whole { 1u64 } else { 2u64 }) {
+        let high = sub[0] >= 128u8
+        for i in 0u64..16u64 { sub[i] = (sub[i] << 1u8) | (if i < 15u64 { sub[i + 1u64] >> 7u8 } else { 0u8 }) }
+        if high { sub[15] = sub[15] ^ 0x87u8 }
+    }
+    let x = zero
+    let blocks = if m.len() == 0u64 { 1u64 } else { (m.len() + 15u64) / 16u64 }
+    for b in 0u64..blocks {
+        for i in 0u64..16u64 {
+            let at = 16u64 * b + i
+            x[i] = x[i] ^ (if at < m.len() { m[at] } else if at == m.len() { 0x80u8 } else { 0u8 })
+            if b == blocks - 1u64 { x[i] = x[i] ^ sub[i] }
+        }
+        x = aes(t, key, x)
+    }
+    x
+}
+
+/// AES-CCM with a nonce of 13 bytes: the encrypted message, then `size` bytes that prove it
+@overflow(wrap)
+priv fn ccm(t: [u8; 256], key: [u8; 16], nonce: [u8], m: [u8], size: u64) -> Vec<u8> {
+    let first: [u8; 16] = [0u8; 16]
+    first[0] = ((((size - 2u64) / 2u64) << 3u64) | 1u64).to_u8()
+    let count: [u8; 16] = [0u8; 16]
+    count[0] = 1u8
+    for i in 0u64..13u64 { first[i + 1u64] = nonce[i]; count[i + 1u64] = nonce[i] }
+    first[14] = (m.len() >> 8u64).to_u8()
+    first[15] = m.len().to_u8()
+    let x = aes(t, key, first)
+    let start = aes(t, key, count)
+    let o: Vec<u8> = Vec.with_capacity<u8>(m.len() + size)
+    let at = 0u64
+    let n = 1u64
+    while at < m.len() {
+        count[14] = (n >> 8u64).to_u8()
+        count[15] = n.to_u8()
+        let stream = aes(t, key, count)
+        for i in 0u64..std.num.min(16u64, m.len() - at) { x[i] = x[i] ^ m[at + i]; o.push(m[at + i] ^ stream[i]) }
+        x = aes(t, key, x)
+        at += 16u64
+        n += 1u64
+    }
+    for i in 0u64..size { o.push(x[i] ^ start[i]) }
+    o
+}
+
+priv fn key_from(first: u64) -> [u8; 16] {
+    let k: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { k[i] = (first + i).to_u8() }
+    k
+}
+
+/// A network packet number `seq` from node 1 to node 2. `control`: `data` is a whole transport packet of the
+/// control kind. Otherwise it is an access message: operation and parameters.
+@overflow(wrap)
+pub fn mesh_packet(data: [u8], seq: u64, control: bool) -> Vec<u8> {
+    let t = aes_table()
+    let zero: [u8; 16] = [0u8; 16]
+    // The network's three secrets come from its key: its number, and one for each kind of encryption.
+    let base = cmac(t, cmac(t, zero, "smk2"), key_from(NETWORK_KEY))
+    let t1 = cmac(t, base, [0u8, 1u8])
+    let next: Vec<u8> = Vec.new()
+    more(mut next, t1)
+    more(mut next, [0u8, 2u8])
+    let secret = cmac(t, base, next)
+    next = Vec.new()
+    more(mut next, secret)
+    more(mut next, [0u8, 3u8])
+    let veil = cmac(t, base, next)
+    let head: [u8; 6] = [if control { 0x85u8 } else { 5u8 }, (seq >> 16u64).to_u8(), (seq >> 8u64).to_u8(), seq.to_u8(), 0u8, 1u8]
+    let inner: Vec<u8> = [0u8, 2u8]
+    if control { more(mut inner, data) } else {
+        let application = key_from(APPLICATION_KEY)
+        let aid = cmac(t, cmac(t, cmac(t, zero, "smk4"), application), ['i', 'd', '6', 1u8])
+        inner.push(0x40u8 | (aid[15] & 0x3fu8))
+        more(mut inner, ccm(t, application, [1u8, 0u8, head[1], head[2], head[3], 0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8], data, 4u64))
+    }
+    let sealed = ccm(t, secret, [0u8, head[0], head[1], head[2], head[3], 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], inner, if control { 8u64 } else { 4u64 })
+    let cover: [u8; 16] = [0u8; 16]
+    for i in 0u64..7u64 { cover[9u64 + i] = if i < sealed.len() { sealed[i] } else { 0u8 } }
+    let mask = aes(t, veil, cover)
+    let o: Vec<u8> = [t1[15] & 0x7fu8]
+    for i in 0u64..6u64 { o.push(head[i] ^ mask[i]) }
+    more(mut o, sealed)
+    o
+}
+
+// FIPS 197, appendix C.1; RFC 4493, examples 2 and 3; RFC 3610, packet vector 1 has other sizes, so CCM is
+// checked by tshark, which shows no message whose proof is wrong.
+test "aes and cmac" {
+    let t = aes_table()
+    let key = key_from(0u64)
+    let block: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { block[i] = (i * 17u64).to_u8() }
+    assert aes(t, key, block) == [0x69u8, 0xc4u8, 0xe0u8, 0xd8u8, 0x6au8, 0x7bu8, 0x04u8, 0x30u8, 0xd8u8, 0xcdu8, 0xb7u8, 0x80u8, 0x70u8, 0xb4u8, 0xc5u8, 0x5au8]
+    let k: [u8; 16] = [0x2bu8, 0x7eu8, 0x15u8, 0x16u8, 0x28u8, 0xaeu8, 0xd2u8, 0xa6u8, 0xabu8, 0xf7u8, 0x15u8, 0x88u8, 0x09u8, 0xcfu8, 0x4fu8, 0x3cu8]
+    assert cmac(t, k, []) == [0xbbu8, 0x1du8, 0x69u8, 0x29u8, 0xe9u8, 0x59u8, 0x37u8, 0x28u8, 0x7fu8, 0xa3u8, 0x7du8, 0x12u8, 0x9bu8, 0x75u8, 0x67u8, 0x46u8]
+}

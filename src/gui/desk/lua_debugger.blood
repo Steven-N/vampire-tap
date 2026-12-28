@@ -1,0 +1,427 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Runs Lua scripts step by step.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     lua,debug        the debugger works for as long as this is watched. It has no parts: all it shows is told as
+//                      `Text { verb: "debugger.state" }`, described in lua_debugger_state.blood
+//
+// Verbs. Fields in a value are between tabs.
+//     debugger.go      "continue", "over", "in", "out"
+//     debugger.run     LINE, FILE: goes on until that line
+//     debugger.on      "1" or "0": the switch
+//     debugger.mark    FILE, LINE, WHAT, VALUE: "add", "remove", "active", "condition", "target", "mode", "log", "pause", "reset", "move" (to line VALUE)
+//     debugger.marks   "remove", "reset", "on", "off": all of them
+//     debugger.errors  "1" or "0": stops when a script fails
+//     debugger.level   N: the function of the stack whose variables are shown
+//     debugger.fold    KEY: opens or closes a line of the variables or watches
+//     debugger.watch   WHAT, N, TEXT: "add", "set", "remove", "clear", "copy" (once more), "move" (to place TEXT)
+//     debugger.part    N, "1" or "0": a part of the window is open or folded
+//     debugger.eval    an expression. Told `debugger.said`: the lines for the output
+//     debugger.check   an expression. Told `debugger.checked`: what is wrong with it, or nothing
+//     debugger.value   KEY. Told `debugger.value`: the value of that line, all of it
+//     debugger.read    FILE. Told `debugger.text`: FILE, a line, and the text. Or `debugger.unread`: why not
+//     debugger.save    FILE, a line, and the text. Told `debugger.saved`: FILE, or `debugger.unsaved`: why not
+//     debugger.reload  loads all scripts again
+//     debugger.close   the window goes away
+//
+// While a script stands still the library is in the middle of a packet, so the desk cannot answer anything. The loop in
+// `cb_debug_stops` waits then. It has nothing but the machine; what the window wants comes through the door
+// (src/over/window.blood: `Slip`), what it is told goes through the bell.
+//
+// From epan/wslua/wslua_debugger.c; ui/qt/lua_debugger/lua_debugger_dialog.cpp, lua_debugger_pause.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Screen: src/gui/screen/lua_debugger.blood. Ledger: D-TOOL-21 to 48.
+
+namespace vamptap.desk
+
+// What the debugger keeps in the machine: DEBUG says where.
+const DB_WIN: u32 = 0
+/// GPtrArrays of texts: the watches, and the lines that are open.
+const DB_WATCHES: u32 = 4
+const DB_OPEN: u32 = 8
+/// Where the script stands, 0 when none does; the line; and with what error it stopped.
+const DB_FILE: u32 = 12
+const DB_LINE: u32 = 16
+const DB_ERROR: u32 = 20
+const DB_LEVEL: u32 = 24
+/// Not 0: what the window was told is out of date.
+const DB_NEW: u32 = 28
+/// Not 0: off while packets are captured. And whether it was on before.
+const DB_HELD: u32 = 32
+const DB_WAS_ON: u32 = 36
+/// A bit for each part of the window that is open.
+const DB_PARTS: u32 = 40
+/// The scripts are to be loaded again when the library has come back; nothing stops until then.
+const DB_RELOAD: u32 = 44
+/// How often a script stood still so far.
+const DB_STOPS: u32 = 48
+priv const DB_SIZE: u32 = 52
+
+fn debug_at(c: rt.Cx) -> u32 { c.u32(vamptap.over.DEBUG) }
+fn debug_stands(c: rt.Cx) -> bool { debug_at(c) != 0 && c.u32(debug_at(c) + DB_FILE) != 0 }
+
+/// Whether there is such a file or folder: `what` is one of G_FILE_TEST_*.
+fn debug_is(mut c: rt.Cx, path: str, what: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    let r = c.g_file_test(p, what)?
+    c.free(p)
+    r != 0
+}
+
+// ---------------------------------------------------------------------------
+// The window comes and goes
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn lua_debugger_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if lua_notes(mut c)? == 0 { return "This program was built without Lua." }
+    if debug_at(c) != 0 { return "The debugger is open already." }
+    let at = c.g_malloc0(DB_SIZE)?
+    for k in [DB_WATCHES, DB_OPEN] { c.set_u32(at + k, c.g_ptr_array_new()?) }
+    c.set_u32(at + DB_WIN, r.win)
+    c.set_u32(vamptap.over.DEBUG, at)
+    r.data = at
+    r.drawn = true
+    c.wslua_debugger_register_ui_callback(ws.f.cb_debug_stops)?
+    c.wslua_debugger_register_log_emit_callback(ws.f.cb_debug_says)?
+    c.wslua_debugger_register_breakpoint_state_dirty_callback(ws.f.cb_debug_other)?
+    c.wslua_debugger_register_script_loaded_callback(ws.f.cb_debug_loaded)?
+    c.wslua_debugger_register_post_reload_callback(ws.f.cb_debug_other)?
+    let kept = debug_kept_in(bytes_of_file(debug_path(mut c)?))
+    c.wslua_debugger_set_error_break_enabled(kept.on_error)?
+    for m in kept.marks { debug_put_mark(mut c, m)? }
+    for w in kept.watches { debug_push(mut c, at + DB_WATCHES, w)? }
+    for w in ["Locals", "Upvalues"] { debug_push(mut c, at + DB_OPEN, "V$w")? }
+    let parts = 0u32
+    for i in 0..kept.parts.len() { if kept.parts[i] { parts = parts | (1u32 << i.to_u32()) } }
+    c.set_u32(at + DB_PARTS, parts)
+    c.wslua_debugger_set_user_explicitly_disabled(!kept.enabled)?
+    debug_follow(mut c)?
+    c.set_u32(at + DB_NEW, 1)
+    ""
+}
+
+fn debug_push(mut c: rt.Cx, at: u32, text: str) needs { rt.World } fails { rt.Thrown } { let p = give_text(mut c, text); c.g_ptr_array_add(c.u32(at), p)? }
+
+fn debug_put_mark(mut c: rt.Cx, m: DebugMark) needs { rt.World } fails { rt.Thrown } {
+    let f = give_text(mut c, m.file)
+    defer c.free(f)
+    let condition = give_text(mut c, m.condition)
+    defer c.free(condition)
+    let log = give_text(mut c, m.log)
+    defer c.free(log)
+    if c.wslua_debugger_get_breakpoint_state(f, m.line)? < 0 { c.wslua_debugger_add_breakpoint(f, m.line)? }
+    c.wslua_debugger_set_breakpoint_active(f, m.line, m.active)?
+    c.wslua_debugger_set_breakpoint_condition(f, m.line, if m.condition.is_empty() { 0 } else { condition })?
+    c.wslua_debugger_set_breakpoint_hit_count_target(f, m.line, m.target)?
+    c.wslua_debugger_set_breakpoint_hit_count_mode(f, m.line, m.mode)?
+    c.wslua_debugger_set_breakpoint_log_message(f, m.line, if m.log.is_empty() { 0 } else { log })?
+    c.wslua_debugger_set_breakpoint_log_also_pause(f, m.line, m.pause)?
+}
+
+priv fn debug_path(mut c: rt.Cx) -> str needs { rt.World } fails { rt.Thrown } {
+    let n = give_text(mut c, "lua_debugger.json")
+    let p = c.get_persconffile_path(n, true, c.application_configuration_environment_prefix()?)?
+    c.free(n)
+    let t = text_at(c, p)
+    c.g_free(p)?
+    t
+}
+
+@overflow(wrap)
+fn debug_keep(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    let k = DebugKept { marks: [], on_error: c.wslua_debugger_get_error_break_enabled()?, enabled: !c.wslua_debugger_get_user_explicitly_disabled()?, watches: [text_at(c, p) for p in array_at(c, c.u32(at + DB_WATCHES))] }
+    for i in 0..k.parts.len() { k.parts[i] = c.u32(at + DB_PARTS) >> i.to_u32() & 1 != 0 }
+    for m in debug_marks(mut c)? { k.marks.push(m.mark.clone()) }
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let made = c.create_persconffile_dir(c.application_configuration_environment_prefix()?, e)?
+    if made == -1 { c.g_free(c.u32(e))? }
+    c.leave(e)
+    let path = debug_path(mut c)?
+    let text = debug_kept_text(k, bytes_of_file(path))
+    let _ = write_whole(mut c, path, std.bytes.of_str(text))?
+}
+
+/// The debugger is on when there is something to stop at and nobody turned it off.
+@overflow(wrap)
+fn debug_follow(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    let want = c.wslua_debugger_may_auto_enable_for_breakpoints()?
+    if c.u32(at + DB_RELOAD) != 0 { return }
+    if c.u32(at + DB_HELD) != 0 { c.set_u32(at + DB_WAS_ON, if want { 1 } else { 0 }); return }
+    if want == c.wslua_debugger_is_enabled()? { return }
+    if !want && debug_stands(c) { c.wslua_debugger_continue()? }
+    c.wslua_debugger_set_enabled(want)?
+}
+
+/// While packets are captured nothing may stand still. Called by `lua_after`.
+@overflow(wrap)
+fn debug_hold(mut c: rt.Cx, on: bool) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    if at == 0 || on == (c.u32(at + DB_HELD) != 0) { return }
+    if on {
+        c.set_u32(at + DB_WAS_ON, if c.wslua_debugger_is_enabled()? { 1 } else { 0 })
+        c.wslua_debugger_set_enabled(false)?
+        c.set_u32(at + DB_HELD, 1)
+    } else {
+        c.set_u32(at + DB_HELD, 0)
+        if c.u32(at + DB_WAS_ON) != 0 && c.wslua_debugger_may_auto_enable_for_breakpoints()? { c.wslua_debugger_set_enabled(true)? }
+    }
+    c.set_u32(at + DB_NEW, 1)
+}
+
+@overflow(wrap)
+fn lua_debugger_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    if at == 0 { return }
+    debug_keep(mut c)?
+    c.wslua_debugger_set_user_explicitly_disabled(true)?
+    c.wslua_debugger_set_enabled(false)?
+    c.wslua_debugger_register_ui_callback(0)?
+    c.wslua_debugger_register_log_emit_callback(0)?
+    c.wslua_debugger_register_breakpoint_state_dirty_callback(0)?
+    c.wslua_debugger_register_script_loaded_callback(0)?
+    c.wslua_debugger_register_post_reload_callback(0)?
+    c.wslua_debugger_clear_breakpoints()?
+    for k in [DB_WATCHES, DB_OPEN] {
+        for p in array_at(c, c.u32(at + k)) { c.free(p) }
+        let _ = c.g_ptr_array_free(c.u32(at + k), 1)?
+    }
+    debug_stand(mut c, "", 0)
+    c.g_free(at)?
+    c.set_u32(vamptap.over.DEBUG, 0)
+}
+
+/// All is told as text.
+fn lua_debugger_body(mut _c: rt.Cx, mut _r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } { [] }
+fn lua_debugger_do(mut _c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+fn lua_debugger_act(mut c: rt.Cx, mut _s: Lib, _out: Post, _win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    if debug_at(c) != 0 { debug_order(mut c, verb, value)?; debug_tell(mut c)? }
+}
+
+/// Called after each answer: what the library did meanwhile is told.
+fn debug_after(mut c: rt.Cx, capturing: bool) needs { rt.World } fails { rt.Thrown } {
+    if debug_at(c) == 0 { return }
+    debug_hold(mut c, capturing)?
+    // What came through the door after the script went on.
+    while vamptap.over.take_slip(mut c) is .Some(s) { debug_order(mut c, s.verb, s.value)? }
+    if c.u32(debug_at(c) + DB_NEW) != 0 { debug_tell(mut c)? }
+}
+
+/// The scripts were loaded again. Called by `reload_lua`.
+fn debug_reload(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    if at == 0 { return }
+    c.set_u32(at + DB_RELOAD, 0)
+    c.wslua_debugger_reset_all_breakpoint_hit_counts()?
+    debug_follow(mut c)?
+    debug_tell(mut c)?
+}
+
+// ---------------------------------------------------------------------------
+// What the window wants
+// ---------------------------------------------------------------------------
+
+/// Does it, whether a script stands still or not.
+@overflow(wrap)
+fn debug_order(mut c: rt.Cx, verb: str, value: str) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    let v = value.split("\t")
+    let first = v[0].clone()
+    let stands = debug_stands(c)
+    c.set_u32(at + DB_NEW, 1)
+    match verb {
+        "debugger.go" => {
+            if !stands { return }
+            match value { "over" => c.wslua_debugger_step_over()?, "in" => c.wslua_debugger_step_in()?, "out" => c.wslua_debugger_step_out()?, _ => c.wslua_debugger_continue()? }
+        }
+        "debugger.run" => { if stands && v.len() > 1 { let f = give_text(mut c, v[1]); c.wslua_debugger_run_to_line(f, std.num.parse_i64(first) ?? 1i64)?; c.free(f) } }
+        "debugger.on" => {
+            let on = value == "1"
+            c.wslua_debugger_set_user_explicitly_disabled(!on)?
+            if c.u32(at + DB_HELD) != 0 { c.set_u32(at + DB_WAS_ON, if on { 1 } else { 0 }); return }
+            if !on && stands { c.wslua_debugger_continue()? }
+            c.wslua_debugger_set_enabled(on)?
+        }
+        "debugger.mark" => { if v.len() >= 3 { debug_mark(mut c, first, std.num.parse_i64(v[1]) ?? 0i64, v[2], if v.len() > 3 { debug_plain(v[3]) } else { "" })? } }
+        "debugger.marks" => {
+            match value {
+                "remove" => c.wslua_debugger_clear_breakpoints()?
+                "reset" => c.wslua_debugger_reset_all_breakpoint_hit_counts()?
+                _ => { for m in debug_marks(mut c)? { debug_mark(mut c, m.mark.file, m.mark.line, "active", if value == "on" { "1" } else { "0" })? } }
+            }
+            debug_follow(mut c)?
+        }
+        "debugger.errors" => { c.wslua_debugger_set_error_break_enabled(value == "1")?; debug_follow(mut c)? }
+        "debugger.level" => { c.set_u32(at + DB_LEVEL, (std.num.parse_u64(value) ?? 0u64).to_u32()) }
+        "debugger.fold" => debug_fold(mut c, value)?
+        "debugger.watch" => debug_watch(mut c, first, if v.len() > 1 { std.num.parse_u64(v[1]) ?? 0u64 } else { 0u64 }, if v.len() > 2 { debug_plain(v[2]) } else { "" })?
+        "debugger.part" => {
+            let bit = 1u32 << std.num.min((std.num.parse_u64(first) ?? 0u64).to_u32(), 31u32)
+            let was = c.u32(at + DB_PARTS)
+            c.set_u32(at + DB_PARTS, if v.len() > 1 && v[1] == "1" { was | bit } else { was & (bit ^ 0xffff_ffff) })
+        }
+        "debugger.eval" => { if stands { let said = debug_evaluate(mut c, value)?; debug_say(mut c, "debugger.said", said) } }
+        "debugger.check" => {
+            let p = give_text(mut c, value)
+            let e = c.enter(16)?
+            c.set_u32(e, 0)
+            let good = value.trim().is_empty() || c.wslua_debugger_check_condition_syntax(p, e)?
+            let wrong = if good { "" } else if c.u32(e) == 0 { "This is not an expression." } else { text_at(c, c.u32(e)) }
+            c.g_free(c.u32(e))?
+            c.leave(e)
+            c.free(p)
+            debug_say(mut c, "debugger.checked", wrong)
+        }
+        "debugger.value" => { let t = debug_full(mut c, value)?; debug_say(mut c, "debugger.value", t) }
+        "debugger.read" => {
+            match debug_file(mut c, value)? {
+                .Some(t) => debug_say(mut c, "debugger.text", "$value\n$t")
+                .None => debug_say(mut c, "debugger.unread", "$value cannot be read.")
+            }
+        }
+        "debugger.save" => {
+            let mid = std.bytes.find_byte(std.bytes.of_str(value), 0, value.len(), '\n')
+            let path = value[0..mid].clone()
+            let good = write_whole(mut c, path, std.bytes.of_str(value)[std.num.min(mid + 1, value.len())..value.len()])?
+            debug_say(mut c, if good { "debugger.saved" } else { "debugger.unsaved" }, if good { path } else { "$path cannot be written." })
+        }
+        "debugger.reload" => {
+            // A script that stands still runs to its end first, and nothing stops it on the way.
+            c.set_u32(at + DB_RELOAD, 1)
+            if stands { c.wslua_debugger_continue()? }
+            c.wslua_debugger_set_enabled(false)?
+            c.cb_lua_reload_plugins(lua_notes(mut c)?)?
+        }
+        "debugger.close" => { if stands { c.wslua_debugger_continue()?; c.wslua_debugger_set_enabled(false)? } }
+        _ => {}
+    }
+}
+
+fn debug_mark(mut c: rt.Cx, file: str, line: i64, what: str, value: str) needs { rt.World } fails { rt.Thrown } {
+    let f = give_text(mut c, file)
+    defer c.free(f)
+    let p = give_text(mut c, value)
+    defer c.free(p)
+    let some = if value.trim().is_empty() { 0u32 } else { p }
+    match what {
+        "add" => { if c.wslua_debugger_get_breakpoint_state(f, line)? < 0 { c.wslua_debugger_add_breakpoint(f, line)? } }
+        "remove" => c.wslua_debugger_remove_breakpoint(f, line)?
+        "active" => c.wslua_debugger_set_breakpoint_active(f, line, value == "1")?
+        "condition" => c.wslua_debugger_set_breakpoint_condition(f, line, some)?
+        "target" => c.wslua_debugger_set_breakpoint_hit_count_target(f, line, std.num.parse_i64(value) ?? 0i64)?
+        "mode" => c.wslua_debugger_set_breakpoint_hit_count_mode(f, line, (std.num.parse_u64(value) ?? 0u64).to_u32())?
+        "log" => c.wslua_debugger_set_breakpoint_log_message(f, line, some)?
+        "pause" => c.wslua_debugger_set_breakpoint_log_also_pause(f, line, value == "1")?
+        "reset" => c.wslua_debugger_reset_breakpoint_hit_count(f, line)?
+        "move" => debug_move(mut c, f, line, std.num.parse_i64(value) ?? line)?
+        _ => {}
+    }
+    debug_follow(mut c)?
+}
+
+/// A breakpoint goes to another line with all it has.
+priv fn debug_move(mut c: rt.Cx, f: u32, line: i64, to: i64) needs { rt.World } fails { rt.Thrown } {
+    if to == line || to < 1 || c.wslua_debugger_get_breakpoint_state(f, to)? >= 0 { return }
+    let file = text_at(c, f)
+    for m in debug_marks(mut c)? { if m.mark.file == file && m.mark.line == line { debug_put_mark(mut c, DebugMark { line: to, ..m.mark.clone() })?; c.wslua_debugger_remove_breakpoint(f, line)?; return } }
+}
+
+@overflow(wrap)
+priv fn debug_fold(mut c: rt.Cx, key: str) needs { rt.World } fails { rt.Thrown } {
+    let list = c.u32(debug_at(c) + DB_OPEN)
+    let all = array_at(c, list)
+    for i in 0..all.len() { if text_at(c, all[i]) == key { let p = c.g_ptr_array_remove_index(list, i.to_u32())?; c.free(p); return } }
+    debug_push(mut c, debug_at(c) + DB_OPEN, key)?
+}
+
+@overflow(wrap)
+priv fn debug_watch(mut c: rt.Cx, what: str, n: u64, text: str) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c) + DB_WATCHES
+    let list = c.u32(at)
+    let all = array_at(c, list)
+    let words = text.trim().clone()
+    match what {
+        "add" => { if !words.is_empty() { debug_push(mut c, at, words)? } }
+        "clear" => { for p in all { c.free(p) }; let _ = c.g_ptr_array_set_size(list, 0)? }
+        _ => {}
+    }
+    if n >= all.len() { return }
+    match what {
+        "set" => { if !words.is_empty() { c.free(all[n]); c.set_u32(c.u32(list) + n.to_u32() * 4, give_text(mut c, words)) } }
+        "remove" => { let p = c.g_ptr_array_remove_index(list, n.to_u32())?; c.free(p) }
+        "copy" => { let p = give_text(mut c, text_at(c, all[n])); c.g_ptr_array_insert(list, n.to_i32() + 1, p)? }
+        "move" => {
+            let to = std.num.min(std.num.parse_u64(words) ?? n, all.len() - 1)
+            let p = c.g_ptr_array_remove_index(list, n.to_u32())?
+            c.g_ptr_array_insert(list, to.to_i32(), p)?
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A script stops
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn debug_stand(mut c: rt.Cx, file: str, line: i64) {
+    let at = debug_at(c)
+    c.free(c.u32(at + DB_FILE))
+    c.set_u32(at + DB_FILE, if file.is_empty() { 0 } else { give_text(mut c, file) })
+    c.set_u32(at + DB_LINE, line.to_u64().to_u32())
+}
+
+/// The script has stopped at a line. Comes back when it is to go on: the library knows by then how far.
+@overflow(wrap)
+pub fn rt.Cx.cb_debug_stops(mut c: rt.Cx, file: u32, line: i64) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    if at == 0 || !vamptap.over.has_window(c) { c.wslua_debugger_continue()?; return }
+    let path = debug_canonical(mut c, file)?
+    debug_stand(mut c, path, line)
+    let wrong = c.wslua_debugger_consume_error_text()?
+    c.free(c.u32(at + DB_ERROR))
+    c.set_u32(at + DB_ERROR, if wrong == 0 { 0 } else { give_text(mut c, text_at(c, wrong)) })
+    c.set_u32(at + DB_LEVEL, 0)
+    c.set_u32(at + DB_STOPS, c.u32(at + DB_STOPS) + 1)
+    vamptap.over.ring_stands(mut c, c.u32(at + DB_WIN))
+    debug_tell(mut c)?
+    while c.wslua_debugger_is_paused()? {
+        if vamptap.over.take_slip(mut c) is .Some(s) {
+            debug_order(mut c, s.verb, s.value)?
+            if c.wslua_debugger_is_paused()? { debug_tell(mut c)? }
+            continue
+        }
+        debug_say(mut c, "debugger.rest", "")
+        let _ = sleep_on([c.u32(vamptap.over.DOOR).to_i32() - 1], -1)
+        if vamptap.over.is_halted(mut c) { c.wslua_debugger_continue()? }
+    }
+    debug_stand(mut c, "", 0)
+    c.set_u32(at + DB_NEW, 1)
+    vamptap.over.ring_stands(mut c, 0)
+}
+
+/// A breakpoint wrote its text instead of stopping.
+@overflow(wrap)
+pub fn rt.Cx.cb_debug_says(mut c: rt.Cx, file: u32, line: i64, text: u32) needs { rt.World } fails { rt.Thrown } {
+    if debug_at(c) != 0 { debug_say(mut c, "debugger.said", text_at(c, text)); c.set_u32(debug_at(c) + DB_NEW, 1) }
+}
+/// The breakpoints or the scripts are others than before.
+pub fn rt.Cx.cb_debug_other(mut c: rt.Cx) { if debug_at(c) != 0 { c.set_u32(debug_at(c) + DB_NEW, 1) } }
+pub fn rt.Cx.cb_debug_loaded(mut c: rt.Cx, file: u32) { if debug_at(c) != 0 { c.set_u32(debug_at(c) + DB_NEW, 1) } }
+
+fn debug_canonical(mut c: rt.Cx, file: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let given = text_at(c, file)
+    if given.starts_with("=") { return given }
+    let p = c.wslua_debugger_canonical_path(file)?
+    let t = text_at(c, if p == 0 { file } else { p })
+    c.g_free(p)?
+    t
+}
+
+fn debug_say(mut c: rt.Cx, verb: str, text: str) needs { rt.Os } { vamptap.over.ring_text(mut c, c.u32(debug_at(c) + DB_WIN), verb, text) }

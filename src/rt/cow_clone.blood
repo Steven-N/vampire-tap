@@ -1,0 +1,196 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Cross-platform Copy-on-Write `rt.Cx` cloner for multi-threaded worker pools
+// ============================================================================
+//
+// Replaces POSIX `fork(2)` for parallel packet work (`src/over/many.blood`):
+//   1. `Cx.begin_cow_clone(c)` writes `c.m[0..round_up_16k(c.brk)]` once into a
+//      private, immediately-unlinked temporary file (`O_RDWR | O_CREAT | O_EXCL`,
+//      mode `0600`) in `TMPDIR` (falling back to `/tmp`).
+//   2. Each worker thread calls `CowClone.spawn(cc)` to allocate a fresh 4 GiB
+//      VM backing buffer and overlay `[0..payload_len)` via `MAP_PRIVATE | MAP_FIXED`
+//      (`Os.lay_over_at`), sharing all clean pages across workers (~0.05 ms) with a
+//      thread-safe `pread` (`Os.read_at`) fallback when `mmap` is unavailable.
+//   3. `CowClone.close(cc)` closes the backing fd after all workers finish. Because
+//      the path was unlinked immediately after creation, zero temp files leak even
+//      if the process terminates unexpectedly.
+
+priv const COW_PAGE_SIZE: u64 = 16384u64
+priv const COW_CHUNK_SIZE: u64 = 4194304u64
+/// O_RDWR (2) | O_CREAT (0x200) | O_EXCL (0x800) in `rt.Os`'s portable macOS flag space.
+priv const COW_OPEN_FLAGS: i32 = 2i32 | O_CREAT | O_EXCL
+priv const COW_OPEN_MODE: u32 = 0o600u32
+
+/// An unlinked CoW backing snapshot of a live [[Cx]] ready to spawn isolated worker machines.
+@derive(Copy) pub struct CowClone {
+    fd: i32
+    pub brk: u64
+    pub payload_len: u64
+    sp: u32
+    restored: bool
+}
+
+@inline @overflow(wrap) priv fn round_up_16k(n: u64) -> u64 {
+    (n + (COW_PAGE_SIZE - 1u64)) & ~(COW_PAGE_SIZE - 1u64)
+}
+
+/// Reads `TMPDIR` from guest `environ` without mutating `c`. Returns empty vec if unset or invalid.
+@overflow(wrap) priv fn guest_tmpdir(c: Cx) -> Vec<u8> {
+    let at = c.u32(var_environ)
+    if at == 0u32 || at.to_u64() + 4u64 > c.m.len() { return [] }
+    let n: u32 = 0u32
+    while n < 65536u32 && at.to_u64() + 4u64 <= c.m.len() {
+        let p = c.u32(at)
+        if p == 0u32 { return [] }
+        if p.to_u64() + 7u64 <= c.m.len() && c.m[p.to_u64()..p.to_u64() + 7u64].eq(b"TMPDIR=") {
+            let val = text(c, p + 7u32)
+            if val.len() > 0u64 && val.len() <= 2048u64 {
+                let v: Vec<u8> = []
+                v.push_bytes(val)
+                return v
+            }
+            return []
+        }
+        at = at + 4u32
+        n = n + 1u32
+    }
+    []
+}
+
+/// Creates a unique temporary file in `dir` with `O_RDWR | O_CREAT | O_EXCL` (`0600`) and
+/// immediately unlinks it while keeping the open fd alive. Returns `-1` on failure.
+priv fn create_unlinked_in(dir: [u8]) -> i32 needs { Os } {
+    if dir.len() == 0u64 { return -1i32 }
+    let hex = b"0123456789abcdef"
+    let pid = Os.pid()
+    let rnd = [0u8; 12]
+    for _ in 0u32..64u32 {
+        Os.random(mut rnd[0..12])
+        let path: Vec<u8> = []
+        path.push_bytes(dir)
+        if path[path.len() - 1u64] != '/' { path.push('/') }
+        path.push_bytes(std.bytes.of_str("vt-cow-$pid-"))
+        for i in 0u64..12u64 {
+            let b = rnd[i]
+            path.push(hex[(b >> 4u8).to_u64()])
+            path.push(hex[(b & 0xfu8).to_u64()])
+        }
+        path.push_bytes(b".tmp")
+        let fd = Os.open(path.view_of(), COW_OPEN_FLAGS, COW_OPEN_MODE)
+        if fd >= 0i32 {
+            let _ = Os.unlink(path.view_of())
+            return fd
+        }
+        if fd != 0i32 - EEXIST { return -1i32 }
+    }
+    -1i32
+}
+
+priv fn open_unlinked_cow_file(c: Cx) -> i32 needs { Os } {
+    let dir = guest_tmpdir(c)
+    if dir.len() > 0u64 {
+        let fd = create_unlinked_in(dir.view_of())
+        if fd >= 0i32 { return fd }
+        if dir.view_of().eq(b"/tmp") { return -1i32 }
+    }
+    create_unlinked_in(b"/tmp")
+}
+
+priv fn write_cow_payload(fd: i32, data: [u8]) -> bool needs { Os } {
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min(at + COW_CHUNK_SIZE, data.len())
+        let n = Os.write(fd, data[at..end])
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn read_cow_payload(mut w: Cx, cc: CowClone) -> bool needs { Os } {
+    let at = 0u64
+    while at < cc.payload_len {
+        let end = std.num.min(at + COW_CHUNK_SIZE, cc.payload_len)
+        let n = Os.read_at(cc.fd, mut w.m[at..end], at.to_i64())
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Light per-worker libc reset for an in-process CoW clone:
+/// - Preserves live process state (`environ`, `CWD`, timezone, locale, `FIRST_ARGS`) so dissectors
+///   and relative paths see the exact same environment as the parent machine.
+/// - Resets process-private/transient state so workers never share or steal parent host resources:
+///   clears signals/cooperative threads so `alone(w) == true` (leaving raw host fd `c.read`/`c.write`
+///   working cleanly without touching parent signal/thread fds), resets guest stdio structs without
+///   flushing or closing any parent host fd, clears `AT_EXIT_*`/`SOCKET_WAITS`/`errno`/`h_errno`/
+///   `STRTOK_AT`, and reseeds `rand()` from `Os.random`.
+priv fn wake_cow_worker(mut w: Cx) needs { Os } {
+    forget_signals(mut w)
+    w.set_u32(FIRST_THREAD, 0u32)
+    w.set_u32(THIS_THREAD, 0u32)
+    w.set_u32(IDLE_WAITS, 0u32)
+    w.set_u32(TURNS, 0u32)
+    w.set_u32(SOCKET_WAITS, 0u32)
+    w.set_u32(FILES, 0u32)
+    start_stdio(mut w)
+    w.set_u32(AT_EXIT_COUNT, 0u32)
+    w.set_u32(AT_EXIT_LIST, 0u32)
+    w.set_u32(AT_EXIT_ROOM, 0u32)
+    w.set_errno(0i32)
+    w.set_i32(var_h_errno, 0i32)
+    w.set_u32(STRTOK_AT, 0u32)
+    let seed = [0u8; 4]
+    Os.random(mut seed[0..4])
+    w.srand(seed[0..4].load_u32_le(0u64))
+}
+
+/// Captures `c.m[0..round_up_16k(c.brk)]` once into an unlinked backing file for CoW worker spawns.
+/// Rejects faulted machines or invalid `brk`/`sp`.
+pub fn Cx.begin_cow_clone(c: Cx) -> Option<CowClone> needs { Os } {
+    if c.brk <= DATA_LO.to_u64() || c.brk > HEAP_MAX || c.fault { return .None }
+    if c.sp < STACK_LO || c.sp > STACK_HI { return .None }
+    let payload_len = round_up_16k(c.brk)
+    if payload_len < COW_PAGE_SIZE || payload_len > HEAP_MAX || payload_len > c.m.len() { return .None }
+    let fd = open_unlinked_cow_file(c)
+    if fd < 0i32 { return .None }
+    if !write_cow_payload(fd, c.m[0u64..payload_len]) {
+        let _ = Os.close(fd)
+        return .None
+    }
+    .Some(CowClone { fd, brk: c.brk, payload_len, sp: c.sp, restored: c.restored })
+}
+
+/// Spawns an isolated worker [[Cx]] backed Copy-on-Write by `cc.fd` (falling back to thread-safe
+/// `pread` copy when `Os.lay_over_at` is unavailable). Safe to call concurrently from worker threads.
+pub fn CowClone.spawn(cc: CowClone) -> Option<Cx> needs { Os } {
+    if cc.fd < 0i32 || cc.payload_len < COW_PAGE_SIZE || cc.payload_len > HEAP_MAX { return .None }
+    if cc.brk <= DATA_LO.to_u64() || cc.brk > cc.payload_len || cc.sp < STACK_LO || cc.sp > STACK_HI { return .None }
+    let w = empty_machine()
+    let ok = Os.lay_over_at(cc.fd, 0i64, mut w.m[0u64..cc.payload_len])
+    if !ok {
+        ok = read_cow_payload(mut w, cc)
+    }
+    if !ok { return .None }
+    w.brk = cc.brk
+    w.sp = cc.sp
+    w.restored = cc.restored
+    w.fault = false
+    w.exc_group = 0u32
+    w.exc_code = 0u32
+    w.exc_msg = 0u32
+    w.exc_data = 0u32
+    w.cleanups = []
+    wake_cow_worker(mut w)
+    .Some(move w)
+}
+
+/// Closes the backing file descriptor of `cc`. Call only after all spawned workers have exited.
+pub fn CowClone.close(cc: CowClone) needs { Os } {
+    if cc.fd >= 0i32 { let _ = Os.close(cc.fd) }
+}

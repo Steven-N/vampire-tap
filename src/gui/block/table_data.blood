@@ -1,0 +1,383 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Which rows of a Sheet are shown, and in which order: sorting, finding, folding, adding up.
+// Pure: a Sheet goes in, row numbers come out. No ui here.
+
+namespace vamptap.table
+
+/// A column to sort by. In a list the first one counts most; the others decide between equal rows.
+@derive(Eq)
+pub struct Sort { column: str, down: bool = false }
+
+pub enum Op { Less, Greater, Equal }
+
+/// Shows only rows whose cell is less than, greater than or equal to what was typed.
+pub struct Limit { column: str, op: Op, text: str }
+
+const NO_ROW: u32 = 0xFFFFFFFFu32
+
+// ----------------------------------------------------------------------------
+// Sorting
+// ----------------------------------------------------------------------------
+
+/// A row and eight bytes of what it is sorted by.
+@derive(Copy)
+priv struct Mark { k: u64, row: u32 }
+
+/// All rows in sorted order. A column with numbers is sorted by them, any other by its text: small and
+/// capital letters are alike, and 10.0.0.9 comes before 10.0.0.10. Empty cells come last both ways up,
+/// equal rows stay as the sheet has them, and in a tree brothers are sorted among brothers.
+pub fn order_of(s: vamptap.data.Sheet, by: [Sort]) -> Vec<u32> {
+    let n = s.len()
+    let marks: Vec<Mark> = Vec.with_capacity(n)
+    for k in 0u64..n { marks.push(Mark { k: 0u64, row: k.to_u32() }) }
+    let sorted = false
+    for back in 0u64..by.len() {
+        let one = by[by.len() - 1u64 - back]
+        if s.column(one.column) is .Some(c) { sort_by_column(mut marks, s, c, one.down); sorted = true }
+    }
+    if sorted && s.top.len() == n { marks = tops_first(s, marks) }
+    if sorted && s.is_tree() { return among_brothers(s, marks) }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for m in marks { out.push(m.row) }
+    out
+}
+
+/// Rows that stay on top, as some of Wireshark's statistics have, and then the others, each in the order they came.
+priv fn tops_first(s: vamptap.data.Sheet, marks: Vec<Mark>) -> Vec<Mark> {
+    let out: Vec<Mark> = Vec.with_capacity(marks.len())
+    for m in marks { if s.top[m.row.to_u64()] { out.push(m) } }
+    for m in marks { if !s.top[m.row.to_u64()] { out.push(m) } }
+    out
+}
+
+priv fn sort_by_column(mut marks: Vec<Mark>, s: vamptap.data.Sheet, column: u64, down: bool) {
+    let n = marks.len()
+    let c = s.cells[column]
+    let from: u64 = 0u64
+    if c.num.len() > 0u64 {
+        let none: u64 = 0u64
+        for k in 0u64..n {
+            let row = marks[k].row.to_u64()
+            let key = if row < c.num.len() { number_key(c.num[row], down) } else { 0xFFFFFFFFFFFFFFFFu64 }
+            if key == 0xFFFFFFFFFFFFFFFFu64 { none += 1u64 }
+            marks[k].k = key
+        }
+        sort_marks(mut marks, 0u64, n)
+        // Rows without a number come after the others, by their text.
+        if none == 0u64 || c.ends.len() == 0u64 { return }
+        from = n - none
+    }
+    let keys = text_keys(s, column)
+    sort_text(mut marks, from, n, keys, down)
+}
+
+/// Turns a number into bits that sort as the number does. NaN is last, whichever way up.
+@inline priv fn number_key(v: f64, down: bool) -> u64 {
+    if std.f64.is_nan(v) { return 0xFFFFFFFFFFFFFFFFu64 }
+    let b = std.f64.to_bits(v + 0.0)
+    let up = if b >> 63u64 == 1u64 { b ^ 0xFFFFFFFFFFFFFFFFu64 } else { b | 0x8000000000000000u64 }
+    if down { up ^ 0xFFFFFFFFFFFFFFFFu64 } else { up }
+}
+
+/// Sorts a part by `k`. Rows with the same `k` keep their order.
+priv fn sort_marks(mut v: Vec<Mark>, from: u64, to: u64) {
+    let n = to - from
+    if n < 2u64 { return }
+    if n <= 48u64 {
+        for i in (from + 1u64)..to {
+            let m: Mark = v[i]
+            let j = i
+            while j > from && v[j - 1u64].k > m.k { v[j] = v[j - 1u64]; j -= 1u64 }
+            v[j] = m
+        }
+        return
+    }
+    let same = true
+    let first = v[from].k
+    let counts: Vec<u32> = Vec.filled(2048u64, 0u32)
+    for i in from..to {
+        let k = v[i].k
+        if k != first { same = false }
+        for b in 0u64..8u64 { counts[b * 256u64 + ((k >> (b * 8u64)) & 255u64)] += 1u32 }
+    }
+    if same { return }
+    let a: Vec<Mark> = Vec.with_capacity(n)
+    for i in from..to { a.push(v[i]) }
+    let z: Vec<Mark> = a.clone()
+    for b in 0u64..8u64 {
+        let shift = b * 8u64
+        let at = b * 256u64
+        // A byte that is the same everywhere changes nothing.
+        if counts[at + ((first >> shift) & 255u64)].to_u64() == n { continue }
+        let sum: u32 = 0u32
+        for d in 0u64..256u64 { let c = counts[at + d]; counts[at + d] = sum; sum += c }
+        for i in 0u64..n {
+            let m: Mark = a[i]
+            let d = at + ((m.k >> shift) & 255u64)
+            z[counts[d].to_u64()] = m
+            counts[d] += 1u32
+        }
+        std.mem.swap(mut a, mut z)
+    }
+    for i in 0u64..n { v[from + i] = a[i] }
+}
+
+/// What each row's text is compared by, one after the other.
+priv struct Keys { text: Vec<u8>, ends: Vec<u32> }
+
+/// Text for comparing byte by byte: small letters, and before each run of digits how long it is, so that
+/// 9 comes before 10. Not in columns with Ethernet or IPv6 addresses, where digits are half of a number.
+priv fn text_keys(s: vamptap.data.Sheet, column: u64) -> Keys {
+    let c = s.cells[column]
+    let n = s.len()
+    let whole = true
+    for r in 0u64..n {
+        let t = c.bytes(r)
+        let colons: u64 = 0u64
+        for b in t { if b == 58u8 { colons += 1u64 } }
+        if colons >= 2u64 { whole = false; break }
+    }
+    let text: Vec<u8> = Vec.with_capacity(c.text.len() + c.text.len() / 2u64 + 16u64)
+    let ends: Vec<u32> = Vec.with_capacity(n)
+    for r in 0u64..n {
+        let t = c.bytes(r)
+        let i: u64 = 0u64
+        while i < t.len() {
+            let b = t[i]
+            if whole && b >= 48u8 && b <= 57u8 {
+                while i + 1u64 < t.len() && t[i] == 48u8 && t[i + 1u64] >= 48u8 && t[i + 1u64] <= 57u8 { i += 1u64 }
+                let z = i
+                while z < t.len() && t[z] >= 48u8 && t[z] <= 57u8 { z += 1u64 }
+                text.push(48u8 + vamptap.min64(z - i, 9u64).to_u8())
+                text.push_bytes(t[i..z])
+                i = z
+            } else { text.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }); i += 1u64 }
+        }
+        ends.push(text.len().to_u32())
+    }
+    Keys { text: move text, ends: move ends }
+}
+
+/// Sorts a part by text, eight bytes at a time; rows with the same eight are looked at further on.
+priv fn sort_text(mut marks: Vec<Mark>, from: u64, to: u64, keys: Keys, down: bool) {
+    let todo: Vec<(u64, u64, u64)> = [(from, to, 0u64)]
+    let bytes = keys.text.view_of()
+    while todo.len() > 0u64 {
+        let (lo, hi, deep) = todo[todo.len() - 1u64]
+        let last = todo.len() - 1u64
+        todo.truncate(last)
+        let more = false
+        for i in lo..hi {
+            let row = marks[i].row.to_u64()
+            let start = (if row == 0u64 { 0u64 } else { keys.ends[row - 1u64].to_u64() }) + deep
+            let end = keys.ends[row].to_u64()
+            let k: u64 = 0u64
+            if start + 8u64 <= end { k = std.bytes.load_u64_be(bytes, start); more = true }
+            else if start < end { for j in start..end { k |= bytes[j].to_u64() << (56u64 - (j - start) * 8u64) } }
+            // Empty cells are last both ways up.
+            marks[i].k = if deep == 0u64 && start >= end { 0xFFFFFFFFFFFFFFFFu64 } else if down { k ^ 0xFFFFFFFFFFFFFFFFu64 } else { k }
+        }
+        sort_marks(mut marks, lo, hi)
+        if !more { continue }
+        let i = lo
+        while i < hi {
+            let j = i + 1u64
+            while j < hi && marks[j].k == marks[i].k { j += 1u64 }
+            // Their eight bytes are full if the last of them is not the filler.
+            let k = if down { marks[i].k ^ 0xFFFFFFFFFFFFFFFFu64 } else { marks[i].k }
+            if j - i > 1u64 && k & 255u64 != 0u64 && marks[i].k != 0xFFFFFFFFFFFFFFFFu64 { todo.push((i, j, deep + 8u64)) }
+            i = j
+        }
+    }
+}
+
+/// The row above each row in the tree, NO_ROW at the top.
+pub fn parents_of(s: vamptap.data.Sheet) -> Vec<u32> {
+    let n = s.len()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let path: Vec<u32> = Vec.filled(257u64, NO_ROW)
+    for r in 0u64..n {
+        let d = s.deep(r)
+        out.push(if d == 0u64 { NO_ROW } else { path[d - 1u64] })
+        path[d] = r.to_u32()
+    }
+    out
+}
+
+/// Gives the rows of a tree in tree order, the children of each in the order of `marks`.
+priv fn among_brothers(s: vamptap.data.Sheet, marks: Vec<Mark>) -> Vec<u32> {
+    let n = marks.len()
+    let up = parents_of(s)
+    // How many children each row has, then where they start; the top has place n.
+    let start: Vec<u32> = Vec.filled(n + 2u64, 0u32)
+    for p in up { start[(if p == NO_ROW { n } else { p.to_u64() }) + 1u64] += 1u32 }
+    for k in 1u64..(n + 2u64) { start[k] += start[k - 1u64] }
+    let next = start.clone()
+    let kids: Vec<u32> = Vec.filled(n, 0u32)
+    for m in marks {
+        let p = up[m.row.to_u64()]
+        let at = if p == NO_ROW { n } else { p.to_u64() }
+        kids[next[at].to_u64()] = m.row
+        next[at] += 1u32
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let path: Vec<(u32, u32)> = [(start[n], start[n + 1u64])]
+    while path.len() > 0u64 {
+        let top = path.len() - 1u64
+        let (at, end) = path[top]
+        if at == end { path.truncate(top); continue }
+        path[top] = (at + 1u32, end)
+        let row = kids[at.to_u64()]
+        out.push(row)
+        let r = row.to_u64()
+        if start[r] < start[r + 1u64] { path.push((start[r], start[r + 1u64])) }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Finding
+// ----------------------------------------------------------------------------
+
+/// The text of all rows in small letters, made once, so that each letter typed only has to read it.
+pub struct Hay { text: Vec<u8>, ends: Vec<u32>, columns: Vec<u32> }
+
+pub fn Hay.none() -> Hay { Hay { text: [], ends: [], columns: [] } }
+
+pub fn Hay.of(s: vamptap.data.Sheet, columns: [u32]) -> Hay {
+    let n = s.len()
+    let o = std.bytes.Bytes.with_capacity(n * columns.len() * 12u64)
+    let ends: Vec<u32> = Vec.with_capacity(n)
+    for r in 0u64..n {
+        for c in columns {
+            s.put_words(mut o, r, c.to_u64(), false)
+            // Between two cells, so that nothing is found across them.
+            o.push_byte(31u8)
+        }
+        ends.push(o.len().to_u32())
+    }
+    let text = std.bytes.Bytes.into_vec(move o)
+    for i in 0u64..text.len() { let b = text[i]; if b >= 65u8 && b <= 90u8 { text[i] = b + 32u8 } }
+    Hay { text: move text, ends: move ends, columns: columns.to_vec() }
+}
+
+pub const HIT: u8 = 1u8
+/// A row further down in this branch was found.
+pub const ABOVE_HIT: u8 = 2u8
+/// A row further up was found.
+pub const UNDER_HIT: u8 = 4u8
+
+/// Marks the rows with `word` in them.
+pub fn Hay.look(h: Hay, word: str) -> Vec<u8> {
+    let n = h.ends.len()
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let need = std.bytes.of_str(small_letters(word))
+    if need.len() == 0u64 { return out }
+    let text = h.text.view_of()
+    let at: u64 = 0u64
+    let row: u64 = 0u64
+    while at < text.len() {
+        let hit = std.bytes.find(text, at, text.len(), need)
+        if hit >= text.len() { break }
+        while h.ends[row].to_u64() <= hit { row += 1u64 }
+        out[row] = HIT
+        at = h.ends[row].to_u64()
+    }
+    out
+}
+
+pub fn small_letters(text: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) { o.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) }
+    o.into_str_lossy()
+}
+
+/// Takes away the marks of rows outside the limit. `all`: every row counts as found first.
+pub fn Limit.cut(l: Limit, s: vamptap.data.Sheet, mut marks: Vec<u8>, all: bool) {
+    let .Some(c) = s.column(l.column) else { return }
+    let typed = l.text.trim()
+    if typed.len() == 0u64 { if all { for k in 0u64..marks.len() { marks[k] = HIT } }; return }
+    let want: Option<f64> = try { .Some(std.num.parse_f64(typed)?) } catch { _ => .None }
+    let small = small_letters(typed)
+    for r in 0u64..marks.len() {
+        if !all && marks[r] & HIT == 0u8 { continue }
+        let n = s.num(r, c)
+        let fits = if want is .Some(w) && !std.f64.is_nan(n) {
+            // What is compared is what can be read: 61.07% is equal to 61.07.
+            let n = if s.columns[c].unit is .Share { (n * 100.0).round() / 100.0 } else { n }
+            match l.op { .Less => n < w, .Greater => n > w, .Equal => n == w }
+        } else {
+            let t = small_letters(s.words(r, c))
+            if t.len() == 0u64 { false } else { match l.op { .Less => t < small, .Greater => t > small, .Equal => t == small } }
+        }
+        marks[r] = if fits { HIT } else { 0u8 }
+    }
+}
+
+/// Marks the branches that lead to a found row, and what is below one.
+pub fn spread(s: vamptap.data.Sheet, mut marks: Vec<u8>) {
+    if s.depth.len() == 0u64 { return }
+    let up = parents_of(s)
+    for back in 0u64..marks.len() {
+        let r = marks.len() - 1u64 - back
+        if marks[r] & (HIT | ABOVE_HIT) != 0u8 && up[r] != NO_ROW { marks[up[r].to_u64()] |= ABOVE_HIT }
+    }
+    for r in 0u64..marks.len() {
+        if up[r] != NO_ROW && marks[up[r].to_u64()] & (HIT | UNDER_HIT) != 0u8 { marks[r] |= UNDER_HIT }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Folding, and what is on show
+// ----------------------------------------------------------------------------
+
+@inline pub fn vamptap.data.Sheet.deep(s: vamptap.data.Sheet, row: u64) -> u64 { if row < s.depth.len() { s.depth[row].to_u64() } else { 0u64 } }
+
+/// Whether a row has rows below it.
+@inline pub fn vamptap.data.Sheet.has_more(s: vamptap.data.Sheet, row: u64) -> bool { row + 1u64 < s.depth.len() && s.depth[row + 1u64] > s.depth[row] }
+
+/// The rows to see, from the top. Without `marks` every row counts; with them, only those that have one.
+pub fn unfolded(s: vamptap.data.Sheet, order: [u32], marks: [u8], open: |u64| -> bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(order.len())
+    // Rows deeper than this are inside a folded one.
+    let limit: u64 = 256u64
+    for row in order {
+        let r = row.to_u64()
+        if marks.len() > 0u64 && marks[r] == 0u8 { continue }
+        let d = s.deep(r)
+        if d > limit { continue }
+        out.push(row)
+        limit = if s.has_more(r) && !open(r) { d } else { 256u64 }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// Adding up
+// ----------------------------------------------------------------------------
+
+/// The sum of a column over some rows. A row below another one that is in the list is part of it already.
+pub fn sum_of(s: vamptap.data.Sheet, column: u64, rows: [u32]) -> f64 {
+    let sum: f64 = 0.0
+    if s.depth.len() == 0u64 { for r in rows { let n = s.num(r.to_u64(), column); if !std.f64.is_nan(n) { sum += n } }; return sum }
+    let inside: Vec<bool> = Vec.filled(s.len(), false)
+    for r in rows { inside[r.to_u64()] = true }
+    let up = parents_of(s)
+    // Parents come before their children, so one pass is enough.
+    let below: Vec<bool> = Vec.filled(s.len(), false)
+    for r in 0u64..s.len() {
+        if up[r] != NO_ROW && (inside[up[r].to_u64()] || below[up[r].to_u64()]) { below[r] = true }
+        else if inside[r] { let n = s.num(r, column); if !std.f64.is_nan(n) { sum += n } }
+    }
+    sum
+}
+
+/// The largest number of a column: what a full bar stands for. 100 for a share.
+pub fn most_of(s: vamptap.data.Sheet, column: u64) -> f64 {
+    if s.columns[column].unit is .Share { return 100.0 }
+    let most: f64 = 0.0
+    for n in s.cells[column].num { if n > most { most = n } }
+    most
+}

@@ -1,0 +1,416 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Translated from Wireshark's wiretap/toshiba.c by port/. Do not edit.
+//   toshiba.c
+//
+//   Wiretap Library
+//   Copyright (c) 1998 by Gilbert Ramirez <gram@alumni.rice.edu>
+//
+//   SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace ws.wiretap_toshiba
+
+const S: u32 = ws.at.wiretap_toshiba_ro
+const D: u32 = ws.at.wiretap_toshiba_rw
+const F: u32 = ws.at.wiretap_toshiba_fn
+
+const WTAP_ERR_SHORT_READ: i32 = -12
+const WTAP_OPEN_ERROR: i32 = -1
+const WTAP_OPEN_NOT_MINE: i32 = 0
+const WTAP_ENCAP_PER_PACKET: i32 = -1
+const WTAP_TSPREC_10_MSEC: i32 = 2
+const WTAP_OPEN_MINE: i32 = 1
+const TOSHIBA_HEADER_LINES_TO_CHECK: u32 = 200
+const TOSHIBA_LINE_LENGTH: i32 = 240
+const TOSHIBA_HDR_MAGIC_SIZE: u32 = 13
+const SEEK_SET: i32 = 0
+const EOF: i32 = -1
+const TOSHIBA_REC_MAGIC_SIZE: u32 = 4
+const WTAP_ERR_BAD_FILE: i32 = -13
+const WTAP_MAX_PACKET_SIZE_STANDARD: u32 = 262144
+const WTAP_ENCAP_UNKNOWN: i32 = 0
+const WTAP_BLOCK_PACKET: u32 = 5
+const WTAP_ENCAP_ISDN: i32 = 17
+const WTAP_ENCAP_ETHERNET: i32 = 1
+const START_POS: u32 = 7
+const toshiba_hdr_magic: u32 = S + 112
+const toshiba_rec_magic: u32 = S + 125
+const toshiba_file_type_subtype: u32 = D + 0
+const toshiba_blocks_supported: u32 = S + 88
+const toshiba_info: u32 = S + 0
+const fn_toshiba_read: u32 = F + 0
+const fn_toshiba_seek_read: u32 = F + 1
+
+@inline(always) @overflow(wrap)
+fn g_strdup_inline(mut c: rt.Cx, str_: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    return c.g_strdup(str_)?
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_increase_length(mut c: rt.Cx, buffer: u32, bytes: u32) needs { rt.World } {
+    c.set_u32(buffer + 12, c.u32(buffer + 12) + bytes)
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_length(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer + 12) - c.u32(buffer + 8)
+}
+
+@inline(always) @overflow(wrap)
+fn ws_buffer_end_ptr(mut c: rt.Cx, buffer: u32) -> u32 needs { rt.World } {
+    return c.u32(buffer) + c.u32(buffer + 12)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.toshiba_open(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i32 needs { rt.World } fails { rt.Thrown } {
+    // Look for Toshiba header
+    if !toshiba_check_file_type(mut c, wth, err, err_info)? {
+        if c.i32(err) != 0 && c.i32(err) != WTAP_ERR_SHORT_READ {
+            return WTAP_OPEN_ERROR
+        }
+        return WTAP_OPEN_NOT_MINE
+    }
+    c.set_i32(wth + 92, WTAP_ENCAP_PER_PACKET)
+    c.set_i32(wth + 12, c.i32(toshiba_file_type_subtype))
+    c.set_u32(wth + 16, 0)
+    // not known
+    c.set_u32(wth + 76, fn_toshiba_read)
+    c.set_u32(wth + 80, fn_toshiba_seek_read)
+    c.set_i32(wth + 96, WTAP_TSPREC_10_MSEC)
+    return WTAP_OPEN_MINE
+}
+
+@inline(always) @overflow(wrap)
+fn phtonu16(mut c: rt.Cx, p: u32, v: u16) needs { rt.World } {
+    c.set_u8(p, (v.to_i32() >> 8).to_u8())
+    c.set_u8(p + 1, (v.to_i32() >> 0).to_u8())
+}
+
+/// Find the next packet and parse it; called from wtap_read().
+@overflow(wrap)
+fn toshiba_read(mut c: rt.Cx, wth: u32, rec: u32, err: u32, err_info: u32, data_offset: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let offset: i64 = 0
+    // Find the next packet
+    offset = toshiba_seek_next_packet(mut c, wth, err, err_info)?
+    if offset < 1 {
+        return false
+    }
+    c.set_i64(data_offset, offset)
+    // Parse the packet
+    return parse_toshiba_packet(mut c, c.u32(wth), rec, err, err_info)?
+}
+
+/// Used to read packets in random-access fashion
+@overflow(wrap)
+fn toshiba_seek_read(mut c: rt.Cx, wth: u32, seek_off: i64, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.file_seek(c.u32(wth + 4), seek_off - 1, SEEK_SET, err)? == -1 {
+        return false
+    }
+    if !parse_toshiba_packet(mut c, c.u32(wth + 4), rec, err, err_info)? {
+        if c.i32(err) == 0 {
+            c.set_i32(err, WTAP_ERR_SHORT_READ)
+        }
+        return false
+    }
+    return true
+}
+
+/// Take a string representing one line from a hex dump and converts the
+/// text to binary data. We check the printed offset with the offset
+/// we are passed to validate the record. We place the bytes in the buffer
+/// at the specified offset.
+///
+/// In the process, we're going to write all over the string.
+///
+/// Returns true if good hex dump, false if bad.
+@overflow(wrap)
+fn parse_single_hex_dump_line(mut c: rt.Cx, rec: u32, buf: u32, remaining_groups: u32) -> bool needs { rt.World } {
+    let remaining_groups = remaining_groups
+    let pos: u32 = 0
+    let i: u32 = 0
+    let s: u32 = 0
+    let value: u64 = 0
+    let word_value: u16 = 0
+    let hex_len: u32 = 0
+    let pd: u32 = 0
+    if remaining_groups > 8 {
+        remaining_groups = 8
+    }
+    // Samples of the format show that it always writes groups of 4 hex
+    // characters; when the number of bytes in the packet is odd, 00 is
+    // placed at the end of the last group, so there should be 4 bytes
+    // plus a space for each group except the last can end with '\0'.
+    hex_len = remaining_groups * 5 - 1
+    if c.strlen(rec) < START_POS + hex_len {
+        return false
+    }
+    // Get the byte_offset directly from the record
+    c.set_i8(rec + 4, 0)
+    s = rec
+    value = c.strtoull(s, 0, 16)
+    if value != ws_buffer_length(mut c, buf).to_u64() {
+        return false
+    }
+    // Go through the substring representing the values and:
+    // 1. Replace any spaces with '0's
+    // 2. Place \0's every 5 bytes (to terminate the string)
+    //
+    // Then read the eight sets of hex bytes
+    pos = START_POS
+    while pos < START_POS + hex_len {
+        if c.i8(rec + pos).to_i32() == 32 {
+            c.set_i8(rec + pos, 48)
+        }
+        pos += 1
+    }
+    pd = ws_buffer_end_ptr(mut c, buf)
+    pos = START_POS
+    i = 0
+    while i < remaining_groups {
+        c.set_i8(rec + (pos + 4), 0)
+        word_value = c.strtoull(rec + pos, 0, 16).to_u16()
+        phtonu16(mut c, pd + i * 2, word_value)
+        pos += 5
+        i += 1
+    }
+    ws_buffer_increase_length(mut c, buf, remaining_groups * 2)
+    return true
+}
+
+/// Parses a packet.
+@overflow(wrap)
+fn parse_toshiba_packet(mut c: rt.Cx, fh: u32, rec: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(286)?
+    let line = fp
+    let pkt_len = fp + 240
+    let pktnum = fp + 244
+    let hr = fp + 248
+    let min = fp + 252
+    let sec = fp + 256
+    let csec = fp + 260
+    let channel = fp + 264
+    let direction = fp + 276
+    let pseudo_header: u32 = rec + 56
+    let num_items_scanned: i32 = 0
+    let i: i32 = 0
+    let hex_lines: i32 = 0
+    // Our file pointer should be on the line containing the
+    // summary information for a packet. Read in that line and
+    // extract the useful information
+    if c.file_gets(line, TOSHIBA_LINE_LENGTH, fh)? == 0 {
+        c.set_i32(err, c.file_error(fh, err_info)?)
+        if c.i32(err) == 0 {
+            c.set_i32(err, WTAP_ERR_SHORT_READ)
+        }
+        c.leave(fp)
+        return false
+    }
+    // Find text in line after "[No.". Limit the length of the
+    // two strings since we have fixed buffers for channel[] and
+    // direction[]
+    num_items_scanned = c.sscanf(line, S + 129, c.va([pktnum.to_u64(), hr.to_u64(), min.to_u64(), sec.to_u64(), csec.to_u64(), channel.to_u64(), direction.to_u64()]))  // "%9d] %2d:%2d:%2d.%9d %9s %9s"
+    if num_items_scanned != 7 {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, g_strdup_inline(mut c, S + 158)?)  // "toshiba: record header isn't valid"
+        c.leave(fp)
+        return false
+    }
+    // Scan lines until we find the OFFSET line. In a "telnet" trace,
+    // this will be the next line. But if you save your telnet session
+    // to a file from within a Windows-based telnet client, it may
+    // put in line breaks at 80 columns (or however big your "telnet" box
+    // is). CRT (a Windows telnet app from VanDyke) does this.
+    // Here we assume that 80 columns will be the minimum size, and that
+    // the OFFSET line is not broken in the middle. It's the previous
+    // line that is normally long and can thus be broken at column 80.
+    while true {
+        if c.file_gets(line, TOSHIBA_LINE_LENGTH, fh)? == 0 {
+            c.set_i32(err, c.file_error(fh, err_info)?)  // "OFFSET 0001-0203"
+            if c.i32(err) == 0 {
+                c.set_i32(err, WTAP_ERR_SHORT_READ)
+            }
+            c.leave(fp)
+            return false
+        }
+        if !(c.strncmp(line, S + 193, 16) != 0) { break }
+    }
+    // Check for "OFFSET 0001-0203" at beginning of line
+    if c.strlen(line) < 68 {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, g_strdup_inline(mut c, S + 210)?)  // "toshiba: OFFSET line doesn't have valid LEN item"
+        c.leave(fp)
+        return false
+    }
+    num_items_scanned = c.sscanf(line + 64, S + 259, c.va([pkt_len.to_u64()]))  // "LEN=%9d"
+    if num_items_scanned != 1 {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, g_strdup_inline(mut c, S + 210)?)  // "toshiba: OFFSET line doesn't have valid LEN item"
+        c.leave(fp)
+        return false
+    }
+    if c.i32(pkt_len) < 0 {
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, g_strdup_inline(mut c, S + 267)?)  // "toshiba: packet header has a negative packet length"
+        c.leave(fp)
+        return false
+    }
+    if c.i32(pkt_len).to_u32() > WTAP_MAX_PACKET_SIZE_STANDARD {
+        // Probably a corrupt capture file; don't blow up trying
+        // to allocate space for an immensely-large packet.
+        c.set_i32(err, WTAP_ERR_BAD_FILE)
+        c.set_u32(err_info, c.wmem_strdup_printf(0, S + 319, c.va([c.i32(pkt_len).to_u32().to_u64(), WTAP_MAX_PACKET_SIZE_STANDARD.to_u64()]))?)  // "toshiba: File has %u-byte packet, bigger than maximum o..."
+        c.leave(fp)
+        return false
+    }
+    c.wtap_setup_packet_rec(rec, WTAP_ENCAP_UNKNOWN)
+    c.set_u32(rec + 208, c.wtap_block_create(WTAP_BLOCK_PACKET)?)
+    c.set_u32(rec + 4, 3)
+    c.set_i64(rec + 16, (c.i32(hr) * 3600 + c.i32(min) * 60 + c.i32(sec)).to_i64())
+    c.set_i32(rec + 24, c.i32(csec) * 10000000)
+    c.set_u32(rec + 40, c.i32(pkt_len).to_u32())
+    c.set_u32(rec + 44, c.i32(pkt_len).to_u32())
+    match c.i8(channel).to_i32() {
+        66i32 => {
+            c.set_i32(rec + 48, WTAP_ENCAP_ISDN)
+            c.set_bool(pseudo_header, c.i8(direction).to_i32() == 84)
+            c.set_u8(pseudo_header + 1, c.strtoll(channel + 1, 0, 10).to_u8())
+        }
+        68i32 => {
+            c.set_i32(rec + 48, WTAP_ENCAP_ISDN)
+            c.set_bool(pseudo_header, c.i8(direction).to_i32() == 84)
+            c.set_u8(pseudo_header + 1, 0)
+        }
+        _ => {
+            c.set_i32(rec + 48, WTAP_ENCAP_ETHERNET)
+            // XXX - is there an FCS in the frame?
+            c.set_i32(pseudo_header, -1)
+        }
+    }
+    // Make sure we have enough room for the packet
+    // Round up because the format writes in groups of 2 bytes (4 hex).
+    let rounded_len: u32 = (c.i32(pkt_len).to_u32() + 1) & 4294967294
+    c.ws_buffer_assure_space(rec + 232, rounded_len)?
+    // Calculate the number of hex dump lines, each
+    // containing 16 bytes of data
+    hex_lines = c.i32(pkt_len) / 16 + (if c.i32(pkt_len) % 16 != 0 { 1i32 } else { 0 })
+    i = 0
+    while i < hex_lines {
+        if c.file_gets(line, TOSHIBA_LINE_LENGTH, fh)? == 0 {
+            c.set_i32(err, c.file_error(fh, err_info)?)
+            if c.i32(err) == 0 {
+                c.set_i32(err, WTAP_ERR_SHORT_READ)
+            }
+            c.leave(fp)
+            return false
+        }
+        if !parse_single_hex_dump_line(mut c, line, rec + 232, rounded_len / 2 - (i * 8).to_u32()) {
+            c.set_i32(err, WTAP_ERR_BAD_FILE)
+            c.set_u32(err_info, g_strdup_inline(mut c, S + 379)?)  // "toshiba: hex dump not valid"
+            c.leave(fp)
+            return false
+        }
+        i += 1
+    }
+    c.leave(fp)
+    return true
+}
+
+@overflow(wrap)
+pub fn rt.Cx.register_toshiba(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_i32(toshiba_file_type_subtype, c.wtap_register_file_type_subtype(toshiba_info)?)
+    // Register name for backwards compatibility with the
+    // wtap_filetypes table in Lua.
+    c.wtap_register_backwards_compatibility_lua_name(S + 104, c.i32(toshiba_file_type_subtype))?  // "TOSHIBA"
+}
+
+/// Seeks to the beginning of the next packet, and returns the
+/// byte offset.  Returns -1 on failure, and sets "*err" to the error
+/// and "*err_info" to null or an additional error string.
+@overflow(wrap)
+fn toshiba_seek_next_packet(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> i64 needs { rt.World } fails { rt.Thrown } {
+    let byte: i32 = 0
+    let level: u32 = 0
+    let cur_off: i64 = 0
+    while ({ byte = c.file_getc(c.u32(wth))?; byte } != EOF) {
+        if byte == c.i8(toshiba_rec_magic + level).to_i32() {
+            level += 1
+            if level >= TOSHIBA_REC_MAGIC_SIZE {
+                // note: we're leaving file pointer right after the magic characters
+                cur_off = c.file_tell(c.u32(wth))
+                if cur_off == -1 {
+                    // Error.
+                    c.set_i32(err, c.file_error(c.u32(wth), err_info)?)
+                    return -1
+                }
+                return cur_off + 1
+            }
+        } else {
+            level = 0
+        }
+    }
+    // EOF or error.
+    c.set_i32(err, c.file_error(c.u32(wth), err_info)?)
+    return -1
+}
+
+/// Look through the first part of a file to see if this is
+/// a Toshiba trace file.
+///
+/// Returns true if it is, false if it isn't or if we get an I/O error;
+/// if we get an I/O error, "*err" will be set to a non-zero value and
+/// "*err_info" will be set to null or an additional error string.
+@overflow(wrap)
+fn toshiba_check_file_type(mut c: rt.Cx, wth: u32, err: u32, err_info: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(240)?
+    let buf = fp
+    let i: u32 = 0
+    let reclen: u32 = 0
+    let level: u32 = 0
+    let line: u32 = 0
+    let byte: i8 = 0
+    c.set_i8(buf + 239, 0)
+    line = 0
+    while line < TOSHIBA_HEADER_LINES_TO_CHECK {
+        if c.file_gets(buf, TOSHIBA_LINE_LENGTH, c.u32(wth))? == 0 {
+            // EOF or error.
+            c.set_i32(err, c.file_error(c.u32(wth), err_info)?)
+            c.leave(fp)
+            return false
+        }
+        reclen = c.strlen(buf)
+        if reclen < TOSHIBA_HDR_MAGIC_SIZE {
+            line += 1
+            continue
+        }
+        level = 0
+        i = 0
+        while i < reclen {
+            byte = c.i8(buf + i)
+            if byte.to_i32() == c.i8(toshiba_hdr_magic + level).to_i32() {
+                level += 1
+                if level >= TOSHIBA_HDR_MAGIC_SIZE {
+                    c.leave(fp)
+                    return true
+                }
+            } else {
+                level = 0
+            }
+            i += 1
+        }
+        line += 1
+    }
+    c.set_i32(err, 0)
+    c.leave(fp)
+    return false
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        0u32 => rt.int(toshiba_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_u32(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        1u32 => rt.int(toshiba_seek_read(mut c, rt.arg(a, 0).to_u32(), rt.arg(a, 1).to_i64(), rt.arg(a, 2).to_u32(), rt.arg(a, 3).to_u32(), rt.arg(a, 4).to_u32())?).to_u64()
+        _ => c.bad_call()?
+    }
+}

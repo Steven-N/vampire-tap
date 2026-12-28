@@ -1,0 +1,296 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// All that the Lua debugger shows, as text: a line for each thing, the first field says what it is, fields are between
+// tabs. A line break or a tab in a field is written `\n`, `\t` (`debug_plain` turns it back).
+//
+//     E  STATE ON_ERROR PARTS            STATE: off, on, stands, held (packets are captured). PARTS: a 0 or 1 each
+//     P  FILE LINE ERROR N               where the script stands; ERROR when it failed there; the Nth stop
+//     B  FILE LINE ACTIVE CONDITION TARGET HITS MODE LOG PAUSE WRONG ERROR MISSING
+//     S  LEVEL NAME PLACE LINE SCRIPT CHOSEN     the stack; SCRIPT: 1 when PLACE is a file
+//     V  DEPTH KEY NAME VALUE TYPE MORE OPEN
+//     W  DEPTH KEY NAME VALUE TYPE MORE OPEN ERROR N     N: the number of the watch
+//     F  FILE
+//
+// A KEY is "V" and the path of a variable, or "W", the watch, 0x01 and the path below it.
+//
+// From ui/qt/lua_debugger/lua_debugger_variables.cpp, lua_debugger_watch.cpp, lua_debugger_stack.cpp, lua_debugger_files.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+/// So many lines of variables are told, and so many of watches.
+priv const DEBUG_MOST: u64 = 5000
+
+pub fn debug_escaped(t: str) -> str {
+    if !(t.contains("\t") || t.contains("\n") || t.contains("\\") || t.contains("\r")) { return t.clone() }
+    t.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+}
+/// A breakpoint, and what became of it since the scripts were loaded.
+struct DebugMarkNow { mark: DebugMark, hits: i64, wrong: bool, error: str, missing: bool }
+
+@overflow(wrap)
+fn debug_marks(mut c: rt.Cx) -> Vec<DebugMarkNow> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<DebugMarkNow> = []
+    let e = c.enter(80)?
+    for i in 0..c.wslua_debugger_get_breakpoint_count()? {
+        for k in 0..20u32 { c.set_u32(e + k * 4, 0) }
+        if !c.wslua_debugger_get_breakpoint_extended(i, e, e + 8, e + 16, e + 20, e + 24, e + 32, e + 40, e + 44, e + 48, e + 52)? { continue }
+        let wrong = c.bool(e + 40)
+        let p = if wrong { c.wslua_debugger_get_breakpoint_condition_error_message(i)? } else { 0 }
+        let error = text_at(c, p)
+        c.g_free(p)?
+        let mark = DebugMark { file: text_at(c, c.u32(e)), line: c.i64(e + 8), active: c.bool(e + 16), condition: text_at(c, c.u32(e + 20)), target: c.i64(e + 24), log: text_at(c, c.u32(e + 44)), mode: c.u32(e + 48), pause: c.bool(e + 52) }
+        let missing = c.g_file_test(c.u32(e), ws.at_of.G_FILE_TEST_IS_REGULAR)? == 0
+        out.push(DebugMarkNow { mark, hits: c.i64(e + 32), wrong, error, missing })
+    }
+    c.leave(e)
+    out
+}
+
+/// What is walked through while the variables are told.
+priv struct DebugWalk { open: Vec<str>, lines: Vec<str>, left: u64 }
+
+@overflow(wrap)
+fn debug_tell(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    if at == 0 { return }
+    c.set_u32(at + DB_NEW, 0)
+    let stands = debug_stands(c)
+    let parts = ""
+    for i in 0..DEBUG_PARTS.len() { parts = "$parts${c.u32(at + DB_PARTS) >> i.to_u32() & 1}" }
+    let state = if c.u32(at + DB_HELD) != 0 { "held" } else if stands { "stands" } else if c.wslua_debugger_is_enabled()? { "on" } else { "off" }
+    let w = DebugWalk { open: [text_at(c, p) for p in array_at(c, c.u32(at + DB_OPEN))], lines: ["E\t$state\t${debug_bit(c.wslua_debugger_get_error_break_enabled()?)}\t$parts"], left: DEBUG_MOST }
+    if stands { w.lines.push("P\t${debug_escaped(text_at(c, c.u32(at + DB_FILE)))}\t${c.u32(at + DB_LINE)}\t${debug_escaped(text_at(c, c.u32(at + DB_ERROR)))}\t${c.u32(at + DB_STOPS)}") }
+    for m in debug_marks(mut c)? {
+        let k = m.mark
+        w.lines.push("B\t${debug_escaped(k.file)}\t${k.line}\t${debug_bit(k.active)}\t${debug_escaped(k.condition)}\t${k.target}\t${m.hits}\t${k.mode}\t${debug_escaped(k.log)}\t${debug_bit(k.pause)}\t${debug_bit(m.wrong)}\t${debug_escaped(m.error)}\t${debug_bit(m.missing)}")
+    }
+    if stands {
+        debug_stack(mut c, mut w)?
+        debug_branch(mut c, mut w, "", 0)?
+        w.left = DEBUG_MOST
+    }
+    let n = 0u64
+    for spec in [text_at(c, p) for p in array_at(c, c.u32(at + DB_WATCHES))] { debug_root(mut c, mut w, spec, n, stands)?; n = n + 1 }
+    for f in debug_scripts(mut c)? { w.lines.push("F\t${debug_escaped(f)}") }
+    debug_say(mut c, "debugger.state", std.text.join(w.lines, "\n"))
+}
+priv fn debug_bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+@overflow(wrap)
+priv fn debug_stack(mut c: rt.Cx, mut w: DebugWalk) needs { rt.World } fails { rt.Thrown } {
+    let at = debug_at(c)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let list = c.wslua_debugger_get_stack(e)?
+    let n = c.u32(e)
+    c.leave(e)
+    if c.u32(at + DB_LEVEL) >= n { c.set_u32(at + DB_LEVEL, if n == 0 { 0 } else { n - 1 }) }
+    let level = c.u32(at + DB_LEVEL)
+    c.wslua_debugger_set_variable_stack_level(level.to_i32())?
+    for i in 0..n {
+        let f = list + i * 32
+        let source = text_at(c, c.u32(f))
+        let script = source.starts_with("@")
+        let place = if script { debug_canonical(mut c, c.u32(f) + 1)? } else if source.is_empty() { "[C]" } else { source }
+        let name = text_at(c, c.u32(f + ws.at_of.wslua_stack_frame_t_name))
+        w.lines.push("S\t$i\t${debug_escaped(if name.is_empty() { "?" } else { name })}\t${debug_escaped(place)}\t${c.i64(f + ws.at_of.wslua_stack_frame_t_line)}\t${debug_bit(script)}\t${debug_bit(i == level)}")
+    }
+    if list != 0 { c.wslua_debugger_free_stack(list, n.to_i32())? }
+}
+
+struct DebugVar { name: str, value: str, type_: str, more: bool }
+
+/// Takes C's list, and frees it.
+@overflow(wrap)
+priv fn debug_list(mut c: rt.Cx, list: u32, n: u32) -> Vec<DebugVar> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<DebugVar> = []
+    if list == 0 { return out }
+    for i in 0..n {
+        let v = list + i * 16
+        out.push(DebugVar { name: text_at(c, c.u32(v)), value: text_at(c, c.u32(v + ws.at_of.wslua_variable_t_value)), type_: text_at(c, c.u32(v + ws.at_of.wslua_variable_t_type)), more: c.bool(v + ws.at_of.wslua_variable_t_can_expand) })
+    }
+    c.wslua_debugger_free_variables(list, n.to_i32())?
+    out
+}
+
+@overflow(wrap)
+priv fn debug_children(mut c: rt.Cx, path: str) -> Vec<DebugVar> needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let list = c.wslua_debugger_get_variables(if path.is_empty() { 0 } else { p }, e)?
+    let n = c.u32(e)
+    c.leave(e)
+    c.free(p)
+    debug_list(mut c, list, n)?
+}
+
+/// `t.x`, or `t[1]`: Lua's names of fields that are no names stand in brackets.
+priv fn debug_below(path: str, name: str) -> str { if path.is_empty() { name.clone() } else if name.starts_with("[") { "$path$name" } else { "$path.$name" } }
+
+/// The variables below a path, and below those that are open.
+priv fn debug_branch(mut c: rt.Cx, mut w: DebugWalk, path: str, depth: u32) needs { rt.World } fails { rt.Thrown } {
+    for v in debug_children(mut c, path)? {
+        if w.left == 0 { w.lines.push("V\t$depth\t\t…\t\t\t0\t0"); return }
+        w.left = w.left - 1
+        let below = debug_below(path, v.name)
+        let open = v.more && w.open.contains("V$below")
+        w.lines.push("V\t$depth\t${debug_escaped("V$below")}\t${debug_escaped(v.name)}\t${debug_escaped(v.value)}\t${v.type_}\t${debug_bit(v.more)}\t${debug_bit(open)}")
+        if open && depth < 32 { debug_branch(mut c, mut w, below, depth + 1)? }
+    }
+}
+
+/// Where the variables of a watch are, or nothing when it is an expression that is worked out.
+priv fn debug_watch_path(mut c: rt.Cx, spec: str) -> Option<str> needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, spec)
+    defer c.free(p)
+    if !c.wslua_debugger_watch_spec_uses_path_resolution(p)? { return .None }
+    let r = c.wslua_debugger_watch_resolved_variable_path_for_spec(p)?
+    if r == 0 { r = c.wslua_debugger_watch_variable_path_for_spec(p)? }
+    let t = text_at(c, r)
+    c.g_free(r)?
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+@overflow(wrap)
+priv fn debug_root(mut c: rt.Cx, mut w: DebugWalk, spec: str, n: u64, stands: bool) needs { rt.World } fails { rt.Thrown } {
+    let key = "W$spec\u{1}"
+    if !stands { w.lines.push("W\t0\t${debug_escaped(key)}\t${debug_escaped(spec)}\t\t\t0\t0\t\t$n"); return }
+    let p = give_text(mut c, spec)
+    let e = c.enter(16)?
+    for k in 0..4u32 { c.set_u32(e + k * 4, 0) }
+    let good = if c.wslua_debugger_watch_spec_uses_path_resolution(p)? { c.wslua_debugger_watch_read_root(p, e, e + 4, e + 8, e + 12)? } else { c.wslua_debugger_watch_expr_read_root(p, e, e + 4, e + 8, e + 12)? }
+    let more = good && c.bool(e + 8)
+    let open = more && w.open.contains(key)
+    let error = if good { "" } else if c.u32(e + 12) == 0 { "Could not evaluate watch." } else { text_at(c, c.u32(e + 12)) }
+    w.lines.push("W\t0\t${debug_escaped(key)}\t${debug_escaped(spec)}\t${debug_escaped(text_at(c, c.u32(e)))}\t${text_at(c, c.u32(e + 4))}\t${debug_bit(more)}\t${debug_bit(open)}\t${debug_escaped(error)}\t$n")
+    for k in [0u32, 4u32, 12u32] { c.g_free(c.u32(e + k))? }
+    c.leave(e)
+    c.free(p)
+    if open {
+        let path = debug_watch_path(mut c, spec)?
+        debug_watch_branch(mut c, mut w, spec, path, "", 1, n)?
+    }
+}
+
+/// What is below a watch. `sub` is the path from the watch on.
+@overflow(wrap)
+priv fn debug_watch_branch(mut c: rt.Cx, mut w: DebugWalk, spec: str, path: Option<str>, sub: str, depth: u32, n: u64) needs { rt.World } fails { rt.Thrown } {
+    if depth > 32 { w.lines.push("W\t$depth\t\tMaximum watch depth reached\t\t\t0\t0\t\t$n"); return }
+    let list = match path {
+        .Some(p) => debug_children(mut c, "$p$sub")?
+        .None => {
+            let a = give_text(mut c, spec)
+            let b = give_text(mut c, sub)
+            let e = c.enter(16)?
+            for k in 0..4u32 { c.set_u32(e + k * 4, 0) }
+            let good = c.wslua_debugger_watch_expr_get_variables(a, b, e, e + 4, e + 8)?
+            let (l, k) = (c.u32(e), c.u32(e + 4))
+            c.g_free(c.u32(e + 8))?
+            c.leave(e)
+            c.free(a)
+            c.free(b)
+            if good { debug_list(mut c, l, k)? } else { [] }
+        }
+    }
+    for v in list {
+        if w.left == 0 { return }
+        w.left = w.left - 1
+        let below = if v.name.starts_with("[") { "$sub${v.name}" } else { "$sub.${v.name}" }
+        let key = "W$spec\u{1}$below"
+        let open = v.more && w.open.contains(key)
+        w.lines.push("W\t$depth\t${debug_escaped(key)}\t${debug_escaped(v.name)}\t${debug_escaped(v.value)}\t${v.type_}\t${debug_bit(v.more)}\t${debug_bit(open)}\t\t$n")
+        if open { debug_watch_branch(mut c, mut w, spec, path, below, depth + 1, n)? }
+    }
+}
+
+/// The whole value of a line, however long.
+@overflow(wrap)
+fn debug_full(mut c: rt.Cx, key: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if key.is_empty() || !debug_stands(c) { return "" }
+    let rest = key[1..key.len()].clone()
+    let mid = std.bytes.find_byte(std.bytes.of_str(rest), 0, rest.len(), 1)
+    let spec = rest[0..mid].clone()
+    let sub = if mid < rest.len() { rest[mid + 1..rest.len()].clone() } else { "" }
+    let path: Option<str> = if key.starts_with("V") { .Some(rest) } else { match debug_watch_path(mut c, spec)? { .Some(p) => .Some("$p$sub"), .None => .None } }
+    let a = give_text(mut c, path ?? spec)
+    let b = give_text(mut c, sub)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    c.set_u32(e + 4, 0)
+    let good = if path is .Some(_) { c.wslua_debugger_read_variable_value_full(a, e, e + 4)? } else { c.wslua_debugger_watch_expr_read_full(a, b, e, e + 4)? }
+    let t = text_at(c, c.u32(if good { e } else { e + 4 }))
+    c.g_free(c.u32(e))?
+    c.g_free(c.u32(e + 4))?
+    c.leave(e)
+    c.free(a)
+    c.free(b)
+    t
+}
+
+/// The lines for the output, as ui/qt/lua_debugger/lua_debugger_evaluate.cpp writes them.
+@overflow(wrap)
+fn debug_evaluate(mut c: rt.Cx, text: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let words = text.trim().clone()
+    if words.is_empty() { return "" }
+    let p = give_text(mut c, words)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let r = c.wslua_debugger_evaluate(p, e)?
+    let said = if r != 0 { text_at(c, r) } else if c.u32(e) != 0 { "Error: ${text_at(c, c.u32(e))}" } else { "Error: Unknown error" }
+    c.g_free(r)?
+    c.g_free(c.u32(e))?
+    c.leave(e)
+    c.free(p)
+    "> $words\n$said"
+}
+
+/// A text file; `.None` when it cannot be read.
+fn debug_file(mut c: rt.Cx, path: str) -> Option<str> needs { rt.World } fails { rt.Thrown } {
+    if !debug_is(mut c, path, ws.at_of.G_FILE_TEST_IS_REGULAR)? { .None } else { .Some(std.text.from_utf8_lossy(bytes_of_file(path))) }
+}
+
+/// The scripts in the folders for plugins, and those that are loaded.
+@overflow(wrap)
+priv fn debug_scripts(mut c: rt.Cx) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let out: Vec<str> = []
+    let prefix = c.application_configuration_environment_prefix()?
+    for d in [c.get_plugins_pers_dir(prefix)?, c.get_plugins_dir(prefix)?] { if d != 0 { debug_folder(mut c, mut out, text_at(c, d), 0)? } }
+    let list = c.g_ptr_array_new()?
+    c.wslua_debugger_foreach_loaded_script(ws.f.cb_debug_script, list)?
+    for p in array_at(c, list) { let t = debug_canonical(mut c, p)?; c.free(p); if !out.contains(t) { out.push(t) } }
+    let _ = c.g_ptr_array_free(list, 1)?
+    out.sort()
+    out
+}
+priv fn debug_folder(mut c: rt.Cx, mut out: Vec<str>, path: str, depth: u32) needs { rt.World } fails { rt.Thrown } {
+    if depth > 8 { return }
+    let p = give_text(mut c, path)
+    let d = c.g_dir_open(p, 0, 0)?
+    c.free(p)
+    if d == 0 { return }
+    let names: Vec<str> = []
+    while true { let n = c.g_dir_read_name(d)?; if n == 0 { break }; names.push(text_at(c, n)) }
+    c.g_dir_close(d)?
+    for n in names {
+        let whole = "$path/$n"
+        if debug_is(mut c, whole, ws.at_of.G_FILE_TEST_IS_DIR)? { debug_folder(mut c, mut out, whole, depth + 1)?; continue }
+        if !n.ends_with(".lua") { continue }
+        let q = give_text(mut c, whole)
+        let t = debug_canonical(mut c, q)?
+        c.free(q)
+        if !out.contains(t) { out.push(t) }
+    }
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_debug_script(mut c: rt.Cx, file: u32, list: u32) needs { rt.World } fails { rt.Thrown } { if file != 0 { c.g_ptr_array_add(list, give_text(mut c, text_at(c, file)))? } }
+
+test "fields go through the text and back" {
+    for t in ["plain", "a\tb\nc", "back\\slash \\n", "\\", ""] {
+        let e = debug_escaped(t)
+        assert !e.contains("\t") && !e.contains("\n")
+        assert debug_plain(e) == t
+    }
+}

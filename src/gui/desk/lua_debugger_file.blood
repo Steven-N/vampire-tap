@@ -1,0 +1,114 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What the Lua debugger remembers: `lua_debugger.json` in the folder of the profile, the same file that Wireshark's
+// window reads and writes. What only Qt understands (where its splitters are) is kept as it is.
+//
+// From ui/qt/lua_debugger/lua_debugger_settings.cpp, lua_debugger_breakpoints.cpp, lua_debugger_watch.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+/// A breakpoint.
+@derive(Eq, Show)
+pub struct DebugMark {
+    file: str
+    line: i64
+    active: bool = true
+    condition: str = ""
+    /// Which hits count: 0 from hit N on, 1 every N hits, 2 once at hit N. N is 0 when all do.
+    mode: u32 = 0
+    target: i64 = 0
+    /// Written instead of stopping there; `{…}` in it is worked out.
+    log: str = ""
+    pause: bool = false
+}
+
+pub const DEBUG_MODES: [str; 3] = ["from", "every", "once"]
+/// Parts of the window that can be folded: the name in the file, and whether it is open at first.
+pub const DEBUG_PARTS: [(str, bool); 6] = [("sectionVariables", true), ("sectionStack", true), ("sectionBreakpoints", true), ("sectionFiles", false), ("sectionEval", false), ("sectionWatch", true)]
+
+@derive(Eq, Show)
+pub struct DebugKept {
+    marks: Vec<DebugMark> = []
+    on_error: bool = false
+    enabled: bool = true
+    watches: Vec<str> = []
+    /// In the order of `DEBUG_PARTS`.
+    parts: Vec<bool> = [true, true, true, false, false, true]
+}
+
+/// What the file says. A file that is not understood says nothing, as in Wireshark.
+pub fn debug_kept_in(raw: [u8]) -> DebugKept {
+    let k = DebugKept {}
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { std.json.Bad => { return k } }
+    let r = doc.root()
+    k.on_error = debug_flag(r, "breakOnError", false)
+    k.enabled = debug_flag(r, "debuggerEnabled", true)
+    for i in 0..DEBUG_PARTS.len() { k.parts[i] = debug_flag(r, DEBUG_PARTS[i].0, DEBUG_PARTS[i].1) }
+    if r.get("watches") is .Some(w) {
+        for i in 0..w.len() { if w.at(i) is .Some(x) && x.as_str() is .Some(t) && !t.is_empty() { k.watches.push(t) } }
+    }
+    if r.get("breakpoints") is .Some(b) {
+        for i in 0..b.len() {
+            let .Some(x) = b.at(i) else { continue }
+            let file = debug_word(x, "file")
+            let line = debug_number(x, "line")
+            if file.is_empty() || line <= 0 { continue }
+            let mode = debug_word(x, "hitCountMode").lower()
+            k.marks.push(DebugMark { file, line, active: debug_flag(x, "active", true), condition: debug_word(x, "condition")
+                mode: if mode == "every" { 1 } else if mode == "once" { 2 } else { 0 }, target: debug_number(x, "hitCountTarget"), log: debug_word(x, "logMessage"), pause: debug_flag(x, "logAlsoPause", false) })
+        }
+    }
+    k
+}
+priv fn debug_flag(n: std.json.DocNode, key: str, first: bool) -> bool { if n.get(key) is .Some(x) { x.as_bool() ?? first } else { first } }
+priv fn debug_word(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn debug_number(n: std.json.DocNode, key: str) -> i64 { if n.get(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+
+/// The file with this in it. `was` is the file as it is.
+pub fn debug_kept_text(k: DebugKept, was: [u8]) -> str {
+    let all: Vec<(str, str)> = []
+    try {
+        let doc = std.json.Doc.parse_bytes(was)?
+        let r = doc.root()
+        let it = r.fields()
+        while it.next(r) is .Some(f) { all.push((f.key_str(), std.text.from_utf8_lossy(f.value.raw_bytes()))) }
+    } catch { std.json.Bad => {} }
+    let words: Vec<str> = []
+    for w in k.watches { words.push(std.json.encode(w)) }
+    let marks: Vec<str> = []
+    for m in k.marks {
+        marks.push("{\"active\": ${m.active}, \"condition\": ${std.json.encode(m.condition)}, \"file\": ${std.json.encode(m.file)}, \"hitCountMode\": \"${DEBUG_MODES[std.num.min(m.mode, 2).to_u64()]}\", \"hitCountTarget\": ${m.target}, \"line\": ${m.line}, \"logAlsoPause\": ${m.pause}, \"logMessage\": ${std.json.encode(m.log)}}")
+    }
+    debug_put(mut all, "breakpoints", "[${std.text.join(marks, ", ")}]")
+    debug_put(mut all, "breakOnError", "${k.on_error}")
+    debug_put(mut all, "debuggerEnabled", "${k.enabled}")
+    debug_put(mut all, "watches", "[${std.text.join(words, ", ")}]")
+    for i in 0..DEBUG_PARTS.len() { debug_put(mut all, DEBUG_PARTS[i].0, "${if i < k.parts.len() { k.parts[i] } else { DEBUG_PARTS[i].1 }}") }
+    // Qt sorts them.
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    let parts: Vec<str> = []
+    for x in all { parts.push("${std.json.encode(x.0)}: ${x.1}") }
+    let raw = "{${std.text.join(parts, ", ")}}"
+    let text = try { std.json.format_pretty_with(raw, std.json.PrettyOptions { indent: 4 })? } catch { std.json.Bad => raw }
+    if text.ends_with("\n") { text } else { "$text\n" }
+}
+priv fn debug_put(mut all: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..all.len() { if all[i].0 == key { all[i].1 = value.clone(); return } }
+    all.push((key.clone(), value.clone()))
+}
+
+test "the debugger's file keeps what it does not know" {
+    let was = "{\"leftSplitterState\": \"00ff\", \"breakOnError\": true, \"watches\": [\"Locals.x\", \"\", \"#t\"], \"sectionStack\": false, \"breakpoints\": [{\"file\": \"/a/b.lua\", \"line\": 7, \"hitCountMode\": \"Every\", \"hitCountTarget\": 3, \"condition\": \"x == \\\"y\\\"\"}, {\"file\": \"\", \"line\": 1}]}"
+    let k = debug_kept_in(std.bytes.of_str(was))
+    assert k.on_error && k.enabled && !k.parts[1] && k.parts[0]
+    assert k.watches == ["Locals.x", "#t"]
+    assert k.marks == [DebugMark { file: "/a/b.lua", line: 7, condition: "x == \"y\"", mode: 1, target: 3 }]
+    let now = debug_kept_text(k, std.bytes.of_str(was))
+    assert now.contains("    \"leftSplitterState\": \"00ff\"") && now.contains("\"hitCountMode\": \"every\"") && !now.contains("\"line\": 1,")
+    assert debug_kept_in(std.bytes.of_str(now)) == k
+    // What is no JSON says nothing.
+    assert debug_kept_in(b"nonsense") == DebugKept {}
+    assert debug_kept_in(std.bytes.of_str(debug_kept_text(DebugKept {}, b""))) == DebugKept {}
+}

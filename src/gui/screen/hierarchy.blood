@@ -1,0 +1,238 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Protocol Hierarchy: how much of the capture each protocol makes up. Ledger: D-STAT-24 to 31. Made of: Table.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// Follows Wireshark's ui/qt/protocol_hierarchy_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.hierarchy
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ProtocolHierarchyDialog"
+
+pub struct State {
+    sheet: vamptap.data.Sheet
+    table: vamptap.table.Table
+    came: bool = false
+    menu: vamptap.menu.State
+    protos: bool = false
+    /// Protocols were turned off here, and can be turned on again.
+    changed: bool = false
+    said: str = ""
+    trouble: str = ""
+}
+
+pub enum Act {
+    Table { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+}
+
+priv fn bare() -> vamptap.data.Sheet { vamptap.data.Sheet { columns: [], cells: [], keys: [], depth: [], ink: [], frame: [], note: "" } }
+
+pub fn open(_about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let t = vamptap.table.Table.new()
+    t.bars = ["percent_packets", "percent_bytes"]
+    t.wide = "protocol"
+    t.open_to = .Some(255u8)
+    t.copies = .Hierarchy
+    t.title = "Protocol Hierarchy"
+    t.file = here.file.clone()
+    t.offers = vamptap.table.Offers { filter: true, find: true }
+    t.more = [vamptap.table.Entry { label: "Disable Protocol", verb: "disable" }]
+    let s = State { sheet: bare(), table: move t, menu: vamptap.menu.State.new() }
+    s.fit(here.w, here.h)
+    vamptap.windows.Opened { state: move s, title: "Protocol Hierarchy", w: 1080.0, h: 600.0, report: "io,phs" }
+}
+
+priv fn State.fit(mut s: State, w: f32, h: f32) { s.table.sized(w, vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.FOOT_H, 60.0)) }
+
+priv fn State.entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let full = s.sheet.len() > 0u64
+    if s.protos { [vamptap.menu.Entry { words: "Disable unused", what: 0u32, enabled: full }, vamptap.menu.Entry { words: "Revert changes", what: 1u32, enabled: s.changed }] }
+    else { [vamptap.menu.entry("as CSV", 0u32), vamptap.menu.entry("as YAML", 1u32), vamptap.menu.entry("protocol short names", 2u32)] }
+}
+
+/// The filter names of the protocols in the table, each once, in the order of the alphabet.
+priv fn State.short_names(s: State) -> str {
+    let .Some(c) = s.sheet.column("filter") else { return "" }
+    let list: Vec<str> = []
+    for r in 0u64..s.sheet.len() { let w = s.sheet.words(r, c); if !list.contains(w) { list.push(w) } }
+    list.sort_by { a, b => a.cmp(b) }
+    let out = ""
+    for w in list { out = if out.len() == 0u64 { w.clone() } else { "$out,$w" } }
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let facts: Vec<str> = []
+    if s.said.len() > 0u64 { facts.push(s.said.clone()) } else if s.came { facts.push(if here.filter.trim().len() == 0u64 { "No display filter" } else { "Display filter: ${here.filter}" }) }
+    let full = s.sheet.len() > 0u64
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.menu("copy", "Copy", full), vamptap.window.menu("protos", "Protocols", full || s.changed)]
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        if full { vamptap.table.draw(mut v, "rows", s.sheet, s.table, l, |move act| -> Act { .Table { act } }) }
+        else { vamptap.window.empty(mut v, "none", l, if !s.came && here.file.len() > 0u64 && s.trouble.len() == 0u64 { "Counting the packets…" } else { vamptap.window.none(here, "packets", here.filter.trim().len() > 0u64) }) }
+    }, |mut v: ui.View<Act>| -> () {
+        vamptap.table.draw_menu(mut v, s.sheet, s.table, l, |move act| -> Act { .Table { act } })
+        if s.menu.is_open() {
+            let list = s.entries()
+            v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) })
+        }
+    })
+}
+
+/// The filter of the row with this key.
+priv fn State.filter_of(s: State, key: u64) -> str {
+    if s.sheet.column("filter") is .Some(c) { for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == key { return s.sheet.words(r, c) } } }
+    ""
+}
+
+priv fn State.table_does(mut s: State, here: vamptap.windows.Here, move act: vamptap.table.Act) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.table.hear(mut s.sheet, move act) {
+        match move w {
+            .Copy { text } => out.push(.Copy { text })
+            .Do { verb, keys, .. } => {
+                if keys.len() == 0u64 { continue }
+                if verb == "disable" {
+                    s.changed = true
+                    s.said = "${s.names_of(keys)} disabled"
+                    out.push(.Ask { ask: .Do { win: here.win, verb, keys, value: "" } })
+                } else if vamptap.screen.traffic.is_filter(verb) { out.append_move(vamptap.screen.traffic.use_filter(here, verb, s.filter_of(keys[0u64]))) }
+            }
+            _ => {}
+        }
+    }
+    if s.table.focus(vamptap.window.inside(), "rows") is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+priv fn State.names_of(s: State, keys: Vec<u64>) -> str { if keys.len() == 1u64 { for r in 0u64..s.sheet.len() { if s.sheet.keys[r] == keys[0u64] { return s.sheet.words(r, 0u64) } } }; "${keys.len()} protocols" }
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Table { act } => s.table_does(here, move act)
+        .Foot { id, at } => { s.protos = id == "protos"; s.menu.open_under(at); [] }
+        .Menu { act } => {
+            let list = s.entries()
+            let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }
+            if s.protos {
+                s.changed = what == 0u32
+                s.said = if s.changed { "Unused protocols have been disabled." } else { "Protocol changes have been reverted." }
+                return [.Ask { ask: .Do { win: here.win, verb: if s.changed { "disable-unused" } else { "enable-unused" }, keys: [], value: "" } }]
+            }
+            match what { 0u32 => s.table_does(here, .Do { verb: "copy.csv" }), 1u32 => s.table_does(here, .Do { verb: "copy.yaml" }), _ => [.Copy { text: s.short_names() }] }
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => { if move body is .Sheet { of } {
+            s.came = true
+            s.trouble = ""
+            s.sheet = move of
+            // To the byte, as in Wireshark's window.
+            for id in ["bytes", "end_bytes"] { if s.sheet.column(id) is .Some(c) { s.sheet.columns[c].unit = .Count } }
+            s.table.fill(s.sheet)
+        }; [] }
+        .Text { verb, .. } => { if verb == "sized" { s.fit(here.w, here.h) }; [] }
+        .Trouble { text, title, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        .File { name, .. } => { s.table.file = name.clone(); if name.len() == 0u64 { s.sheet = bare(); s.came = false; s.table.fill(s.sheet) }; [] }
+        _ => []
+    }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---- tests ----
+
+priv fn office() -> vamptap.data.Sheet {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "protocol", title: "Protocol" }, vamptap.data.Column { id: "percent_packets", title: "Percent Packets", unit: .Share }, vamptap.data.Column { id: "packets", title: "Packets", unit: .Count }
+        vamptap.data.Column { id: "percent_bytes", title: "Percent Bytes", unit: .Share }, vamptap.data.Column { id: "bytes", title: "Bytes", unit: .Bytes }, vamptap.data.Column { id: "rate", title: "Bits/s", unit: .BitsPerSecond }
+        vamptap.data.Column { id: "end_packets", title: "End Packets", unit: .Count }, vamptap.data.Column { id: "end_bytes", title: "End Bytes", unit: .Bytes }, vamptap.data.Column { id: "end_rate", title: "End Bits/s", unit: .BitsPerSecond }
+        vamptap.data.Column { id: "pdus", title: "PDUs", unit: .Count }, vamptap.data.Column { id: "filter", title: "Filter", shown: false }
+    ])
+    let rows: [(str, u8, f64, f64, f64, str); 9] = [("Frame", 0u8, 1000.0, 812000.0, 0.0, "frame"), ("Ethernet", 1u8, 1000.0, 14000.0, 0.0, "eth"), ("Internet Protocol Version 4", 2u8, 940.0, 18800.0, 0.0, "ip"), ("User Datagram Protocol", 3u8, 310.0, 2480.0, 0.0, "udp")
+        ("Domain Name System", 4u8, 122.0, 9150.0, 122.0, "dns"), ("QUIC IETF", 4u8, 188.0, 151000.0, 188.0, "quic"), ("Transmission Control Protocol", 3u8, 630.0, 598000.0, 402.0, "tcp"), ("Transport Layer Security", 4u8, 228.0, 311000.0, 228.0, "tls"), ("Address Resolution Protocol", 2u8, 60.0, 1680.0, 60.0, "arp")]
+    let at = 0u64
+    for (name, depth, packets, bytes, last, filter) in rows {
+        s.add_at(at, depth)
+        s.ink.push(.Plain)
+        s.frame.push(0u32)
+        s.push_text(0u64, name)
+        s.push_num(1u64, packets / 10.0)
+        s.push_num(2u64, packets)
+        s.push_num(3u64, bytes / 8120.0)
+        s.push_num(4u64, bytes)
+        s.push_num(5u64, bytes * 0.8)
+        s.push_num(6u64, last)
+        s.push_num(7u64, last * 40.0)
+        s.push_num(8u64, last * 32.0)
+        s.push_num(9u64, packets)
+        s.push_text(10u64, filter)
+        at += 1u64
+    }
+    s
+}
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .Hierarchy { act }) { b.did.push(move e) }; b.frame() }
+priv fn picks(mut b: vamptap.windows.Bench, menu: str, row: u32) {
+    does(mut b, .Foot { id: menu.clone(), at: ui.Rect { x: 700.0, y: 560.0, w: 60.0, h: 20.0 } })
+    does(mut b, .Menu { act: .Take { level: 0u32, row } })
+}
+priv fn shown(filter: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 1000u32, shown: 1000u32, filter: filter.clone() }, .Hierarchy, "")
+    let win = b.id
+    b.told(.Body { win, rev: 1u64, part: 0u16, body: .Sheet { of: office() } })
+    b
+}
+
+test "protocols are a tree, all of it open" {
+    let b = shown("")
+    assert b.asked("io,phs")
+    assert b.shows("Frame") && b.shows("QUIC IETF") && b.shows("Transport Layer Security") && b.shows("No display filter")
+}
+
+test "a protocol is a filter" {
+    let b = shown("ip")
+    b.click(120.0, 44.0 + 26.0 + 22.0 * 4.5)
+    does(mut b, .Table { act: .Do { verb: "apply.is" } })
+    assert b.did[b.did.len() - 1u64] is .Filter { text, apply } && apply && text == "dns"
+    does(mut b, .Table { act: .Do { verb: "disable" } })
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, keys, .. } && verb == "disable" && keys.len() == 1u64 && keys[0u64] == 4u64
+    assert b.shows("Domain Name System disabled")
+}
+
+test "copies" {
+    let b = shown("")
+    picks(mut b, "copy", 2u32)
+    assert b.copied() is .Some(text) && text == "arp,dns,eth,frame,ip,quic,tcp,tls,udp"
+    picks(mut b, "copy", 0u32)
+    assert b.copied() is .Some(text) && text.starts_with("\"Protocol\",\"Percent Packets\",\"Packets\",\"Percent Bytes\",\"Bytes\",\"Bits/s\",\"End Packets\",\"End Bytes\",\"End Bits/s\",\"PDUs\"\n\"Frame\",100,1000,100,812000,")
+    picks(mut b, "copy", 1u32)
+    assert b.copied() is .Some(text) && text.starts_with("---\n-\n - Protocol\n - Percent Packets\n")
+}
+
+test "unused protocols are turned off, and on again" {
+    let b = shown("")
+    picks(mut b, "protos", 0u32)
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, .. } && verb == "disable-unused"
+    assert b.shows("Unused protocols have been disabled.")
+    picks(mut b, "protos", 1u32)
+    assert b.did[b.did.len() - 1u64] is .Ask { ask } && ask is .Do { verb, .. } && verb == "enable-unused"
+}
+
+test "nothing shown, and no file" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "office.pcapng", count: 10u32, filter: "sip" }, .Hierarchy, "")
+    let win = b.id
+    b.told(.Body { win, rev: 1u64, part: 0u16, body: .Sheet { of: bare() } })
+    assert !b.shows("Counting the packets…")
+    let e = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Hierarchy, "")
+    assert e.shows("No capture is open.")
+}
+

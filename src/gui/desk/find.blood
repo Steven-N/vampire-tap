@@ -1,0 +1,181 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// As in Wireshark's ui/qt/search_frame.cpp and ui/qt/widgets/syntax_line_edit.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Finding a packet, and what is wrong with a filter
+// ============================================================================
+
+priv const IN_LIST: u8 = 0
+priv const IN_DETAILS: u8 = 1
+priv const BY_FILTER: u8 = 0
+priv const BY_HEX: u8 = 1
+priv const BY_REGEX: u8 = 3
+
+/// The library selects what it finds, which the window hears as `Go`. See `packet_list_select_row_from_data`.
+@overflow(wrap)
+fn find_packet(mut c: rt.Cx, mut s: Lib, out: Post, text: str, place: u8, how: u8, wide: u8, case: bool, back: bool, many: bool, inside: bool) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    stand_somewhere(mut c)?
+    let to = if back { ws.at_of.SD_BACKWARD } else { ws.at_of.SD_FORWARD }
+    for (at, on) in [
+        (ws.at_of.capture_file_hex, how == BY_HEX), (ws.at_of.capture_file_string, how > BY_HEX), (ws.at_of.capture_file_case_type, how > BY_HEX && !case)
+        (ws.at_of.capture_file_summary_data, place == IN_LIST), (ws.at_of.capture_file_decode_data, place == IN_DETAILS), (ws.at_of.capture_file_packet_data, place > IN_DETAILS)
+    ] { c.set_bool(CF + at, on) }
+    c.set_u32(CF + ws.at_of.capture_file_scs_type, if how > BY_HEX { wide.to_u32() } else { 0 })
+    c.set_u32(CF + ws.at_of.capture_file_dir, to)
+    c.set_u32(CF + ws.at_of.capture_file_regex, 0)
+    if how == BY_FILTER || inside || (how != BY_HEX && place <= IN_DETAILS) {
+        c.set_u32(CF + ws.at_of.capture_file_search_pos, 0)
+        c.set_u32(CF + ws.at_of.capture_file_search_len, 0)
+    }
+    let words = give_text(mut c, text)
+    defer c.free(words)
+
+    if how == BY_FILTER {
+        c.set_u32(s.room, 0)
+        if !c.dfilter_compile_full(words, s.room, 0, 6, CF)? { tell_none(mut c, out, "Invalid filter."); return }
+        let code = c.u32(s.room)
+        if code == 0 { tell_none(mut c, out, "That filter doesn't test anything."); return }
+        note_searched(mut c, words)?
+        let found = c.cf_find_packet_dfilter(CF, code, to, true)?
+        c.dfilter_free(code)?
+        if !found { tell_none(mut c, out, "No packet matched that filter.") }
+        return
+    }
+    if how == BY_HEX {
+        let bytes = c.convert_string_to_hex(words, s.room)?
+        if bytes == 0 { tell_none(mut c, out, "That's not a valid hex string."); return }
+        note_searched(mut c, words)?
+        let found = c.cf_find_packet_data(CF, bytes, c.u32(s.room), to, many)?
+        c.g_free(bytes)?
+        if !found { tell_none(mut c, out, "No packet contained those bytes.") }
+        return
+    }
+    if text.is_empty() { tell_none(mut c, out, "You didn't specify any text for which to search."); return }
+    let re = 0u32
+    if how == BY_REGEX {
+        c.set_u32(s.room, 0)
+        re = c.ws_regex_compile_ex(words, -1, s.room, if case { 0 } else { 1 })?
+        if re == 0 {
+            let e = c.u32(s.room)
+            tell_none(mut c, out, text_at(c, e))
+            c.g_free(e)?
+            return
+        }
+        c.set_u32(CF + ws.at_of.capture_file_regex, re)
+    }
+    if inside { find_inside(mut c, s, out, text, re, case, back)? } else {
+        // C's search wants the text in capitals when the case does not matter.
+        let p = c.convert_string_case(words, !case)?
+        note_searched(mut c, words)?
+        let (found, none) = match place {
+            IN_LIST => (c.cf_find_packet_summary_line(CF, p, to)?, "No packet contained that string in its Info column.")
+            IN_DETAILS => (c.cf_find_packet_protocol_tree(CF, p, to, many)?, "No packet contained that string in its dissected display.")
+            _ => (c.cf_find_packet_data(CF, p, c.strlen(p), to, many)?, "No packet contained that string in its converted data.")
+        }
+        c.g_free(p)?
+        if !found { tell_none(mut c, out, none) }
+    }
+    if re != 0 { c.set_u32(CF + ws.at_of.capture_file_regex, 0); c.ws_regex_free(re)? }
+}
+
+priv fn tell_none(mut c: rt.Cx, out: Post, why: str) needs { rt.Os } { tell(mut c, out, .Trouble { win: 0, title: "", text: why.clone() }) }
+/// C keeps what was searched for.
+priv fn note_searched(mut c: rt.Cx, words: u32) needs { rt.World } fails { rt.Thrown } {
+    c.g_free(c.u32(CF.wrapping_add(ws.at_of.capture_file_sfilter)))?
+    c.set_u32(CF.wrapping_add(ws.at_of.capture_file_sfilter), c.g_strdup(words)?)
+}
+
+/// The next line of the details of the packet looked at, from the line that is selected on, and round.
+@overflow(wrap)
+priv fn find_inside(mut c: rt.Cx, s: Lib, out: Post, text: str, re: u32, case: bool, back: bool) needs { rt.World } fails { rt.Thrown } {
+    let frame = c.u32(CF + ws.at_of.capture_file_current_frame)
+    let n = s.fields.len()
+    if frame == 0 || n == 0 { return }
+    let chosen = c.u32(CF + ws.at_of.capture_file_finfo_selected)
+    let from = if back { 0u64 } else { n - 1 }
+    for i in 0..n { if s.fields[i] == chosen { from = i } }
+    let want = if case { text.clone() } else { text.lower() }
+    let label = c.enter(LABEL)?
+    for step in 1..n + 1 {
+        let i = if back { (from + 2 * n - step) % n } else { (from + step) % n }
+        let fi = s.fields[i]
+        if (c.u32(fi + ws.at_of.field_info_flags) & HIDDEN) != 0 { continue }
+        let p = c.u32(fi + ws.at_of.field_info_rep)
+        if p == 0 { c.set_u8(label, 0); c.proto_item_fill_label(fi, label, 0)?; p = label }
+        let here = if re != 0 { c.ws_regex_matches(re, p)? } else {
+            let t = text_at(c, p)
+            if case { t.contains(want) } else { t.lower().contains(want) }
+        }
+        if here {
+            c.leave(label)
+            c.set_u32(CF + ws.at_of.capture_file_finfo_selected, fi)
+            c.set_u32(vamptap.over.GO_FRAME, c.u32(frame))
+            c.set_u32(vamptap.over.GO_FIELD, fi)
+            return
+        }
+    }
+    c.leave(label)
+    tell_none(mut c, out, "This packet does not contain that text in its details.")
+}
+
+/// What the filter field asks while somebody types. The answer is `Text`: "filter-ok", "filter-old" with what to write
+/// instead, or "filter-bad" with where it is wrong, how long that part is, and why.
+@overflow(wrap)
+fn check_filter(mut c: rt.Cx, s: Lib, out: Post, text: str) needs { rt.World } fails { rt.Thrown } {
+    let (verb, said) = filter_fault(mut c, s, text)?
+    tell(mut c, out, .Text { win: 0, verb: move verb, text: move said })
+}
+
+/// What is wrong, without the place in front.
+fn words_of_fault(said: str) -> str {
+    let words = said.split(" ")
+    said[std.num.min(words[0].len() + words[1].len() + 2, said.len())..said.len()].clone()
+}
+
+@overflow(wrap)
+priv fn filter_fault(mut c: rt.Cx, s: Lib, text: str) -> (str, str) needs { rt.World } fails { rt.Thrown } {
+    if text.trim().is_empty() { return ("filter-ok", "") }
+    let p = give_text(mut c, text)
+    c.set_u32(s.room, 0)
+    c.set_u32(s.room + 4, 0)
+    let ok = c.dfilter_compile_full(p, s.room, s.room + 4, 6, CF)?
+    c.free(p)
+    if !ok {
+        let e = c.u32(s.room + 4)
+        if e == 0 { return ("filter-bad", "0 0 ") }
+        let at = c.i64(e + ws.at_of.df_error_t_loc)
+        let len = c.u32(e + ws.at_of.df_error_t_loc + 8)
+        let said = "${std.num.max(at, 0)} ${if at < 0 { 0 } else { len }} ${text_at(c, c.u32(e + ws.at_of.df_error_t_msg))}"
+        c.df_error_free(s.room + 4)?
+        return ("filter-bad", move said)
+    }
+    let code = c.u32(s.room)
+    if code == 0 { return ("filter-ok", "") }
+    let old = ""
+    let said = c.dfilter_get_warnings(code)?
+    if said != 0 { old = text_at(c, c.u32(said)) } else {
+        let words = array_at(c, c.dfilter_deprecated_tokens(code)?)
+        if !words.is_empty() {
+            let word = text_at(c, words[0]).split(".")[0].clone()
+            let p = give_text(mut c, word)
+            let hf = c.proto_registrar_get_byalias(p)?
+            c.free(p)
+            old = if hf == 0 { word.clone() } else { "\"$word\" is deprecated in favour of \"${text_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev))}\". See Help section 6.4.8 for details." }
+        }
+    }
+    c.dfilter_free(code)?
+    if old.is_empty() { ("filter-ok", "") } else { ("filter-old", move old) }
+}
+
+/// A search starts at the packet looked at. While there is none, that is the first one shown.
+fn stand_somewhere(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    let first = c.u32(CF + ws.at_of.capture_file_first_displayed)
+    if c.u32(CF + ws.at_of.capture_file_current_frame) != 0 || first == 0 { return }
+    c.set_u32(CF + ws.at_of.capture_file_current_frame, c.frame_data_sequence_find(c.u32(frames_of_file()), first)?)
+}

@@ -1,0 +1,370 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Where the marks of an axis stand and what they say. Pure: a range and a width in, texts out.
+
+namespace vamptap.graph
+
+/// How the numbers of an axis are written.
+pub struct Script {
+    unit: vamptap.data.Unit
+    log: bool = false
+    /// Time of day instead of seconds. Zero on the axis is `origin_ns` after 1970, seen `zone_s` east of Greenwich.
+    clock: bool = false
+    origin_ns: i64 = 0i64
+    zone_s: i32 = 0i32
+    /// 15 k instead of 15,000.
+    short: bool = true
+}
+
+pub struct Tick { at: f64, text: str }
+
+pub struct Ticks {
+    list: Vec<Tick>
+    /// Lines between the marks of a logarithmic axis.
+    between: Vec<f64>
+    /// Long numbers say only how far they are from here. Empty when they say it all.
+    from: str
+}
+
+// ============================================================================
+// Numbers
+// ============================================================================
+
+priv fn ten(n: i32) -> f64 { std.f64.pow(10.0, n.to_f64()) }
+
+priv fn floor10(v: f64) -> i32 { std.f64.floor(std.f64.log10(v) + 1.0e-9).to_i32() }
+
+/// `v` with so many places after the point, and commas before it.
+pub fn plain(v: f64, places: i32) -> str {
+    if !std.f64.is_finite(v) { return "–" }
+    let places = std.num.clamp(places, 0, 12)
+    if v.abs() >= 1.0e15 {
+        let e = floor10(v.abs())
+        return "${plain(v / ten(e), 2)}e$e"
+    }
+    // Two halves, so that no digit is lost for large numbers.
+    let whole = std.f64.floor(v.abs())
+    let part = std.f64.floor((v.abs() - whole) * ten(places) + 0.5)
+    if part >= ten(places) { whole += 1.0; part = 0.0 }
+    let o = if v < 0.0 && (whole > 0.0 || part > 0.0) { "−" } else { "" }
+    o.push(vamptap.commas(whole.to_u64()))
+    if places > 0 {
+        let digits = "${part.to_u64()}"
+        o.push(".")
+        for _ in digits.len()..places.to_u64() { o.push("0") }
+        o.push(digits)
+    }
+    o
+}
+
+/// Without the zeros at the end: 12.500 is 12.5.
+pub fn trimmed(v: f64, places: i32) -> str {
+    let s = plain(v, places)
+    if places <= 0 || !s.contains(".") || s.contains("e") { return s }
+    let n = s.len()
+    while n > 1u64 && s.byte(n - 1u64) == 48u8 { n -= 1u64 }
+    if s.byte(n - 1u64) == 46u8 { n -= 1u64 }
+    s[0u64..n].clone()
+}
+
+/// The places a multiple of `step` needs.
+priv fn places_of(step: f64) -> i32 {
+    if step <= 0.0 { return 0 }
+    let n = 0i32
+    let v = step
+    while n < 12 && (v - std.f64.round(v)).abs() > v * 1.0e-6 { v *= 10.0; n += 1 }
+    n
+}
+
+/// The next of 1, 2, 5, 10, 20, 50 … that is not smaller.
+pub fn round_step(raw: f64) -> f64 {
+    if !(raw > 0.0) || !std.f64.is_finite(raw) { return 1.0 }
+    let base = ten(floor10(raw))
+    for k in [1.0f64, 2.0f64, 5.0f64] { if base * k >= raw * 0.9999 { return base * k } }
+    base * 10.0
+}
+
+/// The same for time: above a second 1, 2, 5, 10, 15, 30, then minutes, hours and days.
+priv fn time_step(raw: f64) -> f64 {
+    if raw <= 1.0 { return round_step(raw) }
+    for k in [2.0f64, 5.0f64, 10.0f64, 15.0f64, 30.0f64, 60.0f64, 120.0f64, 300.0f64, 600.0f64, 900.0f64, 1800.0f64, 3600.0f64, 7200.0f64, 10800.0f64, 21600.0f64, 43200.0f64, 86400.0f64, 172800.0f64] {
+        if k >= raw { return k }
+    }
+    round_step(raw / 86400.0) * 86400.0
+}
+
+priv const LETTERS: [str; 5] = ["", " k", " M", " G", " T"]
+
+priv fn thousands(v: f64) -> u64 {
+    let n: u64 = 0u64
+    let v = v.abs()
+    while v >= 999.9999 && n < 4u64 { v /= 1000.0; n += 1u64 }
+    n
+}
+
+// ============================================================================
+// Time
+// ============================================================================
+
+/// From this many seconds on an axis speaks of minutes and hours.
+priv const LONG: f64 = 7200.0
+
+/// Division that rounds down, also below zero.
+priv fn down(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0i64 { q - 1i64 } else { q } }
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Year, month from 1, day from 1, of a day counted from 1970.
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468i64
+    let era = down(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    (yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 }), m, d)
+}
+
+priv fn two(v: i64) -> str { if v < 10i64 { "0$v" } else { "$v" } }
+
+/// Nanoseconds since 1970 in the reader's zone, for a place on the axis.
+fn Script.ns(s: Script, at: f64) -> i64 { s.origin_ns + s.zone_s.to_i64() * 1000000000i64 + std.f64.round(at * 1.0e9).to_i64() }
+
+priv const DAY_NS: i64 = 86400000000000i64
+priv fn in_day(ns: i64) -> i64 { ns - down(ns, DAY_NS) * DAY_NS }
+
+/// Seconds from midnight, or from 1970, to zero on the axis.
+fn Script.midnight(s: Script, far: bool) -> f64 { (if far { s.ns(0.0) } else { in_day(s.ns(0.0)) }).to_f64() / 1.0e9 }
+
+priv fn day_text(ns: i64, year: bool) -> str {
+    let (y, m, d) = civil(down(ns, DAY_NS))
+    if year { "$d ${MONTHS[(m - 1i64).to_u64()]} $y" } else { "$d ${MONTHS[(m - 1i64).to_u64()]}" }
+}
+
+/// `14:05`, `14:05:30`, `14:05:30.250`.
+priv fn clock_text(ns: i64, secs: bool, places: i32) -> str {
+    let rest = in_day(ns)
+    let unit = ten(9 - places).to_i64()
+    let rest = rest / unit * unit
+    let s = rest / 1000000000i64
+    let o = "${two(s / 3600i64)}:${two(s / 60i64 % 60i64)}"
+    if !secs { return o }
+    o.push(":${two(s % 60i64)}")
+    if places > 0 {
+        let digits = "${rest % 1000000000i64 / unit}"
+        o.push(".")
+        for _ in digits.len()..places.to_u64() { o.push("0") }
+        o.push(digits)
+    }
+    o
+}
+
+/// `45 min`, `2 h`, `2 h 30 min`, `1 d 6 h`; with `fine` also seconds, `2:30:15.5`.
+priv fn long_text(at: f64, fine: bool, places: i32) -> str {
+    let sign = if at < 0.0 { "−" } else { "" }
+    let v = at.abs()
+    if fine {
+        let whole = std.f64.floor(v + 0.5 / ten(places))
+        let s = whole.to_i64()
+        let rest = plain((v - (s / 60i64 * 60i64).to_f64()).abs(), places)
+        return "$sign${s / 3600i64}:${two(s / 60i64 % 60i64)}:${if s % 60i64 < 10i64 { "0" } else { "" }}$rest"
+    }
+    let m = std.f64.round(v / 60.0).to_i64()
+    if m == 0i64 { return "0" }
+    let (d, h, r) = (m / 1440i64, m / 60i64 % 24i64, m % 60i64)
+    let o = sign.clone()
+    if d > 0i64 { o.push("$d d") }
+    if h > 0i64 { o.push("${if d > 0i64 { " " } else { "" }}$h h") }
+    if r > 0i64 { o.push("${if d > 0i64 || h > 0i64 { " " } else { "" }}$r min") }
+    o
+}
+
+priv fn time_unit(most: f64, step: f64) -> (f64, str) {
+    if most >= 0.9999999 || step >= 0.0999999 { (1.0, " s") } else if most >= 0.9999999e-3 || step >= 0.0999999e-3 { (1.0e-3, " ms") } else if most >= 0.9999999e-6 { (1.0e-6, " µs") } else { (1.0e-9, " ns") }
+}
+
+// ============================================================================
+// The marks
+// ============================================================================
+
+/// Marks about `apart` points from one another, on an axis `room` points long.
+pub fn ticks(r: vamptap.mesh.Range, room: f64, apart: f64, s: Script) -> Ticks {
+    let o = Ticks { list: Vec.new(), between: Vec.new(), from: "" }
+    let size = r.size()
+    if !(size > 0.0) || !(room > 0.0) || !std.f64.is_finite(size) { return o }
+    if s.log && r.lo > 0.0 && std.f64.log10(r.hi / r.lo) >= 0.9 { return decades(r, room, apart, s) }
+    let raw = size * apart / room
+    let most = std.num.max(r.lo.abs(), r.hi.abs())
+    let time = s.unit is .Seconds
+    let step = if time && (s.clock || most >= LONG) { time_step(raw) } else { round_step(raw) }
+    // Half a packet does not exist.
+    if (s.unit is .Count || s.unit is .Bytes) && step < 1.0 && size >= 1.0 { step = 1.0 }
+    let texts = Hand.of(r, step, s)
+    // Midnight is the start of all marks of a clock, not the first packet.
+    let shift = if texts.off { 0.0 - texts.base } else if time && s.clock { s.midnight(step > 86400.0) } else { 0.0 }
+    let k0 = std.f64.ceil((r.lo + shift) / step - 1.0e-6)
+    let k1 = std.f64.floor((r.hi + shift) / step + 1.0e-6)
+    if k1 - k0 > 400.0 { return o }
+    o.from = texts.from.clone()
+    let k = k0
+    while k <= k1 {
+        let at = k * step - shift
+        if at.abs() < step * 1.0e-6 { at = 0.0 }
+        o.list.push(Tick { at, text: texts.write(at) })
+        k += 1.0
+    }
+    o
+}
+
+/// How all marks of one axis are written: with one unit, and with the same number of places.
+priv struct Hand { s: Script, step: f64, size: f64, name: str, places: i32, base: f64, off: bool, from: str, long: bool, tens: u64 }
+
+priv fn Hand.of(r: vamptap.mesh.Range, step: f64, s: Script) -> Hand {
+    let most = std.num.max(r.lo.abs(), r.hi.abs())
+    let h = Hand { s: s.clone(), step, size: 1.0, name: "", places: 0, base: 0.0, off: false, from: "", long: false, tens: 0u64 }
+    match s.unit {
+        .Seconds => {
+            h.long = most >= LONG && !s.clock
+            let (size, name) = if h.long || s.clock { (1.0f64, "") } else { time_unit(most, step) }
+            h.size = size
+            h.name = name
+            h.places = places_of(step / size)
+            if s.clock { h.from = day_text(s.ns(std.num.max(r.lo, 0.0)), true) }
+            let most_places = if s.clock || h.long { 3 } else { 5 }
+            if h.places > most_places || (h.places > 0 && !s.clock && !h.long && most / step >= 1.0e6) { h.offset(r) }
+        }
+        .Share => { h.size = 0.01; h.name = "%"; h.places = places_of(step / 0.01) }
+        .Real { .. } => {
+            h.places = places_of(step)
+            if s.short && most >= 100000.0 { h.shorten(most) }
+            if h.places > 6 { h.offset(r) }
+        }
+        _ => {
+            if s.short && most >= 9999.9999 { h.shorten(most) } else { h.places = places_of(step) }
+            if h.places > 3 && most / step >= 1.0e4 { h.offset(r) }
+        }
+    }
+    h
+}
+
+priv fn Hand.shorten(mut h: Hand, most: f64) {
+    h.tens = thousands(most)
+    h.size = ten(3 * h.tens.to_i32())
+    h.name = LETTERS[h.tens].clone()
+    h.places = places_of(h.step / h.size)
+}
+
+/// Says a round number once, and at each mark only what is to be added.
+priv fn Hand.offset(mut h: Hand, r: vamptap.mesh.Range) {
+    let e = floor10(r.size() * 0.999) + 1
+    let round = ten(e)
+    let shift = if h.s.unit is .Seconds && h.s.clock { h.s.midnight(false) } else { 0.0 }
+    h.off = true
+    h.base = std.f64.floor((r.lo + shift) / round + 1.0e-9) * round - shift
+    let digits = std.num.clamp(0 - e, 0, 9)
+    if h.s.unit is .Seconds {
+        h.from = if h.s.clock { "${day_text(h.s.ns(h.base), true)} ${clock_text(h.s.ns(h.base), true, digits)}" } else if h.long { long_text(h.base, true, digits) } else { "${plain(h.base, digits)} s" }
+        let (size, name) = time_unit(r.size() * 1.5, h.step)
+        h.size = size
+        h.name = name
+    } else {
+        h.from = plain(h.base, digits)
+        h.size = 1.0
+        h.name = ""
+        h.tens = 0u64
+        if h.s.short && r.size() >= 9999.9999 { h.shorten(r.size()) }
+    }
+    h.places = places_of(h.step / h.size)
+}
+
+priv fn Hand.write(h: Hand, at: f64) -> str {
+    if h.off {
+        let v = at - h.base
+        if v.abs() < h.step * 1.0e-3 { return "+0" }
+        return "${if v > 0.0 { "+" } else { "" }}${plain(v / h.size, h.places)}${h.name}"
+    }
+    if h.s.unit is .Seconds {
+        if h.s.clock {
+            let ns = h.s.ns(at)
+            if h.step >= 86400.0 || (h.step >= 60.0 && in_day(ns) == 0i64) { return day_text(ns, false) }
+            return clock_text(ns, h.step < 60.0, h.places)
+        }
+        if h.long { return long_text(at, h.step < 60.0, h.places) }
+        if at == 0.0 { return "0" }
+    }
+    if at == 0.0 && h.tens > 0u64 { return "0" }
+    "${plain(at / h.size, h.places)}${h.name}"
+}
+
+/// A logarithmic axis: powers of ten, and between them 2 and 5 if there is room.
+priv fn decades(r: vamptap.mesh.Range, room: f64, apart: f64, s: Script) -> Ticks {
+    let o = Ticks { list: Vec.new(), between: Vec.new(), from: "" }
+    let span = std.f64.log10(r.hi / r.lo)
+    let each = room / span
+    let skip = std.num.max(std.f64.ceil(apart * 0.7 / each), 1.0).to_i32()
+    let first = floor10(r.lo)
+    let last = floor10(r.hi) + 1
+    let full = Script { log: false, clock: false, ..s.clone() }
+    for e in first..last + 1 {
+        let base = ten(e)
+        for k in 1..10 {
+            let at = base * k.to_f64()
+            if at < r.lo * 0.999999 || at > r.hi * 1.000001 { continue }
+            let named = (k == 1 && (e - first) % skip == 0) || ((k == 2 || k == 5) && each >= apart * 3.4)
+            if named { o.list.push(Tick { at, text: single(at, full) }) } else if skip == 1 && each > 30.0 && (k == 1 || each > 70.0) { o.between.push(at) }
+        }
+    }
+    o
+}
+
+/// A mark that stands alone and chooses its own unit.
+priv fn single(at: f64, s: Script) -> str {
+    match s.unit {
+        .Seconds => { let (size, name) = time_unit(at, at); "${trimmed(at / size, 3)}$name" }
+        .Share => "${trimmed(at * 100.0, 6)}%"
+        _ => if s.short && at >= 999.9999 { let n = thousands(at); "${trimmed(at / ten(3 * n.to_i32()), 3)}${LETTERS[n]}" } else { trimmed(at, 9) }
+    }
+}
+
+// ============================================================================
+// One value, said in full
+// ============================================================================
+
+/// A value as the card at the pointer says it: `1,460 B`, `12.43 Mbit/s`, `25.312 ms`.
+pub fn value_text(v: f64, unit: vamptap.data.Unit) -> str {
+    if !std.f64.is_finite(v) { return "–" }
+    match unit {
+        .Count | .Text => trimmed(v, if v.abs() >= 100.0 { 2 } else { 4 })
+        .Bytes => "${trimmed(v, 2)} B"
+        .BitsPerSecond => {
+            let n = thousands(v)
+            let x = v / ten(3 * n.to_i32())
+            let words: [str; 5] = [" bit/s", " kbit/s", " Mbit/s", " Gbit/s", " Tbit/s"]
+            "${if n == 0u64 { trimmed(x, 1) } else { plain(x, if x.abs() >= 100.0 { 1 } else { 2 }) }}${words[n]}"
+        }
+        .Seconds => {
+            if v == 0.0 { return "0 s" }
+            let (size, name) = time_unit(v.abs(), v.abs())
+            "${trimmed(v / size, if size == 1.0 { 6 } else { 3 })}$name"
+        }
+        .Share => "${trimmed(v * 100.0, 2)}%"
+        .Real { digits } => plain(v, digits.to_i32())
+    }
+}
+
+/// A place on the axis at the bottom, said in full. `step` is the distance of the marks; it decides how fine a clock speaks.
+pub fn place_text(at: f64, s: Script, step: f64) -> str {
+    if s.unit is .Seconds && s.clock {
+        let ns = s.ns(at)
+        let places = if ns % 1000000000i64 == 0i64 && step >= 1.0 { 0 } else if step >= 0.01 && ns % 1000000i64 == 0i64 { 3 } else { 6 }
+        return clock_text(ns, true, places)
+    }
+    if s.unit is .Seconds {
+        if at.abs() < 5.0e-10 { return "0 s" }
+        return "${trimmed(at, if step < 1.0e-5 { 9 } else { 6 })} s"
+    }
+    value_text(at, s.unit)
+}

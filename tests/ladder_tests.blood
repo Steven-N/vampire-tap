@@ -1,0 +1,245 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.ladder_tests
+
+/// A table of packets as tests/data/ladder has them: frame, time, from, to, ports, conversation, label, comment.
+pub fn read_ladder(text: str) -> vamptap.data.Ladder {
+    let d = vamptap.data.Ladder { lanes: [], arrows: [], note: "" }
+    let second: Vec<u8> = Vec.new()
+    for line in text.split("\n") {
+        let f: Vec<str> = Vec.new()
+        for x in line.split("\t") { f.push(x.clone()) }
+        if f.len() < 9u64 { continue }
+        // The library's own rule for the lanes: an address that talks to itself gets two, by its ports, and there are 40 at most.
+        let local = f[2u64] == f[3u64]
+        let up = number(f[4u64]) < number(f[5u64])
+        let ends: [u16; 2] = [41u16, 41u16]
+        for side in 0u64..2u64 {
+            let name = f[2u64 + side]
+            let which: u8 = if local && ((side == 0u64) != up) { 1u8 } else { 0u8 }
+            let k: u64 = 0u64
+            while k < d.lanes.len() && !(d.lanes[k] == name && (!local || second[k] == which)) { k += 1u64 }
+            if name == "" || k >= 40u64 { continue }
+            if k == d.lanes.len() { d.lanes.push(name.clone()); second.push(which) }
+            ends[side] = k.to_u16()
+        }
+        d.arrows.push(vamptap.data.Arrow {
+            frame: number(f[0u64]), time: f[1u64].clone(), from: ends[0u64], to: ends[1u64], from_port: number(f[4u64]), to_port: number(f[5u64])
+            label: f[7u64].clone(), comment: f[8u64].clone(), ink: .Plain, conv: number(f[6u64]).to_u16()
+        })
+    }
+    d
+}
+
+priv fn number(t: str) -> u32 { let v: u32 = 0u32; for i in 0u64..t.len() { v = v * 10u32 + (t.byte(i) - '0').to_u32() }; v }
+
+test "the text is what tshark -z flow prints" {
+    provide { std.sys.Host } {
+        for name in ["git", "http", "http2", "sip-rtp"] {
+            let d = read_ladder(std.sys.Fs.read_text("tests/data/ladder/$name.tsv")?)
+            assert d.arrows.len() > 0u64
+            let want = std.sys.Fs.read("tests/data/ladder/$name.txt")?
+            let got = vamptap.ladder.as_text(d)
+            assert std.text.from_utf8_lossy(got.view_of()) == std.text.from_utf8_lossy(want.view_of())
+        }
+    }
+}
+
+// ============================================================================
+// Rows, folding, going to a packet
+// ============================================================================
+
+priv fn arrow(frame: u32, from: u16, to: u16, label: str, time: str) -> vamptap.data.Arrow {
+    vamptap.data.Arrow { frame, time: time.clone(), from, to, from_port: 1000u32, to_port: 80u32, label: label.clone(), comment: "TCP: $label", ink: .Plain }
+}
+
+/// A handshake, `n` segments of data with an answer to each, and the end.
+priv fn download(n: u32) -> vamptap.data.Ladder {
+    let d = vamptap.data.Ladder { lanes: ["10.0.0.1", "10.0.0.2"], arrows: [], note: "" }
+    d.arrows.push(arrow(1u32, 0u16, 1u16, "SYN", "0.000000"))
+    d.arrows.push(arrow(2u32, 1u16, 0u16, "SYN, ACK", "0.010000"))
+    d.arrows.push(arrow(3u32, 0u16, 1u16, "ACK", "0.010100"))
+    for k in 0u32..n {
+        d.arrows.push(arrow(4u32 + k * 2u32, 1u16, 0u16, "Seq=${k * 1460u32} Len=1460", "1.${1000u32 + k}"))
+        d.arrows.push(arrow(5u32 + k * 2u32, 0u16, 1u16, "Ack=${k * 1460u32}", "1.${1000u32 + k}5"))
+    }
+    d.arrows.push(arrow(4u32 + n * 2u32, 0u16, 1u16, "FIN, ACK", "9.000000"))
+    d
+}
+
+priv fn open(d: vamptap.data.Ladder, w: f32, h: f32) -> vamptap.ladder.State { let s = vamptap.ladder.State.new(); s.load(d); s.sized(d, w, h); s }
+/// The middle of a row, when the rows begin at the top.
+priv fn y_of(row: u64) -> f32 { 48.0 + row.to_f64().to_f32() * 38.0 + 19.0 }
+priv fn click(mut s: vamptap.ladder.State, d: vamptap.data.Ladder, x: f32, y: f32) { s.hear(d, .Down { x, y, clicks: 1u32 }); s.hear(d, .Up) }
+
+test "a click selects a packet and goes to it, a drag moves the diagram" {
+    let d = download(40u32)
+    let s = open(d, 900.0, 500.0)
+    click(mut s, d, 300.0, y_of(1u64))
+    assert s.take_wants().go is .Some(f) && f == 2u32 && s.frame(d) == 2u32
+    s.hear(d, .Down { x: 300.0, y: 300.0, clicks: 1u32 })
+    s.hear(d, .Drag { x: 300.0, y: 200.0 })
+    s.hear(d, .Up)
+    assert s.top == 100.0 && s.take_wants().go is .None && s.frame(d) == 2u32
+    // Never beyond the ends.
+    s.hear(d, .Wheel { dx: 500.0, dy: 100000.0 })
+    assert s.top == 84.0 * 38.0 + 16.0 - 456.0 && s.left == 0.0
+    s.hear(d, .Wheel { dx: 0.0, dy: -100000.0 })
+    assert s.top == 0.0
+    // Nothing is under the last row or in the heading.
+    let few = download(0u32)
+    let t = open(few, 900.0, 500.0)
+    click(mut t, few, 300.0, 480.0)
+    click(mut t, few, 300.0, 10.0)
+    assert t.take_wants().go is .None
+}
+
+test "packets that say the same become one row for each side" {
+    let d = download(40u32)
+    let s = open(d, 900.0, 500.0)
+    assert s.row_count() == 84u64
+    s.hear(d, .Fold { on: true })
+    // SYN, SYN ACK, ACK, the data, its answers, FIN.
+    assert s.folds() && s.row_count() == 6u64
+    let data = s.row(3u64)
+    let answers = s.row(4u64)
+    assert data.at == 3u32 && data.n == 40u32 && data.last == 81u32 && answers.at == 4u32 && answers.n == 40u32 && answers.last == 82u32
+    // The mark at the left opens it, and closes it again.
+    click(mut s, d, 13.0, y_of(3u64))
+    assert s.row_count() == 84u64 && s.row(3u64).head
+    assert s.take_wants().go is .None
+    click(mut s, d, 13.0, y_of(3u64))
+    assert s.row_count() == 6u64
+    // A packet inside a fold is shown by its row.
+    s.hear(d, .Packet { frame: 40u32 })
+    assert s.row_of(39u64) == 4u64 || s.row_of(39u64) == 3u64
+    s.hear(d, .Fold { on: false })
+    assert s.row_count() == 84u64 && s.frame(d) == 40u32
+}
+
+priv fn letter(ch: u8) -> vamptap.ladder.Act { .Key { key: .Char { ch: ch.to_u32() }, mods: ui.Mods {} } }
+
+test "the next and the previous packet stay in view" {
+    let d = download(200u32)
+    let s = open(d, 900.0, 500.0)
+    s.hear(d, letter('n'))
+    assert s.take_wants().go is .Some(f) && f == 1u32
+    for _ in 0u64..100u64 { s.hear(d, letter('n')) }
+    let y = 100.0 * 38.0
+    assert s.frame(d) == 101u32 && s.top < y && s.top + 456.0 > y + 38.0
+    s.hear(d, letter('p'))
+    assert s.frame(d) == 100u32
+    s.hear(d, .Step { by: -1000i32 })
+    assert s.frame(d) == 1u32 && s.top == 0.0
+    s.hear(d, .Step { by: 1000i32 })
+    assert s.frame(d) == 404u32
+    s.hear(d, .Key { key: .Home, mods: ui.Mods {} })
+    assert s.top == 0.0
+}
+
+test "lanes get closer and wider around the middle, and fit again" {
+    let d = read_ladder("1\t0.0\t10.0.0.1\t10.0.0.2\t1\t2\t0\ta\tb\n2\t0.1\t10.0.0.3\t10.0.0.4\t1\t2\t0\ta\tb\n3\t0.2\t10.0.0.5\t10.0.0.6\t1\t2\t0\ta\tb\n4\t0.3\t10.0.0.7\t10.0.0.7\t1\t2\t0\ta\tb")
+    assert d.lanes.len() == 8u64
+    let s = open(d, 900.0, 500.0)
+    let first = s.lane
+    assert first == 140.0
+    // To the right end and no further.
+    s.hear(d, .Wheel { dx: 5000.0, dy: 0.0 })
+    let end = s.wide(d) - s.room()
+    assert end > 0.0 && s.left == end
+    s.hear(d, .Zoom { by: 1i32 })
+    assert s.lane == 175.0
+    for _ in 0u64..20u64 { s.hear(d, .Zoom { by: -1i32 }) }
+    assert s.lane == 70.0 && s.left <= s.wide(d) - s.room() + 0.5
+    s.hear(d, .Zoom { by: 0i32 })
+    assert s.lane == first
+    s.hear(d, .Dense { on: true })
+    assert s.is_dense() && s.row_h() == 23.0
+}
+
+test "only the rows on the screen are drawn" {
+    let d = download(200000u32)
+    let s = open(d, 900.0, 500.0)
+    s.hear(d, .Wheel { dx: 0.0, dy: 5000000.0 })
+    let all = vamptap.ladder.shapes(d, s, vamptap.look_of(true), s.plan(), |t, size, _| t.len().to_f64().to_f32() * size * 0.55)
+    let words: u64 = 0u64
+    let found = false
+    for x in all { if x is .Text { text, .. } { words += 1u64; if text.contains("Len=1460") { found = true } } }
+    assert found && words < 120u64 && all.len() < 250u64
+}
+
+test "a pause is said in words that can be read" {
+    assert vamptap.ladder.since(1.0, 1.0000004) == "+0" && vamptap.ladder.since(1.0, 1.00025) == "+250 µs" && vamptap.ladder.since(0.0, 0.0012) == "+1.2 ms"
+    assert vamptap.ladder.since(0.0, 0.25) == "+250 ms" && vamptap.ladder.since(0.0, 4.0) == "+4.0 s" && vamptap.ladder.since(0.0, 600.0) == "+10 min" && vamptap.ladder.since(2.0, 1.0) == ""
+    assert vamptap.ladder.seconds_of("12.5") is .Some(t) && t == 12.5
+    assert vamptap.ladder.seconds_of("10:11:12.5") is .None && vamptap.ladder.seconds_of("") is .None
+}
+
+test "the pages of a PDF have all rows and the heading on each" {
+    provide { std.sys.Host } {
+        let d = read_ladder(std.sys.Fs.read_text("tests/data/ladder/sip-rtp.tsv")?)
+        let s = open(d, 900.0, 500.0)
+        let p = vamptap.paper.Paper.sized(841.89, 595.28, "Flow")
+        vamptap.ladder.pages(d, s, mut p)
+        let long = p.count()
+        s.hear(d, .Fold { on: true })
+        let q = vamptap.paper.Paper.sized(841.89, 595.28, "Flow")
+        vamptap.ladder.pages(d, s, mut q)
+        assert long > 25u64 && long < 60u64 && q.count() < long / 5u64
+    }
+}
+
+// ============================================================================
+// With a pointer and keys, as in a window
+// ============================================================================
+
+priv struct Stage { s: vamptap.ladder.State, d: vamptap.data.Ladder, sc: ui.Scene<vamptap.ladder.Act>, sh: ui.Window }
+
+priv fn Stage.frame(mut g: Stage) {
+    g.sc.invalidate()
+    let look = vamptap.look_of(true)
+    let d = g.d.clone()
+    let _ = g.sc.step_outline_with(g.s, mut g.sh, ui.OutlineText {}, |s: vamptap.ladder.State, mut v: ui.View<vamptap.ladder.Act>| -> () { vamptap.ladder.draw(mut v, "ladder", d, s, look) })
+}
+
+priv fn Stage.put(mut g: Stage, ev: ui.Input) {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut g.sc, ev, 0u64)
+    let look = vamptap.look_of(true)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { vamptap.ladder.draw(mut g.sc.draft, "ladder", g.d, g.s, look); pump = drv.after_draw(mut g.sc) }
+            .On { msg } => { let sink = ui.dispatch_prepare(mut g.sc); g.s.hear(g.d, move msg); ui.dispatch_commit(mut g.sc, move sink); pump = .Draw }
+        }
+    }
+    g.frame()
+}
+
+test "pointer, wheel and keys reach the diagram" {
+    let d = download(100u32)
+    let sc = ui.Scene.open<vamptap.ladder.Act>(1024u64, 900.0, 500.0)
+    sc.prefer(.Instant)
+    let g = Stage { s: open(d, 900.0, 500.0), d: d.clone(), sc, sh: ui.Window.headless(.Dark) }
+    g.frame()
+    g.put(.Move { x: 300.0, y: y_of(2u64) })
+    assert g.s.about() is .Some(k) && k == 2u64
+    g.put(.Down { x: 300.0, y: y_of(2u64) })
+    g.put(.Up { x: 300.0, y: y_of(2u64) })
+    assert g.s.take_wants().go is .Some(f) && f == 3u32
+    g.put(.Wheel { x: 300.0, y: 200.0, dy: 380.0, precise: true })
+    assert g.s.top == 380.0
+    // The packet under the pointer is another one now.
+    g.put(.Move { x: 301.0, y: y_of(2u64) })
+    assert g.s.about() is .Some(k) && k == 12u64
+    g.put(.Commit { text: "n" })
+    assert g.s.take_wants().go is .Some(f) && f == 4u32
+    g.put(.Key { key: .End, mods: ui.Mods {} })
+    assert g.s.top == g.s.tall() - 456.0
+    // The line between lanes and comments.
+    let was = g.s.note_w
+    g.put(.Down { x: 900.0 - was, y: 200.0 })
+    g.put(.Move { x: 860.0 - was, y: 200.0 })
+    g.put(.Up { x: 860.0 - was, y: 200.0 })
+    assert g.s.note_w == was + 40.0
+}

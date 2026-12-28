@@ -1,0 +1,962 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The language is that of Wireshark's display filters (epan/dfilter):
+//   Copyright 2001 Gerald Combs, and the Wireshark authors
+
+namespace vamptap
+
+// ============================================================================
+// Display filters: from text to a tree of terms
+// ============================================================================
+
+/// Something wrong with a filter, and where in its text.
+pub struct Fault { at: u64, to: u64, why: str }
+
+priv const K_END: u8 = 0u8
+priv const K_WORD: u8 = 1u8
+priv const K_TEXT: u8 = 2u8
+/// A character between single quotes.
+priv const K_CHAR: u8 = 3u8
+priv const K_SIGN: u8 = 4u8
+/// What stands between the brackets of a slice.
+priv const K_RANGE: u8 = 5u8
+
+priv struct Token { kind: u8, at: u64, to: u64, text: str }
+
+pub const T_AND: u8 = 1u8
+pub const T_OR: u8 = 2u8
+pub const T_XOR: u8 = 3u8
+pub const T_NOT: u8 = 4u8
+/// The field is there.
+pub const T_HAS: u8 = 5u8
+/// A value is not zero.
+pub const T_TRUE: u8 = 6u8
+pub const T_ANY_EQ: u8 = 7u8
+pub const T_ALL_EQ: u8 = 8u8
+pub const T_ANY_NE: u8 = 9u8
+pub const T_ALL_NE: u8 = 10u8
+pub const T_GT: u8 = 11u8
+pub const T_GE: u8 = 12u8
+pub const T_LT: u8 = 13u8
+pub const T_LE: u8 = 14u8
+pub const T_CONTAINS: u8 = 15u8
+pub const T_MATCHES: u8 = 16u8
+pub const T_IN: u8 = 17u8
+pub const T_NOT_IN: u8 = 18u8
+// The terms from here on are values.
+pub const T_FIELD: u8 = 20u8
+pub const T_FIXED: u8 = 21u8
+pub const T_SLICE: u8 = 22u8
+pub const T_LEN: u8 = 23u8
+pub const T_COUNT: u8 = 24u8
+pub const T_UPPER: u8 = 25u8
+pub const T_LOWER: u8 = 26u8
+pub const T_MAX: u8 = 27u8
+pub const T_MIN: u8 = 28u8
+pub const T_ABS: u8 = 29u8
+pub const T_MASK: u8 = 30u8
+pub const T_ADD: u8 = 31u8
+pub const T_SUB: u8 = 32u8
+pub const T_MUL: u8 = 33u8
+pub const T_DIV: u8 = 34u8
+pub const T_MOD: u8 = 35u8
+pub const T_NEG: u8 = 36u8
+
+/// Bytes `from` up to `to`. Places before 0 count from the end; `to` of [[TO_END]] is the end.
+@derive(Copy)
+pub struct Cutout { from: i64, to: i64 }
+
+pub const TO_END: i64 = 4294967296
+
+pub struct Term {
+    op: u8
+    /// The terms it works on.
+    a: u64 = 0u64
+    b: u64 = 0u64
+    more: Vec<u64> = Vec.new()
+    /// Where it stands in the text.
+    at: u64
+    to: u64
+    /// The type of its values, `TY_*`, or 0 while a constant has not been given one.
+    ty: u8 = 0u8
+    /// A field.
+    src: Source
+    quick: u8 = 0u8
+    group: u8 = 0u8
+    raw: bool = false
+    /// A protocol of which only the header counts, as in `tcp[0:2]`.
+    narrow: bool = false
+    /// A constant: what was written, and what it says.
+    text: str = ""
+    quoted: bool = false
+    fixed: Vals
+    cuts: Vec<Cutout> = Vec.new()
+    pattern: Vec<Pattern> = Vec.new()
+    /// Said of a test: `any` or `all`.
+    every: bool = false
+    some: bool = false
+}
+
+pub struct Filter {
+    terms: Vec<Term>
+    root: u64
+    /// Whether it needs the slow analysis of TCP conversations.
+    deep: bool
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+priv fn wrong(at: u64, to: u64, why: str) fails { Fault } { fail Fault { at, to, why: why.clone() } }
+
+priv fn word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 58u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8 || c == 47u8
+}
+
+priv fn tokens(s: str) -> Vec<Token> fails { Fault } {
+    let out: Vec<Token> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == 32u8 || (c >= 9u8 && c <= 13u8) { i += 1u64; continue }
+        let from = i
+        let raw = (c == 114u8 || c == 82u8) && i + 1u64 < n && s.byte(i + 1u64) == 34u8
+        if c == 34u8 || raw {
+            let (text, to) = quoted_text(s, if raw { i + 1u64 } else { i }, raw)?
+            out.push(Token { kind: K_TEXT, at: from, to, text })
+            i = to
+            continue
+        }
+        if c == 39u8 {
+            let (text, to) = quoted_text(s, i, false)?
+            if text.len() != 1u64 { wrong(from, to, "Put one character between single quotes, or use double quotes for text.")? }
+            out.push(Token { kind: K_CHAR, at: from, to, text })
+            i = to
+            continue
+        }
+        // `.tcp.port` can only be a field.
+        let dotted = c == 46u8 && i + 1u64 < n && word_byte(s.byte(i + 1u64)) && s.byte(i + 1u64) != 45u8
+        if (word_byte(c) && c != 45u8 && c != 47u8) || dotted {
+            i += 1u64
+            while i < n && (word_byte(s.byte(i)) || (s.byte(i) == 46u8 && i + 1u64 < n && word_byte(s.byte(i + 1u64)))) { i += 1u64 }
+            out.push(Token { kind: K_WORD, at: from, to: i, text: s[from..i].clone() })
+            continue
+        }
+        let sign = sign_at(s, i)
+        if sign == 0u64 { wrong(i, i + 1u64, "“${s[i..next_char(s, i)]}” was unexpected in this context.")? }
+        i += sign
+        out.push(Token { kind: K_SIGN, at: from, to: i, text: s[from..i].clone() })
+        if c == 91u8 {
+            loop {
+                let j = i
+                while j < n && s.byte(j) != 44u8 && s.byte(j) != 93u8 { j += 1u64 }
+                if j == n { wrong(from, n, "The right bracket was missing from a slice.")? }
+                out.push(Token { kind: K_RANGE, at: i, to: j, text: s[i..j].clone() })
+                i = j + 1u64
+                if s.byte(j) == 93u8 { break }
+            }
+        }
+    }
+    out.push(Token { kind: K_END, at: n, to: n, text: "" })
+    out
+}
+
+/// Where the character after the one at `i` begins.
+priv fn next_char(s: str, i: u64) -> u64 {
+    let j = i + 1u64
+    while j < s.len() && (s.byte(j) & 192u8) == 128u8 { j += 1u64 }
+    j
+}
+
+/// The length of the operator at `i`, or 0.
+priv fn sign_at(s: str, i: u64) -> u64 {
+    for sign in ["===", "!==", "==", "!=", ">=", "<=", "&&", "||", "^^", "..", ">", "<", "!", "~", "(", ")", "{", "}", "[", ",", "&", "+", "-", "*", "/", "%", "$$", "@", "#"] {
+        if i + sign.len() <= s.len() && s[i..next_char(s, i + sign.len() - 1u64)] == sign { return sign.len() }
+    }
+    0u64
+}
+
+/// The text that starts with the quote at `i`, and where it ends.
+priv fn quoted_text(s: str, i: u64, raw: bool) -> (str, u64) fails { Fault } {
+    let mark = s.byte(i)
+    let n = s.len()
+    let j = i + 1u64
+    let o = std.bytes.Bytes.with_capacity(16u64)
+    while j < n && s.byte(j) != mark {
+        let c = s.byte(j)
+        j += 1u64
+        if c != 92u8 || j >= n { o.push_byte(c); continue }
+        let e = s.byte(j)
+        j += 1u64
+        if raw { o.push_byte(92u8); o.push_byte(e); continue }
+        match e {
+            97u8 => { o.push_byte(7u8) }
+            98u8 => { o.push_byte(8u8) }
+            102u8 => { o.push_byte(12u8) }
+            110u8 => { o.push_byte(10u8) }
+            114u8 => { o.push_byte(13u8) }
+            116u8 => { o.push_byte(9u8) }
+            118u8 => { o.push_byte(11u8) }
+            120u8 => {
+                let v: u64 = 0u64
+                let k: u64 = 0u64
+                while k < 2u64 && j < n && hex_digit(s.byte(j)) < 16u64 { v = v * 16u64 + hex_digit(s.byte(j)); j += 1u64; k += 1u64 }
+                if k == 0u64 { wrong(j - 2u64, j, "Two hexadecimal digits must follow \\x.")? }
+                o.push_byte(v.to_u8())
+            }
+            _ if e >= 48u8 && e <= 55u8 => {
+                let v = (e - 48u8).to_u64()
+                let k: u64 = 1u64
+                while k < 3u64 && j < n && s.byte(j) >= 48u8 && s.byte(j) <= 55u8 { v = v * 8u64 + (s.byte(j) - 48u8).to_u64(); j += 1u64; k += 1u64 }
+                if v > 255u64 { wrong(j - k - 1u64, j, "${s[(j - k - 1u64)..j]} is larger than 255.")? }
+                o.push_byte(v.to_u8())
+            }
+            // Wireshark leaves unknown escapes alone, so that patterns can be written plainly.
+            _ => { if e != 34u8 && e != 39u8 && e != 92u8 { o.push_byte(92u8) }; o.push_byte(e) }
+        }
+    }
+    if j >= n { wrong(i, n, "The final quote was missing from a quoted string.")? }
+    (o.into_str_lossy(), j + 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Grammar
+// ---------------------------------------------------------------------------
+
+priv struct Maker { toks: Vec<Token>, i: u64, terms: Vec<Term>, depth: u64 }
+
+priv fn no_source() -> Source { Source { field: 0u64, a: "", b: "", how: HOW_LINE } }
+
+priv fn Maker.put(mut m: Maker, move t: Term) -> u64 { m.terms.push(t); m.terms.len() - 1u64 }
+
+priv fn plain_term(op: u8, at: u64, to: u64) -> Term { Term { op, at, to, src: no_source(), fixed: Vals.new() } }
+
+priv fn Maker.join(mut m: Maker, op: u8, a: u64, b: u64) -> u64 {
+    let t = plain_term(op, m.terms[a].at, m.terms[b].to)
+    t.a = a
+    t.b = b
+    m.put(move t)
+}
+
+priv fn Maker.sign(m: Maker, s: str) -> bool { m.toks[m.i].kind == K_SIGN && m.toks[m.i].text == s }
+
+/// The name an operator has as a sign, whichever way it was written.
+priv fn Maker.operator(m: Maker) -> str {
+    let t: view Token = m.toks[m.i]
+    if t.kind == K_SIGN { return t.text.clone() }
+    if t.kind != K_WORD { return "" }
+    match lower_case(t.text) {
+        "and" => "&&", "or" => "||", "xor" => "^^", "not" => "!", "eq" | "any_eq" => "==", "ne" | "all_ne" => "!=", "all_eq" => "===", "any_ne" => "!=="
+        "gt" => ">", "ge" => ">=", "lt" => "<", "le" => "<=", "contains" => "contains", "matches" => "~", "in" => "in", "bitand" | "bitwise_and" => "&"
+        "any" => "any", "all" => "all", _ => ""
+    }
+}
+
+pub fn lower_case(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() { let c = s.byte(i); o.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }) }
+    o.into_str_lossy()
+}
+
+priv fn Maker.unexpected(m: Maker) fails { Fault } {
+    let t: view Token = m.toks[m.i]
+    if t.kind == K_END { wrong(t.at, t.to, "Unexpected end of filter expression.")? }
+    wrong(t.at, t.to, "“${t.text}” was unexpected in this context.")?
+}
+
+priv fn Maker.expect(mut m: Maker, s: str) fails { Fault } {
+    if !m.sign(s) { m.unexpected()? }
+    m.i += 1u64
+}
+
+priv fn Maker.deeper(mut m: Maker) fails { Fault } {
+    m.depth += 1u64
+    if m.depth > 200u64 { let t: view Token = m.toks[m.i]; wrong(t.at, t.to, "Filter expression is nested too deeply.")? }
+}
+
+priv fn Maker.any_of(mut m: Maker) -> u64 fails { Fault } {
+    m.deeper()?
+    let a = m.one_of()?
+    while m.operator() == "||" { m.i += 1u64; let b = m.one_of()?; a = m.join(T_OR, a, b) }
+    m.depth -= 1u64
+    a
+}
+
+priv fn Maker.one_of(mut m: Maker) -> u64 fails { Fault } {
+    let a = m.all_of()?
+    while m.operator() == "^^" { m.i += 1u64; let b = m.all_of()?; a = m.join(T_XOR, a, b) }
+    a
+}
+
+priv fn Maker.all_of(mut m: Maker) -> u64 fails { Fault } {
+    let a = m.negated()?
+    while m.operator() == "&&" { m.i += 1u64; let b = m.negated()?; a = m.join(T_AND, a, b) }
+    a
+}
+
+priv fn Maker.negated(mut m: Maker) -> u64 fails { Fault } {
+    if m.operator() == "!" {
+        let from = m.toks[m.i].at
+        m.i += 1u64
+        m.deeper()?
+        let a = m.negated()?
+        m.depth -= 1u64
+        let t = plain_term(T_NOT, from, m.terms[a].to)
+        t.a = a
+        return m.put(move t)
+    }
+    if m.sign("(") {
+        m.i += 1u64
+        let a = m.any_of()?
+        m.expect(")")?
+        return a
+    }
+    m.test()?
+}
+
+priv fn test_op(s: str) -> u8 {
+    match s {
+        "==" => T_ANY_EQ, "===" => T_ALL_EQ, "!=" => T_ALL_NE, "!==" => T_ANY_NE, ">" => T_GT, ">=" => T_GE, "<" => T_LT, "<=" => T_LE, _ => 0u8
+    }
+}
+
+/// A value alone, or a comparison.
+priv fn Maker.test(mut m: Maker) -> u64 fails { Fault } {
+    let how = m.operator()
+    let every = how == "all"
+    let some = how == "any"
+    if every || some { m.i += 1u64 }
+    let a = m.value()?
+    let op = m.operator()
+    let k = test_op(op)
+    if k != 0u8 {
+        let whole: Option<u64> = .None
+        while k != 0u8 {
+            m.i += 1u64
+            let b = m.value()?
+            let t = m.join(k, a, b)
+            m.terms[t].every = every
+            m.terms[t].some = some
+            whole = if whole is .Some(w) { .Some(m.join(T_AND, w, t)) } else { .Some(t) }
+            // `1 < x < 9` compares `x` twice.
+            a = b
+            k = test_op(m.operator())
+        }
+        return whole ?? a
+    }
+    if op == "contains" || op == "~" {
+        m.i += 1u64
+        let b = m.value()?
+        let t = m.join(if op == "~" { T_MATCHES } else { T_CONTAINS }, a, b)
+        m.terms[t].every = every
+        return t
+    }
+    let not = op == "!"
+    if not { m.i += 1u64; if m.operator() != "in" { m.unexpected()? } }
+    if m.operator() == "in" {
+        m.i += 1u64
+        m.expect("{")?
+        let t = plain_term(if not { T_NOT_IN } else { T_IN }, m.terms[a].at, m.terms[a].to)
+        t.a = a
+        t.every = every
+        t.some = some
+        loop {
+            let lo = m.value()?
+            let hi = lo
+            if m.sign("..") { m.i += 1u64; hi = m.value()? }
+            t.more.push(lo)
+            t.more.push(hi)
+            if !m.sign(",") { break }
+            m.i += 1u64
+        }
+        t.to = m.toks[m.i].to
+        m.expect("}")?
+        return m.put(move t)
+    }
+    if every || some { m.unexpected()? }
+    let t = plain_term(if m.terms[a].op == T_FIELD { T_HAS } else { T_TRUE }, m.terms[a].at, m.terms[a].to)
+    if m.terms[a].op == T_FIXED && !m.terms[a].quoted && !starts_number(m.terms[a].text) { unknown_field(m.terms[a])? }
+    t.a = a
+    m.put(move t)
+}
+
+priv fn starts_number(s: str) -> bool { s.len() > 0u64 && s.byte(0u64) >= 48u8 && s.byte(0u64) <= 57u8 }
+
+priv fn unknown_field(t: Term) fails { Fault } {
+    let head = t.text.clone()
+    for i in 0u64..t.text.len() { if t.text.byte(i) == 46u8 { head = t.text[0u64..i].clone(); break } }
+    if field_named(head) is .Some(_) { wrong(t.at, t.to, "“${t.text}” is not a field of $head that this version knows.")? }
+    wrong(t.at, t.to, "“${t.text}” is not a protocol or field that this version knows.")?
+}
+
+/// `a & b`, the loosest of the operators between values.
+priv fn Maker.value(mut m: Maker) -> u64 fails { Fault } {
+    m.deeper()?
+    let a = m.sum()?
+    while m.operator() == "&" { m.i += 1u64; let b = m.sum()?; a = m.join(T_MASK, a, b) }
+    m.depth -= 1u64
+    a
+}
+
+priv fn Maker.sum(mut m: Maker) -> u64 fails { Fault } {
+    let a = m.product()?
+    while m.sign("+") || m.sign("-") {
+        let op = if m.sign("+") { T_ADD } else { T_SUB }
+        m.i += 1u64
+        let b = m.product()?
+        a = m.join(op, a, b)
+    }
+    a
+}
+
+priv fn Maker.product(mut m: Maker) -> u64 fails { Fault } {
+    let a = m.signed()?
+    while m.sign("*") || m.sign("/") || m.sign("%") {
+        let op = if m.sign("*") { T_MUL } else if m.sign("/") { T_DIV } else { T_MOD }
+        m.i += 1u64
+        let b = m.signed()?
+        a = m.join(op, a, b)
+    }
+    a
+}
+
+priv fn Maker.signed(mut m: Maker) -> u64 fails { Fault } {
+    let from = m.toks[m.i].at
+    if m.sign("+") { m.i += 1u64; return m.signed()? }
+    if m.sign("-") {
+        m.i += 1u64
+        m.deeper()?
+        let a = m.signed()?
+        m.depth -= 1u64
+        if m.terms[a].op == T_FIXED && !m.terms[a].quoted && starts_number(m.terms[a].text) {
+            m.terms[a].text = "-${m.terms[a].text}"
+            m.terms[a].at = from
+            return a
+        }
+        let t = plain_term(T_NEG, from, m.terms[a].to)
+        t.a = a
+        return m.put(move t)
+    }
+    if m.sign("{") {
+        m.i += 1u64
+        let a = m.value()?
+        m.expect("}")?
+        return a
+    }
+    let a = m.thing()?
+    while m.sign("[") { a = m.slice(a)? }
+    if m.sign("#") { let t: view Token = m.toks[m.i]; wrong(t.at, t.to, "Choosing one of several layers with # is not supported yet.")? }
+    a
+}
+
+priv fn function_op(s: str) -> u8 {
+    match s { "len" => T_LEN, "count" => T_COUNT, "upper" => T_UPPER, "lower" => T_LOWER, "max" => T_MAX, "min" => T_MIN, "abs" => T_ABS, _ => 0u8 }
+}
+
+/// A field, a function or a constant.
+priv fn Maker.thing(mut m: Maker) -> u64 fails { Fault } {
+    let raw = m.sign("@")
+    let start = m.toks[m.i].at
+    if raw { m.i += 1u64 }
+    let kind = m.toks[m.i].kind
+    let at = m.toks[m.i].at
+    let to = m.toks[m.i].to
+    let text = m.toks[m.i].text.clone()
+    if m.sign("$$") { wrong(at, to, "Values of the selected packet with $$ are not supported yet.")? }
+    if kind == K_TEXT || kind == K_CHAR {
+        m.i += 1u64
+        let t = plain_term(T_FIXED, at, to)
+        t.quoted = true
+        if kind == K_CHAR { t.quoted = false; t.text = "${text.byte(0u64)}" } else { t.text = text }
+        return m.put(move t)
+    }
+    if kind != K_WORD || (m.operator().len() > 0u64 && !raw) { m.unexpected()? }
+    m.i += 1u64
+    let f = function_op(lower_case(text))
+    if f != 0u8 && m.sign("(") {
+        m.i += 1u64
+        let t = plain_term(f, at, to)
+        loop {
+            let x = m.value()?
+            t.more.push(x)
+            if !m.sign(",") { break }
+            m.i += 1u64
+        }
+        t.to = m.toks[m.i].to
+        m.expect(")")?
+        if t.more.len() > 1u64 && f != T_MAX && f != T_MIN { wrong(t.at, t.to, "Function $text takes one argument.")? }
+        t.a = t.more[0u64]
+        return m.put(move t)
+    }
+    if m.sign("(") { wrong(at, to, "There is no function called “$text”.")? }
+    let dotted = text.starts_with(".")
+    let name: str = if dotted { text[1u64..text.len()].clone() } else { text.clone() }
+    if field_named(name) is .Some(k) {
+        let t = plain_term(T_FIELD, start, to)
+        t.src = source_of(k)
+        t.ty = if raw { TY_BYTES } else { FIELDS[k].ty }
+        t.raw = raw
+        t.quick = if raw { 0u8 } else { quick_code(name) }
+        t.group = group_of(name)
+        return m.put(move t)
+    }
+    let t = plain_term(T_FIXED, at, to)
+    t.text = name
+    if raw || dotted { unknown_field(t)? }
+    m.put(move t)
+}
+
+/// `[0:4]`, `[2-3]`, `[5]`, `[-2:]` and lists of these.
+priv fn Maker.slice(mut m: Maker, a: u64) -> u64 fails { Fault } {
+    m.i += 1u64
+    let t = plain_term(T_SLICE, m.terms[a].at, m.toks[m.i].to)
+    t.a = a
+    while m.toks[m.i].kind == K_RANGE {
+        let r: view Token = m.toks[m.i]
+        t.cuts.push(cutout(r.text, r.at, r.to)?)
+        t.to = r.to + 1u64
+        m.i += 1u64
+    }
+    m.put(move t)
+}
+
+priv fn cutout(s: str, at: u64, to: u64) -> Cutout fails { Fault } {
+    let i: u64 = 0u64
+    let n = s.len()
+    let sides: [i64; 2] = [0; 2]
+    let given: [bool; 2] = [false; 2]
+    // Which kind of range: `:` gives a length and `-` the last byte.
+    let mark = 0u8
+    for side in 0u64..2u64 {
+        while i < n && s.byte(i) == 32u8 { i += 1u64 }
+        let minus = i < n && s.byte(i) == 45u8
+        if minus { i += 1u64 }
+        let v: i64 = 0
+        while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 && v < 100000000 { v = v * 10 + (s.byte(i) - 48u8).to_i64(); given[side] = true; i += 1u64 }
+        if minus && !given[side] { wrong(at, to, "“$s” is not a valid range.")? }
+        sides[side] = if minus { 0 - v } else { v }
+        while i < n && s.byte(i) == 32u8 { i += 1u64 }
+        if side == 0u64 && i < n && (s.byte(i) == 58u8 || s.byte(i) == 45u8) { mark = s.byte(i); i += 1u64 } else { break }
+    }
+    if i < n || (!given[0u64] && mark != 58u8) || (!given[0u64] && !given[1u64]) || (mark == 45u8 && !given[1u64]) { wrong(at, to, "“$s” is not a valid range.")? }
+    let from = sides[0u64]
+    if mark == 0u8 { return Cutout { from, to: if from == -1 { TO_END } else { from + 1 } } }
+    if mark == 58u8 {
+        if !given[1u64] { return Cutout { from, to: TO_END } }
+        if sides[1u64] <= 0 { wrong(at, to, "Range $s is not valid because its length is not positive.")? }
+        return Cutout { from, to: if from < 0 && from + sides[1u64] >= 0 { TO_END } else { from + sides[1u64] } }
+    }
+    let last = sides[1u64]
+    if (from < 0) != (last < 0) { wrong(at, to, "Range $s is not valid because $from and $last have different signs.")? }
+    if last <= from { wrong(at, to, "Range $s is not valid because it does not end after it starts.")? }
+    Cutout { from, to: if last == -1 { TO_END } else { last + 1 } }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+pub fn type_name(ty: u8) -> str {
+    match ty {
+        1u8 => "a protocol", 2u8 => "a label", 3u8 => "true or false", 4u8 | 5u8 => "a whole number", 6u8 => "a sequence of bytes", 7u8 => "an Ethernet address", 8u8 => "an IPv4 address"
+        9u8 => "an IPv6 address", 10u8 => "text", 11u8 => "a date and time", 12u8 => "a length of time", 13u8 => "a number", _ => "a constant"
+    }
+}
+
+/// Types whose values are kept as bytes.
+pub fn is_bytes(ty: u8) -> bool { ty == TY_BYTES || ty == TY_ETHER || ty == TY_PROTO }
+
+priv fn is_whole(ty: u8) -> bool { ty == TY_UINT || ty == TY_INT || ty == TY_BOOL }
+
+priv fn alike(a: u8, b: u8) -> bool { a == b || (is_bytes(a) && is_bytes(b)) || ((a == TY_UINT || a == TY_INT) && (b == TY_UINT || b == TY_INT)) }
+
+priv fn Maker.shown(m: Maker, s: str, k: u64) -> str { s[m.terms[k].at..m.terms[k].to].clone() }
+
+/// Works out the type of value `k`. A constant gets type `want`; 0 when that is not known yet.
+priv fn Maker.settle(mut m: Maker, s: str, k: u64, want: u8, part: bool) -> u8 fails { Fault } {
+    let op = m.terms[k].op
+    let at = m.terms[k].at
+    let to = m.terms[k].to
+    let a = m.terms[k].a
+    if op == T_FIELD { return m.terms[k].ty }
+    if op == T_FIXED {
+        if want == 0u8 { return 0u8 }
+        if m.terms[k].ty == 0u8 {
+            let v = Vals.new()
+            match read_constant(mut v, m.terms[k].text, m.terms[k].quoted, want, part) {
+                .None => {}
+                .Some(why) => { wrong(at, to, why)? }
+            }
+            m.terms[k].fixed = move v
+            m.terms[k].ty = want
+        }
+        return m.terms[k].ty
+    }
+    let ty: u8 = 0u8
+    if (op == T_SLICE || op == T_LEN) && m.terms[a].op == T_FIELD && m.terms[a].ty == TY_PROTO { m.terms[a].narrow = true; m.terms[a].quick = 0u8 }
+    if op == T_SLICE {
+        let of = m.settle(s, a, 0u8, false)?
+        if of == TY_STR { ty = TY_STR } else if is_bytes(of) || of == TY_IP4 || of == TY_IP6 { ty = TY_BYTES } else {
+            wrong(at, to, "“${m.shown(s, a)}” is ${type_name(of)} and cannot be sliced into a sequence of bytes.")?
+        }
+    } else if op == T_LEN || op == T_COUNT {
+        let of = m.settle(s, a, 0u8, false)?
+        if of == 0u8 || (op == T_COUNT && m.terms[a].op != T_FIELD) { wrong(at, to, "This function works on fields.")? }
+        ty = TY_UINT
+    } else if op == T_UPPER || op == T_LOWER {
+        if m.settle(s, a, TY_STR, false)? != TY_STR { wrong(at, to, "Only text can be changed to ${if op == T_UPPER { "upper" } else { "lower" }} case.")? }
+        ty = TY_STR
+    } else {
+        // Arithmetic: every part has the type of the first one that is not a constant.
+        let parts: Vec<u64> = Vec.new()
+        if op == T_MAX || op == T_MIN { for x in m.terms[k].more { parts.push(x) } } else { parts.push(a); if op != T_NEG && op != T_ABS { parts.push(m.terms[k].b) } }
+        for x in parts { if ty == 0u8 { ty = m.settle(s, x, 0u8, false)? } }
+        if ty == 0u8 { ty = want }
+        if ty == 0u8 { return 0u8 }
+        if is_bytes(ty) && op == T_MASK {
+            m.settle(s, a, TY_BYTES, false)?
+            m.settle(s, m.terms[k].b, TY_BYTES, false)?
+            m.terms[k].ty = TY_BYTES
+            return TY_BYTES
+        }
+        if !is_whole(ty) && ty != TY_REL && !(ty == TY_ABS && (op == T_MAX || op == T_MIN)) { wrong(at, to, "Arithmetic does not work on ${type_name(ty)}.")? }
+        for x in parts {
+            let of = m.settle(s, x, if ty == TY_UINT || ty == TY_BOOL { TY_INT } else { ty }, false)?
+            if !is_whole(of) && of != ty { wrong(m.terms[x].at, m.terms[x].to, "“${m.shown(s, x)}” is ${type_name(of)}, not ${type_name(ty)}.")? }
+        }
+        if is_whole(ty) { ty = TY_INT }
+    }
+    m.terms[k].ty = ty
+    ty
+}
+
+/// Checks the two sides of a comparison and reads its constants.
+priv fn Maker.pair(mut m: Maker, s: str, a: u64, b: u64, op: u8) fails { Fault } {
+    let part = op == T_CONTAINS
+    let x = m.settle(s, a, 0u8, false)?
+    let y = m.settle(s, b, 0u8, false)?
+    if x == 0u8 && y == 0u8 { wrong(m.terms[a].at, m.terms[b].to, "This compares two constants.")? }
+    if part && x == 0u8 { wrong(m.terms[a].at, m.terms[a].to, "The left side must be a field or a function.")? }
+    let ty = if x == 0u8 { y } else { x }
+    for (k, of) in [(a, x), (b, y)] {
+        if of == TY_NONE { wrong(m.terms[k].at, m.terms[k].to, "“${m.shown(s, k)}” is only a label. It can be tested for, but not compared.")? }
+    }
+    if part && !is_bytes(ty) && ty != TY_STR { wrong(m.terms[a].at, m.terms[a].to, "“${m.shown(s, a)}” is ${type_name(ty)}. Only text and bytes can contain something.")? }
+    if x == 0u8 { m.named_constant(a, b); m.settle(s, a, ty, part)? }
+    if y == 0u8 { m.named_constant(b, a); m.settle(s, b, ty, part)? }
+    if x != 0u8 && y != 0u8 && !alike(x, y) {
+        wrong(m.terms[b].at, m.terms[b].to, "“${m.shown(s, a)}” is ${type_name(x)}, but “${m.shown(s, b)}” is ${type_name(y)}.")?
+    }
+    let w = max64(m.width(a), m.width(b))
+    if w > 0u64 && w < 16u64 { m.fits(a, w)?; m.fits(b, w)? }
+}
+
+priv fn is_sum(op: u8) -> bool { op >= T_MASK && op <= T_MOD }
+
+/// How many hexadecimal digits the numbers of value `k` have, or 0.
+priv fn Maker.width(m: Maker, k: u64) -> u64 {
+    let op = m.terms[k].op
+    if op == T_FIELD && !m.terms[k].raw && m.terms[k].ty == TY_UINT { return FIELDS[m.terms[k].src.field].digits.to_u64() }
+    if op == T_LEN || op == T_COUNT { return 8u64 }
+    if is_sum(op) { return max64(m.width(m.terms[k].a), m.width(m.terms[k].b)) }
+    0u64
+}
+
+/// Refuses numbers that a field of `w` hexadecimal digits can never have.
+priv fn Maker.fits(m: Maker, k: u64, w: u64) fails { Fault } {
+    let op = m.terms[k].op
+    if is_sum(op) { m.fits(m.terms[k].a, w)?; m.fits(m.terms[k].b, w)?; return }
+    if op != T_FIXED || !is_whole(m.terms[k].ty) || m.terms[k].text.starts_with("-") { return }
+    let most = (1u64 << (w * 4u64)) - 1u64
+    if m.terms[k].fixed.list.len() > 0u64 && m.terms[k].fixed.list[0u64].v > most {
+        wrong(m.terms[k].at, m.terms[k].to, "“${m.terms[k].text}” is too big for this field. The largest number is $most.")?
+    }
+}
+
+/// Turns the name of a value, as in `ip.proto == "TCP"`, into its number.
+priv fn Maker.named_constant(mut m: Maker, k: u64, field: u64) {
+    if m.terms[k].op != T_FIXED || m.terms[field].op != T_FIELD { return }
+    let ty = m.terms[field].ty
+    let text = m.terms[k].text.clone()
+    if !is_whole(ty) || starts_number(text) || text.starts_with("-") { return }
+    if value_named(FIELDS[m.terms[field].src.field].name, text) is .Some(v) { m.terms[k].text = "$v"; m.terms[k].quoted = false }
+}
+
+/// The number that `field` shows as `name`.
+priv fn value_named(field: str, name: str) -> Option<u64> {
+    let want = lower_case(name)
+    for v in 0u64..65536u64 {
+        let s: str = match field {
+            "ip.proto" | "ipv6.nxt" => proto_name(v), "eth.type" | "vlan.etype" | "ieee8021ad.etype" | "sll.etype" | "null.type" | "arp.proto.type" => etype_name(v)
+            "arp.opcode" => arp_op_name(v), "arp.hw.type" | "sll.hatype" => arp_hw_name(v), "sll.pkttype" => cooked_name(v), "sll.ltype" => linux_type_name(v), "null.family" => family_name(v)
+            "icmp.type" => icmp_type_name(v), "icmpv6.type" => icmp6_type_name(v), "dns.qry.type" | "dns.resp.type" => dns_type_name(v)
+            "dns.qry.class" | "dns.resp.class" => dns_class_name(v), "dns.flags.rcode" => dns_rcode_name(v), "dns.flags.opcode" => dns_opcode_name(v)
+            _ => {
+                if field.ends_with(".checksum.status") || field == "eth.fcs.status" {
+                    return match want { "bad" => .Some(0u64), "good" => .Some(1u64), "unverified" => .Some(2u64), "not present" => .Some(3u64), _ => .None }
+                }
+                return if want == "set" { .Some(1u64) } else if want == "not set" { .Some(0u64) } else { .None }
+            }
+        }
+        if s.len() > 0u64 && lower_case(s) == want { return .Some(v) }
+    }
+    .None
+}
+
+priv fn Maker.check(mut m: Maker, s: str, k: u64) fails { Fault } {
+    let op = m.terms[k].op
+    let a = m.terms[k].a
+    let b = m.terms[k].b
+    match op {
+        1u8 | 2u8 | 3u8 => { m.check(s, a)?; m.check(s, b)? }
+        4u8 => { m.check(s, a)? }
+        5u8 => {}
+        6u8 => {
+            let ty = m.settle(s, a, 0u8, false)?
+            if ty == 0u8 { wrong(m.terms[k].at, m.terms[k].to, "This is a constant. Compare a field with it.")? }
+            if !is_whole(ty) && !is_bytes(ty) && ty != TY_REL && ty != TY_STR { wrong(m.terms[k].at, m.terms[k].to, "This is ${type_name(ty)}, which is neither true nor false.")? }
+        }
+        16u8 => {
+            let ty = m.settle(s, a, 0u8, false)?
+            if !is_bytes(ty) && ty != TY_STR { wrong(m.terms[a].at, m.terms[a].to, "“${m.shown(s, a)}” is ${type_name(ty)}. Patterns work on text and bytes.")? }
+            if m.terms[b].op != T_FIXED || !m.terms[b].quoted { wrong(m.terms[b].at, m.terms[b].to, "Matches requires a double quoted string on the right side.")? }
+            match read_pattern(std.bytes.of_str(m.terms[b].text)) {
+                .Ok(p) => { m.terms[k].pattern.push(p) }
+                .Err(why) => { wrong(m.terms[b].at, m.terms[b].to, "The pattern is not right: $why.")? }
+            }
+        }
+        17u8 | 18u8 => {
+            if m.terms[a].op != T_FIELD { wrong(m.terms[a].at, m.terms[a].to, "Only a field may be tested for membership in a set.")? }
+            for i in 0u64..m.terms[k].more.len() { let x = m.terms[k].more[i]; m.pair(s, a, x, op)? }
+        }
+        _ => { m.pair(s, a, b, op)? }
+    }
+}
+
+/// Reads a filter. An empty one is `.Ok(.None)`.
+pub fn read_filter(text: str) -> Result<Option<Filter>, Fault> {
+    try {
+        let toks = tokens(text)?
+        if toks.len() == 1u64 { return .Ok(.None) }
+        let m = Maker { toks: move toks, i: 0u64, terms: Vec.new(), depth: 0u64 }
+        let root = m.any_of()?
+        if m.toks[m.i].kind != K_END { m.unexpected()? }
+        m.check(text, root)?
+        let Maker { toks: _, i: _, terms, depth: _ } = move m
+        let deep = false
+        for t in terms { if t.op == T_FIELD && t.quick == 0u8 && needs_deep(FIELDS[t.src.field]) { deep = true } }
+        .Ok(.Some(Filter { terms: move terms, root, deep }))
+    } catch { Fault { at, to, why } => .Err(Fault { at, to, why }) }
+}
+
+/// Whether the values of `f` come from the analysis of whole TCP conversations.
+pub fn needs_deep(f: Field) -> bool {
+    let n: view str = f.name
+    // Data sent twice is not read twice, and only the analysis knows that.
+    if n.starts_with("_ws.expert") || n.starts_with("data") || n == "frame.protocols" { return true }
+    if !n.starts_with("tcp.") { return false }
+    n.starts_with("tcp.analysis") || n.starts_with("tcp.time_delta") || n.starts_with("tcp.stream.") || (f.ty == TY_NONE && !n.starts_with("tcp.option"))
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Reads a constant of type `ty` into `out`. Returns what is wrong with it, if anything.
+priv fn read_constant(mut out: Vals, text: str, quoted: bool, ty: u8, part: bool) -> Option<str> {
+    let s = std.bytes.of_str(text)
+    let g = Got { v: 0u64, at: 0u32, len: 0u32, own: true, node: 0u32 }
+    match ty {
+        3u8 => {
+            match lower_case(text) {
+                "true" => { g.v = 1u64 }
+                "false" => {}
+                _ => {
+                    match whole_number(s) {
+                        .Some((v, false)) => { g.v = if v == 0u64 { 0u64 } else { 1u64 } }
+                        _ => { return .Some("“$text” is not true or false.") }
+                    }
+                }
+            }
+        }
+        4u8 | 5u8 => {
+            match whole_number(s) {
+                .Some((v, minus)) => { g.v = if minus { if v == 0u64 { 0u64 } else { 18446744073709551615u64 - v + 1u64 } } else { v } }
+                .None => { return .Some("“$text” is not a whole number.") }
+            }
+        }
+        8u8 | 9u8 => {
+            let cut = s.len()
+            for i in 0u64..s.len() { if s[i] == 47u8 { cut = i; break } }
+            if cut < s.len() {
+                let most: u64 = if ty == TY_IP4 { 32u64 } else { 128u64 }
+                match whole_number(s[(cut + 1u64)..s.len()]) {
+                    .Some((n, false)) => { if n > most { return .Some("A network of this kind has at most $most bits, not $n.") }; g.bits = n.to_u8() }
+                    _ => { return .Some("“$text” is not a valid network.") }
+                }
+            }
+            if ty == TY_IP4 {
+                match parse_ip4(s[0u64..cut]) {
+                    .Some(v) => { g.v = v }
+                    .None => { return .Some("“$text” is not an IPv4 address.") }
+                }
+            } else {
+                match parse_ip6(s[0u64..cut]) {
+                    .Some((hi, lo)) => {
+                        for i in 0u64..8u64 { out.text.push_byte(((hi >> (56u64 - i * 8u64)) & 255u64).to_u8()) }
+                        for i in 0u64..8u64 { out.text.push_byte(((lo >> (56u64 - i * 8u64)) & 255u64).to_u8()) }
+                    }
+                    .None => { return .Some("“$text” is not an IPv6 address.") }
+                }
+            }
+        }
+        10u8 | 13u8 => {
+            out.text.push_bytes(s)
+            if ty == TY_REAL && real_of(s) is .None { return .Some("“$text” is not a number.") }
+        }
+        11u8 | 12u8 => {
+            match time_of(text, ty == TY_ABS) {
+                .Some(v) => { g.v = v }
+                .None => { return .Some(if ty == TY_ABS { "“$text” is not a date and time, such as \"2026-01-31 08:30:00\"." } else { "“$text” is not a number of seconds." }) }
+            }
+        }
+        _ => {
+            if quoted && (ty != TY_ETHER || part) { out.text.push_bytes(s) } else if !hex_text(mut out.text, s) {
+                // A number stands for one byte.
+                match whole_number(s) {
+                    .Some((v, false)) => { if v > 255u64 || ty == TY_ETHER { return .Some("“$text” is not a sequence of bytes, such as 47:45:54.") }; out.text.push_byte(v.to_u8()) }
+                    _ => { return .Some(if ty == TY_ETHER { "“$text” is not an Ethernet address." } else { "“$text” is not a sequence of bytes. Put text between double quotes." }) }
+                }
+            }
+            if ty == TY_ETHER && !part && out.text.len() != 6u64 { return .Some("“$text” is not a whole Ethernet address.") }
+        }
+    }
+    g.len = out.text.len().to_u32()
+    out.list.push(g)
+    .None
+}
+
+/// Reads `47:45:54`, `47-45-54`, `47.45.54`, `4745.54aa` or `ff`. What can be a number is not taken.
+priv fn hex_text(mut o: std.bytes.Bytes, s: [u8]) -> bool {
+    if whole_number(s) is .Some(_) { return false }
+    let marks: u64 = 0u64
+    let run: u64 = 0u64
+    for c in s {
+        if hex_digit(c) < 16u64 { run += 1u64 } else if c == 58u8 || c == 45u8 || c == 46u8 {
+            if run == 0u64 || (run % 2u64 != 0u64 && run != 1u64) { return false }
+            marks += 1u64
+            run = 0u64
+        } else { return false }
+    }
+    // The last mark may stand at the end, as in `47:`.
+    if (run == 0u64 && marks != 1u64) || (run % 2u64 != 0u64 && (run != 1u64 || marks == 0u64)) { return false }
+    let v: u64 = 0u64
+    let n: u64 = 0u64
+    for c in s {
+        if hex_digit(c) >= 16u64 { if n == 1u64 { o.push_byte(v.to_u8()) }; v = 0u64; n = 0u64; continue }
+        v = v * 16u64 + hex_digit(c)
+        n += 1u64
+        if n == 2u64 { o.push_byte(v.to_u8()); v = 0u64; n = 0u64 }
+    }
+    if n == 1u64 { o.push_byte(v.to_u8()) }
+    true
+}
+
+/// Reads a number as C writes it, and whether it has a minus sign.
+priv fn whole_number(s: [u8]) -> Option<(u64, bool)> {
+    let i: u64 = 0u64
+    let minus = s.len() > 0u64 && s[0u64] == 45u8
+    if minus { i = 1u64 }
+    if i >= s.len() || s[i] < 48u8 || s[i] > 57u8 { return .None }
+    let base: u64 = 10u64
+    if s[i] == 48u8 && i + 1u64 < s.len() {
+        let c = s[i + 1u64] | 32u8
+        if c == 120u8 { base = 16u64; i += 2u64 } else if c == 98u8 { base = 2u64; i += 2u64 } else { base = 8u64; i += 1u64 }
+        if i >= s.len() { return .None }
+    }
+    let v: u64 = 0u64
+    for c in s[i..s.len()] {
+        let x = hex_digit(c)
+        if x >= base || v > 1152921504606846974u64 { return .None }
+        v = v * base + x
+    }
+    .Some((v, minus))
+}
+
+pub fn real_of(s: [u8]) -> Option<f64> {
+    let end: u64 = 0u64
+    while end < s.len() && ((s[end] >= 48u8 && s[end] <= 57u8) || s[end] == 46u8 || s[end] == 45u8 || s[end] == 101u8) { end += 1u64 }
+    try { .Some(std.num.parse_f64_bytes(s[0u64..end])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads seconds such as `1.25`, or a date and time in UTC. The result is in nanoseconds.
+priv fn time_of(text: str, date: bool) -> Option<u64> {
+    let s = std.bytes.of_str(text)
+    // Seconds with a fraction.
+    let i: u64 = 0u64
+    let minus = s.len() > 0u64 && s[0u64] == 45u8
+    if minus { i = 1u64 }
+    let v: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < s.len() && s[i] >= 48u8 && s[i] <= 57u8 && digits < 10u64 { v = v * 10u64 + (s[i] - 48u8).to_u64(); i += 1u64; digits += 1u64 }
+    if digits > 0u64 && (i == s.len() || s[i] == 46u8) {
+        let ns = v * 1000000000u64
+        let unit: u64 = 100000000u64
+        if i < s.len() {
+            for c in s[(i + 1u64)..s.len()] {
+                if c < 48u8 || c > 57u8 { return .None }
+                ns += (c - 48u8).to_u64() * unit
+                unit = unit / 10u64
+            }
+        }
+        return .Some(if minus { bits_of(0 - ns.to_i64()) } else { ns })
+    }
+    if !date || minus { return .None }
+    // `2026-01-31T08:30:00.5` or `Jan 31, 2026 08:30:00.5`.
+    let nums: Vec<u64> = Vec.new()
+    let month: u64 = 0u64
+    let ns: u64 = 0u64
+    let j: u64 = 0u64
+    while j < s.len() {
+        let c = s[j]
+        if c >= 48u8 && c <= 57u8 {
+            let x: u64 = 0u64
+            let n: u64 = 0u64
+            while j < s.len() && s[j] >= 48u8 && s[j] <= 57u8 { if n < 9u64 { x = x * 10u64 + (s[j] - 48u8).to_u64(); n += 1u64 }; j += 1u64 }
+            if nums.len() == 6u64 { while n < 9u64 { x = x * 10u64; n += 1u64 }; ns = x; break }
+            nums.push(x)
+            continue
+        }
+        if c >= 65u8 && c <= 90u8 && j + 3u64 <= s.len() && nums.len() == 0u64 {
+            for k in 0u64..12u64 { if MONTHS[(k * 3u64)..(k * 3u64 + 3u64)] == text[j..(j + 3u64)] { month = k + 1u64 } }
+            if month == 0u64 { return .None }
+            j += 3u64
+            continue
+        }
+        if c != 32u8 && c != 45u8 && c != 58u8 && c != 44u8 && c != 84u8 && c != 46u8 && c != 90u8 { return .None }
+        j += 1u64
+    }
+    let named = month != 0u64
+    let least: u64 = if named { 2u64 } else { 3u64 }
+    if nums.len() < least { return .None }
+    let year = if named { nums[1u64] } else { nums[0u64] }
+    if !named { month = nums[1u64] }
+    let day = if named { nums[0u64] } else { nums[2u64] }
+    let clock: [u64; 3] = [0u64; 3]
+    for k in 0u64..3u64 { if least + k < nums.len() { clock[k] = nums[least + k] } }
+    if year < 1970u64 || year > 2500u64 || month == 0u64 || month > 12u64 || day == 0u64 || day > 31u64 || clock[0u64] > 23u64 || clock[1u64] > 59u64 || clock[2u64] > 60u64 { return .None }
+    .Some((days_to(year, month, day) * 86400u64 + clock[0u64] * 3600u64 + clock[1u64] * 60u64 + clock[2u64]) * 1000000000u64 + ns)
+}
+
+/// Days from 1 January 1970, the other way round from [[civil]].
+priv fn days_to(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2u64 { year - 1u64 } else { year }
+    let era = y / 400u64
+    let yoe = y - era * 400u64
+    let mp = if month > 2u64 { month - 3u64 } else { month + 9u64 }
+    let doy = (153u64 * mp + 2u64) / 5u64 + day - 1u64
+    era * 146097u64 + yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy - 719468u64
+}

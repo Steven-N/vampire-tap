@@ -1,0 +1,269 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace search
+
+// ============================================================================
+// Puts a payload where the wanted dissector gets it, and writes captures
+// ============================================================================
+
+@overflow(wrap)
+priv fn hex_digit(c: u8) -> u8 { if c > 57u8 { c - 87u8 } else { c - 48u8 } }
+
+/// Adds bytes written as hex digits. {B+3} is the length of the payload plus 3 in one byte, {H+3} and {h+3}
+/// in two, high or low byte first, {I+3} and {i+3} in four; {N} is the packet's number in two. {F} takes the
+/// payload's next byte away and puts it here, {F+4} four. Gives how many bytes it took. {P+10} may come last: the
+/// payload follows as a bit string of PER that starts in the middle of a byte whose high half is 10.
+/// {M+0} may come last too: it is encrypted as a message of Bluetooth Mesh, and with {M+1} as a control packet.
+@overflow(wrap)
+priv fn put_text(mut o: std.bytes.Bytes, s: [u8], data: [u8], i: u64) -> u64 {
+    // First how many it will take: the lengths are of what is left.
+    let took: u64 = 0u64
+    for q in 0u64..s.len() { if s[q] == 'F' { took += if q + 2u64 < s.len() && s[q + 1u64] == '+' { s[q + 2u64].to_u64() - 48u64 } else { 1u64 } } }
+    took = std.num.min(took, data.len())
+    let len = data.len() - took
+    let next: u64 = 0u64
+    let k: u64 = 0u64
+    while k + 1u64 < s.len() {
+        if s[k] == '{' {
+            let kind = s[k + 1u64]
+            let n: u64 = 0u64
+            let less = false
+            k += 2u64
+            while k < s.len() && s[k] != '}' {
+                if s[k] == '-' { less = true } else if s[k] != '+' { n = n * 10u64 + s[k].to_u64() - 48u64 }
+                k += 1u64
+            }
+            k += 1u64
+            if kind == 'F' {
+                for _q in 0u64..std.num.max(n, 1u64) { o.push_byte(if next < took { data[next] } else { 0u8 }); next += 1u64 }
+                continue
+            }
+            n = if less { len - n } else { len + n }
+            if kind == 'B' { o.push_byte(n.to_u8()) } else if kind == 'H' { o.push_u16_be(n.to_u16()) } else if kind == 'h' { o.push_u16_le(n.to_u16()) }
+            else if kind == 'I' { o.push_u32_be(n.to_u32()) } else if kind == 'i' { o.push_u32_le(n.to_u32()) }
+            else { o.push_u16_be(i.to_u16()) }
+            continue
+        }
+        o.push_byte((hex_digit(s[k]) << 4u8) | hex_digit(s[k + 1u64]))
+        k += 2u64
+    }
+    took
+}
+
+/// Four bits, the length in bits as PER has it (up to 2047 bytes), and the payload
+@overflow(wrap)
+priv fn put_half(mut o: std.bytes.Bytes, first: u64, data: [u8]) {
+    let n = std.num.min(data.len(), 2047u64)
+    let last = (first << 16u64) | 0x8000u64 | (n * 8u64)
+    o.push_byte((last >> 12u64).to_u8())
+    o.push_byte((last >> 4u64).to_u8())
+    let half = (last << 4u64).to_u8()
+    for x in data[0u64..n] { o.push_byte(half | (x >> 4u8)); half = x << 4u8 }
+    o.push_byte(half)
+}
+
+/// How a payload reaches its dissector.
+@derive(Copy, Eq)
+pub enum Way {
+    /// By name, in Wireshark's link type for exported PDUs (tag 12)
+    Name,
+    /// A heuristic dissector by its short name (tag 13)
+    Heuristic,
+    /// A table and a number in it (tags 14 and 32)
+    Table,
+    /// The payload is the frame, and the capture has this link type
+    Link,
+    Ethertype,
+    IpProto,
+    Udp,
+    Tcp,
+    SctpPpid,
+    SctpPort,
+    /// Frames written out: see `put_text`
+    Frame,
+}
+
+pub struct Target {
+    id: str,
+    way: Way,
+    a: str,
+    b: u64,
+    /// Protocols whose fields are looked for. Empty: all
+    own: Vec<bool>,
+    /// The files whose words are used
+    files: Vec<u32>,
+    /// More options for tshark
+    options: str,
+    /// A port that belongs to the protocol, and what kind it is: 1 SCTP, 2 TCP, 3 UDP
+    port: u64,
+    port_kind: u64,
+    /// For Way.Frame: packets that go first in each capture, and what comes before the payload, one of these
+    leads: Vec<str>,
+    fronts: Vec<str>,
+    /// Captures of payloads to start with
+    seeds: Vec<str>,
+}
+
+pub fn Target.link_type(t: Target) -> u64 {
+    match t.way { .Name | .Heuristic | .Table => 252u64, .Link | .Frame => t.b, _ => 1u64 }
+}
+
+priv fn tag(mut o: std.bytes.Bytes, id: u64, v: [u8]) {
+    o.push_u16_be(id.to_u16())
+    o.push_u16_be(v.len().to_u16())
+    o.push_bytes(v)
+}
+
+priv fn tag32(mut o: std.bytes.Bytes, id: u64, v: u64) {
+    o.push_u16_be(id.to_u16())
+    o.push_u16_be(4u16)
+    o.push_u32_be(v.to_u32())
+}
+
+/// Adds packet number `i` to `o`. The bits of `form` choose: 1 the direction, 2 the other transport,
+/// 4 whether a direction is told, 8 which one. Gives where the payload starts, from the packet's start.
+@overflow(wrap)
+pub fn build(mut o: std.bytes.Bytes, t: Target, data: [u8], form: u8, i: u64) -> u64 {
+    let start = o.len()
+    let f = form.to_u64()
+    let took: u64 = 0u64
+    // Two packets share a conversation, so that an answer can find its question.
+    let pair = i / 2u64
+    let there = if t.port == 0u64 { 7u64 } else { t.port }
+    let here = 40000u64 + pair % 20000u64
+    let client: u64 = 0x0a010000u64 | (pair & 0xffffu64)
+    let server: u64 = 0x0a000001u64
+    let back = (f & 1u64) != 0u64
+    let src = if back { server } else { client }
+    let dst = if back { client } else { server }
+    let sport = if back { there } else { here }
+    let dport = if back { here } else { there }
+    match t.way {
+        .Name | .Heuristic | .Table => {
+            let name: [u8] = t.a
+            tag(mut o, if t.way == .Name { 12u64 } else if t.way == .Heuristic { 13u64 } else { 14u64 }, name)
+            tag32(mut o, 20u64, src)
+            tag32(mut o, 21u64, dst)
+            let kind = if t.port_kind == 0u64 { 3u64 } else { t.port_kind }
+            tag32(mut o, 24u64, if (f & 2u64) == 0u64 { kind } else if kind == 3u64 { 2u64 } else { 3u64 })
+            tag32(mut o, 25u64, sport)
+            tag32(mut o, 26u64, dport)
+            if t.way == .Table { tag32(mut o, 32u64, t.b) }
+            if (f & 4u64) != 0u64 {
+                tag32(mut o, 35u64, (f >> 3u64) & 1u64)
+                tag32(mut o, 39u64, (f >> 3u64) & 1u64)
+            }
+            o.push_u32_be(0u32)
+        }
+        .Link => {}
+        .Frame => {
+            let text: [u8] = t.fronts[f % t.fronts.len()]
+            let front = t.fronts[f % t.fronts.len()]
+            let bits = std.text.find(front, "{P+") ?? text.len()
+            let whole = std.num.min(bits, std.text.find(front, "{M+") ?? text.len())
+            took = put_text(mut o, text[0u64..whole], data, i)
+            if whole < text.len() {
+                let n = std.num.parse_u64(front[whole + 3u64..text.len() - 1u64]) ?? 0u64
+                if bits < text.len() { put_half(mut o, n, data[took..data.len()]) } else { o.push_bytes(mesh_packet(data, i + 1u64, n == 1u64)) }
+                // Its fields are counted from its own start.
+                return 0u64
+            }
+        }
+        _ => {
+            o.push_bytes([0x02u8, 0u8, 0u8, 0u8, 0u8, if back { 1u8 } else { 2u8 }, 0x02u8, 0u8, 0u8, 0u8, 0u8, if back { 2u8 } else { 1u8 }])
+            if t.way == .Ethertype { o.push_u16_be(t.b.to_u16()) } else {
+                o.push_u16_be(0x0800u16)
+                let ip = o.len()
+                let more = match t.way { .Udp => 8u64, .Tcp => 20u64, .SctpPpid | .SctpPort => 28u64, _ => 0u64 }
+                o.push_u16_be(0x4500u16)
+                o.push_u16_be((20u64 + more + data.len()).to_u16())
+                o.push_u16_be(i.to_u16())
+                o.push_u16_be(0u16)
+                o.push_byte(64u8)
+                o.push_byte(match t.way { .Udp => 17u8, .Tcp => 6u8, .SctpPpid | .SctpPort => 132u8, _ => t.b.to_u8() })
+                o.push_u16_be(0u16)
+                o.push_u32_be(src.to_u32())
+                o.push_u32_be(dst.to_u32())
+                let sum: u64 = 0u64
+                let v = o.view_of()
+                for k in 0u64..10u64 { sum = sum + v[ip + 2u64 * k].to_u64() * 256u64 + v[ip + 2u64 * k + 1u64].to_u64() }
+                sum = (sum & 0xffffu64) + (sum >> 16u64)
+                sum = (sum & 0xffffu64) + (sum >> 16u64)
+                o.put_u16_be(ip + 10u64, (0xffffu64 - sum).to_u16())
+                match t.way {
+                    .Udp => {
+                        o.push_u16_be(sport.to_u16())
+                        o.push_u16_be(dport.to_u16())
+                        o.push_u16_be((8u64 + data.len()).to_u16())
+                        o.push_u16_be(0u16)
+                    }
+                    .Tcp => {
+                        o.push_u16_be(sport.to_u16())
+                        o.push_u16_be(dport.to_u16())
+                        o.push_u32_be(1u32)
+                        o.push_u32_be(1u32)
+                        o.push_u16_be(0x5018u16)
+                        o.push_u16_be(65535u16)
+                        o.push_u32_be(0u32)
+                    }
+                    .SctpPpid | .SctpPort => {
+                        o.push_u16_be(sport.to_u16())
+                        o.push_u16_be(dport.to_u16())
+                        o.push_u32_be(1u32)
+                        o.push_u32_be(0u32)
+                        // One whole DATA chunk
+                        o.push_u16_be(0x0003u16)
+                        o.push_u16_be((16u64 + data.len()).to_u16())
+                        o.push_u32_be(1u32)
+                        o.push_u16_be(0u16)
+                        o.push_u16_be(0u16)
+                        o.push_u32_be(if t.way == .SctpPpid { t.b.to_u32() } else { 0u32 })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // What went to the front is counted as if it lay before the rest.
+    let base = o.len() - start - took
+    o.push_bytes(data[took..data.len()])
+    base
+}
+
+/// Starts a capture. The leading packets are in it.
+pub fn open_capture(t: Target) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(1u64 << 20u64)
+    o.push_u32_le(0xa1b2c3d4u32)
+    o.push_u16_le(2u16)
+    o.push_u16_le(4u16)
+    o.push_u32_le(0u32)
+    o.push_u32_le(0u32)
+    o.push_u32_le(262144u32)
+    o.push_u32_le(t.link_type().to_u32())
+    for l in t.leads {
+        let b = std.bytes.Bytes.new()
+        let text: [u8] = l
+        let _ = put_text(mut b, text, [], 0u64)
+        o.push_u32_le(1767225599u32)
+        o.push_u32_le(0u32)
+        o.push_u32_le(b.len().to_u32())
+        o.push_u32_le(b.len().to_u32())
+        o.push_bytes(b.view_of())
+    }
+    o
+}
+
+/// Adds a packet to a capture. Its time is one millisecond after the one before.
+pub fn put_packet(mut o: std.bytes.Bytes, t: Target, data: [u8], form: u8, i: u64) -> u64 {
+    o.push_u32_le((1767225600u64 + i / 1000u64).to_u32())
+    o.push_u32_le(((i % 1000u64) * 1000u64).to_u32())
+    let at = o.len()
+    o.push_u32_le(0u32)
+    o.push_u32_le(0u32)
+    let base = build(mut o, t, data, form, i)
+    let n = (o.len() - at - 8u64).to_u32()
+    o.put_u32_le(at, n)
+    o.put_u32_le(at + 4u64, n)
+    base
+}

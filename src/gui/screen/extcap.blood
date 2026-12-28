@@ -1,0 +1,367 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Options of an extcap interface. Ledger: D-CAP-44 to 49. Made of: Form; the table kind in extcap_table.blood.
+// The shape of a screen is described in docs/ui/SCREENS.md. The desk's side: src/gui/desk/extcap.blood.
+//
+// `about` is the name of the interface; `NAME,start` when a capture waits for it. The sub-options of a line in a table are
+// `NAME<tab>OPTION<tab>VALUE<tab>WINDOW<tab>ROW`: what is typed goes to that row of that window.
+//
+// Ported from Wireshark: ui/qt/extcap_options_dialog.cpp, .ui, extcap_argument.cpp, extcap_argument_multiselect.cpp
+//   Copyright 2015 Roland Knall <rknall@gmail.com>
+
+namespace vamptap.screen.extcap
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ExtcapOptionsDialog"
+
+/// A tab: a group of the program's arguments.
+struct Leaf { f: vamptap.data.Form, form: vamptap.form.State }
+
+pub struct State {
+    name: str
+    /// A capture waits for this window: there is no Save then.
+    waits: bool = false
+    /// For sub-options: the window and the row they are for.
+    owner: Option<(str, str)> = .None
+    title: str = ""
+    help: str = ""
+    tabs: Vec<Leaf> = []
+    at: u64 = 0u64
+    /// One of these is needed.
+    enough: Vec<str> = []
+    tables: Vec<List> = []
+    /// The page of a table is shown.
+    table: Option<u64> = .None
+    keep: bool = true
+    mark: str = ""
+    /// How many forms the desk has sent.
+    came: u64 = 0u64
+    known: bool = false
+    busy: bool = false
+    trouble: str = ""
+}
+
+pub enum Act {
+    Form { act: vamptap.form.Act }
+    Table { act: vamptap.table.Act }
+    Page { id: str }
+    Foot { id: str }
+    Start
+    Shut
+}
+
+pub fn open(about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let p = about.split("\t")
+    if p.len() == 5u64 {
+        return vamptap.windows.Opened {
+            state: State { name: p[0u64].clone(), owner: .Some((p[3u64].clone(), p[4u64].clone())) }, title: "Interface Sub-options", about: "${p[1u64]} ${p[2u64]}"
+            w: 560.0, h: 420.0, report: "extcap,${p[0u64]}\t${p[1u64]}\t${p[2u64]}"
+        }
+    }
+    let waits = about.ends_with(",start")
+    let name = if waits { about[0u64..about.len() - 6u64].clone() } else { about.clone() }
+    vamptap.windows.Opened { report: "extcap,$name", about: name.clone(), state: State { name, waits }, title: "Interface Options", w: 660.0, h: 560.0 }
+}
+
+fn ask(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+priv fn form_id() -> ui.Id { vamptap.window.inside().child("form").child("form") }
+fn grid() -> ui.Id { vamptap.window.inside().child("grid") }
+
+/// A line of pills only if there is more than one tab.
+fn State.lines(s: State) -> u32 { if s.tabs.len() > 1u64 || s.table is .Some(_) { 1u32 } else { 0u32 } }
+
+// ---------------------------------------------------------------------------
+// The values
+// ---------------------------------------------------------------------------
+
+fn State.item(s: State, id: str) -> Option<(u64, u64)> { for t in 0u64..s.tabs.len() { if vamptap.form.item_at(s.tabs[t].f, id) is .Some(k) { return .Some((t, k)) } }; .None }
+fn State.value(s: State, id: str) -> str { if s.item(id) is .Some(x) { s.tabs[x.0].f.items[x.1].value.clone() } else { "" } }
+
+/// What depends on other items: a value of one's own can only be typed where it is wanted.
+fn State.arrange(mut s: State) {
+    for t in 0u64..s.tabs.len() {
+        for k in 1u64..s.tabs[t].f.items.len() {
+            if !s.tabs[t].f.items[k].id.ends_with("/own") { continue }
+            let on = s.tabs[t].f.items[k - 1u64].value == vamptap.desk.OWN
+            s.tabs[t].f.items[k].on = on
+            s.tabs[t].f.items[k].must = on && s.tabs[t].f.items[k - 1u64].must
+        }
+        s.tabs[t].form.show(s.tabs[t].f)
+    }
+}
+
+/// Whether one of those of which one is enough is there. "" if so, or the names of them.
+priv fn State.lacks(s: State) -> str {
+    let names = ""
+    for id in s.enough {
+        if s.value(id).len() > 0u64 { return "" }
+        if s.item(id) is .Some(x) { names = if names.len() == 0u64 { s.tabs[x.0].f.items[x.1].label.clone() } else { "$names or ${s.tabs[x.0].f.items[x.1].label}" } }
+    }
+    names
+}
+priv fn State.ready(s: State) -> bool {
+    if !s.known || s.busy { return false }
+    for t in s.tabs { if !t.form.good(t.f) { return false } }
+    s.lacks().len() == 0u64
+}
+
+/// All items as the desk reads them.
+fn State.said(s: State) -> str {
+    let out = ""
+    for t in s.tabs {
+        for i in t.f.items {
+            if i.control is .Heading || i.control is .Note || i.control is .Button { continue }
+            let v = i.value.clone()
+            if i.control is .Rows { .. } { for l in s.tables { if l.id == i.id { v = l.said() } } }
+            out = "$out${i.id}: ${v}\n"
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    vamptap.window.page(mut v, here, s.foot(), |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Enter, ui.Mods {}, .Start)
+        v.key(.Escape, ui.Mods {}, .Shut)
+        if s.lines() > 0u32 {
+            let list: Vec<vamptap.window.Pill> = []
+            for t in 0u64..s.tabs.len() { list.push(vamptap.window.Pill { id: "$t", words: s.tabs[t].f.title.clone() }) }
+            if s.table is .Some(k) { list = [vamptap.window.Pill { id: "back", words: "‹ Options" }, vamptap.window.Pill { id: "table", words: s.tables[k].label.clone(), count: "${s.tables[k].used()}" }] }
+            vamptap.window.pills(mut v, "tabs", here.look, here.w, list, if s.table is .Some(_) { "table" } else { "${s.at}" }, 0.0, |id, _at| -> Act { .Page { id: id.clone() } }, |mut _v: ui.View<Act>| -> () {})
+        }
+        let room = vamptap.window.room(here, s.lines())
+        if s.table is .Some(k) { s.tables[k].draw(here, room, mut v); return }
+        if s.at >= s.tabs.len() { vamptap.window.empty(mut v, "none", here.look, if s.known { "This interface has no options." } else if s.trouble.len() > 0u64 { "" } else { "Asking the program…" }); return }
+        v.scope("form", |move act: vamptap.form.Act| -> Act { .Form { act } }, |mut v: ui.View<vamptap.form.Act>| -> () {
+            let f = s.tabs[s.at].form.clone()
+            f.sized(s.tabs[s.at].f, room.w, room.h)
+            vamptap.form.draw(mut v, "form", s.tabs[s.at].f, f, here.look)
+        })
+    }, |mut v: ui.View<Act>| -> () { if s.table is .Some(k) { vamptap.table.draw_menu(mut v, s.tables[k].sheet, s.tables[k].table, here.look, |move act| -> Act { .Table { act } }) } })
+}
+
+priv fn State.foot(s: State) -> vamptap.window.Foot {
+    if s.table is .Some(k) { return s.tables[k].foot(s.trouble) }
+    let facts: Vec<str> = []
+    let actions: Vec<vamptap.window.Action> = []
+    if s.at < s.tabs.len() { let h = s.tabs[s.at].form.help(s.tabs[s.at].f); if h.len() > 0u64 { facts.push(h) } }
+    if facts.len() == 0u64 && s.lacks().len() > 0u64 { facts.push("${s.lacks()} is needed.") }
+    if s.owner is .None {
+        if s.help.len() > 0u64 { actions.push(vamptap.window.press("help", "Help")) }
+        actions.push(vamptap.window.press("defaults", "Restore Defaults", s.tabs.len() > 0u64))
+        if !s.waits { actions.push(vamptap.window.press("save", "Save", s.ready())) }
+        actions.push(vamptap.window.main("start", if s.busy { "Starting…" } else { "Start" }, s.ready()))
+    } else { actions.push(vamptap.window.main("start", "OK", s.ready())) }
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: move actions }
+}
+
+// ---------------------------------------------------------------------------
+// What is done
+// ---------------------------------------------------------------------------
+
+priv fn State.finish(mut s: State, here: vamptap.windows.Here, save: bool) -> Vec<vamptap.windows.Effect> {
+    if s.busy { return [] }
+    if !s.ready() {
+        // The first thing that is wrong is shown.
+        for t in 0u64..s.tabs.len() {
+            if s.tabs[t].form.first_fault(s.tabs[t].f) {
+                s.at = t
+                return if s.tabs[t].form.focus(form_id()) is .Some(id) { [.Focus { id }] } else { [] }
+            }
+        }
+        return []
+    }
+    s.trouble = ""
+    if s.owner is .Some(o) { return [ask(here, "extcap.words", "to: ${o.0} ${o.1}\n${s.said()}")] }
+    if !save { s.busy = true }
+    [ask(here, if save { "extcap.save" } else { "extcap.start" }, s.said())]
+}
+
+priv fn State.in_form(mut s: State, here: vamptap.windows.Here, move act: vamptap.form.Act) -> Vec<vamptap.windows.Effect> {
+    if s.at >= s.tabs.len() { return [] }
+    let room = vamptap.window.room(here, s.lines())
+    let at = s.at
+    let x = std.mem.replace(mut s.tabs[at], Leaf { f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new() })
+    x.form.sized(x.f, room.w, room.h)
+    x.form.hear(mut x.f, here.books, move act)
+    let wants = x.form.wanted()
+    let next = x.form.focus(form_id())
+    s.tabs[at] = move x
+    let out: Vec<vamptap.windows.Effect> = []
+    let changed = false
+    for w in move wants {
+        match move w {
+            .Changed { id } => {
+                s.trouble = ""
+                changed = true
+                if s.item(id) is .Some(x) {
+                    // Only the desk can look whether a path is there.
+                    let i = s.tabs[x.0].f.items[x.1].clone()
+                    let there = match i.control { .File { save } => !save, .Folder => true, _ => false }
+                    if there { out.push(ask(here, "extcap.path", "$id: ${i.value}")) }
+                }
+            }
+            .Choose { id, save, folder, name } => out.push(.Choose { verb: "form.$id", save, name, folder })
+            .Copy { text } => out.push(.Copy { text })
+            .Press { id } => if id.ends_with("/again") { out.push(ask(here, "extcap.reload", "item: ${id[0u64..id.len() - 6u64]}\n${s.said()}")) }
+            .Rows { id, .. } => { for k in 0u64..s.tables.len() { if s.tables[k].id == id { s.table = .Some(k); s.tables[k].fill(); out.push(.Focus { id: grid().child("rows") }) } } }
+            _ => {}
+        }
+    }
+    if next is .Some(id) { out.push(.Focus { id }) }
+    if changed { s.arrange() }
+    out
+}
+
+/// Leaves the page of a table: what is in it stands in the form.
+priv fn State.back(mut s: State) -> Vec<vamptap.windows.Effect> {
+    if s.table is .Some(k) {
+        if s.item(s.tables[k].id) is .Some(x) { s.tabs[x.0].f.items[x.1].value = s.tables[k].shown() }
+        s.table = .None
+        s.arrange()
+    }
+    [.Focus { id: form_id() }]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Form { act } => s.in_form(here, move act)
+        .Table { act } => if s.table is .Some(k) { let room = vamptap.window.room(here, 1u32); s.tables[k].hear(here, s.name, room, move act) } else { [] }
+        .Page { id } => {
+            if id == "back" { return s.back() }
+            s.at = std.num.parse_u64(id) ?? s.at
+            [.Focus { id: form_id() }]
+        }
+        .Foot { id } => match id {
+            "help" => [.Page { url: s.help.clone() }]
+            "defaults" => {
+                s.trouble = ""
+                for t in 0u64..s.tabs.len() {
+                    for k in 0u64..s.tabs[t].f.items.len() {
+                        // The name and whether to keep the values are not the program's.
+                        if s.tabs[t].f.items[k].id.starts_with("-") { s.tabs[t].f.items[k].value = s.tabs[t].f.items[k].first.clone() }
+                    }
+                }
+                for k in 0u64..s.tables.len() { s.tables[k].take(""); if s.item(s.tables[k].id) is .Some(x) { s.tabs[x.0].f.items[x.1].value = s.tables[k].shown() } }
+                s.arrange()
+                []
+            }
+            "save" => s.finish(here, true)
+            "done" => s.back()
+            "start" => s.finish(here, false)
+            _ => if s.table is .Some(k) { s.tables[k].press(here, s.name, id) } else { [] }
+        }
+        .Start => if s.table is .Some(_) { s.back() } else { s.finish(here, false) }
+        .Shut => if s.table is .Some(_) { s.back() } else { [.Close] }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => match body {
+            .Sheet { of } => if !s.known { return s.facts_came(of) }
+            .Form { of } => if part.to_u64() == s.tabs.len() + 1u64 {
+                let room = vamptap.window.room(here, s.lines())
+                let f = of.clone()
+                if part == 1u16 && s.owner is .None { f.items.push(mark_heading()); f.items.push(mark_item(s.mark)); f.items.push(keep_item(s.keep)) }
+                for i in 0u64..f.items.len() {
+                    if !(f.items[i].control is .Rows { .. }) { continue }
+                    for k in 0u64..s.tables.len() { if s.tables[k].id == f.items[i].id { s.tables[k].begin(f.items[i]); f.items[i].value = s.tables[k].shown(); f.items[i].first = f.items[i].value.clone() } }
+                }
+                let x = Leaf { f: move f, form: vamptap.form.State.new() }
+                x.form.sized(x.f, room.w, room.h)
+                s.tabs.push(move x)
+                s.arrange()
+                if part == 1u16 { return [.Focus { id: form_id() }] }
+            }
+            _ => {}
+        }
+        .Text { verb, text, .. } => {
+            if verb.starts_with("form.") {
+                let id = verb[5u64..verb.len()]
+                if s.item(id) is .Some(x) { s.tabs[x.0].form.set(mut s.tabs[x.0].f, id, text); return [ask(here, "extcap.path", "$id: $text")] }
+                return []
+            }
+            match verb {
+                "extcap.saved" | "capture.started" => { return [.Close] }
+                "extcap.values" => s.values_came(text)
+                "extcap.path" => {
+                    let p = text.split("\n")
+                    if s.item(p[0u64]) is .Some(x) { s.tabs[x.0].f.items[x.1].fault = if p.len() > 1u64 { p[1u64].clone() } else { "" }; s.arrange() }
+                }
+                "extcap.words" => {
+                    // ROW, and the options for it.
+                    let at = text.find(" ") ?? text.len()
+                    let row = std.num.parse_u64(text[0u64..at]) ?? 0u64
+                    for k in 0u64..s.tables.len() { s.tables[k].options_came(row, if at < text.len() { text[at + 1u64..text.len()].clone() } else { "" }) }
+                }
+                _ => {}
+            }
+        }
+        .Trouble { title, text, .. } => { s.busy = false; s.trouble = if title.len() > 0u64 { "$title: $text" } else { text.clone() } }
+        _ => {}
+    }
+    []
+}
+
+priv fn mark_heading() -> vamptap.data.Item { vamptap.data.Item { id: "h-keep", label: "These Options", help: "", control: .Heading, value: "", first: "", fault: "" } }
+priv fn mark_item(mark: str) -> vamptap.data.Item {
+    vamptap.data.Item { id: "bookmark", label: "Bookmark", help: "With a name these options are kept as an interface of their own.", control: .Line, value: mark.clone(), first: mark.clone(), fault: "", hint: "A name to keep them under" }
+}
+priv fn keep_item(on: bool) -> vamptap.data.Item {
+    vamptap.data.Item { id: "keep", label: "Save parameters on capture start", help: "Otherwise they are used once, and kept only by Save.", control: .Switch, value: if on { "TRUE" } else { "FALSE" }, first: "TRUE", fault: "" }
+}
+
+priv fn State.facts_came(mut s: State, of: vamptap.data.Sheet) -> Vec<vamptap.windows.Effect> {
+    for r in 0u64..of.len() {
+        let a = of.words(r, 1u64, true).clone()
+        let b = of.words(r, 2u64, true).clone()
+        match of.words(r, 0u64, true) {
+            "title" => { s.title = a }
+            "bookmark" => { s.mark = a }
+            "save" => { s.keep = a == "1" }
+            "help" => { s.help = a }
+            "enough" => s.enough.push(a)
+            "value" | "config" => {
+                let at = s.tables.len()
+                for k in 0u64..s.tables.len() { if s.tables[k].id == a { at = k } }
+                if at == s.tables.len() { s.tables.push(List.new(a)) }
+                if b.len() == 0u64 { s.tables[at].deep = true } else { s.tables[at].offer(b) }
+            }
+            _ => {}
+        }
+    }
+    s.known = true
+    if s.owner is .None { [.Title { title: "Interface Options", about: s.title.clone() }] } else { [] }
+}
+
+/// A list was loaded again: what was chosen stays chosen if it is still there.
+priv fn State.values_came(mut s: State, text: str) {
+    let lines = text.split("\n")
+    let .Some(x) = s.item(lines[0u64]) else { return }
+    if lines.len() < 2u64 { s.trouble = "The program told nothing for this list."; return }
+    let names: Vec<str> = []
+    let i = s.tabs[x.0].f.items[x.1].clone()
+    let there = i.value == vamptap.desk.OWN
+    let first = ""
+    for k in 1u64..lines.len() {
+        let p = lines[k].split("\t")
+        if p.len() < 2u64 { continue }
+        names.push("${p[0u64]}\t${p[1u64]}")
+        if p[0u64] == i.value { there = true }
+        if k == 1u64 || p.len() > 2u64 { first = p[0u64].clone() }
+    }
+    if i.control is .Choice { names: old } { if old.len() > 0u64 && old[old.len() - 1u64].starts_with(vamptap.desk.OWN) { names.push(old[old.len() - 1u64].clone()) } }
+    s.tabs[x.0].f.items[x.1].control = .Choice { names }
+    if !there { s.tabs[x.0].f.items[x.1].value = first }
+    s.arrange()
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }

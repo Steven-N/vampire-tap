@@ -1,0 +1,108 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark's ui/time_shift.c and ui/qt/time_shift_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Moves the time stamps of packets
+// ============================================================================
+//
+// What a verb needs stands in the value, `id: value` a line:
+//
+//     time-shift.all       by                              [-][[hh:]mm:]ss[.ddd]
+//     time-shift.set       packet, time                    [YYYY-MM-DD] hh:mm:ss[.ddd]
+//     time-shift.between   packet, time, packet2, time2    the clock is stretched between the two
+//     time-shift.undo
+//
+// Each answers with nothing, and with trouble if it was not done. This one changes nothing:
+//
+//     time-shift.look      by, packet, time, packet2, time2, as far as there are any
+//
+// It answers with lines of the same kind: `by`, `time`, `time2` have what is wrong with them; `at`, `at2` the time these packets
+// have now; `first`, `last` the first and the last packet that show; `shifted` is 1 if the times are not those of the file.
+
+/// What is wrong with a time, in Wireshark's words. `day`: it may begin with a date, and has no sign.
+@overflow(wrap)
+priv fn shift_fault(mut c: rt.Cx, text: str, day: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    if text.is_empty() { return "" }
+    let p = give_text(mut c, text)
+    // Six numbers and a long double.
+    let at = c.enter(48)?
+    let why = text_at(c, c.time_string_parse(p, if day { at } else { 0 }, if day { at + 4 } else { 0 }, if day { at + 8 } else { 0 }, at + 12, at + 16, at + 20, at + 32)?)
+    c.leave(at)
+    c.free(p)
+    why
+}
+
+/// The time a packet has now, as it can be typed: with the date, in local time.
+@overflow(wrap)
+priv fn shift_time(mut c: rt.Cx, n: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let fd = frame_at(mut c, n)?
+    if fd == 0 { return "" }
+    let at = c.enter(80)?
+    let dot = give_text(mut c, ".")
+    c.format_nstime_as_iso8601(at, 80, fd + ws.at_of.frame_data_abs_ts, dot, true, 9)?
+    c.free(dot)
+    let t = text_at(c, at)
+    c.leave(at)
+    t
+}
+
+@overflow(wrap)
+fn time_shift_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, _keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let asked = pairs_in(value)
+    let one = (std.num.parse_u64(value_in(asked, "packet")) ?? 0u64).to_u32()
+    let two = (std.num.parse_u64(value_in(asked, "packet2")) ?? 0u64).to_u32()
+    let state = state_of(c)
+    if verb == "time-shift.look" {
+        let first = frame_at(mut c, 1)?
+        let moved = first != 0 && (c.u64(first + ws.at_of.frame_data_shift_offset) != 0u64 || c.u32(first + ws.at_of.frame_data_shift_offset + ws.at_of.nstime_t_nsecs) != 0)
+        let t = "by: ${shift_fault(mut c, value_in(asked, "by"), false)?}\ntime: ${shift_fault(mut c, value_in(asked, "time"), true)?}\ntime2: ${shift_fault(mut c, value_in(asked, "time2"), true)?}\nat: ${shift_time(mut c, one)?}\nat2: ${shift_time(mut c, two)?}"
+        tell(mut c, out, .Text { win, verb: verb.clone(), text: "$t\nfirst: ${c.u32(CF + ws.at_of.capture_file_first_displayed)}\nlast: ${c.u32(CF + ws.at_of.capture_file_last_displayed)}\nshifted: ${if moved { "1" } else { "0" }}" })
+        return
+    }
+    let why = ""
+    if state == ws.at_of.FILE_CLOSED { why = "No capture is open." }
+    else if state == ws.at_of.FILE_READ_IN_PROGRESS { why = "Time shifting is not available while capturing packets." }
+    else {
+        let by = give_text(mut c, value_in(asked, "by"))
+        let t1 = give_text(mut c, value_in(asked, "time"))
+        let t2 = give_text(mut c, value_in(asked, "time2"))
+        match verb {
+            "time-shift.all" => { why = text_at(c, c.time_shift_all(CF, by)?) }
+            "time-shift.set" => { why = text_at(c, c.time_shift_settime(CF, one, t1)?) }
+            "time-shift.between" => {
+                // Wireshark divides by nothing here, and every packet gets a time out of nowhere.
+                if one != two && same_time(mut c, one, two)? { why = "Packets $one and $two have the same time, so there is nothing to stretch between them." }
+                else if one == two { why = "The second packet has to be another one." }
+                else { why = text_at(c, c.time_shift_adjtime(CF, one, t1, two, t2)?) }
+            }
+            "time-shift.undo" => { why = text_at(c, c.time_shift_undo(CF)?) }
+            _ => return
+        }
+        c.free(by)
+        c.free(t1)
+        c.free(t2)
+    }
+    if !why.is_empty() { tell(mut c, out, .Trouble { win, title: "", text: why }); return }
+    list_anew(mut c, mut s, out)?
+    tell(mut c, out, .Text { win, verb: verb.clone(), text: "" })
+}
+
+/// Whether the file has the same time for both.
+@overflow(wrap)
+priv fn same_time(mut c: rt.Cx, one: u32, two: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let a = frame_at(mut c, one)?
+    let b = frame_at(mut c, two)?
+    if a == 0 || b == 0 { return false }
+    let at = c.enter(ws.at_of.size_nstime_t * 2)?
+    let to = at + ws.at_of.size_nstime_t
+    c.nstime_delta(at, a + ws.at_of.frame_data_abs_ts, a + ws.at_of.frame_data_shift_offset)?
+    c.nstime_delta(to, b + ws.at_of.frame_data_abs_ts, b + ws.at_of.frame_data_shift_offset)?
+    let same = c.nstime_cmp(at, to)? == 0
+    c.leave(at)
+    same
+}

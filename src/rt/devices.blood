@@ -1,0 +1,314 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// sys/ioctl.h, sys/sysctl.h, ifaddrs.h, net/if.h: devices, settings and network interfaces
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// ioctl
+// ---------------------------------------------------------------------------
+//
+// The number of a request says how many bytes there are at the address, and whether they are read or
+// written. The system wants 8 bytes for an address inside them where C has 4, so the few requests
+// that have one are known here by group and number, whatever length C gave them.
+
+priv const BIOCSETF: u32 = 0x80104267
+priv const BIOCSETFNR: u32 = 0x8010427e
+priv const BIOCGDLTLIST: u32 = 0xc00c4279
+priv const BIOCSRTIMEOUT: u32 = 0x8010426d
+priv const BIOCSRTIMEOUT32: u32 = 0x8008426d
+priv const BIOCGRTIMEOUT: u32 = 0x4010426e
+priv const SIOCGIFCONF: u32 = 0xc00c6924
+priv const SIOCGIFMEDIA: u32 = 0xc02c6938
+
+/// Per-fd BPF read timeouts (`BIOCSRTIMEOUT`) in milliseconds; 0 means none.
+priv const BPF_WAITS: u32 = 0x5e8c
+priv const BPF_WAITS_ROOM: i32 = 4096
+
+@overflow(wrap) priv fn timeval_ms(sec: i64, usec: i32) -> u32 {
+    let s = std.num.min(std.num.max(sec, 0i64), 2000000i64)
+    let u = std.num.max(usec.to_i64(), 0i64)
+    std.num.min(s * 1000 + (u + 999) / 1000, 2000000000i64).to_u32()
+}
+
+@overflow(wrap) priv fn set_bpf_wait(mut c: Cx, fd: i32, ms: u32) {
+    if fd < 0 || fd >= BPF_WAITS_ROOM { return }
+    if c.u32(BPF_WAITS) == 0 {
+        if ms == 0 { return }
+        c.set_u32(BPF_WAITS, c.calloc(BPF_WAITS_ROOM.to_u32(), 4))
+    }
+    let list = c.u32(BPF_WAITS)
+    if list != 0 { c.set_u32(list + fd.to_u32() * 4, ms) }
+}
+
+/// Active BPF read timeout in milliseconds for `fd`, or -1 if none.
+/// Only queries the kernel (`BIOCGRTIMEOUT`) for fds where `BIOCSRTIMEOUT` previously succeeded,
+/// so normal files/pipes/sockets pay zero syscall overhead and closed/reused fds never inherit a
+/// stale timeout.
+@overflow(wrap) priv fn bpf_wait_of(mut c: Cx, fd: i32) -> i32 needs { Os } {
+    let list = c.u32(BPF_WAITS)
+    if list == 0 || fd < 0 || fd >= BPF_WAITS_ROOM { return -1 }
+    let ms = c.u32(list + fd.to_u32() * 4)
+    if ms == 0 { return -1 }
+    let tv = [0u8; 16]
+    let none = [0u8]
+    if Os.ioctl(fd, BIOCGRTIMEOUT, mut tv[0..16], 0, mut none[0..0]) < 0 {
+        c.set_u32(list + fd.to_u32() * 4, 0)
+        return -1
+    }
+    let live = timeval_ms(tv[0..16].load_i64_le(0), tv[0..16].load_i32_le(8))
+    c.set_u32(list + fd.to_u32() * 4, live)
+    if live == 0 { -1 } else { live.to_i32() }
+}
+
+@overflow(wrap) pub fn Cx.ioctl(mut c: Cx, fd: i32, what: u32, va: u32) -> i32 needs { Os } {
+    let p = c.u32(va)
+    if std.os.linux() {
+        // Translate macOS SIOCGIFFLAGS / SIOCGIFADDR / SIOCGIFNETMASK for translated C callers
+        // (such as libpcap's pcap_lookupnet) onto Linux 40-byte struct ifreq ioctls.
+        if what == 0xc0206911u32 || what == 0xc0206921u32 || what == 0xc0206925u32 {
+            return linux_ifreq_ioctl(mut c, fd, what, p)
+        }
+    }
+    match what & 0xffff {
+        // `struct bpf_program`: how many instructions of 8 bytes, and where.
+        0x4267 => { return pointed(mut c, fd, BIOCSETF, p, (4, c.u32(p).to_u64() * 8, 8), 8) }
+        0x427e => { return pointed(mut c, fd, BIOCSETFNR, p, (4, c.u32(p).to_u64() * 8, 8), 8) }
+        // `struct bpf_dltlist`: how many numbers there is room for, and where.
+        0x4279 => { return pointed(mut c, fd, BIOCGDLTLIST, p, (4, c.u32(p).to_u64() * 4, 4), 8) }
+        // `struct ifconf`: how many bytes there is room for, and where.
+        0x6924 => { return pointed(mut c, fd, SIOCGIFCONF, p, (4, c.u32(p).to_u64(), 4), 8) }
+        // `struct ifmediareq`: the last two of its members are the same.
+        0x6938 => { return pointed(mut c, fd, SIOCGIFMEDIA, p, (36, c.u32(p + 32).to_u64() * 4, 36), 40) }
+        _ => {}
+    }
+    let n = (what >> 16) & 0x1fff
+    if n > 128 || (n != 0 && !writable(mut c, p, n)) { c.set_errno(if n > 128 { ENOTTY } else { EFAULT }); return -1 }
+    let from = if n == 0 { 0u64 } else { p.to_u64() }
+    let none = [0u8]
+    let r = Os.ioctl(fd, what, mut c.m[from..from + n.to_u64()], 0, mut none[0..0])
+    if r >= 0 && (what == BIOCSRTIMEOUT || what == BIOCSRTIMEOUT32) {
+        let ms = if what == BIOCSRTIMEOUT { timeval_ms(c.i64(p), c.i32(p + 8)) } else { timeval_ms(c.i32(p).to_i64(), c.i32(p + 4)) }
+        set_bpf_wait(mut c, fd, ms)
+    }
+    answer(mut c, r)
+}
+/// A request whose value of `size` bytes at `p` has one address in it. `part` says where the address is,
+/// how many bytes it leads to, and where the system wants it.
+@overflow(wrap) priv fn pointed(mut c: Cx, fd: i32, what: u32, p: u32, part: (u32, u64, u64), size: u32) -> i32 needs { Os } {
+    if !writable(mut c, p, size) { c.set_errno(EFAULT); return -1 }
+    let to = c.u32(p + part.0)
+    let long = if to == 0 { 0u64 } else { part.1 }
+    // More than any of these requests may have.
+    if long > 65536 { c.set_errno(EINVAL); return -1 }
+    let n = long.to_u32()
+    if n != 0 && !readable(mut c, to, n) { c.set_errno(EFAULT); return -1 }
+    let value = Vec.filled<u8>(((what >> 16) & 0x1fff).to_u64(), 0)
+    for i in 0u32..part.0 { value[i.to_u64()] = c.u8(p + i) }
+    let more: Vec<u8> = []
+    more.push_bytes(c.m[to.to_u64()..to.to_u64() + n.to_u64()])
+    let r = Os.ioctl(fd, what, mut value[0..value.len()], part.2, mut more[0..n.to_u64()])
+    if r >= 0 && (what >> 30) == 3 {
+        put_bytes(mut c, p, value[0..part.0.to_u64()])
+        if n != 0 { put_bytes(mut c, to, more) }
+    }
+    answer(mut c, r)
+}
+
+/// Translates macOS `SIOCGIFFLAGS`, `SIOCGIFADDR`, and `SIOCGIFNETMASK` on a 32-byte macOS
+/// `struct ifreq` in `Cx` memory onto Linux's 40-byte `struct ifreq` ioctls.
+@overflow(wrap) priv fn linux_ifreq_ioctl(mut c: Cx, fd: i32, mac_what: u32, p: u32) -> i32 needs { Os } {
+    if !writable(mut c, p, 32u32) { c.set_errno(EFAULT); return -1 }
+    let req = [0u8; 40]
+    for i in 0u64..16u64 { req[i] = c.u8(p + i.to_u32()) }
+    req[15] = 0u8
+    let linux_what = if mac_what == 0xc0206911u32 { 0x8913u32 } else if mac_what == 0xc0206921u32 { 0x8915u32 } else { 0x891bu32 }
+    let none = [0u8]
+    let r = Os.ioctl(fd, linux_what, mut req[0..40], 0u64, mut none[0..0])
+    if r < 0 { return answer(mut c, r) }
+    if mac_what == 0xc0206911u32 {
+        let flags = req[0..40].load_u16_le(16u64).to_u32()
+        let mac_flags = (flags & 0x3ffu32) | if (flags & 0x1000u32) != 0u32 { 0x8000u32 } else { 0u32 }
+        c.set_u16(p + 16u32, mac_flags.to_u16())
+    } else {
+        // Linux sockaddr_in at req[16..32]: [family_lo, family_hi, port_hi, port_lo, addr0..3, ...]
+        // macOS sockaddr_in at p+16..p+32: [len=16, family, port_hi, port_lo, addr0..3, ...]
+        let fam = req[0..40].load_u16_le(16u64)
+        c.set_u8(p + 16u32, 16u8)
+        c.set_u8(p + 17u32, if fam == 10u16 { 30u8 } else { fam.to_u8() })
+        for i in 2u32..16u32 { c.set_u8(p + 16u32 + i, req[16u64 + i.to_u64()]) }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// sysctl
+// ---------------------------------------------------------------------------
+
+/// `sysctlnametomib` answers with this number and where the name is: only `sysctl` looks at it.
+priv const NAMED: i32 = 0x5359
+/// The settings that programs ask for by their numbers.
+priv const NUMBERED: [(i32, i32, str); 11] = [
+    (1, 1, "kern.ostype"), (1, 2, "kern.osrelease"), (1, 4, "kern.version"), (1, 7, "kern.maxfiles"), (1, 8, "kern.argmax"), (1, 10, "kern.hostname"),
+    (6, 1, "hw.machine"), (6, 2, "hw.model"), (6, 3, "hw.ncpu"), (6, 5, "hw.physmem"), (6, 24, "hw.memsize")
+]
+
+@overflow(wrap) pub fn Cx.sysctlnametomib(mut c: Cx, name: u32, to: u32, len: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    let r = setting_of(str_at(c, name), mut v)
+    if r != 0 { c.set_errno(r); return -1 }
+    if c.u32(len) < 2 { c.set_errno(ENOMEM); return -1 }
+    c.set_i32(to, NAMED)
+    c.set_u32(to + 4, c.strdup(name))
+    c.set_u32(len, 2)
+    0
+}
+/// `kern.proc.pid` and `kern.procargs2`. Of the first, only what our `kinfo_proc` (48 bytes) has: when the
+/// process started, the start of its name, whose it is, and which process started it.
+@overflow(wrap) priv fn process_setting(mut c: Cx, what: i32, pid: i32, old: u32, len: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    if old == 0 {
+        // The size of the words is only known when they are there; this is the most.
+        c.set_u32(len, if what == 6 { 48 } else { 1048576 })
+        return 0
+    }
+    let room = c.u32(len)
+    let r = Os.process_info(what, pid, 0, if what == 6 { 648 } else { room }, mut v)
+    if r < 0 { c.set_errno(EINVAL); return -1 }
+    if what == 6 {
+        if v.len() < 648 { c.set_u32(len, 0); return 0 }
+        if room < 48 { c.set_errno(ENOMEM); return -1 }
+        let short = Vec.filled<u8>(48, 0)
+        for (to, from, n) in [(0u64, 0u64, 12u64), (20, 243, 17), (40, 392, 4), (44, 560, 4)] { for i in 0u64..n { short[to + i] = v[from + i] } }
+        v = short
+    }
+    put_bytes(mut c, old, v)
+    c.set_u32(len, v.len().to_u32())
+    0
+}
+@overflow(wrap) pub fn Cx.sysctl(mut c: Cx, mib: u32, n: u32, old: u32, len: u32, new: u32, new_len: u32) -> i32 needs { Os } {
+    if n == 4 && c.i32(mib) == 1 && c.i32(mib + 4) == 14 && c.i32(mib + 8) == 1 { return process_setting(mut c, 6, c.i32(mib + 12), old, len) }
+    if n == 3 && c.i32(mib) == 1 && c.i32(mib + 4) == 49 { return process_setting(mut c, 7, c.i32(mib + 8), old, len) }
+    if n == 2 {
+        if c.i32(mib) == NAMED { return c.sysctlbyname(c.u32(mib + 4), old, len, new, new_len) }
+        for (a, b, name) in NUMBERED { if a == c.i32(mib) && b == c.i32(mib + 4) { return give_setting(mut c, name, old, len, new) } }
+    }
+    c.set_errno(ENOENT)
+    -1
+}
+pub fn Cx.sysctlbyname(mut c: Cx, name: u32, old: u32, len: u32, new: u32, new_len: u32) -> i32 needs { Os } { give_setting(mut c, str_at(c, name), old, len, new) }
+
+@overflow(wrap) priv fn give_setting(mut c: Cx, name: str, old: u32, len: u32, new: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    let r = setting_of(name, mut v)
+    if r == 0 && new != 0 { r = EPERM }
+    if r != 0 { c.set_errno(r); return -1 }
+    let n = v.len().to_u32()
+    if old == 0 { if len != 0 { c.set_u32(len, n) }; return 0 }
+    let room = if len == 0 { 0u32 } else { c.u32(len) }
+    if room < n { c.set_errno(ENOMEM); return -1 }
+    put_bytes(mut c, old, v)
+    c.set_u32(len, n)
+    0
+}
+/// A setting, or an error code. Linux has the two that are printed in files of its own.
+priv fn setting_of(name: str, mut into: Vec<u8>) -> i32 needs { Os } {
+    let r = Os.setting(std.bytes.of_str("$name\0"), mut into)
+    if r == 0 { return 0 }
+    if name == "machdep.cpu.brand_string" {
+        for line in std.text.from_utf8_lossy(read_all(std.bytes.of_str("/proc/cpuinfo"), 100000)).split("\n") {
+            if !line.starts_with("model name") { continue }
+            let at = line.find(": ") ?? continue
+            into.clear()
+            into.push_bytes(std.bytes.of_str(line)[at + 2..line.len()])
+            into.push(0)
+            return 0
+        }
+    } else if name == "hw.memsize" {
+        for word in std.text.from_utf8_lossy(read_all(std.bytes.of_str("/proc/meminfo"), 10000)).split_whitespace() {
+            // "MemTotal: 16316412 kB" is the first line.
+            let v = (std.text.parse_u64(word) ?? continue) * 1024
+            into.clear()
+            for i in 0u64..8 { into.push(((v >> (i * 8)) & 255).to_u8()) }
+            return 0
+        }
+    }
+    0i32 - r
+}
+
+// ---------------------------------------------------------------------------
+// Network interfaces
+// ---------------------------------------------------------------------------
+
+/// The list is one piece of memory: for each `struct ifaddrs` (28 bytes) come its name, its addresses
+/// and its counters.
+@overflow(wrap) pub fn Cx.getifaddrs(mut c: Cx, to: u32) -> i32 needs { Os } {
+    let all: Vec<Interface> = []
+    let r = Os.interfaces(mut all)
+    if r != 0 { return answer(mut c, r) }
+    let list = c.malloc(interfaces_size(all))
+    if list == 0 && all.len() != 0 { return -1 }
+    c.set_u32(to, if all.len() == 0 { 0u32 } else { list })
+    put_interfaces(mut c, all, list)
+    0
+}
+@overflow(wrap) priv fn part_size(b: [u8]) -> u32 { if b.len() == 0 { 0 } else { (std.num.max(b.len(), 32u64).to_u32() + 3) & 0xfffffffc } }
+@overflow(wrap) priv fn interfaces_size(all: Vec<Interface>) -> u32 {
+    let n: u32 = 0
+    for a in all { n = n + 28 + part_size(a.name) + part_size(a.address) + part_size(a.mask) + part_size(a.other) + part_size(a.data) }
+    n
+}
+@overflow(wrap) priv fn put_interfaces(mut c: Cx, all: Vec<Interface>, list: u32) {
+    let p = list
+    let i: u64 = 0
+    while i < all.len() {
+        let at = p + 28
+        c.set_u32(p + 8, all[i].flags)
+        c.set_u32(p + 4, put_part(mut c, mut at, all[i].name))
+        c.set_u32(p + 12, put_part(mut c, mut at, all[i].address))
+        c.set_u32(p + 16, put_part(mut c, mut at, all[i].mask))
+        c.set_u32(p + 20, put_part(mut c, mut at, all[i].other))
+        c.set_u32(p + 24, put_part(mut c, mut at, all[i].data))
+        i = i + 1
+        c.set_u32(p, if i == all.len() { 0u32 } else { at })
+        p = at
+    }
+}
+/// Puts one piece with zeros after it, and says where: nowhere, if there is nothing.
+@overflow(wrap) priv fn put_part(mut c: Cx, mut at: u32, b: [u8]) -> u32 {
+    let n = part_size(b)
+    if n == 0 { return 0 }
+    let p = at
+    fill(mut c, p, 0, n)
+    put_bytes(mut c, p, b)
+    at = p + n
+    p
+}
+pub fn Cx.freeifaddrs(mut c: Cx, p: u32) { c.free(p) }
+
+/// The number of an interface, or 0. Each has one address that is of the card itself, with the number in it.
+pub fn Cx.if_nametoindex(mut c: Cx, name: u32) -> u32 needs { Os } {
+    let all: Vec<Interface> = []
+    let _ = Os.interfaces(mut all)
+    for a in all { if a.address.len() > 3 && a.address[1] == 18 && a.name == std.bytes.of_str(str_at(c, name)) { return card_number(a.address) } }
+    c.set_errno(ENXIO)
+    0
+}
+/// Its name, in the 16 bytes at `to`.
+pub fn Cx.if_indextoname(mut c: Cx, number: u32, to: u32) -> u32 needs { Os } {
+    let all: Vec<Interface> = []
+    let _ = Os.interfaces(mut all)
+    for a in all {
+        if a.address.len() > 3 && a.address[1] == 18 && card_number(a.address) == number && a.name.len() < 16 {
+            put_bytes(mut c, to, a.name)
+            c.set_u8(to + a.name.len().to_u32(), 0)
+            return to
+        }
+    }
+    c.set_errno(ENXIO)
+    0
+}
+priv fn card_number(a: [u8]) -> u32 { a[2].to_u32() | (a[3].to_u32() << 8) }

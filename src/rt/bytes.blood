@@ -1,0 +1,231 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Moving, filling and comparing pieces of the memory: string.h's mem functions
+// ============================================================================
+
+/// Whether `n` bytes at `p` lie below the end of the heap, before the system gets them. If not, the machine notes a fault.
+@overflow(wrap) priv fn readable(mut c: Cx, p: u32, n: u32) -> bool {
+    if p.to_u64() + n.to_u64() <= c.brk { return true }
+    c.fault = true
+    false
+}
+@overflow(wrap) priv fn writable(mut c: Cx, p: u32, n: u32) -> bool {
+    if p >= RT_LO && p.to_u64() + n.to_u64() <= c.brk { return true }
+    c.fault = true
+    false
+}
+
+/// Whether `n` bytes at `p` stay below the last address.
+@inline @overflow(wrap) priv fn fits(p: u32, n: u32) -> bool { p.to_u64() + n.to_u64() <= MEMORY }
+
+/// Sets `n` bytes (`1 <= n <= 128`) in a single already-sliced memory view.
+@inline @overflow(wrap) priv fn fill_in(mut m: [u8], p: u32, v: u8, n: u32) {
+    let end = p + n
+    if n >= 16u32 {
+        let q = std.simd.u8x16.splat(v)
+        std.simd.u8x16.store(q, mut m, p.to_u64())
+        std.simd.u8x16.store(q, mut m, (end - 16u32).to_u64())
+        if n > 32u32 {
+            std.simd.u8x16.store(q, mut m, (p + 16u32).to_u64())
+            std.simd.u8x16.store(q, mut m, (end - 32u32).to_u64())
+            if n > 64u32 {
+                std.simd.u8x16.store(q, mut m, (p + 32u32).to_u64())
+                std.simd.u8x16.store(q, mut m, (p + 48u32).to_u64())
+                std.simd.u8x16.store(q, mut m, (end - 48u32).to_u64())
+                std.simd.u8x16.store(q, mut m, (end - 64u32).to_u64())
+            }
+        }
+        return
+    }
+    let w = v.to_u64() * 0x0101010101010101u64
+    if n >= 8u32 {
+        std.bytes.store_u64_le_slice(mut m, p.to_u64(), w)
+        std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), w)
+        return
+    }
+    if n >= 4u32 {
+        std.bytes.store_u32_le_slice(mut m, p.to_u64(), w.to_u32())
+        std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), w.to_u32())
+        return
+    }
+    m[p.to_u64()] = v
+    m[(p + (n >> 1u32)).to_u64()] = v
+    m[(end - 1u32).to_u64()] = v
+}
+
+/// Sets `n` bytes. Up to 128 with SIMD/whole words under one slice; longer via `std.slice.fill` (`_memset`).
+@inline @overflow(wrap) priv fn fill(mut c: Cx, p: u32, v: u8, n: u32) {
+    if n == 0u32 { return }
+    if n > 128u32 { fill_long(mut c, p, v, n); return }
+    let m = c.m.slice_mut(0u64, MEMORY)
+    fill_in(mut m, p, v, n)
+}
+@overflow(wrap) priv fn fill_long(mut c: Cx, p: u32, v: u8, n: u32) {
+    if !fits(p, n) { return }
+    let s = c.m.slice_mut(p.to_u64(), p.to_u64() + n.to_u64())
+    std.slice.fill(mut s, v)
+}
+
+/// Moves `n` bytes; the two places may overlap: up to 64 bytes, all is read before anything is written.
+@inline @overflow(wrap) priv fn copy(mut c: Cx, to: u32, from: u32, n: u32) {
+    if n == 0u32 { return }
+    if n > 64u32 { copy_long(mut c, to, from, n); return }
+    let m = c.m.slice_mut(0u64, MEMORY)
+    let end = to + n
+    let last = from + n
+    if n > 32u32 {
+        let a = std.simd.u8x16.load(m, from.to_u64())
+        let b = std.simd.u8x16.load(m, (from + 16u32).to_u64())
+        let d = std.simd.u8x16.load(m, (last - 32u32).to_u64())
+        let e = std.simd.u8x16.load(m, (last - 16u32).to_u64())
+        std.simd.u8x16.store(a, mut m, to.to_u64())
+        std.simd.u8x16.store(b, mut m, (to + 16u32).to_u64())
+        std.simd.u8x16.store(d, mut m, (end - 32u32).to_u64())
+        std.simd.u8x16.store(e, mut m, (end - 16u32).to_u64())
+        return
+    }
+    if n >= 16u32 {
+        let a = std.simd.u8x16.load(m, from.to_u64())
+        let b = std.simd.u8x16.load(m, (last - 16u32).to_u64())
+        std.simd.u8x16.store(a, mut m, to.to_u64())
+        std.simd.u8x16.store(b, mut m, (end - 16u32).to_u64())
+        return
+    }
+    if n >= 8u32 {
+        let (a, b) = (m.load_u64_le(from.to_u64()), m.load_u64_le((last - 8u32).to_u64()))
+        std.bytes.store_u64_le_slice(mut m, to.to_u64(), a)
+        std.bytes.store_u64_le_slice(mut m, (end - 8u32).to_u64(), b)
+        return
+    }
+    if n >= 4u32 {
+        let (a, b) = (m.load_u32_le(from.to_u64()), m.load_u32_le((last - 4u32).to_u64()))
+        std.bytes.store_u32_le_slice(mut m, to.to_u64(), a)
+        std.bytes.store_u32_le_slice(mut m, (end - 4u32).to_u64(), b)
+        return
+    }
+    let (a, b, d) = (m[from.to_u64()], m[(from + (n >> 1u32)).to_u64()], m[(last - 1u32).to_u64()])
+    m[to.to_u64()] = a
+    m[(to + (n >> 1u32)).to_u64()] = b
+    m[(end - 1u32).to_u64()] = d
+}
+@overflow(wrap) priv fn copy_long(mut c: Cx, to: u32, from: u32, n: u32) {
+    if !fits(to, n) || !fits(from, n) { return }
+    c.m.copy_within(to.to_u64(), from.to_u64(), n.to_u64())
+}
+
+/// Copies bytes from outside into the memory.
+@overflow(wrap) priv fn put_bytes(mut c: Cx, to: u32, b: [u8]) {
+    if b.len() > 0xffffffffu64 || !fits(to, b.len().to_u32()) { return }
+    c.m.copy_from_slice(to.to_u64(), b, 0u64, b.len())
+}
+
+/// Copies bytes from outside to new memory, with a zero after them.
+@overflow(wrap) priv fn new_text(mut c: Cx, b: [u8]) -> u32 {
+    if b.len() > 0x7fffffffu64 { return 0u32 }
+    let p = c.malloc(b.len().to_u32() + 1u32)
+    if p == 0u32 { return 0u32 }
+    put_bytes(mut c, p, b)
+    c.set_u8(p + b.len().to_u32(), 0u8)
+    p
+}
+
+@inline pub fn Cx.memcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
+@inline pub fn Cx.memmove(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to }
+@inline pub fn Cx.memset(mut c: Cx, p: u32, v: i32, n: u32) -> u32 { fill(mut c, p, v.to_u8(), n); p }
+@inline pub fn Cx.mempcpy(mut c: Cx, to: u32, from: u32, n: u32) -> u32 { copy(mut c, to, from, n); to.wrapping_add(n) }
+
+/// Where two pieces first differ: the difference of those bytes, or 0. macOS gives that difference.
+@inline @overflow(wrap) priv fn compare(c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    if n == 0u32 { return 0i32 }
+    if n > 16u32 { return compare_long(c, a, b, n) }
+    let m = c.all()
+    if n >= 8u32 {
+        let (v, w) = (m.load_u64_le(a.to_u64()), m.load_u64_le(b.to_u64()))
+        if v != w { return apart(v, w) }
+        return apart(m.load_u64_le((a + n - 8u32).to_u64()), m.load_u64_le((b + n - 8u32).to_u64()))
+    }
+    if n >= 4u32 {
+        let (v, w) = (m.load_u32_le(a.to_u64()), m.load_u32_le(b.to_u64()))
+        if v != w { return apart(v.to_u64(), w.to_u64()) }
+        return apart(m.load_u32_le((a + n - 4u32).to_u64()).to_u64(), m.load_u32_le((b + n - 4u32).to_u64()).to_u64())
+    }
+    let i = 0u32
+    while i < n {
+        let d = m[(a + i).to_u64()].to_i32() - m[(b + i).to_u64()].to_i32()
+        if d != 0i32 { return d }
+        i = i + 1u32
+    }
+    0i32
+}
+/// The difference of the lowest bytes that differ in two words, or 0.
+@inline @overflow(wrap) priv fn apart(v: u64, w: u64) -> i32 {
+    if v == w { return 0i32 }
+    let k = (v ^ w).trailing_zeros() & 56u64
+    ((v >> k) & 255u64).to_i32() - ((w >> k) & 255u64).to_i32()
+}
+@overflow(wrap) priv fn compare_long(c: Cx, a: u32, b: u32, n: u32) -> i32 {
+    if !fits(a, n) || !fits(b, n) { return 0i32 }
+    let m = c.all()
+    let last = n - 8u32
+    let i = 0u32
+    while i < last {
+        let (v, w) = (m.load_u64_le((a + i).to_u64()), m.load_u64_le((b + i).to_u64()))
+        if v != w { return apart(v, w) }
+        i = i + 8u32
+        if i == 64u32 && n > 128u32 {
+            let same = std.bytes.common_prefix_len(m[(a + i).to_u64()..a.to_u64() + n.to_u64()], m[(b + i).to_u64()..b.to_u64() + n.to_u64()]).to_u32()
+            if same >= n - i { return 0i32 }
+            return m[(a + i + same).to_u64()].to_i32() - m[(b + i + same).to_u64()].to_i32()
+        }
+    }
+    apart(m.load_u64_le((a + last).to_u64()), m.load_u64_le((b + last).to_u64()))
+}
+
+@inline pub fn Cx.memcmp(mut c: Cx, a: u32, b: u32, n: u32) -> i32 { compare(c, a, b, n) }
+
+/// C stops at the first hit, so a length past the end of the memory is no fault here.
+@overflow(wrap)
+pub fn Cx.memchr(mut c: Cx, p: u32, v: i32, n: u32) -> u32 {
+    let len = c.m.len()
+    let from = p.to_u64()
+    if n == 0u32 || from >= len { return 0u32 }
+    let to = std.num.min(from + n.to_u64(), len)
+    let at = std.bytes.find_byte(c.m, from, to, v.to_u8())
+    if at < to { at.to_u32() } else { 0u32 }
+}
+
+@overflow(wrap)
+pub fn Cx.memrchr(mut c: Cx, p: u32, v: i32, n: u32) -> u32 {
+    if n == 0u32 || !readable(mut c, p, n) { return 0u32 }
+    if std.bytes.rfind_byte(c.m[p.to_u64()..p.to_u64() + n.to_u64()], v.to_u8()) is .Some(at) { p + at.to_u32() } else { 0u32 }
+}
+
+@overflow(wrap)
+pub fn Cx.memmem(mut c: Cx, p: u32, n: u32, what: u32, m: u32) -> u32 {
+    // macOS finds nothing when looking for nothing.
+    if m == 0u32 || n < m || !readable(mut c, p, n) || !readable(mut c, what, m) { return 0u32 }
+    let to = p.to_u64() + n.to_u64()
+    let at = std.bytes.find(c.m, p.to_u64(), to, c.m[what.to_u64()..what.to_u64() + m.to_u64()])
+    if at < to { at.to_u32() } else { 0u32 }
+}
+
+@overflow(wrap)
+pub fn Cx.memccpy(mut c: Cx, to: u32, from: u32, v: i32, n: u32) -> u32 {
+    let at = c.memchr(from, v, n)
+    if at == 0u32 { copy(mut c, to, from, n); return 0u32 }
+    let len = at - from + 1u32
+    copy(mut c, to, from, len)
+    to + len
+}
+
+pub fn Cx.explicit_bzero(mut c: Cx, p: u32, n: u32) { fill(mut c, p, 0u8, n) }
+
+@overflow(wrap)
+pub fn Cx.memset_s(mut c: Cx, p: u32, max: u32, v: i32, n: u32) -> i32 {
+    fill(mut c, p, v.to_u8(), std.num.min(max, n))
+    if n > max { 84i32 } else { 0i32 }
+}

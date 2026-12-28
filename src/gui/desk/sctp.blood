@@ -1,0 +1,246 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// SCTP associations and their chunks. What sctp_graphs.blood draws is counted by the same C, so the two files share its one tap.
+//
+// From ui/tap-sctp-analysis.c and, for what is shown of it, ui/qt/sctp_all_assocs_dialog.cpp, sctp_assoc_analyse_dialog.cpp and
+//   sctp_chunk_statistics_dialog.cpp, Copyright 2010-2013 Irene Ruengeler.
+// Screen: src/gui/screen/sctp.blood. Ledger: D-ANA-29, D-TEL-141 to 159.
+
+namespace vamptap.desk
+
+// ============================================================================
+// `sctp,assocs`
+// ============================================================================
+//
+// The one part is the table of the associations. Its note is `one` if the library does not tell them apart: with the setting
+// `association_index` off, as it is at first, all packets count as the association 65535. The key of a row is the number of the association + 1, its packet the first one.
+//
+//     filter               keys: associations; the filter that shows them
+//     find FRAME           answers the key of the association of a packet, or nothing
+//     one, all             one key: what is known of an association, as lines with tabs between:
+//                              checksum TYPE
+//                              row TITLE END1 END2
+//                              addresses END FROM ADDRESS…
+//                              type NUMBER 0|1 NAME       a kind of chunk in the reader's order, and whether it is on show
+//                              count NUMBER ALL END1 END2 for the kinds that occur
+//                          `all` gives the kinds as they are without the reader's table of them
+//     apart                turns that setting on; the packets go through again
+//     keep LINES           `NUMBER 0|1 NAME`, a line each: writes that table, Wireshark's file `statistics_chunk_types`
+
+/// The bits that stand together in one byte of the structure.
+const HAS_INIT: u8 = 1
+const HAS_INIT_ACK: u8 = 2
+const CHUNK_KINDS: u32 = 256
+
+// `tap_listener_t` of epan/tap.c.
+const LISTENER: u32 = 44
+const LISTENER_DATA: u32 = 24
+const LISTENER_PACKET: u32 = 32
+
+/// C has one tap for all windows. A field that only GTK used points to two numbers of ours: how many windows there are,
+/// and C's function for one packet.
+fn sctp_watch(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    let info = c.sctp_stat_get_info()?
+    r.data = info
+    let at = info + ws.at_of.sctp_allassocs_info_t_children
+    if c.u32(at) == 0 { c.set_u32(at, c.g_malloc0(8)?) }
+    let own = c.u32(at)
+    c.set_u32(own, c.u32(own) + 1)
+    if !c.bool(info + ws.at_of.sctp_allassocs_info_t_is_registered) { sctp_listen(mut c, info, own)? }
+    r.heed = .Packets
+}
+fn sctp_leave(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    let own = c.u32(r.data + ws.at_of.sctp_allassocs_info_t_children)
+    if own != 0 && c.u32(own) > 0 { c.set_u32(own, c.u32(own) - 1) }
+    if own == 0 || c.u32(own) == 0 { c.remove_tap_listener_sctp_stat()? }
+}
+/// C's function for one packet reads behind the end of a chunk that was cut off, and what it throws then would end the
+/// count of all the others. So ours is put in its place: it calls C's and forgets what that throws. C keeps its listener
+/// to itself; it is the block of memory that is handed out next, and it is looked at before anything is changed in it.
+fn sctp_listen(mut c: rt.Cx, info: u32, own: u32) needs { rt.World } fails { rt.Thrown } {
+    let next = c.g_malloc0(LISTENER)?
+    c.g_free(next)?
+    c.register_tap_listener_sctp_stat()?
+    if c.u32(next + LISTENER_DATA) != info || c.u32(next + LISTENER_PACKET) == 0 { return }
+    c.set_u32(own + 4, c.u32(next + LISTENER_PACKET))
+    c.set_u32(next + LISTENER_PACKET, ws.f.cb_sctp_packet)
+}
+pub fn rt.Cx.cb_sctp_packet(mut c: rt.Cx, info: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let k = c.mark()
+    let packet = c.u32(c.u32(info + ws.at_of.sctp_allassocs_info_t_children) + 4)
+    try { c.call(packet, [info.to_u64(), pinfo.to_u64(), edt.to_u64(), data.to_u64(), flags.to_u64()])?.to_u32() } catch { rt.Thrown { .. } => {
+        c.sp = k.sp
+        c.cleanups.truncate(k.clean)
+        1u32
+    } }
+}
+fn associations(c: rt.Cx, r: Report) -> Vec<u32> { list_at(c, c.u32(r.data + ws.at_of.sctp_allassocs_info_t_assoc_info_list)) }
+/// An association by its number; 0 if there is none.
+fn association(c: rt.Cx, r: Report, id: u32) -> u32 { for a in associations(c, r) { if c.u16(a + ws.at_of.sctp_assoc_info_t_assoc_id).to_u32() == id { return a } }; 0 }
+
+fn sctp_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { sctp_watch(mut c, mut r)?; "" }
+fn sctp_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { sctp_leave(mut c, mut r)? }
+
+fn sctp_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let port: vamptap.data.Unit = .Real { digits: 0 }
+    let f = Filler.new([col("id", "ID", port), col("port1", "Port 1", port), col("port2", "Port 2", port), col("packets", "Number of Packets", .Count), col("chunks", "Number of DATA Chunks", .Count), col("bytes", "Number of Bytes", .Count)])
+    for a in associations(c, r) {
+        let id = c.u16(a + ws.at_of.sctp_assoc_info_t_assoc_id)
+        let frames = c.g_list_last(c.u32(a + ws.at_of.sctp_assoc_info_t_frame_numbers))?
+        f.row(id.to_u64() + 1, if frames == 0 { 0u32 } else { c.u32(frames) })
+        f.num(id.to_f64())
+        f.num(c.u16(a + ws.at_of.sctp_assoc_info_t_port1).to_f64())
+        f.num(c.u16(a + ws.at_of.sctp_assoc_info_t_port2).to_f64())
+        f.num(c.u32(a + ws.at_of.sctp_assoc_info_t_n_packets).to_f64())
+        f.num(c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_chunks).to_f64())
+        f.num(c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_bytes).to_f64())
+    }
+    f.sheet.note = if indexing(mut c)? { "" } else { "one" }
+    [.Sheet { of: f.sheet }]
+}
+
+fn sctp_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "filter" => {
+            let all: str = ""
+            for k in keys { all.push(if all.is_empty() { "" } else { " || " }); all.push("sctp.assoc_index==${k - 1}") }
+            .Text { text: all }
+        }
+        "find" => {
+            let frame = (std.num.parse_u64(value) ?? 0u64).to_u32()
+            for a in associations(c, r) { for x in list_at(c, c.u32(a + ws.at_of.sctp_assoc_info_t_frame_numbers)) { if x == frame { return .Text { text: "${c.u16(a + ws.at_of.sctp_assoc_info_t_assoc_id).to_u32() + 1}" } } } }
+            .Text { text: "" }
+        }
+        "one" | "all" => {
+            if keys.is_empty() { return .Nothing }
+            let a = association(c, r, (keys[0] - 1).to_u32())
+            if a == 0 { return .Text { text: "" } }
+            .Text { text: "${ends_text(mut c, a)?}${kinds_text(mut c, a, verb == "all")?}" }
+        }
+        "keep" => keep_kinds(mut c, value)?
+        "apart" => {
+            let room = c.enter(16)?
+            let said = set_one(mut c, room, "sctp.association_index", "TRUE")?
+            c.leave(room)
+            .Settle { effect: changed_effect(mut c)?, said }
+        }
+        _ => .Nothing
+    }
+}
+
+/// Whether the library numbers the associations.
+priv fn indexing(mut c: rt.Cx) -> bool needs { rt.World } fails { rt.Thrown } {
+    let (m, p) = (give_text(mut c, "sctp"), give_text(mut c, "association_index"))
+    let pref = c.prefs_find_preference(c.prefs_find_module(m)?, p)?
+    c.free(m)
+    c.free(p)
+    pref != 0 && c.prefs_get_bool_value(pref, ws.at_of.pref_current)?
+}
+
+/// What the tabs Statistics, Endpoint 1 and Endpoint 2 say.
+@overflow(wrap)
+priv fn ends_text(mut c: rt.Cx, a: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let bits = c.u8(a + ws.at_of.sctp_assoc_info_t_init)
+    let (init, ack) = (bits & HAS_INIT != 0, bits & HAS_INIT_ACK != 0)
+    let way = c.u16(a + ws.at_of.sctp_assoc_info_t_initack_dir)
+    let (in1, out1) = (c.u16(a + ws.at_of.sctp_assoc_info_t_instream1), c.u16(a + ws.at_of.sctp_assoc_info_t_outstream1))
+    let (in2, out2) = (c.u16(a + ws.at_of.sctp_assoc_info_t_instream2), c.u16(a + ws.at_of.sctp_assoc_info_t_outstream2))
+    // Whether an end said how many streams it wants, or they were only seen.
+    let (said1, said2) = (init || (ack && way == 1), ack)
+    let o = "checksum\t${text_at(c, a + ws.at_of.sctp_assoc_info_t_checksum_type)}\n"
+    o.push(end_row("Port", "${c.u16(a + ws.at_of.sctp_assoc_info_t_port1)}", "${c.u16(a + ws.at_of.sctp_assoc_info_t_port2)}"))
+    o.push(end_row("Verification Tag", hex_word(c.u32(a + ws.at_of.sctp_assoc_info_t_verification_tag1)), hex_word(c.u32(a + ws.at_of.sctp_assoc_info_t_verification_tag2))))
+    o.push(end_row("DATA Chunks Sent", "${c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_chunks_ep1)}", "${c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_chunks_ep2)}"))
+    o.push(end_row("Data Bytes Sent", "${c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_bytes_ep1)}", "${c.u32(a + ws.at_of.sctp_assoc_info_t_n_data_bytes_ep2)}"))
+    if said1 || said2 {
+        o.push(end_row("Requested Inbound Streams", if said1 { "$in1" } else { "" }, if said2 { "$in2" } else { "" }))
+        o.push(end_row("Minimum Inbound Streams", if said1 { "${lesser(in1, out2)}" } else { "" }, if said2 { "${lesser(in2, out1)}" } else { "" }))
+        o.push(end_row("Provided Outbound Streams", if said1 { "$out1" } else { "" }, if said2 { "$out2" } else { "" }))
+        o.push(end_row("Minimum Outbound Streams", if said1 { "${lesser(out1, in2)}" } else { "" }, if said2 { "${lesser(out2, in1)}" } else { "" }))
+    }
+    if !said1 || !said2 {
+        o.push(end_row("Used Inbound Streams", if said1 { "" } else { "$in1" }, if said2 { "" } else { "$in2" }))
+        o.push(end_row("Used Outbound Streams", if said1 { "" } else { "$out1" }, if said2 { "" } else { "$out2" }))
+    }
+    for end in 1u16..3u16 {
+        let from = if end == 1 && init { "from the INIT chunk" } else if ack && way == end { "from the INIT ACK chunk" } else { "that were used" }
+        o.push("addresses\t$end\t$from")
+        for x in list_at(c, c.u32(a + (if end == 1 { ws.at_of.sctp_assoc_info_t_addr1 } else { ws.at_of.sctp_assoc_info_t_addr2 }))) {
+            let kind = c.u32(x + ws.at_of._address_type)
+            if kind == ws.at_of.AT_IPv4 || kind == ws.at_of.AT_IPv6 { o.push("\t${address_text(mut c, x)?}") }
+        }
+        o.push("\n")
+    }
+    o
+}
+priv fn end_row(title: str, x: str, y: str) -> str { "row\t$title\t$x\t$y\n" }
+priv fn lesser(x: u16, y: u16) -> u16 { if x < y { x } else { y } }
+priv fn hex_word(v: u32) -> str { let o = ""; let on = false; for k in 0u32..8u32 { let d = (v >> (28 - 4 * k)) & 15; if d != 0 || k == 7 { on = true }; if on { o.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1]) } }; "0x$o" }
+
+/// The reader's table of the kinds of chunks.
+priv fn kinds_table(mut c: rt.Cx) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let (m, p) = (give_text(mut c, "sctp"), give_text(mut c, "statistics_chunk_types"))
+    let pref = c.prefs_find_preference(c.prefs_find_module(m)?, p)?
+    c.free(m)
+    c.free(p)
+    if pref == 0 { 0 } else { c.prefs_get_uat_value(pref)? }
+}
+/// A row of it: the number, the name, and 1 if it is hidden, as `type_field_t` in packet-sctp.c.
+const KIND_NAME: u32 = 4
+const KIND_HIDDEN: u32 = 8
+
+@overflow(wrap)
+priv fn kinds_text(mut c: rt.Cx, a: u32, fresh: bool) -> str needs { rt.World } fails { rt.Thrown } {
+    let o = std.bytes.Bytes.with_capacity(8192)
+    let table = kinds_table(mut c)?
+    let n = if table == 0 || fresh { 0u32 } else { c.u32(c.u32(table + ws.at_of.epan_uat_nrows_p)) }
+    let rows = if n == 0 { 0u32 } else { c.u32(c.u32(table + ws.at_of.epan_uat_user_ptr)) }
+    for i in 0..n {
+        let w = rows + i * c.u32(table + ws.at_of.epan_uat_record_size)
+        o.push_str("type\t${c.u32(w)}\t${if c.u32(w + KIND_HIDDEN) == 0 { "1" } else { "0" }}\t${on_a_line(text_at(c, c.u32(w + KIND_NAME)))}\n")
+    }
+    if n == 0 {
+        let p = give_text(mut c, "chunk_type_values")
+        let names = c.get_external_value_string(p)?
+        c.free(p)
+        for i in 0..CHUNK_KINDS {
+            let name = c.try_val_to_str(i, names)?
+            o.push_str(if name == 0 { "type\t$i\t0\t$i\n" } else { "type\t$i\t1\t${text_at(c, name)}\n" })
+        }
+    }
+    for i in 0..CHUNK_KINDS {
+        let (all, one, two) = (c.u32(a + ws.at_of.sctp_assoc_info_t_chunk_count + 4 * i), c.u32(a + ws.at_of.sctp_assoc_info_t_ep1_chunk_count + 4 * i), c.u32(a + ws.at_of.sctp_assoc_info_t_ep2_chunk_count + 4 * i))
+        if all | one | two != 0 { o.push_str("count\t$i\t$all\t$one\t$two\n") }
+    }
+    o.into_str_lossy()
+}
+priv fn on_a_line(t: str) -> str { t.replace("\t", " ").replace("\n", " ") }
+
+/// Writes the reader's order of the kinds. Wireshark writes the file itself, with the same words.
+priv fn keep_kinds(mut c: rt.Cx, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let table = kinds_table(mut c)?
+    if table == 0 { return .Nothing }
+    c.uat_clear(table)?
+    let rec = c.g_malloc0(c.u32(table + ws.at_of.epan_uat_record_size))?
+    for line in value.split("\n") {
+        let w = line.split("\t")
+        if w.len() < 3 { continue }
+        let name = give_text(mut c, w[2])
+        c.set_u32(rec, (std.num.parse_u64(w[0]) ?? 0u64).to_u32())
+        c.set_u32(rec + KIND_NAME, name)
+        c.set_u32(rec + KIND_HIDDEN, if w[1] == "1" { 0u32 } else { 1u32 })
+        let _ = c.uat_add_record(table, rec, true)?
+        c.free(name)
+    }
+    c.g_free(rec)?
+    c.uat_own_records_edited(table)?
+    c.set_bool(table + ws.at_of.epan_uat_changed, true)
+    let e = c.enter(16)?
+    c.set_u32(e, 0)
+    let good = c.uat_save(table, c.application_configuration_environment_prefix()?, e)?
+    let said = if c.u32(e) == 0 { if good { "" } else { "The file could not be written." } } else { text_at(c, c.u32(e)) }
+    c.g_free(c.u32(e))?
+    c.leave(e)
+    if good { .Text { text: "The order of the chunk types was saved." } } else { .Wrong { text: said } }
+}

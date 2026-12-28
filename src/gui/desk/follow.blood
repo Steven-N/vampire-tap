@@ -1,0 +1,94 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// As ui/cli/tap-follow.c.
+//   Copyright 2011-2013, QA Cafe <info@qacafe.com>
+
+namespace vamptap.desk
+
+// ============================================================================
+// What was said in one stream: `follow,PROTOCOL,MODE,STREAM[,SUBSTREAM]`
+// ============================================================================
+//
+// MODE is there because tshark wants it. The bytes are told as they are, and the window shows them in any way. `more`
+// is C's `register_follow_t`.
+
+@overflow(wrap)
+fn follow_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (protocol, a) = cut_at_comma(args)
+    let (_, b) = cut_at_comma(a)
+    let (stream, d) = cut_at_comma(b)
+    let id = c.proto_get_id_by_filter_name({ r.more = give_text(mut c, protocol); r.more })?
+    c.free(r.more)
+    r.more = if id < 0 { 0u32 } else { c.get_follow_by_proto_id(id)? }
+    if r.more == 0 { return "Streams of “$protocol” cannot be followed." }
+    let sub = c.get_follow_sub_stream_id_func(r.more)? != 0
+    let no = std.num.parse_u64(stream) ?? 0xFFFFFFFFu64
+    let sub_no = std.num.parse_u64(cut_at_comma(d).0) ?? 0xFFFFFFFFu64
+    if no > 0x7FFFFFFF || (sub && sub_no > 0x7FFFFFFF) { return "Which stream? The name ends with its number." }
+    r.data = c.g_malloc0(ws.at_of.size_follow_info_t)?
+    c.set_u64(r.data + ws.at_of.follow_info_t_stream_id, no)
+    // C's SUBSTREAM_UNUSED is all ones.
+    c.set_u64(r.data + ws.at_of.follow_info_t_substream_id, if sub { sub_no } else { 0xFFFFFFFFFFFFFFFF })
+    let filter = c.call(c.get_follow_index_func(r.more)?, [no, if sub { sub_no } else { 0u64 }])?.to_u32()
+    // SIP has no numbers: its filter comes with the question, from the packet it was found in.
+    let filter = if filter == 0 && !r.filter.is_empty() { give_text(mut c, r.filter) } else { filter }
+    if filter == 0 { return "There is no such stream." }
+    c.set_u32(r.data + ws.at_of.follow_info_t_filter_out_filter, filter)
+    r.filter = text_at(c, filter)
+    listen(mut c, mut r, c.get_follow_tap_string(r.more)?, 0, ws.f.follow_reset_stream, c.get_follow_tap_handler(r.more)?)?
+}
+fn follow_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { c.follow_info_free(r.data)? }
+
+@overflow(wrap)
+fn follow_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let p = r.data
+    let t = vamptap.data.Talk { bytes: [], turns: [], sides: [], note: r.filter.clone(), subs: subs_of(mut c, r)? }
+    let count = c.get_follow_stream_count_func(r.more)?
+    if count != 0 { t.streams = c.call(count, [])?.to_u32() }
+    t.sides.push(side_of(mut c, p + ws.at_of.follow_info_t_client_ip, c.u32(p + ws.at_of.follow_info_t_client_port))?)
+    t.sides.push(side_of(mut c, p + ws.at_of.follow_info_t_server_ip, c.u32(p + ws.at_of.follow_info_t_server_port))?)
+    // The library puts each piece in front of the last.
+    let pieces = list_at(c, c.u32(p + ws.at_of.follow_info_t_payload))
+    let i = pieces.len()
+    while i > 0 {
+        i = i - 1
+        let q = pieces[i]
+        let data = c.u32(q + ws.at_of.follow_record_t_data)
+        let b = bytes_at(c, c.u32(data), c.u32(data + 4))
+        t.turns.push(vamptap.data.Turn {
+            at: t.bytes.len(), len: b.len(), side: if c.bool(q + ws.at_of.follow_record_t_is_server) { 1u8 } else { 0u8 }
+            frame: c.u32(q + ws.at_of.follow_record_t_packet_num), time: seconds_at(c, q + ws.at_of.follow_record_t_abs_ts)
+        })
+        t.bytes.push_bytes(b)
+    }
+    [.Talk { of: t }]
+}
+
+/// The library has the next one after a number, or none.
+@overflow(wrap)
+priv fn subs_of(mut c: rt.Cx, r: Report) -> Vec<u32> needs { rt.World } fails { rt.Thrown } {
+    let subs: Vec<u32> = []
+    let next = c.get_follow_sub_stream_id_func(r.more)?
+    if next == 0 { return subs }
+    let stream = c.u64(r.data + ws.at_of.follow_info_t_stream_id)
+    let fp = c.enter(16)?
+    let from = 0u32
+    while subs.len() < MOST_SUBS && c.call(next, [stream, from.to_u64(), 0, fp.to_u64()])? & 0xFF != 0 {
+        let id = c.u32(fp)
+        if id < from || id >= 0x7FFFFFFF { break }
+        subs.push(id)
+        from = id + 1
+    }
+    c.leave(fp)
+    subs
+}
+priv const MOST_SUBS: u64 = 100000
+
+/// An address and a port as tshark prints a node.
+priv fn side_of(mut c: rt.Cx, address: u32, port: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = c.address_to_str(0, address)?
+    let a = text_at(c, p)
+    c.wmem_free(0, p)?
+    if c.u32(address) == ws.at_of.AT_IPv6 { "[$a]:$port" } else { "$a:$port" }
+}

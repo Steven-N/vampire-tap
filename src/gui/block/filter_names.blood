@@ -1,0 +1,237 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Every name a filter can use, kept so that 275,000 of them are searched in well under 5 ms.
+//
+//     let n = vamptap.filter_field.Names.new()
+//     n.add("tcp", "Transmission Control Protocol", "FT_PROTOCOL")      as `tshark -G fields` has them, in any order
+//     n.add("tcp.port", "Source or Destination Port", "FT_UINT16")
+//     n.build()                                                         sorts; about a third of a second for all of them: not on the main thread
+
+namespace vamptap.filter_field
+
+/// What can be done with a field: it decides which operators and values fit.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Kind { None, Protocol, Number, Real, Bool, Text, Bytes, Address, Time }
+
+pub struct Names {
+    /// The names in lower case, one after another with a line end between them, sorted.
+    priv low: std.bytes.Bytes
+    /// The same names as they are written. Every name has the same place in both.
+    priv real: std.bytes.Bytes
+    /// Where each name starts, and the end of the last.
+    priv at: Vec<u32>
+    priv labels: std.bytes.Bytes
+    priv label_at: Vec<u32>
+    priv kinds: Vec<Kind>
+}
+
+impl bind.Pack for Names {
+    fn pack(x: Names, mut out: buf<u8>) {
+        bind.pack_u8_vec(x.low.view_of().to_vec(), mut out)
+        bind.pack_u8_vec(x.real.view_of().to_vec(), mut out)
+        x.at.pack(mut out)
+        bind.pack_u8_vec(x.labels.view_of().to_vec(), mut out)
+        x.label_at.pack(mut out)
+        x.kinds.pack(mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Names fails { std.Malformed } {
+        let low_v = bind.unpack_u8_vec(bytes, mut r)?
+        let low = std.bytes.Bytes.with_capacity(low_v.len()); low.push_bytes(low_v.view_of())
+        let real_v = bind.unpack_u8_vec(bytes, mut r)?
+        let real = std.bytes.Bytes.with_capacity(real_v.len()); real.push_bytes(real_v.view_of())
+        let at: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+        let labels_v = bind.unpack_u8_vec(bytes, mut r)?
+        let labels = std.bytes.Bytes.with_capacity(labels_v.len()); labels.push_bytes(labels_v.view_of())
+        let label_at: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+        let kinds: Vec<Kind> = bind.Pack.unpack(bytes, mut r)?
+        Names { low: move low, real: move real, at: move at, labels: move labels, label_at: move label_at, kinds: move kinds }
+    }
+}
+
+pub fn Names.new() -> Names { Names { low: std.bytes.Bytes.new(), real: std.bytes.Bytes.new(), at: [0u32], labels: std.bytes.Bytes.new(), label_at: [0u32], kinds: Vec.new() } }
+
+/// The names v0.1 knows by itself, until the library has sent all of them.
+pub fn Names.few() -> Names {
+    let n = Names.new()
+    for f in vamptap.FIELDS { n.add(f.name, f.label, if f.name.contains(".") { "FT_UINT32" } else { "FT_PROTOCOL" }) }
+    n.build()
+    n
+}
+
+pub fn Names.len(n: Names) -> u64 { n.kinds.len() }
+
+/// `kind` is the name of the field's type, as `FT_UINT16`.
+pub fn Names.add(mut n: Names, name: str, label: str, kind: str) {
+    n.real.push_str(name)
+    n.real.push_byte(10u8)
+    n.at.push(n.real.len().to_u32())
+    n.labels.push_str(label)
+    n.label_at.push(n.labels.len().to_u32())
+    n.kinds.push(kind_of(kind))
+}
+
+priv fn kind_of(t: str) -> Kind {
+    if t == "FT_PROTOCOL" { return .Protocol }
+    if t == "FT_NONE" { return .None }
+    if t == "FT_BOOLEAN" { return .Bool }
+    if t.starts_with("FT_UINT_") { return if t == "FT_UINT_STRING" { .Text } else { .Bytes } }
+    if t.starts_with("FT_UINT") || t.starts_with("FT_INT") || t == "FT_CHAR" || t == "FT_FRAMENUM" { return .Number }
+    if t.starts_with("FT_STRING") { return .Text }
+    if t == "FT_FLOAT" || t == "FT_DOUBLE" || t.starts_with("FT_IEEE_") { return .Real }
+    if t.starts_with("FT_ABSOLUTE") || t.starts_with("FT_RELATIVE") { return .Time }
+    if t == "FT_IPv4" || t == "FT_IPv6" || t == "FT_ETHER" || t == "FT_IPXNET" || t == "FT_EUI64" || t == "FT_FCWWN" || t == "FT_VINES" || t == "FT_AX25" { return .Address }
+    .Bytes
+}
+
+@inline priv fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// Sorts what was added, and leaves out names that came twice.
+pub fn Names.build(mut n: Names) {
+    n.low = std.bytes.Bytes.with_capacity(n.real.len())
+    for c in n.real.view_of() { n.low.push_byte(lower(c)) }
+    let order: Vec<u32> = [k.to_u32() for k in 0u64..n.kinds.len()]
+    let low = n.low.view_of()
+    let at = n.at.view_of()
+    order.sort_by({ (a: u32, b: u32) -> Ordering => compare(low[at[a.to_u64()].to_u64()..at[a.to_u64() + 1u64].to_u64()], low[at[b.to_u64()].to_u64()..at[b.to_u64() + 1u64].to_u64()]) })
+    let o = Names.new()
+    o.low = std.bytes.Bytes.with_capacity(n.low.len())
+    o.real = std.bytes.Bytes.with_capacity(n.low.len())
+    o.labels = std.bytes.Bytes.with_capacity(n.labels.len())
+    for x in order {
+        let k = x.to_u64()
+        let name = n.low.view_of()[n.at[k].to_u64()..n.at[k + 1u64].to_u64()]
+        let last = o.kinds.len()
+        if last > 0u64 && compare(o.low.view_of()[o.at[last - 1u64].to_u64()..o.at[last].to_u64()], name) == .Equal { continue }
+        o.low.push_bytes(name)
+        o.real.push_bytes(n.real.view_of()[n.at[k].to_u64()..n.at[k + 1u64].to_u64()])
+        o.at.push(o.low.len().to_u32())
+        o.labels.push_bytes(n.labels.view_of()[n.label_at[k].to_u64()..n.label_at[k + 1u64].to_u64()])
+        o.label_at.push(o.labels.len().to_u32())
+        o.kinds.push(n.kinds[k])
+    }
+    n = move o
+}
+
+/// Names with a dot come right behind the name they belong to: the line end sorts before everything.
+priv fn compare(a: [u8], b: [u8]) -> Ordering { std.bytes.cmp(a, b) }
+
+pub fn Names.name(n: Names, k: u64) -> str { std.text.from_utf8_lossy(n.real.view_of()[n.at[k].to_u64()..n.at[k + 1u64].to_u64() - 1u64]) }
+pub fn Names.label(n: Names, k: u64) -> str { std.text.from_utf8_lossy(n.labels.view_of()[n.label_at[k].to_u64()..n.label_at[k + 1u64].to_u64()]) }
+pub fn Names.kind(n: Names, k: u64) -> Kind { n.kinds[k] }
+
+priv fn Names.key(n: Names, k: u64) -> [u8] { n.low.view_of()[n.at[k].to_u64()..n.at[k + 1u64].to_u64() - 1u64] }
+
+/// The first name that is not before `word`, which is in lower case.
+priv fn Names.seek(n: Names, word: [u8]) -> u64 {
+    let lo: u64 = 0u64
+    let hi = n.kinds.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if compare(n.key(mid), word) == .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where a name is, however it is written.
+pub fn Names.find(n: Names, name: str) -> Option<u64> {
+    let w = lowered(name)
+    let k = n.seek(w.view_of())
+    if k < n.kinds.len() && compare(n.key(k), w.view_of()) == .Equal { .Some(k) } else { .None }
+}
+
+priv fn lowered(s: str) -> Vec<u8> { [lower(c) for c in std.bytes.of_str(s)] }
+
+priv fn begins(s: [u8], with: [u8]) -> bool {
+    if s.len() < with.len() { return false }
+    for i in 0u64..with.len() { if s[i] != with[i] { return false } }
+    true
+}
+
+/// Names to offer for `word`, best first, at most `most`: the common ones, protocols, fields that start with it,
+/// then names that have it further on, then those whose description has it.
+pub fn Names.offer(n: Names, word: str, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let w = lowered(word)
+    let key = w.view_of()
+    if key.len() == 0u64 { return out }
+    for name in COMMON { if out.len() < most && begins(std.bytes.of_str(name), key) && n.find(name) is .Some(k) { out.push(k.to_u32()) } }
+    let first = n.seek(key)
+    let k = first
+    // Behind a dot the reader looks for a field. Before it, protocols come first.
+    let dotted = word.contains(".")
+    while !dotted && k < n.kinds.len() && out.len() < most {
+        if n.kinds[k] == .Protocol { if !begins(n.key(k), key) { break }; put(mut out, k.to_u32()) }
+        else if (k - first) % 256u64 == 0u64 && !begins(n.key(k), key) { break }
+        k += 1u64
+    }
+    k = first
+    while k < n.kinds.len() && out.len() < most && begins(n.key(k), key) { put(mut out, k.to_u32()); k += 1u64 }
+    if key.len() >= 3u64 && out.len() < most {
+        for k in n.inside(key, most - out.len()) { put(mut out, k) }
+        if out.len() < 12u64 { for k in n.described(key, 12u64) { put(mut out, k) } }
+    }
+    out
+}
+
+/// Names with `word` further on, best first: known ones, then where a part of the name starts with it, then the short ones.
+priv fn Names.inside(n: Names, word: [u8], most: u64) -> Vec<u32> {
+    let hits: Vec<(u64, u32)> = Vec.new()
+    let all = n.low.view_of()
+    let from: u64 = 0u64
+    while hits.len() < 3000u64 {
+        let hit = std.bytes.find(all, from, all.len(), word)
+        if hit >= all.len() { break }
+        let k = place_of(n.at, hit.to_u32())
+        let start = hit == n.at[k].to_u64() || all[hit - 1u64] == 46u8 || all[hit - 1u64] == 95u8
+        let len = n.at[k + 1u64].to_u64() - n.at[k].to_u64()
+        hits.push((len + if start { 0u64 } else { 200u64 }, k.to_u32()))
+        from = n.at[k + 1u64].to_u64()
+    }
+    for name in COMMON { if std.text.from_utf8_lossy(word).len() < name.len() && name.contains(std.text.from_utf8_lossy(word)) && n.find(name) is .Some(k) { hits.push((0u64, k.to_u32())) } }
+    hits.sort_by({ (a: (u64, u32), b: (u64, u32)) -> Ordering => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let out: Vec<u32> = Vec.new()
+    for h in hits { if out.len() >= most { break }; put(mut out, h.1) }
+    out
+}
+
+/// Names whose description has `word`, as `time to live` for `ip.ttl`.
+priv fn Names.described(n: Names, word: [u8], most: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let all = n.labels.view_of()
+    let from: u64 = 0u64
+    // Most descriptions begin a word with a capital.
+    let w: Vec<u8> = [c for c in word]
+    if w[0u64] >= 97u8 && w[0u64] <= 122u8 { w[0u64] -= 32u8 }
+    while out.len() < most {
+        let hit = std.bytes.find(all, from, all.len(), w.view_of())
+        if hit >= all.len() { break }
+        let k = place_of(n.label_at, hit.to_u32())
+        put(mut out, k.to_u32())
+        from = n.label_at[k + 1u64].to_u64()
+    }
+    out
+}
+
+/// The entry of `at` that `x` lies in.
+priv fn place_of(at: Vec<u32>, x: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = at.len() - 1u64
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if at[mid] <= x { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn put(mut out: Vec<u32>, k: u32) {
+    for x in out { if x == k { return } }
+    out.push(k)
+}
+
+/// Fields people look for most, in the order to offer them.
+priv const COMMON: [str; 30] = [
+    "ip.addr", "ip.src", "ip.dst", "tcp.port", "udp.port", "tcp.stream", "udp.stream", "tcp", "udp", "dns", "arp", "icmp", "ip", "ipv6", "http", "tls",
+    "dns.qry.name", "tcp.flags.syn", "tcp.flags.reset", "tcp.flags.fin", "tcp.analysis.retransmission", "tcp.analysis.flags", "tcp.len",
+    "frame.len", "frame.number", "frame.time_relative", "eth.addr", "ipv6.addr", "ip.proto", "ip.ttl",
+]

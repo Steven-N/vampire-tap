@@ -1,0 +1,102 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// The library's data is a file that is laid over the machine's memory. That must be the same as copying it there.
+
+@overflow(wrap) priv fn some_data(n: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0u32..n { v.push(((i * 31u32) ^ (i >> 9u32)).to_u8()) }
+    v
+}
+
+/// The first difference in what lies below the end of the heap.
+priv fn first_apart(a: rt.Cx, b: rt.Cx) -> Option<u32> {
+    if a.brk != b.brk { return .Some(0) }
+    let p = 0u32
+    while p.to_u64() < a.brk { if a.u64(p) != b.u64(p) { return .Some(p) }; p += 8 }
+    .None
+}
+
+test "a machine from a file" { provide { std.sys.Host, rt.System } {
+    let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-image-${std.sys.Clock.now()}"
+    // Just a page, a little more, a little less, and less than one.
+    for n in [16384u32, 16385, 65528, 100, 300001] {
+        let data = some_data(n)
+        std.sys.Fs.write(path, data)?
+        let want = rt.Cx.new_machine(data)
+        let image = rt.Image.open(path)
+        assert image is .Some(_)
+        if image is .Some(i) {
+            let got = rt.Cx.machine_of(i)
+            assert first_apart(got, want) is .None
+            // What the machine writes stays with it, and memory from the heap is as usual.
+            for k in 0u32..n { got.set_u8(rt.DATA_LO + k, 0u8) }
+            let p = got.malloc(100000)
+            got.set_u32(p + 99996, 7)
+            assert got.heap_is_sound() && std.sys.Fs.read(path)? == data
+        }
+        if rt.Image.open(path) is .Some(i) { assert first_apart(rt.Cx.machine_with_copy(i), want) is .None }
+        // A new file under the same name leaves running programs alone.
+        if rt.Image.open(path) is .Some(i) {
+            let got = rt.Cx.machine_of(i)
+            std.sys.Fs.write("$path.new", some_data(10))?
+            std.sys.Fs.rename("$path.new", path)?
+            assert first_apart(got, want) is .None
+        }
+    }
+    std.sys.Fs.remove(path)?
+    assert rt.Image.open(path) is .None
+    // A folder is no such file.
+    assert rt.Image.open("/") is .None
+    assert rt.Image.open("") is .None
+} }
+
+test "image integrity rejects empty, truncated, unaligned, and oversized files" { provide { std.sys.Host, rt.System } {
+    let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/vamptap-imgcheck-${std.sys.Clock.now()}"
+    // Empty file must be rejected.
+    let empty_path = "$base.empty"
+    std.sys.Fs.write(empty_path, [])?
+    assert rt.Image.open(empty_path) is .None
+    std.sys.Fs.remove(empty_path)?
+
+    // Alignment and minimum-size bounds in open_checked.
+    let unaligned_path = "$base.unaligned"
+    std.sys.Fs.write(unaligned_path, some_data(30u32))?
+    assert rt.Image.open(unaligned_path) is .Some(_)
+    assert rt.Image.open_checked(unaligned_path, 30u64, 16u64) is .None
+    assert rt.Image.open_checked(unaligned_path, 32u64, 1u64) is .None
+    std.sys.Fs.remove(unaligned_path)?
+
+    let aligned_path = "$base.aligned"
+    std.sys.Fs.write(aligned_path, some_data(64u32))?
+    let opened = rt.Image.open_checked(aligned_path, 64u64, 16u64)
+    assert opened is .Some(_)
+    if opened is .Some(i) {
+        assert i.len() == 64u64
+        let got = rt.Cx.machine_of(i)
+        assert got.heap_is_sound()
+    }
+    std.sys.Fs.remove(aligned_path)?
+
+    // Oversized sparse file exceeding the 4 GiB VM space + initial heap must be rejected.
+    let big_path = "$base.big"
+    std.sys.Fs.write(big_path, [1u8])?
+    let fd = rt.Os.open(std.bytes.of_str(big_path), 2, 0)
+    assert fd >= 0
+    let trunc_ok = rt.Os.truncate(fd, (rt.IMAGE_MAX_SIZE + 1u64).to_i64()) == 0
+    let _ = rt.Os.close(fd)
+    if trunc_ok { assert rt.Image.open(big_path) is .None }
+    std.sys.Fs.remove(big_path)?
+} }
+
+test "a file cannot lie where no page begins" { provide { std.sys.Host, rt.System } {
+    let c = new_machine()
+    let fd = rt.Os.open(std.bytes.of_str("/etc/hosts"), 0, 0)
+    assert fd >= 0
+    c.set_u64(0x900008, 77)
+    assert !rt.Os.lay_over(fd, mut c.m[0x900008u64..0x900100u64]) && c.u64(0x900008) == 77
+    assert rt.Os.lay_over(fd, mut c.m[0x910000u64..0x910020u64]) && c.u64(0x910000) != 0 && c.u64(0x900008) == 77
+    let _ = rt.Os.close(fd)
+} }

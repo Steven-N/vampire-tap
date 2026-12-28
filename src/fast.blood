@@ -1,0 +1,200 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// `vamptap fast`: prints a capture on all cores, for the most common protocols
+// ============================================================================
+//
+// Ethernet, VLAN, ARP, IPv4, IPv6, ICMP, TCP, UDP and DNS are written by hand here, to run in parallel. For these it
+// prints what tshark prints when all other protocols are switched off. The window uses the same code to show a file at once.
+
+priv const FAST_HELP: str = """
+vamptap fast - prints captures on all cores: Ethernet, VLAN, ARP, IP, ICMP, TCP, UDP and DNS.
+
+Usage: vamptap fast -r FILE [options]
+
+  -r FILE            capture to read (pcap or pcapng)
+  -Y FILTER          only packets that match this display filter
+  -c COUNT           stop after this many packets of the file
+  -V                 print the details of every packet
+  -x                 print the bytes of every packet
+  -P                 print the list line as well, with -V or -x
+  -T fields          print the values of the fields given with -e
+  -e FIELD           a field for -T fields, such as ip.src
+  -E header=y        start with a line of field names
+  -E separator=/t    what stands between fields: /t, /s or a character
+  -E occurrence=a    which values of a field: f(irst), l(ast) or a(ll)
+  -E aggregator=,    what stands between the values of a field
+  -E quote=n         quotes around values: d(ouble), s(ingle) or n(one)
+  -G fields          list every field
+  --timing           report how long loading, filtering and printing took
+  -h, --help         this text
+
+"""
+
+priv fn number(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } }
+
+/// A mistake on the command line.
+priv struct Misuse { why: str }
+
+priv struct Options {
+    file: str, filter: str, count: u64
+    details: bool, dump: bool, rows: bool, timing: bool, slow: bool, print: bool, fields_only: bool, show_fields: bool
+    fields: Vec<Source>, how: Layout
+}
+
+priv fn misuse(why: str) fails { Misuse } { fail Misuse { why: why.clone() } }
+
+priv fn read_options(args: Vec<str>) -> Options fails { Misuse } {
+    let o = Options {
+        file: "", filter: "", count: 18446744073709551615u64
+        details: false, dump: false, rows: false, timing: false, slow: false, print: false, fields_only: false, show_fields: false
+        fields: Vec.new(), how: Layout { between: "\t", join: ",", header: false, quote: "", first: false, last: false }
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1u64
+        // Options with a value: `-r FILE` or `-rFILE`.
+        let short: str = if name.len() >= 2u64 && !name.starts_with("--") && name.byte(0u64) == 45u8 { name[0u64..2u64].clone() } else { name.clone() }
+        if short == "-r" || short == "-Y" || short == "-c" || short == "-T" || short == "-e" || short == "-E" || short == "-G" {
+            let value = if name.len() > 2u64 { name[2u64..name.len()].clone() } else {
+                if i >= args.len() { misuse("$short needs a value.")? }
+                i += 1u64
+                args[i - 1u64].clone()
+            }
+            match short {
+                "-r" => { o.file = value; o.print = true }
+                "-Y" => { o.filter = value }
+                "-c" => { if number(value) is .Some(n) { o.count = n } else { misuse("-c needs a number, not “$value”.")? } }
+                "-T" => { if value != "fields" { misuse("-T can only be “fields”.")? }; o.fields_only = true }
+                "-e" => { if field_named(value) is .Some(f) { o.fields.push(source_of(f)) } else { misuse("“$value” is not a field that `vamptap fast` knows. See vamptap fast -G fields.")? } }
+                "-G" => { if value != "fields" { misuse("-G can only be “fields”.")? }; o.show_fields = true }
+                _ => { o.how.set(value)? }
+            }
+            continue
+        }
+        match name {
+            "-V" => { o.details = true }
+            "-x" => { o.dump = true }
+            "-P" => { o.rows = true }
+            // Names are never looked up, and every capture is read twice.
+            "-n" | "-2" => {}
+            "--timing" => { o.timing = true }
+            "--slow" => { o.slow = true }
+            _ => {
+                if name.starts_with("-") && name.len() > 1u64 { misuse("There is no option $name.")? }
+                if o.file.len() > 0u64 { misuse("Give one capture at a time.")? }
+                o.file = name
+            }
+        }
+    }
+    if o.print && o.file.len() == 0u64 { misuse("-r needs a file.")? }
+    if o.fields_only && o.fields.len() == 0u64 { misuse("-T fields needs at least one -e FIELD.")? }
+    if !o.fields_only && o.fields.len() > 0u64 { misuse("-e is for use with -T fields.")? }
+    o
+}
+
+priv fn Layout.set(mut l: Layout, text: str) fails { Misuse } {
+    let at: u64 = 0u64
+    while at < text.len() && text.byte(at) != 61u8 { at += 1u64 }
+    let name = text[0u64..at].clone()
+    let value = if at < text.len() { text[(at + 1u64)..text.len()].clone() } else { "" }
+    let mark: str = if value == "/t" { "\t" } else if value == "/s" { " " } else { value.clone() }
+    match name {
+        "header" => { l.header = value == "y" }
+        "separator" => { l.between = mark }
+        "aggregator" => { l.join = mark }
+        "occurrence" => { l.first = value == "f"; l.last = value == "l" }
+        "quote" => { l.quote = if value == "d" { "\"" } else if value == "s" { "'" } else { "" } }
+        _ => { misuse("“$name” is not an option of -E.")? }
+    }
+}
+
+/// Points at the mistake in a filter.
+priv fn put_fault(mut o: std.bytes.Bytes, filter: str, f: Fault) {
+    o.push_str("vamptap: ${f.why}\n    $filter\n    ")
+    for i in 0u64..max64(f.to, f.at + 1u64) {
+        if i < filter.len() && (filter.byte(i) & 192u8) == 128u8 { continue }
+        o.push_byte(if i < f.at { 32u8 } else { 94u8 })
+    }
+    o.push_byte(10u8)
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vamptap: $text") }
+
+/// Why a file could not be opened, in words.
+pub fn file_trouble(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "there is no such file."
+        .Denied => "you do not have permission to read it."
+        .IsDir | .Invalid => "it is empty, or it is a folder."
+        _ => "it could not be read."
+    }
+}
+
+/// Prints a capture. Returns the exit code.
+priv fn print(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let filter: Option<Filter> = match read_filter(o.filter) {
+        .Ok(f) => f
+        .Err(fault) => {
+            let text = std.bytes.Bytes.with_capacity(256u64)
+            put_fault(mut text, o.filter, fault)
+            std.sys.Stdio.write_err_bytes(text.view_of())?
+            return 2u8
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let rm = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(o.file))? } catch {
+        std.sys.IoError { kind, .. } => { complain("${o.file}: ${file_trouble(kind)}"); return 2u8 }
+    }
+    defer std.ReadMap.close(move rm)?
+    let d: [u8] = rm.view_of()
+    match load(d) {
+        .Err(why) => { complain("${o.file}: $why"); return 2u8 }
+        .Ok(c) => {
+            let t1 = std.perf.now_ns()
+            // The analysis of TCP conversations is slow, so it is made only if something shows it.
+            let deep = if o.details || o.slow || (filter is .Some(f) && f.deep) || deep_fields(o.fields) { deep_all(d, c) } else { Deep.none() }
+            let t2 = std.perf.now_ns()
+            let picks = match filter { .Some(f) => sift(f, d, c, deep, o.slow), .None => first_n(c.count) }
+            let n: u64 = 0u64
+            while n < picks.len() && picks[n].to_u64() < o.count { n += 1u64 }
+            picks.truncate(n)
+            let t3 = std.perf.now_ns()
+            if o.fields_only { write_fields(d, c, deep, picks, o.fields, o.how)? } else { write_packets(d, c, deep, picks, Shape { row: o.rows || !(o.details || o.dump), details: o.details, dump: o.dump })? }
+            let t4 = std.perf.now_ns()
+            if o.timing { std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000u64} us, analysis ${(t2 - t1) / 1000u64} us, filter ${(t3 - t2) / 1000u64} us, print ${(t4 - t3) / 1000u64} us, $n of ${c.count} packets") }
+            if c.cut_short { complain("${o.file} appears to have been cut short in the middle of a packet."); return 2u8 }
+        }
+    }
+    0u8
+}
+
+priv fn deep_fields(list: Vec<Source>) -> bool {
+    for s in list { if needs_deep(FIELDS[s.field]) { return true } }
+    false
+}
+
+priv fn first_n(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(i.to_u32()) }
+    out
+}
+
+priv fn field_list() -> str {
+    let o = std.bytes.Bytes.with_capacity(65536u64)
+    for f in FIELDS { o.push_str(f.name); o.push_byte(9u8); o.push_str(f.label); o.push_byte(10u8) }
+    done(move o)
+}
+
+/// Runs it. Gives the exit code.
+pub fn run_fast(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    for a in args { if a == "-h" || a == "--help" { std.sys.Stdio.write_out(std.bytes.of_str(FAST_HELP))?; return 0u8 } }
+    let o = try { read_options(args)? } catch { Misuse { why } => { complain("$why Try vamptap fast --help."); return 2u8 } }
+    if o.show_fields { std.sys.Stdio.write_out(std.bytes.of_str(field_list()))?; return 0u8 }
+    if !o.print { complain("Which file? vamptap fast -r FILE"); return 2u8 }
+    print(o)?
+}

@@ -1,0 +1,346 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Processes, users, limits, signals: unistd.h, pwd.h, grp.h, signal.h, sys/...
+// ============================================================================
+//
+// What can be known is told. What C code would do to other processes fails: the program starts and
+// stops those itself, outside the machine.
+
+
+pub fn Cx.getpid(mut c: Cx) -> i32 needs { Os } { Os.pid() }
+pub fn Cx.getppid(mut c: Cx) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    if Os.process_info(6, c.getpid(), 0, 648, mut v) == 648 { v[0..648].load_i32_le(560) } else { 1 }
+}
+pub fn Cx.getuid(mut c: Cx) -> u32 needs { Os } { Os.uid() }
+pub fn Cx.geteuid(mut c: Cx) -> u32 needs { Os } { Os.uid() }
+pub fn Cx.getgid(mut c: Cx) -> u32 needs { Os } { Os.gid() }
+pub fn Cx.getegid(mut c: Cx) -> u32 needs { Os } { Os.gid() }
+pub fn Cx.issetugid(mut c: Cx) -> i32 { 0 }
+/// To become who one is already is all that works.
+priv fn become(mut c: Cx, id: u32, now: u32) -> i32 { if id == now { 0 } else { c.set_errno(EPERM); -1 } }
+pub fn Cx.setuid(mut c: Cx, id: u32) -> i32 needs { Os } { become(mut c, id, Os.uid()) }
+pub fn Cx.seteuid(mut c: Cx, id: u32) -> i32 needs { Os } { become(mut c, id, Os.uid()) }
+pub fn Cx.setgid(mut c: Cx, id: u32) -> i32 needs { Os } { become(mut c, id, Os.gid()) }
+pub fn Cx.setegid(mut c: Cx, id: u32) -> i32 needs { Os } { become(mut c, id, Os.gid()) }
+
+// ---------------------------------------------------------------------------
+// Users and groups
+// ---------------------------------------------------------------------------
+
+/// Where `getpwuid` and `getgrgid` keep their answer: the struct and its text.
+priv const USER: u32 = 0x5a00
+priv const USER_TEXT: u32 = 0x5a40
+priv const USER_ROOM: u32 = 512
+priv const GROUP: u32 = 0x5c40
+priv const GROUP_TEXT: u32 = 0x5c60
+
+/// The fields of the line of /etc/passwd or /etc/group that has `id` as its third or `name` as its first.
+priv fn find_line(path: str, id: u32, name: str) -> Vec<str> needs { Os } {
+    let want = "$id"
+    let all = std.text.from_utf8_lossy(read_all(std.bytes.of_str(path), 4000000))
+    for line in all.split("\n") {
+        if line.starts_with("#") { continue }
+        let f: Vec<str> = []
+        for part in line.split(":") { f.push(part.clone()) }
+        if f.len() >= 4 && (if name == "" { f[2] == want } else { f[0] == name }) { return f }
+    }
+    []
+}
+priv fn env_text(mut c: Cx, name: str) -> str needs { Os } {
+    put_bytes(mut c, USER_TEXT, std.bytes.of_str("$name\0"))
+    let p = c.getenv(USER_TEXT)
+    if p == 0 { "" } else { str_at(c, p) }
+}
+/// A user's line of /etc/passwd. On macOS people are not in that file, so for the one who runs the
+/// program the environment tells.
+priv fn find_user(mut c: Cx, id: u32, name: str) -> Vec<str> needs { Os } {
+    let f = find_line("/etc/passwd", id, name)
+    if f.len() >= 7 { return f }
+    let me = env_text(mut c, "USER")
+    if me == "" { me = env_text(mut c, "LOGNAME") }
+    let own = Os.uid()
+    if me == "" || (if name == "" { id != own } else { name != me }) { return [] }
+    let home = env_text(mut c, "HOME")
+    let shell = env_text(mut c, "SHELL")
+    [me.clone(), "*", "$own", "${Os.gid()}", me.clone(), if home == "" { "/" } else { home }, if shell == "" { "/bin/sh" } else { shell }]
+}
+/// Writes a `struct passwd` (48 bytes) at `to` and its text at `at`. False if there is no room.
+@overflow(wrap) priv fn put_user(mut c: Cx, f: Vec<str>, to: u32, at: u32, room: u32) -> bool {
+    let _ = c.memset(to, 0, 48)
+    let p = at
+    let left = room.to_u64()
+    // Name, password, class, full name, home, shell; the id and the group are numbers.
+    let from = [0u64, 1, 9, 4, 5, 6]
+    let where = [0u32, 4, 24, 28, 32, 36]
+    for i in 0u64..6 {
+        let s = if from[i] < f.len() { f[from[i]].clone() } else { "" }
+        // The name before the first comma, as macOS shows it, is all there is.
+        if s.len() + 1 > left { return false }
+        put_bytes(mut c, p, std.bytes.of_str(s))
+        c.set_u8(p + s.len().to_u32(), 0)
+        c.set_u32(to + where[i], p)
+        p = p + s.len().to_u32() + 1
+        left = left - s.len() - 1
+    }
+    c.set_u32(to + 8, std.num.parse_u32(f[2]) ?? 0)
+    c.set_u32(to + 12, std.num.parse_u32(f[3]) ?? 0)
+    true
+}
+priv fn user(mut c: Cx, id: u32, name: str) -> u32 needs { Os } {
+    let f = find_user(mut c, id, name)
+    if f.len() < 7 || !put_user(mut c, f, USER, USER_TEXT, USER_ROOM) { 0 } else { USER }
+}
+priv fn user_r(mut c: Cx, id: u32, name: str, to: u32, at: u32, room: u32, out: u32) -> i32 needs { Os } {
+    c.set_u32(out, 0)
+    let f = find_user(mut c, id, name)
+    if f.len() < 7 { return 0 }
+    if !writable(mut c, at, room) || !put_user(mut c, f, to, at, room) { return ERANGE }
+    c.set_u32(out, to)
+    0
+}
+pub fn Cx.getpwuid(mut c: Cx, id: u32) -> u32 needs { Os } { user(mut c, id, "") }
+pub fn Cx.getpwnam(mut c: Cx, name: u32) -> u32 needs { Os } { let s = str_at(c, name); if s == "" { 0 } else { user(mut c, 0, s) } }
+pub fn Cx.getpwuid_r(mut c: Cx, id: u32, to: u32, at: u32, room: u32, out: u32) -> i32 needs { Os } { user_r(mut c, id, "", to, at, room, out) }
+pub fn Cx.getpwnam_r(mut c: Cx, name: u32, to: u32, at: u32, room: u32, out: u32) -> i32 needs { Os } {
+    let s = str_at(c, name)
+    if s == "" { c.set_u32(out, 0); return 0 }
+    user_r(mut c, 0, s, to, at, room, out)
+}
+pub fn Cx.endpwent(mut c: Cx) {}
+/// Without the members.
+@overflow(wrap) pub fn Cx.getgrgid(mut c: Cx, id: u32) -> u32 needs { Os } {
+    let f = find_line("/etc/group", id, "")
+    if f.len() < 4 || f[0].len() > 100 { return 0 }
+    put_bytes(mut c, GROUP_TEXT, std.bytes.of_str("${f[0]}\0*\0"))
+    c.set_u32(GROUP, GROUP_TEXT)
+    c.set_u32(GROUP + 4, GROUP_TEXT + f[0].len().to_u32() + 1)
+    c.set_u32(GROUP + 8, id)
+    c.set_u32(GROUP + 12, GROUP + 16)
+    c.set_u32(GROUP + 16, 0)
+    GROUP
+}
+pub fn Cx.endgrent(mut c: Cx) {}
+
+// ---------------------------------------------------------------------------
+// The computer
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) priv fn put_cut(mut c: Cx, to: u32, s: [u8], room: u32) {
+    if room == 0 { return }
+    let n = std.num.min(s.len(), (room - 1).to_u64())
+    put_bytes(mut c, to, s[0..n])
+    c.set_u8(to + n.to_u32(), 0)
+}
+pub fn Cx.gethostname(mut c: Cx, to: u32, room: u32) -> i32 needs { Os } { put_cut(mut c, to, computer_name(), room); 0 }
+/// The name of this computer.
+priv fn computer_name() -> Vec<u8> needs { Os } {
+    let all = Os.system_name()
+    let from = std.bytes.find_byte(all, 0, all.len(), 0) + 1
+    if from >= all.len() { return std.bytes.of_str("localhost") }
+    let v: Vec<u8> = []
+    v.push_bytes(all[from..std.bytes.find_byte(all, from, all.len(), 0)])
+    v
+}
+@overflow(wrap) pub fn Cx.uname(mut c: Cx, to: u32) -> i32 needs { Os } {
+    let all = Os.system_name()
+    let from: u64 = 0
+    for i in 0u32..5 {
+        let end = std.bytes.find_byte(all, from, all.len(), 0)
+        put_cut(mut c, to + i * 256, all[from..end], 256)
+        from = std.num.min(end + 1, all.len())
+    }
+    0
+}
+pub fn Cx.sysconf(mut c: Cx, name: i32) -> i32 {
+    match name {
+        1 => 1048576
+        3 => 100
+        5 => 256
+        29 => 4096
+        // One processor: more threads would not help.
+        57 | 58 => 1
+        70 | 71 => 4096
+        72 => 255
+        200 => 1048576
+        _ => { c.set_errno(EINVAL); -1 }
+    }
+}
+pub fn Cx.getpagesize(mut c: Cx) -> i32 { 4096 }
+/// Resource limits backed by the host OS `getrlimit` / `setrlimit` (X-RAW-04).
+@overflow(wrap) pub fn Cx.getrlimit(mut c: Cx, what: i32, to: u32) -> i32 needs { Os } {
+    if to == 0 || !writable(mut c, to, 16) { c.set_errno(EFAULT); return -1 }
+    let cur: u64 = 0
+    let max: u64 = 0
+    let r = answer(mut c, Os.getrlimit(what, mut cur, mut max))
+    if r == 0 {
+        c.set_u64(to, cur)
+        c.set_u64(to + 8, max)
+    }
+    r
+}
+@overflow(wrap) pub fn Cx.setrlimit(mut c: Cx, what: i32, from: u32) -> i32 needs { Os } {
+    if from == 0 { c.set_errno(EFAULT); return -1 }
+    answer(mut c, Os.setrlimit(what, c.u64(from), c.u64(from + 8)))
+}
+/// All the time since the start counts as the program's own.
+@overflow(wrap) pub fn Cx.getrusage(mut c: Cx, who: i32, to: u32) -> i32 needs { Os } {
+    if who != 0 && who != -1 { c.set_errno(EINVAL); return -1 }
+    let _ = c.memset(to, 0, 88)
+    let us = if who == 0 { Os.ticks() / 1000 } else { 0i64 }
+    c.set_i64(to, us / 1000000)
+    c.set_i32(to + 8, (us % 1000000).to_i32())
+    0
+}
+
+@overflow(wrap) pub fn Cx._NSGetExecutablePath(mut c: Cx, to: u32, len: u32) -> i32 needs { Os } {
+    let p = Os.self_path()
+    let room = c.u32(len)
+    if p.len() + 1 > room.to_u64() { c.set_u32(len, p.len().to_u32() + 1); return -1 }
+    put_cut(mut c, to, p, room)
+    0
+}
+// ---------------------------------------------------------------------------
+// Other processes, which macOS has functions of its own for. The records are the same here as there.
+// ---------------------------------------------------------------------------
+
+/// Asks the system and puts the answer at `to`. Anything below 1 is a failure, as it is for these functions.
+priv fn about_process(mut c: Cx, what: i32, pid: i32, fd: i32, to: u32, room: u32) -> i32 needs { Os } {
+    let v: Vec<u8> = []
+    if to != 0 && !writable(mut c, to, room) { c.set_errno(EFAULT); return 0 }
+    let r = Os.process_info(what, pid, fd, if to == 0 { 0 } else { room }, mut v)
+    put_bytes(mut c, to, v)
+    if r <= 0 { c.set_errno(if r < -1 { 0i32 - r } else { ESRCH }); return 0 }
+    r
+}
+pub fn Cx.proc_listallpids(mut c: Cx, to: u32, room: i32) -> i32 needs { Os } { about_process(mut c, 1, 0, 0, to, std.num.max(room, 0).to_u32()) }
+/// Only the list of files, PROC_PIDLISTFDS.
+pub fn Cx.proc_pidinfo(mut c: Cx, pid: i32, what: i32, arg: u64, to: u32, room: i32) -> i32 needs { Os } {
+    if what != 1 { c.set_errno(EINVAL); return 0 }
+    about_process(mut c, 2, pid, 0, to, std.num.max(room, 0).to_u32())
+}
+/// Only for sockets, PROC_PIDFDSOCKETINFO.
+pub fn Cx.proc_pidfdinfo(mut c: Cx, pid: i32, fd: i32, what: i32, to: u32, room: i32) -> i32 needs { Os } {
+    if what != 3 { c.set_errno(EINVAL); return 0 }
+    about_process(mut c, 3, pid, fd, to, std.num.max(room, 0).to_u32())
+}
+@overflow(wrap) pub fn Cx.proc_name(mut c: Cx, pid: i32, to: u32, room: u32) -> i32 needs { Os } {
+    let n = about_process(mut c, 4, pid, 0, to, room)
+    if n.to_u32() < room { c.set_u8(to + n.to_u32(), 0) }
+    n
+}
+@overflow(wrap) pub fn Cx.proc_pidpath(mut c: Cx, pid: i32, to: u32, room: u32) -> i32 needs { Os } {
+    let n = about_process(mut c, 5, pid, 0, to, room)
+    if n.to_u32() < room { c.set_u8(to + n.to_u32(), 0) }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Other programs
+// ---------------------------------------------------------------------------
+//
+// A program can be started, but this one cannot be made twice: `fork` always fails. What C does with
+// `fork` and `exec` is written with `spawn_program` instead.
+
+pub fn Cx.fork(mut c: Cx) -> i32 { c.set_errno(ENOSYS); -1 }
+pub fn Cx.vfork(mut c: Cx) -> i32 { c.set_errno(ENOSYS); -1 }
+pub fn Cx.execv(mut c: Cx, path: u32, args: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+pub fn Cx.execve(mut c: Cx, path: u32, args: u32, env: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+pub fn Cx.execvp(mut c: Cx, path: u32, args: u32) -> i32 { c.set_errno(ENOSYS); -1 }
+
+/// Starts a program and returns its number, or -1 with errno set.
+///
+/// `path`: where it is; with `search`, a name without a `/` is looked for in the directories of the
+/// variable PATH. `args`, `env`: C's lists of texts; 0 for `env` means the machine's own. `dir`: the
+/// directory it starts in, or 0. `files`: which of our files it gets and as which number, such as
+/// `[(pipe_end, 1)]`; -1 for /dev/null. It has our 0, 1 and 2 unless the list says otherwise, and
+/// no other file that the list does not name.
+pub fn Cx.spawn_program(mut c: Cx, path: u32, search: bool, args: u32, env: u32, dir: u32, files: Vec<(i32, i32)>) -> i32 needs { Os } {
+    if !is_main(c) { c.set_u32(this_thread(c) + T_STAYS, 1) }
+    if path == 0 || args == 0 { c.set_errno(EFAULT); return -1 }
+    let vars = text_list(c, if env == 0 { c.u32(var_environ) } else { env })
+    let name = text(c, path)
+    let slash = std.bytes.find_byte(name, 0, name.len(), '/') != name.len()
+    if search && !slash {
+        let where = find_program(mut c, str_at(c, path), vars)
+        if where == "" { return -1 }
+        return answer(mut c, Os.spawn(where, text_list(c, args), vars, dir_text(c, dir), files))
+    }
+    if name.len() == 0 { c.set_errno(ENOENT); return -1 }
+    let full = std.text.from_utf8_lossy(host_path(c, path))
+    // A bare name is a file of this directory. The system would look for it in PATH, and by its own
+    // directory if the program starts in another one.
+    if !full.starts_with("/") { full = if dir == 0 { "./$full" } else { "${std.text.from_utf8_lossy(Os.cwd())}/$full" } }
+    answer(mut c, Os.spawn(full, text_list(c, args), vars, dir_text(c, dir), files))
+}
+/// Where a program is to start: "" if that is where the whole program is.
+priv fn dir_text(c: Cx, dir: u32) -> str {
+    std.text.from_utf8_lossy(if dir != 0 { host_path(c, dir) } else { let v: Vec<u8> = []; v.push_bytes(text(c, c.u32(CWD))); v })
+}
+/// The texts of a list that ends with 0.
+@overflow(wrap) priv fn text_list(c: Cx, list: u32) -> Vec<str> {
+    let v: Vec<str> = []
+    let at = list
+    while c.u32(at) != 0 && v.len() < 100000 {
+        v.push(str_at(c, c.u32(at)))
+        at = at + 4
+    }
+    v
+}
+/// The first program of that name in the directories of PATH, or "" with errno set.
+priv fn find_program(mut c: Cx, name: str, vars: Vec<str>) -> str needs { Os } {
+    let path = "/usr/bin:/bin"
+    for v in vars { if v.starts_with("PATH=") { path = v[5..v.len()].clone(); break } }
+    let best = ENOENT
+    for dir in path.split(":") {
+        let at = if dir == "" { "./$name" } else { "$dir/$name" }
+        if c.u32(CWD) != 0 && !at.starts_with("/") { at = "${str_at(c, c.u32(CWD))}/$at" }
+        let s = no_info()
+        if name == "" || Os.stat(std.bytes.of_str(at), true, mut s) != 0 || (s.mode.to_u32() & S_IFMT) != S_IFREG { continue }
+        if (s.mode & 0o111) != 0 { return at }
+        best = EACCES
+    }
+    c.set_errno(best)
+    ""
+}
+
+/// `sh -c command`. Returns its number, or -1.
+priv fn run_shell(mut c: Cx, command: u32, files: Vec<(i32, i32)>) -> i32 needs { Os } {
+    answer(mut c, Os.spawn("/bin/sh", ["sh", "-c", str_at(c, command)], text_list(c, c.u32(var_environ)), dir_text(c, 0), files))
+}
+/// Waits until a program has ended, and says how.
+priv fn wait_end(mut c: Cx, pid: i32) -> i32 needs { Os } {
+    let status: i32 = 0
+    if answer(mut c, Os.wait(pid, 0, mut status)) < 0 { -1 } else { status }
+}
+pub fn Cx.system(mut c: Cx, command: u32) -> i32 needs { Os } {
+    if command == 0 { return 1 }
+    let pid = run_shell(mut c, command, [])
+    if pid < 0 { -1 } else { wait_end(mut c, pid) }
+}
+@overflow(wrap) pub fn Cx.pipe(mut c: Cx, to: u32) -> i32 needs { Os } {
+    let ends = (0i32, 0i32)
+    if !writable(mut c, to, 8) { c.set_errno(EFAULT); return -1 }
+    let r = answer(mut c, Os.pipe(mut ends))
+    if r == 0 { c.set_i32(to, ends.0); c.set_i32(to + 4, ends.1) }
+    r
+}
+/// One program at a time: 0 and -1, which mean many, are more likely a mistake.
+pub fn Cx.kill(mut c: Cx, pid: i32, signal: i32) -> i32 needs { Os } {
+    if pid <= 0 { c.set_errno(ESRCH); return -1 }
+    if signal < 0 || signal > 31 { c.set_errno(EINVAL); return -1 }
+    answer(mut c, Os.kill(pid, signal))
+}
+
+pub fn Cx.dlopen
+(mut c: Cx, path: u32, mode: i32) -> u32 { 0 }
+pub fn Cx.dlsym(mut c: Cx, lib: u32, name: u32) -> u32 { 0 }
+pub fn Cx.dlclose(mut c: Cx, lib: u32) -> i32 { 0 }
+pub fn Cx.dlerror(mut c: Cx) -> u32 { put_bytes(mut c, INET_TEXT, std.bytes.of_str("no dynamic libraries\0")); INET_TEXT }
+pub fn Cx.openlog(mut c: Cx, name: u32, how: i32, facility: i32) {}
+pub fn Cx.syslog(mut c: Cx, level: i32, fmt: u32, va: u32) {}
+pub fn Cx.closelog(mut c: Cx) {}

@@ -1,0 +1,442 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Translated from bcg729/src/postFilter.c by port/. Do not edit.
+//   Copyright (c) 2011-2019 Belledonne Communications SARL.
+//
+//   This file is part of bcg729.
+//
+//   This program is free software: you can redistribute it and/or modify
+//   it under the terms of the GNU General Public License as published by
+//   the Free Software Foundation, either version 3 of the License, or
+//   (at your option) any later version.
+//
+//   This program is distributed in the hope that it will be useful,
+//   but WITHOUT ANY WARRANTY; without even the implied warranty of
+//   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//   GNU General Public License for more details.
+//
+//   You should have received a copy of the GNU General Public License
+//   along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+namespace ws.bcg729_src_postFilter
+
+const S: u32 = ws.at.bcg729_src_postFilter_ro
+const D: u32 = ws.at.bcg729_src_postFilter_rw
+const F: u32 = ws.at.bcg729_src_postFilter_fn
+
+const MAXIMUM_INT_PITCH_DELAY: i32 = 143
+const L_SUBFRAME: i32 = 40
+const NB_LSP_COEFF: i32 = 10
+
+@inline @overflow(wrap)
+fn countLeadingZeros(mut c: rt.Cx, x: i32) -> u16 needs { rt.World } {
+    let x = x
+    let leadingZeros: u16 = 0
+    if x == 0 {
+        return 31
+    }
+    while x < 1073741824 {
+        leadingZeros += 1
+        x <<= 1
+    }
+    return leadingZeros
+}
+
+@inline @overflow(wrap)
+fn unsignedCountLeadingZeros(mut c: rt.Cx, x: u32) -> u16 needs { rt.World } {
+    let x = x
+    let leadingZeros: u16 = 0
+    if x == 0 {
+        return 32
+    }
+    while (x & 2147483648) != 2147483648 {
+        leadingZeros += 1
+        x <<= 1
+    }
+    return leadingZeros
+}
+
+@inline @overflow(wrap)
+fn g729Sqrt_Q0Q7(mut c: rt.Cx, x: u32) -> i32 needs { rt.World } {
+    let x = x
+    let k: i32 = 0
+    let rt_: i32 = 0
+    if x == 0 {
+        return 0
+    }
+    k = (19 - unsignedCountLeadingZeros(mut c, x).to_i32()) >> 1
+    x = if k * 2 > 0 { x >> (k * 2).to_u32() } else { x << (-(k * 2)).to_u32() }
+    rt_ = (3634 + ((x.to_i32() * (21173 + ((x.to_i32() * ((-12627) + ((x.to_i32() * 4204) >> 14).to_i16().to_i32()).to_i16().to_i32()) >> 14).to_i16().to_i32()).to_i16().to_i32()) >> 14).to_i16().to_i32()).to_i16().to_i32()
+    rt_ = if -k > 0 { rt_ >> -k } else { rt_ << -(-k) }
+    return rt_
+}
+
+/// init function
+@overflow(wrap)
+pub fn rt.Cx.initPostFilter(mut c: rt.Cx, decoderChannelContext: u32) needs { rt.World } {
+    // set to zero the residual signal memory
+    c.memset(decoderChannelContext + 790, 0, 286)
+    c.memset(decoderChannelContext + 1236, 0, 286)
+    // set to zero the one word of longTermFilteredResidualSignal needed as memory for tilt compensation filter
+    c.set_i16(decoderChannelContext + 1682, 0)
+    c.set_u32(decoderChannelContext + 1764, decoderChannelContext + 1684)
+    // init the pointer to the begining of longTermFilteredResidualSignal current subframe
+    // intialise the shortTermFilteredResidualSignal filter memory and pointer
+    c.memset(decoderChannelContext + 1768, 0, 20)
+    c.set_u32(decoderChannelContext + 1868, decoderChannelContext + 1788)
+    // initialise the previous Gain for adaptative gain control
+    c.set_i16(decoderChannelContext + 1872, 4096)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.postFilter(mut c: rt.Cx, decoderChannelContext: u32, LPCoefficients: u32, reconstructedSpeech: u32, intPitchDelay: i16, subframeIndex: i32, postFilteredSignal: u32) needs { rt.World } fails { rt.Thrown } {
+    let fp = c.enter(164)?
+    let LPGammaNCoefficients = fp
+    let LPGammaDCoefficients = fp + 20
+    let hf = fp + 40
+    let tiltCompensatedSignal = fp + 84
+    let intPitchDelay = intPitchDelay
+    let i: i32 = 0
+    let j: i32 = 0
+    // in Q12
+    let residualSignal: u32 = 0
+    let scaledResidualSignal: u32 = 0
+    let correlationMax: i32 = -2147483648
+    let bestIntPitchDelay: i16 = 0
+    let delayedResidualSignal: u32 = 0
+    let residualSignalEnergy: i32 = 0
+    // in Q-4
+    let delayedResidualSignalEnergy: i32 = 0
+    // in Q-4
+    let maximumThree: i32 = 0
+    let leadingZeros: i16 = 0
+    let correlationMaxWord16: i16 = 0
+    let residualSignalEnergyWord16: i16 = 0
+    let delayedResidualSignalEnergyWord16: i16 = 0
+    // in Q12
+    // the truncated impulse response to short term filter Hf in Q12
+    let rh1: i32 = 0
+    // in Q0
+    let gainScalingFactor: i16 = 0
+    // in Q12
+    let shortTermFilteredResidualSignalSquareSum: u32 = 0
+    // Long Term Post Filter
+    // Compute LPGammaN and LPGammaD coefficients : LPGamma[0] = LP[0]*Gamma^(i+1) (i=0..9) **
+    // GAMMA_XX constants are in Q15
+    c.set_i16(LPGammaNCoefficients, ((16384 + c.i16(LPCoefficients).to_i32() * 18022) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 2, ((16384 + c.i16(LPCoefficients + 2).to_i32() * 9912) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 4, ((16384 + c.i16(LPCoefficients + 4).to_i32() * 5452) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 6, ((16384 + c.i16(LPCoefficients + 6).to_i32() * 2998) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 8, ((16384 + c.i16(LPCoefficients + 8).to_i32() * 1649) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 10, ((16384 + c.i16(LPCoefficients + 10).to_i32() * 907) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 12, ((16384 + c.i16(LPCoefficients + 12).to_i32() * 499) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 14, ((16384 + c.i16(LPCoefficients + 14).to_i32() * 274) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 16, ((16384 + c.i16(LPCoefficients + 16).to_i32() * 151) >> 15).to_i16())
+    c.set_i16(LPGammaNCoefficients + 18, ((16384 + c.i16(LPCoefficients + 18).to_i32() * 83) >> 15).to_i16())
+    // Compute the residual signal as described in spec 4.2.1 eq79 **
+    // Compute also a scaled residual signal: shift right by 2 to avoid overflows on 32 bits when computing correlation and energy
+    // pointers to current subframe beginning
+    residualSignal = decoderChannelContext + (MAXIMUM_INT_PITCH_DELAY + subframeIndex).to_u32() * 2 + 790
+    scaledResidualSignal = decoderChannelContext + (MAXIMUM_INT_PITCH_DELAY + subframeIndex).to_u32() * 2 + 1236
+    i = 0
+    while i < L_SUBFRAME {
+        let acc: i32 = if c.i16(reconstructedSpeech + i.to_u32() * 2).to_i32() < 0 { -(-c.i16(reconstructedSpeech + i.to_u32() * 2).to_i32() << 12) } else { c.i16(reconstructedSpeech + i.to_u32() * 2).to_i32() << 12 }
+        // reconstructedSpeech in Q0 shifted to set acc in Q12
+        j = 0
+        while j < NB_LSP_COEFF {
+            acc = acc + c.i16(LPGammaNCoefficients + j.to_u32() * 2).to_i32() * c.i16(reconstructedSpeech + (i - j - 1).to_u32() * 2).to_i32()
+            j += 1
+        }
+        // LPGammaNCoefficients in Q12, reconstructedSpeech in Q0 -> acc in Q12
+        c.set_i16(residualSignal + i.to_u32() * 2, (if ((acc + 2048) >> 12) > 32767 { 32767i32 } else { if ((acc + 2048) >> 12) < -32768 { -32768i32 } else { (acc + 2048) >> 12 } }).to_i16())
+        // shift back acc to Q0 and saturate it to avoid overflow when going back to 16 bits
+        c.set_i16(scaledResidualSignal + i.to_u32() * 2, ((c.i16(residualSignal + i.to_u32() * 2).to_i32() + 2) >> 2).to_i16())
+        i += 1
+    }
+    // shift acc to Q-2 and saturate it to get the scaled version of the signal
+    // Compute the maximum correlation on scaledResidualSignal delayed by intPitchDelay +/- 3 to get the best delay. Spec 4.2.1 eq80 **
+    // using a scaled(Q-2) signals gives correlation in Q-4.
+    if intPitchDelay.to_i32() > 140 {
+        // intPitchDelay shall be < MAXIMUM_INT_PITCH_DELAY-3 (140)
+        intPitchDelay = 140
+    }
+    i = intPitchDelay.to_i32() - 3
+    while i <= intPitchDelay.to_i32() + 3 {
+        let correlation: i32 = 0
+        delayedResidualSignal = scaledResidualSignal + (-i).to_u32() * 2
+        // delayedResidualSignal points to scaledResidualSignal[-i]
+        // compute correlation: ∑r(n)*rk(n)
+        j = 0
+        while j < L_SUBFRAME {
+            correlation = correlation + c.i16(delayedResidualSignal + j.to_u32() * 2).to_i32() * c.i16(scaledResidualSignal + j.to_u32() * 2).to_i32()
+            j += 1
+        }
+        // if we have a maximum correlation
+        if correlation > correlationMax {
+            correlationMax = correlation
+            bestIntPitchDelay = i.to_i16()
+        }
+        i += 1
+    }
+    // get the intPitchDelay
+    // saturate correlation to a positive integer
+    if correlationMax < 0 {
+        correlationMax = 0
+    }
+    // Compute the signal energy ∑r(n)*r(n) and delayed signal energy ∑rk(n)*rk(n) which shall be used to compute gl spec 4.2.1 eq81, eq 82 and eq83 **
+    delayedResidualSignal = scaledResidualSignal + (-bestIntPitchDelay.to_i32()).to_u32() * 2
+    // in Q-2, points to the residual signal delayed to give the higher correlation: rk(n)
+    i = 0
+    while i < L_SUBFRAME {
+        residualSignalEnergy = residualSignalEnergy + c.i16(scaledResidualSignal + i.to_u32() * 2).to_i32() * c.i16(scaledResidualSignal + i.to_u32() * 2).to_i32()
+        delayedResidualSignalEnergy = delayedResidualSignalEnergy + c.i16(delayedResidualSignal + i.to_u32() * 2).to_i32() * c.i16(delayedResidualSignal + i.to_u32() * 2).to_i32()
+        i += 1
+    }
+    // Scale correlationMax, residualSignalEnergy and delayedResidualSignalEnergy to the best fit on 16 bits **
+    // these variables must fit on 16bits for the following computation, to avoid loosing information, scale them
+    // at best fit: scale the higher of three to get the value over 2^14 and shift the other two from the same amount
+    // Note: all three value are >= 0
+    maximumThree = correlationMax
+    if maximumThree < residualSignalEnergy {
+        maximumThree = residualSignalEnergy
+    }
+    if maximumThree < delayedResidualSignalEnergy {
+        maximumThree = delayedResidualSignalEnergy
+    }
+    if maximumThree > 0 {
+        // if all of them a null, just do nothing otherwise shift right to get the max number in range [0x4000,0x8000[
+        leadingZeros = countLeadingZeros(mut c, maximumThree).to_i16()
+        if leadingZeros.to_i32() < 16 {
+            correlationMaxWord16 = (correlationMax >> (16 - leadingZeros.to_i32())).to_i16()
+            residualSignalEnergyWord16 = (residualSignalEnergy >> (16 - leadingZeros.to_i32())).to_i16()
+            delayedResidualSignalEnergyWord16 = (delayedResidualSignalEnergy >> (16 - leadingZeros.to_i32())).to_i16()
+        } else {
+            // if the values already fit on 16 bits, no need to shift
+            correlationMaxWord16 = correlationMax.to_i16()
+            residualSignalEnergyWord16 = residualSignalEnergy.to_i16()
+            delayedResidualSignalEnergyWord16 = delayedResidualSignalEnergy.to_i16()
+        }
+    }
+    // eq78: Hp(z)=(1 + γp*gl*z(−T))/(1 + γp*gl) -> (with g=γp*gl) Hp(z)=1/(1+g) + (g/(1+g))*z(-T) = g0 + g1*z(-T)
+    // g = gl/2 (as γp=0.5)= (eq83) correlationMax/(2*delayedResidualSignalEnergy)
+    // compute g0 = 1/(1+g)=  delayedResidualSignalEnergy/(delayedResidualSignalEnergy+correlationMax/2) = 1-g1
+    // compute g1 = g/(1+g) = correlationMax/(2*delayedResidualSignalEnergy+correlationMax) = 1-g0
+    // eq82 -> (correlationMax^2)/(residualSignalEnergy*delayedResidualSignalEnergy)<0.5 **
+    // (correlationMax^2) < (residualSignalEnergy*delayedResidualSignalEnergy)*0.5
+    if correlationMaxWord16.to_i32() * correlationMaxWord16.to_i32() < ((residualSignalEnergyWord16.to_i32() * delayedResidualSignalEnergyWord16.to_i32()) >> 1) || (correlationMaxWord16.to_i32() == 0 && delayedResidualSignalEnergyWord16.to_i32() == 0) {
+        // eq82
+        // correlationMax and delayedResidualSignalEnergy values are 0 -> unable to compute g0 and g1 -> disable filter
+        // long term post filter disabled
+        i = 0
+        while i < L_SUBFRAME {
+            c.set_i16(c.u32(decoderChannelContext + 1764) + i.to_u32() * 2, c.i16(residualSignal + i.to_u32() * 2))
+            i += 1
+        }
+    } else {
+        // eq82 gives long term filter enabled,
+        let g0: i16 = 0
+        let g1: i16 = 0
+        // eq83: gl = correlationMax/delayedResidualSignalEnergy bounded in ]0,1]
+        // check if gl > 1 -> gl=1 -> g=1/2 -> g0=2/3 and g1=1/3
+        if correlationMax > delayedResidualSignalEnergy {
+            g0 = 21845
+            // 2/3 in Q15
+            g1 = 10923
+        } else {
+            // 1/3 in Q15
+            // g1 = correlationMax/(2*delayedResidualSignalEnergy+correlationMax)
+            g1 = rt.div_i32(correlationMaxWord16.to_i32() << 15, (delayedResidualSignalEnergyWord16.to_i32() << 1) + correlationMaxWord16.to_i32()).to_i16()
+            // g1 in Q15
+            g0 = (32767 - g1.to_i32()).to_i16()
+        }
+        // g0 = 1 - g1 in Q15
+        // longTermFilteredResidualSignal[i] = g0*residualSignal[i] + g1*delayedResidualSignal[i]
+        delayedResidualSignal = residualSignal + (-bestIntPitchDelay.to_i32()).to_u32() * 2
+        i = 0
+        while i < L_SUBFRAME {
+            c.set_i16(c.u32(decoderChannelContext + 1764) + i.to_u32() * 2, (if ((g0.to_i32() * c.i16(residualSignal + i.to_u32() * 2).to_i32() + g1.to_i32() * c.i16(delayedResidualSignal + i.to_u32() * 2).to_i32() + 16384) >> 15) > 32767 { 32767i32 } else { if ((g0.to_i32() * c.i16(residualSignal + i.to_u32() * 2).to_i32() + g1.to_i32() * c.i16(delayedResidualSignal + i.to_u32() * 2).to_i32() + 16384) >> 15) < -32768 { -32768i32 } else { (g0.to_i32() * c.i16(residualSignal + i.to_u32() * 2).to_i32() + g1.to_i32() * c.i16(delayedResidualSignal + i.to_u32() * 2).to_i32() + 16384) >> 15 } }).to_i16())
+            i += 1
+        }
+    }
+    // Tilt Compensation Filter
+    // compute hf the truncated (to 22 coefficients) impulse response of the filter A(z/γn)/A(z/γd) described in spec 4.2.2 eq84
+    // hf(i) = LPGammaNCoeff[i] - ∑[j:0..9]LPGammaDCoeff[j]*hf[i-j-1])
+    // GAMMA_XX constants are in Q15
+    c.set_i16(LPGammaDCoefficients, ((16384 + c.i16(LPCoefficients).to_i32() * 22938) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 2, ((16384 + c.i16(LPCoefficients + 2).to_i32() * 16056) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 4, ((16384 + c.i16(LPCoefficients + 4).to_i32() * 11239) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 6, ((16384 + c.i16(LPCoefficients + 6).to_i32() * 7868) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 8, ((16384 + c.i16(LPCoefficients + 8).to_i32() * 5507) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 10, ((16384 + c.i16(LPCoefficients + 10).to_i32() * 3855) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 12, ((16384 + c.i16(LPCoefficients + 12).to_i32() * 2699) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 14, ((16384 + c.i16(LPCoefficients + 14).to_i32() * 1889) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 16, ((16384 + c.i16(LPCoefficients + 16).to_i32() * 1322) >> 15).to_i16())
+    c.set_i16(LPGammaDCoefficients + 18, ((16384 + c.i16(LPCoefficients + 18).to_i32() * 926) >> 15).to_i16())
+    c.set_i16(hf, 4096)
+    // 1 in Q12 as LPGammaNCoefficients and LPGammaDCoefficient doesn't contain the first element which is 1 and past values of hf are 0
+    i = 1
+    while i < 11 {
+        let acc_2: i32 = if c.i16(LPGammaNCoefficients + (i - 1).to_u32() * 2).to_i32() < 0 { -(-c.i16(LPGammaNCoefficients + (i - 1).to_u32() * 2).to_i32() << 12) } else { c.i16(LPGammaNCoefficients + (i - 1).to_u32() * 2).to_i32() << 12 }
+        // LPGammaNCoefficients in Q12 -> acc in Q24
+        j = 0
+        while j < NB_LSP_COEFF && j < i {
+            // j<i to avoid access to negative index of hf(past values are 0 anyway)
+            acc_2 = acc_2 - c.i16(LPGammaDCoefficients + j.to_u32() * 2).to_i32() * c.i16(hf + (i - j - 1).to_u32() * 2).to_i32()
+            j += 1
+        }
+        // LPGammaDCoefficient in Q12, hf in Q12 -> Q24 TODO: Possible overflow??
+        c.set_i16(hf + i.to_u32() * 2, (if ((acc_2 + 2048) >> 12) > 32767 { 32767i32 } else { if ((acc_2 + 2048) >> 12) < -32768 { -32768i32 } else { (acc_2 + 2048) >> 12 } }).to_i16())
+        i += 1
+    }
+    // get result back in Q12 and saturate on 16 bits
+    i = 11
+    while i < 22 {
+        let acc_3: i32 = 0
+        j = 0
+        while j < NB_LSP_COEFF {
+            // j<i to avoid access to negative index of hf(past values are 0 anyway)
+            acc_3 = acc_3 - c.i16(LPGammaDCoefficients + j.to_u32() * 2).to_i32() * c.i16(hf + (i - j - 1).to_u32() * 2).to_i32()
+            j += 1
+        }
+        // LPGammaDCoefficient in Q12, hf in Q12 -> Q24 TODO: Possible overflow??
+        c.set_i16(hf + i.to_u32() * 2, (if ((acc_3 + 2048) >> 12) > 32767 { 32767i32 } else { if ((acc_3 + 2048) >> 12) < -32768 { -32768i32 } else { (acc_3 + 2048) >> 12 } }).to_i16())
+        i += 1
+    }
+    // get result back in Q12 and saturate on 16 bits
+    // hf is then used to compute k'1 spec 4.2.3 eq87: k'1 = -rh1/rh0
+    // rh0 = ∑[i:0..21]hf[i]*hf[i]
+    // rh1 = ∑[i:0..20]hf[i]*hf[i+1]
+    rh1 = c.i16(hf).to_i32() * c.i16(hf + 2).to_i32()
+    i = 1
+    while i < 21 {
+        rh1 = rh1 + c.i16(hf + i.to_u32() * 2).to_i32() * c.i16(hf + (i + 1).to_u32() * 2).to_i32()
+        i += 1
+    }
+    // rh1 in Q24
+    // tiltCompensationGain is set to 0 if k'1>0 -> rh1<0 (as rh0 is always>0)
+    if rh1 < 0 {
+        // tiltCompensationGain = 0 -> no gain filter is off, just copy the input
+        let _ = c.memcpy(tiltCompensatedSignal, c.u32(decoderChannelContext + 1764), 80)
+    } else {
+        // compute tiltCompensationGain = k'1*γt
+        let tiltCompensationGain: i16 = 0
+        let rh0: i32 = c.i16(hf).to_i32() * c.i16(hf).to_i32()
+        i = 1
+        while i < 22 {
+            rh0 = rh0 + c.i16(hf + i.to_u32() * 2).to_i32() * c.i16(hf + i.to_u32() * 2).to_i32()
+            i += 1
+        }
+        // rh0 in Q24
+        rh1 = 26214 * (rh1 >> 15) + ((26214 * (rh1 & 32767)) >> 15)
+        // GAMMA_T in Q15, rh1 in Q24
+        tiltCompensationGain = (if rt.div_i32(rh1, (rh0 + 2048) >> 12) > 32767 { 32767i32 } else { if rt.div_i32(rh1, (rh0 + 2048) >> 12) < -32768 { -32768i32 } else { rt.div_i32(rh1, (rh0 + 2048) >> 12) } }).to_i16()
+        // rh1 in Q24, PSHR(rh0,12) in Q12 -> tiltCompensationGain in Q12
+        // compute filter Ht (spec A.4.2.3 eqA14) = 1 + gain*z(-1)
+        i = 0
+        while i < L_SUBFRAME {
+            c.set_i16(tiltCompensatedSignal + i.to_u32() * 2, (c.i16(c.u32(decoderChannelContext + 1764) + i.to_u32() * 2).to_i32() - ((tiltCompensationGain.to_i32() * c.i16(c.u32(decoderChannelContext + 1764) + (i - 1).to_u32() * 2).to_i32()) >> 12)).to_i16())
+            i += 1
+        }
+    }
+    // update memory word of longTermFilteredResidualSignal for next subframe
+    c.set_i16(c.u32(decoderChannelContext + 1764) - 2, c.i16(c.u32(decoderChannelContext + 1764) + 78))
+    // synthesis filter 1/[Â(z /γd)] spec A.4.2.2
+    // Note: Â(z/γn) was done before when computing residual signal
+    // shortTermFilteredResidualSignal is accessed in range [-NB_LSP_COEFF,L_SUBFRAME[
+    c.synthesisFilter(tiltCompensatedSignal, LPGammaDCoefficients, c.u32(decoderChannelContext + 1868))
+    // get the last NB_LSP_COEFF of shortTermFilteredResidualSignal and set them as memory for next subframe(they do not overlap so use memcpy)
+    c.memcpy(decoderChannelContext + 1768, decoderChannelContext + 1848, 20)
+    // Adaptive Gain Control spec A.4.2.4
+    // compute G(gain scaling factor) according to eqA15 : G = Sqrt((∑s(n)^2)/∑sf(n)^2 ) **
+    // compute ∑sf(n)^2, scale the signal shifting right by 4 to avoid possible overflow on 32 bits sum
+    i = 0
+    while i < L_SUBFRAME {
+        shortTermFilteredResidualSignalSquareSum = (shortTermFilteredResidualSignalSquareSum.to_i32() + ((c.i16(c.u32(decoderChannelContext + 1868) + i.to_u32() * 2).to_i32().to_u32() * c.i16(c.u32(decoderChannelContext + 1868) + i.to_u32() * 2).to_i32().to_u32()) >> 4).to_i32()).to_u32()
+        i += 1
+    }
+    // inputs are both in Q0, output is in Q-4
+    // if the sum is null we can't compute gain -> output of postfiltering is the output of shortTermFilter and previousAdaptativeGain is set to 0
+    // the reset of previousAdaptativeGain is not mentionned in the spec but in ITU code only
+    if shortTermFilteredResidualSignalSquareSum == 0 {
+        c.set_i16(decoderChannelContext + 1872, 0)
+        i = 0
+        while i < L_SUBFRAME {
+            c.set_i16(postFilteredSignal + i.to_u32() * 2, c.i16(c.u32(decoderChannelContext + 1868) + i.to_u32() * 2))
+            i += 1
+        }
+    } else {
+        // we can compute adaptativeGain and output signal
+        let currentAdaptativeGain: i16 = 0
+        // compute ∑s(n)^2 scale the signal shifting right by 4 to avoid possible overflow on 32 bits sum, same shift was applied at denominator
+        let reconstructedSpeechSquareSum: u32 = 0
+        i = 0
+        while i < L_SUBFRAME {
+            reconstructedSpeechSquareSum = (reconstructedSpeechSquareSum.to_i32() + ((c.i16(reconstructedSpeech + i.to_u32() * 2).to_i32().to_u32() * c.i16(reconstructedSpeech + i.to_u32() * 2).to_i32().to_u32()) >> 4).to_i32()).to_u32()
+            i += 1
+        }
+        // inputs are both in Q0, output is in Q-4
+        if reconstructedSpeechSquareSum == 0 {
+            // numerator is null -> current gain is null
+            gainScalingFactor = 0
+        } else {
+            let fractionResult: u32 = 0
+            // stores  ∑s(n)^2)/∑sf(n)^2 in Q10 on a 32 bit unsigned
+            let scaledShortTermFilteredResidualSignalSquareSum: i32 = 0
+            // Compute ∑s(n)^2)/∑sf(n)^2  result shall be in Q10
+            // normalise the numerator on 32 bits
+            let numeratorShift: i16 = unsignedCountLeadingZeros(mut c, reconstructedSpeechSquareSum).to_i16()
+            reconstructedSpeechSquareSum = reconstructedSpeechSquareSum << numeratorShift.to_i32().to_u32()
+            // reconstructedSpeechSquareSum*2^numeratorShift
+            // normalise denominator to get the result directly in Q10 if possible
+            scaledShortTermFilteredResidualSignalSquareSum = (if 10 - numeratorShift.to_i32() > 0 { shortTermFilteredResidualSignalSquareSum >> (10 - numeratorShift.to_i32()).to_u32() } else { shortTermFilteredResidualSignalSquareSum << (-(10 - numeratorShift.to_i32())).to_u32() }).to_i32()
+            // shortTermFilteredResidualSignalSquareSum*2^(numeratorShift-10)
+            if scaledShortTermFilteredResidualSignalSquareSum == 0 {
+                // shift might have sent to zero the denominator
+                fractionResult = rt.div_u32(reconstructedSpeechSquareSum, shortTermFilteredResidualSignalSquareSum)
+                // result in QnumeratorShift
+                fractionResult = if numeratorShift.to_i32() - 10 > 0 { fractionResult >> (numeratorShift.to_i32() - 10).to_u32() } else { fractionResult << (-(numeratorShift.to_i32() - 10)).to_u32() }
+            } else {
+                // result in Q10
+                // ok denominator is still > 0
+                fractionResult = rt.div_u32(reconstructedSpeechSquareSum, scaledShortTermFilteredResidualSignalSquareSum.to_u32())
+            }
+            // result in Q10
+            // now compute current Gain =  Sqrt((∑s(n)^2)/∑sf(n)^2 )
+            // g729Sqrt_Q0Q7(Q0)->Q7, by giving a Q10 as input, output is in Q12
+            gainScalingFactor = (if g729Sqrt_Q0Q7(mut c, fractionResult) > 32767 { 32767i32 } else { if g729Sqrt_Q0Q7(mut c, fractionResult) < -32768 { -32768i32 } else { g729Sqrt_Q0Q7(mut c, fractionResult) } }).to_i16()
+            // multiply by 0.1 as described in spec A.4.2.4
+            gainScalingFactor = ((16384 + gainScalingFactor.to_i32() * 3277) >> 15).to_i16()
+        }
+        // in Q12, 3277 = 0.1 in Q15
+        // Compute the signal according to eq89 (spec 4.2.4 and section A4.2.4)
+        // currentGain = 0.9*previousGain + 0.1*gainScalingFactor the 0.1 factor has already been integrated in the variable gainScalingFactor
+        // outputsignal = currentGain*shortTermFilteredResidualSignal
+        currentAdaptativeGain = c.i16(decoderChannelContext + 1872)
+        i = 0
+        while i < L_SUBFRAME {
+            currentAdaptativeGain = (gainScalingFactor.to_i32() + ((16384 + currentAdaptativeGain.to_i32() * 29491) >> 15).to_i16().to_i32()).to_i16()
+            // 29492 = 0.9 in Q15, result in Q12
+            c.set_i16(postFilteredSignal + i.to_u32() * 2, ((currentAdaptativeGain.to_i32() * c.i16(c.u32(decoderChannelContext + 1868) + i.to_u32() * 2).to_i32()) >> 12).to_i16())
+            i += 1
+        }
+        c.set_i16(decoderChannelContext + 1872, currentAdaptativeGain)
+    }
+    // shift buffers if needed
+    if subframeIndex > 0 {
+        // only after 2nd subframe treatment
+        // shift left by L_FRAME the residualSignal and scaledResidualSignal buffers
+        c.memmove(decoderChannelContext + 790, decoderChannelContext + 950, 286)
+        let _ = c.memmove(decoderChannelContext + 1236, decoderChannelContext + 1396, 286)
+    }
+    c.leave(fp)
+    return
+}
+
+/// Calls function `k` of this file through a pointer.
+@overflow(wrap)
+pub fn dispatch(mut c: rt.Cx, k: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    match k {
+        _ => c.bad_call()?
+    }
+}

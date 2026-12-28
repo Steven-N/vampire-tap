@@ -1,0 +1,227 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Capturing.
+// The shape of such a file is described in src/gui/desk/taps.blood.
+//
+//     capture                       part 0: the interfaces that are not hidden, as the table of the window shows them
+//                                   part 1: what else is known of them, in the same order. Its note: `1` or `0` for promiscuous mode on all, for
+//                                   monitor mode on all, and for whether any interface has a monitor mode
+//                                   parts 2 and 3: the forms Output and Options (capture_form.blood)
+//     capture,info                  packets by protocol while a capture runs. The note: how many packets, and for how long
+//
+//     capture.start                 `value` empty: on the interfaces that are selected, with the options as they are. Otherwise lines:
+//                                   `interfaces: NAME<tab>NAME` and `filter: TEXT` from the start page, or all items of the two forms.
+//                                   Answers `capture.started`, or `extcap.needed` with the name of an interface that has options to fill in first
+//     capture.keep                  takes the two forms, and does not start
+//     capture.stop, capture.restart
+//     capture.choose                the interfaces in `keys` are those to capture on
+//     capture.all                   `promisc<tab>1`, `monitor<tab>0`: for all interfaces
+//     capture.bookmark, capture.unbookmark      one more set of options for the external program in `keys`, and those in `keys` away
+//   One cell is changed by `interfaces.cell` (interfaces.blood). `Ask.Capture` comes to `capture_act` too, as `capture.start` with
+//   its arguments in `value`, one a line.
+//
+// Screen: src/gui/screen/capture.blood. Ledger: D-CAP-01 to 23, D-CAP-50 to 52.
+//
+// Ported from Wireshark: ui/qt/capture_options_dialog.cpp, capture_info_dialog.cpp, models/interface_tree_model.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+fn capture_start(mut c: rt.Cx, mut _r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { "" }
+fn capture_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+fn capture_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+fn capture_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    if r.name == "capture,info" { return [.Sheet { of: counts_sheet(mut c)? }] }
+    let (all, facts) = option_sheets(mut c)?
+    [.Sheet { of: move all }, .Sheet { of: move facts }, .Form { of: output_form(mut c)? }, .Form { of: options_form(mut c)? }]
+}
+
+/// A check mark, or none where there is nothing to choose.
+priv fn on_words(none: bool, on: bool) -> str { if none { "" } else if on { "1" } else { "0" } }
+
+/// Label for an extcap interface's `about` cell. `base` is an interior pointer from `get_basename`, never owned.
+priv fn extcap_about(c: rt.Cx, base: u32) -> str { "Extcap interface: ${text_at(c, base)}" }
+
+/// The two tables of the page Input.
+@overflow(wrap)
+priv fn option_sheets(mut c: rt.Cx) -> (vamptap.data.Sheet, vamptap.data.Sheet) needs { rt.World } fails { rt.Thrown } {
+    let all = Filler.new([
+        vamptap.data.Column { id: "title", title: "Interface" }
+        vamptap.data.Column { id: "traffic", title: "Traffic", width: 96.0 }
+        vamptap.data.Column { id: "link", title: "Link-Layer Header", cell: .Choice { names: [] } }
+        vamptap.data.Column { id: "promisc", title: "Promiscuous", width: 88.0, cell: .Switch }
+        vamptap.data.Column { id: "snaplen", title: "Snaplen (B)", width: 86.0, unit: .Real { digits: 0 }, cell: .Line }
+        vamptap.data.Column { id: "buffer", title: "Buffer (MB)", width: 86.0, unit: .Real { digits: 0 }, cell: .Line }
+        vamptap.data.Column { id: "monitor", title: "Monitor Mode", width: 98.0, cell: .Switch }
+        vamptap.data.Column { id: "optimize", title: "Optimize", width: 70.0, cell: .Switch }
+        vamptap.data.Column { id: "filter", title: "Capture Filter", cell: .Filter { capture: true } }
+    ])
+    let facts = Filler.new([col("name", "", .Text), col("chosen", "", .Text), col("extcap", "", .Text), col("needs", "", .Text), col("bookmark", "", .Text), col("links", "", .Text), col("about", "", .Text)])
+    let monitors = false
+    for d in devices(c) {
+        if c.bool(d + ws.at_of.interface_t_hidden) { continue }
+        let name = device_name(c, d)
+        if name.is_empty() { continue }
+        let external = c.u32(d + ws.at_of.interface_t_if_info_type) == ws.at_of.IF_EXTCAP
+        let key = device_key(name)
+        all.row(key, 0)
+        all.text(text_at(c, c.u32(d + ws.at_of.interface_t_display_name)))
+        all.text("")
+        let active = c.i32(d + ws.at_of.interface_t_active_dlt)
+        let links = ""
+        let link = if active == -1 { "Unknown" } else { "DLT $active" }
+        for l in list_at(c, c.u32(d + ws.at_of.interface_t_links)) {
+            let own = c.i32(l + ws.at_of.link_row_dlt)
+            let said = text_at(c, c.u32(l + ws.at_of.link_row_name))
+            if own == active && own != -1 { link = said.clone() }
+            if own != -1 { links = if links.is_empty() { said } else { "$links\t$said" } }
+        }
+        all.text(link)
+        all.text(on_words(external, c.bool(d + ws.at_of.interface_t_pmode)))
+        let snaplen = c.i32(d + ws.at_of.interface_t_snaplen)
+        if external { all.both("", std.f64.NAN) } else if c.bool(d + ws.at_of.interface_t_has_snaplen) { all.both("$snaplen", snaplen.to_f64()) } else { all.both("default", MOST_BYTES.to_f64()) }
+        let buffer = c.i32(d + ws.at_of.interface_t_buffer)
+        if external { all.both("", std.f64.NAN) } else { all.both("$buffer", buffer.to_f64()) }
+        let can = c.bool(d + ws.at_of.interface_t_monitor_mode_supported)
+        if can { monitors = true }
+        all.text(if can { on_words(external, c.bool(d + ws.at_of.interface_t_monitor_mode_enabled)) } else { "" })
+        all.text(on_words(external, c.i32(d + ws.at_of.interface_t_optimize) != 0))
+        let filter = text_at(c, c.u32(d + ws.at_of.interface_t_cfilter))
+        all.text(filter)
+
+        facts.row(key, 0)
+        facts.text(name)
+        facts.text(if c.bool(d + ws.at_of.interface_t_selected) { "1" } else { "0" })
+        let n = c.u32(d + ws.at_of.interface_t_name)
+        facts.text(if external && c.extcap_has_configuration(n)? { "1" } else { "0" })
+        facts.text(if external && c.extcap_requires_configuration(n)? { "1" } else { "0" })
+        let mark = if external { c.extcap_get_bookmark_name(n)? } else { 0u32 }
+        facts.text(take_text(mut c, mark))
+        facts.text(links)
+        let at = text_at(c, c.u32(d + ws.at_of.interface_t_addresses)).trim().replace("\n", ", ")
+        facts.text(if external { extcap_about(c, c.get_basename(c.u32(d + ws.at_of.interface_t_if_info_extcap))?) } else if at.is_empty() { "No addresses" } else { "Addresses: $at" })
+    }
+    all.sheet.note = text_at(c, c.u32(OPTS + ws.at_of.capture_options_ifaces_err_info))
+    facts.sheet.note = "${on_words(false, c.bool(ws.g.prefs + ws.at_of.e_prefs_capture_prom_mode))}${on_words(false, c.bool(ws.g.prefs + ws.at_of.e_prefs_capture_monitor_mode))}${on_words(false, monitors)}"
+    (move all.sheet, move facts.sheet)
+}
+
+/// Packets by protocol, the most frequent first.
+@overflow(wrap)
+priv fn counts_sheet(mut c: rt.Cx) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([
+        vamptap.data.Column { id: "protocol", title: "Protocol", width: 150.0 }, vamptap.data.Column { id: "packets", title: "Packets", unit: .Count, width: 110.0 }
+        vamptap.data.Column { id: "share", title: "Percent", unit: .Share, width: 110.0 }
+    ])
+    let info = c.u32(vamptap.over.COUNTS)
+    if info == 0 { return move f.sheet }
+    let counts = info - ws.at_of.info_data_t_ui + ws.at_of.info_data_t_counts
+    let total = c.i32(counts + ws.at_of.packet_counts_total)
+    let list: Vec<(str, i32)> = []
+    let hash = c.u32(counts + ws.at_of.packet_counts_counts_hash)
+    if hash != 0 {
+        let ids = c.g_hash_table_get_keys(hash)?
+        for id in list_at(c, ids) {
+            let n = c.capture_dissector_get_count(counts, id.to_i32())?.to_i32()
+            list.push((text_at(c, c.proto_get_protocol_short_name(c.find_protocol_by_id(id.to_i32())?)?), n))
+        }
+        c.g_list_free(ids)?
+    }
+    let other = c.i32(counts + ws.at_of.packet_counts_other)
+    if other > 0 { list.push(("Other", other)) }
+    while !list.is_empty() {
+        let i: u64 = 0
+        for k in 0..list.len() { if list[k].1 > list[i].1 { i = k } }
+        f.row(device_key(list[i].0), 0)
+        f.text(list[i].0)
+        f.num(list[i].1.to_f64())
+        f.num(if total > 0 { list[i].1.to_f64() * 100.0 / total.to_f64() } else { 0.0 })
+        let _ = list.remove(i) ?? ("", 0)
+    }
+    // Behind `info_data_t` stands when it began, see live_start.
+    let begun = c.u32(info - ws.at_of.info_data_t_ui + ws.at_of.size_info_data_t + 4)
+    f.sheet.note = "$total\t${c.time(0).to_u32() - begun}"
+    move f.sheet
+}
+
+fn capture_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "capture.start" => {
+            let p = pairs_in(value)
+            let given = false
+            if !value.is_empty() && !value.contains(": ") { return }
+            if !value_in(p, "format").is_empty() {
+                let why = save_capture_options(mut c, mut s, p)?
+                if !why.is_empty() { tell(mut c, out, .Trouble { win, title: "", text: why }); return }
+            } else if !value_in(p, "interfaces").is_empty() {
+                let wanted = [x.clone() for x in value_in(p, "interfaces").split("\t")]
+                for d in devices(c) { select_device(mut c, d, wanted.contains(device_name(c, d))) }
+                for line in value.split("\n") { if line.starts_with("filter:") { for d in devices(c) { if c.bool(d + ws.at_of.interface_t_selected) { let _ = set_device(mut c, d, "filter", line[7..line.len()].trim())? } } } }
+            } else if win == 0 && s.live.block == 0 && c.commandline_is_start_capture()? {
+                // `-k`: the interfaces of the command line, or those selected at first.
+                given = c.u32(c.u32(OPTS + ws.at_of.capture_options_ifaces) + 4) > 0
+                if !given && !s.live.looked { look_for_interfaces(mut c, mut s, out)? }
+            }
+            if live_start(mut c, mut s, out, win, given)? { tell(mut c, out, .Text { win, verb: "capture.started", text: "" }) }
+        }
+        "capture.keep" => { let why = save_capture_options(mut c, mut s, pairs_in(value))?; if !why.is_empty() { tell(mut c, out, .Trouble { win, title: "", text: why }) } else { tell(mut c, out, .Text { win, verb: "capture.kept", text: "" }) } }
+        "capture.stop" => { live_stop(mut c, mut s)? }
+        "capture.restart" => {
+            live_end(mut c, mut s)?
+            if live_start(mut c, mut s, out, win, false)? { tell(mut c, out, .Text { win, verb: "capture.started", text: "" }) }
+        }
+        "capture.choose" => { for d in devices(c) { select_device(mut c, d, keys.contains(device_key(device_name(c, d)))) } }
+        "capture.all" => {
+            let on = value.ends_with("\t1")
+            let monitor = value.starts_with("monitor")
+            c.set_bool(ws.g.prefs + if monitor { ws.at_of.e_prefs_capture_monitor_mode } else { ws.at_of.e_prefs_capture_prom_mode }, on)
+            for d in devices(c) { if !monitor || c.bool(d + ws.at_of.interface_t_monitor_mode_supported) { let _ = set_device(mut c, d, if monitor { "monitor" } else { "promisc" }, if on { "1" } else { "0" })? } }
+            keep_devices(mut c)?
+            s.unsaved = true
+            redraw_interfaces(mut s)
+        }
+        "capture.bookmark" => {
+            for k in keys {
+                let d = device_of_key(c, k)
+                if d == 0 || c.u32(d + ws.at_of.interface_t_if_info_type) != ws.at_of.IF_EXTCAP { continue }
+                let new = add_bookmark(mut c, d)?
+                look_for_interfaces(mut c, mut s, out)?
+                tell(mut c, out, .Text { win, verb: "capture.bookmarked", text: "${device_key(new)}" })
+                break
+            }
+            redraw_interfaces(mut s)
+        }
+        "capture.unbookmark" => {
+            let gone = false
+            for k in keys { let d = device_of_key(c, k); if d != 0 && c.extcap_remove_bookmark(c.u32(d + ws.at_of.interface_t_name))? { gone = true } }
+            if gone { look_for_interfaces(mut c, mut s, out)? }
+            redraw_interfaces(mut s)
+        }
+        _ => {}
+    }
+}
+
+/// One more set of options for an external program: `randpkt bookmark 1`. Gives the name of the interface it is then.
+@overflow(wrap)
+priv fn add_bookmark(mut c: rt.Cx, d: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = device_name(c, d)
+    let mark = take_text(mut c, c.extcap_get_bookmark_name(c.u32(d + ws.at_of.interface_t_name))?)
+    // The separator is one letter, see EXTCAP_BOOKMARK_SEPARATOR.
+    let plain = if mark.is_empty() { name } else { name[0..name.len() - mark.len() - 1].clone() }
+    let first = "$plain bookmark "
+    let used: Vec<u64> = []
+    for x in devices(c) {
+        let own = take_text(mut c, c.extcap_get_bookmark_name(c.u32(x + ws.at_of.interface_t_name))?)
+        if own.starts_with(first) { used.push(std.num.parse_u64(own[first.len()..own.len()]) ?? 0u64) }
+    }
+    let next: u64 = 1
+    while used.contains(next) { next = next + 1 }
+    let p = give_text(mut c, plain)
+    let q = give_text(mut c, "$first$next")
+    let new = take_text(mut c, c.extcap_set_bookmark(p, q)?)
+    c.free(p)
+    c.free(q)
+    new
+}

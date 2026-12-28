@@ -1,0 +1,620 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Regular expressions, for the `matches` operator. The syntax is Perl's, without the parts that need
+// backtracking. The time a search takes is always proportional to the text.
+// ============================================================================
+
+/// A set of byte values.
+@derive(Copy)
+priv struct Set { w: [u64; 4] }
+
+priv fn Set.none() -> Set { Set { w: [0u64; 4] } }
+
+priv fn Set.add(mut s: Set, c: u64) { s.w[c >> 6u64] = s.w[c >> 6u64] | (1u64 << (c & 63u64)) }
+
+priv fn Set.has(s: Set, c: u64) -> bool { (s.w[c >> 6u64] >> (c & 63u64)) & 1u64 == 1u64 }
+
+priv fn Set.range(mut s: Set, lo: u64, hi: u64) { let c = lo; while c <= hi { s.add(c); c += 1u64 } }
+
+priv fn Set.flip(mut s: Set) { for i in 0u64..4u64 { s.w[i] = ~s.w[i] } }
+
+priv fn Set.join(mut s: Set, x: Set) { for i in 0u64..4u64 { s.w[i] = s.w[i] | x.w[i] } }
+
+/// Makes upper and lower case letters equal.
+priv fn Set.fold(mut s: Set) {
+    for c in 65u64..91u64 {
+        if s.has(c) || s.has(c + 32u64) { s.add(c); s.add(c + 32u64) }
+    }
+}
+
+priv const N_SET: u8 = 0u8
+priv const N_SPLIT: u8 = 1u8
+priv const N_JUMP: u8 = 2u8
+priv const N_START: u8 = 3u8
+priv const N_END: u8 = 4u8
+/// The very end, not before a final line feed.
+priv const N_LAST: u8 = 5u8
+priv const N_EDGE: u8 = 6u8
+priv const N_INNER: u8 = 7u8
+priv const N_MATCH: u8 = 8u8
+
+/// One state: what it asks for, and where to go then.
+@derive(Copy)
+priv struct Spot { kind: u8, set: u32, a: u32, b: u32 }
+
+pub struct Pattern {
+    spots: Vec<Spot>
+    sets: Vec<Set>
+    start: u32
+    /// The states of the table that replaces the search by states, when it is small enough.
+    classes: Vec<u8>
+    width: u64
+    next: Vec<u32>
+    /// For each state, whether the pattern is complete if the text ends here.
+    ends: Vec<u8>
+    tabled: bool
+}
+
+/// Something wrong with a pattern.
+priv struct BadPattern { why: str }
+
+/// A piece of the pattern: its first state, and the jump that leads out of it.
+@derive(Copy)
+priv struct Piece { from: u32, out: u32 }
+
+priv struct Reader { t: Vec<u8>, i: u64, fold: bool, p: Pattern, edges: bool }
+
+priv const MOST: u64 = 6000u64
+
+priv fn bad(why: str) fails { BadPattern } { fail BadPattern { why: why.clone() } }
+
+priv fn Reader.spot(mut r: Reader, kind: u8, set: u32, a: u32) -> u32 fails { BadPattern } {
+    if r.p.spots.len() >= MOST { bad("the pattern is too large")? }
+    r.p.spots.push(Spot { kind, set, a, b: 0u32 })
+    (r.p.spots.len() - 1u64).to_u32()
+}
+
+priv fn Reader.link(mut r: Reader, x: Piece, to: u32) { r.p.spots[x.out.to_u64()].a = to }
+
+priv fn Reader.look(r: Reader) -> u8 { if r.i < r.t.len() { r.t[r.i] } else { 0u8 } }
+
+priv fn Reader.at(r: Reader, c: u8) -> bool { r.i < r.t.len() && r.t[r.i] == c }
+
+/// A state that asks something and goes on.
+priv fn Reader.one(mut r: Reader, kind: u8, set: u32) -> Piece fails { BadPattern } {
+    let out = r.spot(N_JUMP, 0u32, 0u32)?
+    let from = r.spot(kind, set, out)?
+    Piece { from, out }
+}
+
+priv fn Reader.of_set(mut r: Reader, move s: Set) -> Piece fails { BadPattern } {
+    if r.fold { s.fold() }
+    r.p.sets.push(s)
+    let k = (r.p.sets.len() - 1u64).to_u32()
+    r.one(N_SET, k)?
+}
+
+/// `a|b|c`
+priv fn Reader.choice(mut r: Reader) -> Piece fails { BadPattern } {
+    let first = r.chain()?
+    while r.at(124u8) {
+        r.i += 1u64
+        let other = r.chain()?
+        let out = r.spot(N_JUMP, 0u32, 0u32)?
+        let split = r.spot(N_SPLIT, 0u32, first.from)?
+        r.p.spots[split.to_u64()].b = other.from
+        r.link(first, out)
+        r.link(other, out)
+        first = Piece { from: split, out }
+    }
+    first
+}
+
+priv fn Reader.chain(mut r: Reader) -> Piece fails { BadPattern } {
+    let out = r.spot(N_JUMP, 0u32, 0u32)?
+    let all = Piece { from: out, out }
+    while r.i < r.t.len() && !r.at(124u8) && !r.at(41u8) {
+        let x = r.repeated()?
+        r.link(all, x.from)
+        all = Piece { from: all.from, out: x.out }
+    }
+    all
+}
+
+/// An atom and how often it may come.
+priv fn Reader.repeated(mut r: Reader) -> Piece fails { BadPattern } {
+    let from = r.i
+    let fold = r.fold
+    let x = r.atom()?
+    let after = r.i
+    let least: u64 = 1u64
+    let most: u64 = 1u64
+    let many = false
+    match r.look() {
+        42u8 => { least = 0u64; many = true; r.i += 1u64 }
+        43u8 => { many = true; r.i += 1u64 }
+        63u8 => { least = 0u64; r.i += 1u64 }
+        123u8 => {
+            match r.counts() {
+                .Some((lo, hi, open)) => { least = lo; most = hi; many = open }
+                .None => { return x }
+            }
+        }
+        _ => { return x }
+    }
+    if least > 1000u64 || most > 1000u64 { bad("a repeat count is too large")? }
+    if !many && most < least { bad("numbers out of order in {} quantifier")? }
+    // Shortest-first matching finds the same texts.
+    if r.at(63u8) { r.i += 1u64 } else if r.at(43u8) { bad("possessive repeats are not supported")? }
+    if r.at(42u8) || r.at(43u8) || r.at(63u8) { bad("quantifier does not follow a repeatable item")? }
+    let rest = r.i
+    let out = r.spot(N_JUMP, 0u32, 0u32)?
+    let all = Piece { from: out, out }
+    let copies = if many { max64(least, 1u64) } else { most }
+    if copies == 0u64 { return all }
+    for k in 0u64..copies {
+        // The atom is read again for every copy.
+        let one = if k == 0u64 { x } else { r.i = from; r.fold = fold; r.atom()? }
+        if k >= least || (many && least == 0u64) {
+            let gate = r.spot(N_SPLIT, 0u32, one.from)?
+            let end = r.spot(N_JUMP, 0u32, 0u32)?
+            r.p.spots[gate.to_u64()].b = end
+            r.link(one, if many { gate } else { end })
+            one = Piece { from: gate, out: end }
+        } else if many && k + 1u64 == copies {
+            let gate = r.spot(N_SPLIT, 0u32, one.from)?
+            let end = r.spot(N_JUMP, 0u32, 0u32)?
+            r.p.spots[gate.to_u64()].b = end
+            r.link(one, gate)
+            one = Piece { from: one.from, out: end }
+        }
+        r.link(all, one.from)
+        all = Piece { from: all.from, out: one.out }
+    }
+    let _ = after
+    r.i = rest
+    all
+}
+
+/// `{2}`, `{2,}` or `{2,5}`. Anything else in braces is plain text.
+priv fn Reader.counts(mut r: Reader) -> Option<(u64, u64, bool)> {
+    let j = r.i + 1u64
+    let lo: u64 = 0u64
+    let digits: u64 = 0u64
+    while j < r.t.len() && r.t[j] >= 48u8 && r.t[j] <= 57u8 && digits < 6u64 { lo = lo * 10u64 + (r.t[j] - 48u8).to_u64(); j += 1u64; digits += 1u64 }
+    if digits == 0u64 || j >= r.t.len() { return .None }
+    if r.t[j] == 125u8 { r.i = j + 1u64; return .Some((lo, lo, false)) }
+    if r.t[j] != 44u8 { return .None }
+    j += 1u64
+    let hi: u64 = 0u64
+    let more: u64 = 0u64
+    while j < r.t.len() && r.t[j] >= 48u8 && r.t[j] <= 57u8 && more < 6u64 { hi = hi * 10u64 + (r.t[j] - 48u8).to_u64(); j += 1u64; more += 1u64 }
+    if j >= r.t.len() || r.t[j] != 125u8 { return .None }
+    r.i = j + 1u64
+    .Some((lo, if more == 0u64 { lo } else { hi }, more == 0u64))
+}
+
+priv fn Reader.atom(mut r: Reader) -> Piece fails { BadPattern } {
+    let c = r.look()
+    r.i += 1u64
+    match c {
+        40u8 => r.group()?
+        91u8 => { let s = r.class()?; r.of_set(move s)? }
+        46u8 => { let s = Set.none(); s.add(10u64); s.flip(); r.of_set(move s)? }
+        94u8 => r.one(N_START, 0u32)?
+        36u8 => r.one(N_END, 0u32)?
+        42u8 | 43u8 | 63u8 => { bad("quantifier does not follow a repeatable item")?; r.one(N_JUMP, 0u32)? }
+        92u8 => {
+            if r.i >= r.t.len() { bad("\\ at end of pattern")? }
+            match r.look() {
+                98u8 => { r.i += 1u64; r.edges = true; r.one(N_EDGE, 0u32)? }
+                66u8 => { r.i += 1u64; r.edges = true; r.one(N_INNER, 0u32)? }
+                65u8 => { r.i += 1u64; r.one(N_START, 0u32)? }
+                90u8 => { r.i += 1u64; r.one(N_END, 0u32)? }
+                122u8 => { r.i += 1u64; r.one(N_LAST, 0u32)? }
+                _ => { let s = r.escape()?; r.of_set(move s)? }
+            }
+        }
+        _ => { let s = Set.none(); s.add(c.to_u64()); r.of_set(move s)? }
+    }
+}
+
+/// What follows an opening parenthesis.
+priv fn Reader.group(mut r: Reader) -> Piece fails { BadPattern } {
+    let fold = r.fold
+    if r.at(63u8) {
+        r.i += 1u64
+        if r.at(80u8) { r.i += 1u64 }
+        if r.at(60u8) && r.i + 1u64 < r.t.len() && r.t[r.i + 1u64] != 61u8 && r.t[r.i + 1u64] != 33u8 {
+            while r.i < r.t.len() && !r.at(62u8) { r.i += 1u64 }
+            r.i += 1u64
+        } else {
+            let on = true
+            while r.i < r.t.len() && !r.at(58u8) && !r.at(41u8) {
+                match r.look() {
+                    45u8 => { on = false }
+                    105u8 => { r.fold = on }
+                    61u8 | 33u8 | 60u8 | 62u8 | 124u8 => { bad("lookaround and atomic groups are not supported")? }
+                    _ => { bad("unrecognized character after (?")? }
+                }
+                r.i += 1u64
+            }
+            // `(?i)` holds until the end of the group around it.
+            if r.at(41u8) { r.i += 1u64; let out = r.spot(N_JUMP, 0u32, 0u32)?; return Piece { from: out, out } }
+            r.i += 1u64
+        }
+    } else if r.at(42u8) { bad("verbs are not supported")? }
+    let x = r.choice()?
+    if !r.at(41u8) { bad("missing closing parenthesis")? }
+    r.i += 1u64
+    r.fold = fold
+    x
+}
+
+/// The set a backslash and what follows stand for.
+priv fn Reader.escape(mut r: Reader) -> Set fails { BadPattern } {
+    let c = r.look()
+    r.i += 1u64
+    let s = Set.none()
+    match c {
+        100u8 | 68u8 => { s.range(48u64, 57u64) }
+        119u8 | 87u8 => { s.range(48u64, 57u64); s.range(65u64, 90u64); s.range(97u64, 122u64); s.add(95u64) }
+        115u8 | 83u8 => { s.range(9u64, 13u64); s.add(32u64) }
+        104u8 => { s.add(9u64); s.add(32u64) }
+        110u8 => { s.add(10u64) }
+        114u8 => { s.add(13u64) }
+        116u8 => { s.add(9u64) }
+        102u8 => { s.add(12u64) }
+        97u8 => { s.add(7u64) }
+        101u8 => { s.add(27u64) }
+        48u8 => {
+            let v: u64 = 0u64
+            for _ in 0u64..2u64 { if r.look() >= 48u8 && r.look() <= 55u8 { v = v * 8u64 + (r.look() - 48u8).to_u64(); r.i += 1u64 } }
+            s.add(v)
+        }
+        120u8 => {
+            let braces = r.at(123u8)
+            if braces { r.i += 1u64 }
+            let v: u64 = 0u64
+            let n: u64 = 0u64
+            while n < 2u64 && r.i < r.t.len() && hex_digit(r.look()) < 16u64 { v = v * 16u64 + hex_digit(r.look()); r.i += 1u64; n += 1u64 }
+            if braces { if !r.at(125u8) { bad("character code point value in \\x{} is too large")? }; r.i += 1u64 }
+            s.add(v)
+        }
+        _ => {
+            if c >= 49u8 && c <= 57u8 { bad("references to groups are not supported")? }
+            if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { bad("unrecognized character follows \\")? }
+            s.add(c.to_u64())
+        }
+    }
+    if c == 68u8 || c == 87u8 || c == 83u8 { s.flip() }
+    s
+}
+
+/// What follows an opening bracket.
+priv fn Reader.class(mut r: Reader) -> Set fails { BadPattern } {
+    let s = Set.none()
+    let not = r.at(94u8)
+    if not { r.i += 1u64 }
+    let first = true
+    loop {
+        if r.i >= r.t.len() { bad("missing terminating ] for character class")? }
+        let c = r.look()
+        if c == 93u8 && !first { r.i += 1u64; break }
+        first = false
+        r.i += 1u64
+        let lo: Option<u64> = .Some(c.to_u64())
+        if c == 91u8 && r.at(58u8) {
+            let from = r.i + 1u64
+            let j = from
+            while j < r.t.len() && r.t[j] != 58u8 { j += 1u64 }
+            if j + 1u64 < r.t.len() && r.t[j + 1u64] == 93u8 {
+                let name = std.text.from_utf8_lossy(r.t.view_of()[from..j])
+                s.join(named_class(name)?)
+                r.i = j + 2u64
+                lo = .None
+            }
+        } else if c == 92u8 {
+            if r.at(98u8) { r.i += 1u64; lo = .Some(8u64) } else {
+                let x = r.escape()?
+                lo = x.single()
+                if lo is .None { s.join(x) }
+            }
+        }
+        if lo is .Some(a) {
+            if r.at(45u8) && r.i + 1u64 < r.t.len() && r.t[r.i + 1u64] != 93u8 {
+                r.i += 1u64
+                let d = r.look()
+                r.i += 1u64
+                let hi = d.to_u64()
+                if d == 92u8 { let x = r.escape()?; hi = x.single() ?? 256u64 }
+                if hi > 255u64 { bad("invalid range in character class")? }
+                if hi < a { bad("range out of order in character class")? }
+                s.range(a, hi)
+            } else { s.add(a) }
+        }
+    }
+    if r.fold { s.fold() }
+    if not { s.flip() }
+    s
+}
+
+/// The only member of a set.
+priv fn Set.single(s: Set) -> Option<u64> {
+    let found: Option<u64> = .None
+    for c in 0u64..256u64 { if s.has(c) { if found is .Some(_) { return .None }; found = .Some(c) } }
+    found
+}
+
+priv fn named_class(name: str) -> Set fails { BadPattern } {
+    let s = Set.none()
+    match name {
+        "alpha" => { s.range(65u64, 90u64); s.range(97u64, 122u64) }
+        "digit" => { s.range(48u64, 57u64) }
+        "alnum" => { s.range(48u64, 57u64); s.range(65u64, 90u64); s.range(97u64, 122u64) }
+        "word" => { s.range(48u64, 57u64); s.range(65u64, 90u64); s.range(97u64, 122u64); s.add(95u64) }
+        "upper" => { s.range(65u64, 90u64) }
+        "lower" => { s.range(97u64, 122u64) }
+        "space" => { s.range(9u64, 13u64); s.add(32u64) }
+        "blank" => { s.add(9u64); s.add(32u64) }
+        "xdigit" => { s.range(48u64, 57u64); s.range(65u64, 70u64); s.range(97u64, 102u64) }
+        "punct" => { s.range(33u64, 47u64); s.range(58u64, 64u64); s.range(91u64, 96u64); s.range(123u64, 126u64) }
+        "print" => { s.range(32u64, 126u64) }
+        "graph" => { s.range(33u64, 126u64) }
+        "cntrl" => { s.range(0u64, 31u64); s.add(127u64) }
+        _ => { bad("unknown POSIX class name")? }
+    }
+    s
+}
+
+/// Reads a pattern. Letters match in either case unless it says `(?-i)`.
+pub fn read_pattern(text: [u8]) -> Result<Pattern, str> {
+    let t: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text { t.push(c) }
+    let p = Pattern {
+        spots: Vec.new(), sets: Vec.new(), start: 0u32
+        classes: Vec.new(), width: 0u64, next: Vec.new(), ends: Vec.new(), tabled: false
+    }
+    let r = Reader { t: move t, i: 0u64, fold: true, p: move p, edges: false }
+    try {
+        let x = r.choice()?
+        if r.i < r.t.len() { bad("unmatched closing parenthesis")? }
+        let goal = r.spot(N_MATCH, 0u32, 0u32)?
+        r.link(x, goal)
+        r.p.start = x.from
+    } catch { BadPattern { why } => { return .Err(why) } }
+    let Reader { t: _, i: _, fold: _, p: done, edges } = move r
+    if !edges { done.tabulate() }
+    .Ok(move done)
+}
+
+/// Where a search stands in the text.
+@derive(Copy)
+priv struct Place { start: bool, end: bool, last: bool, edge: bool }
+
+priv fn Pattern.spread(p: Pattern, mut on: Vec<u32>, mut seen: Vec<u32>, stamp: u32, from: u32, x: Place) -> bool {
+    let todo: Vec<u32> = [from]
+    let done = false
+    while todo.len() > 0u64 {
+        let k = todo[todo.len() - 1u64]
+        todo.truncate(todo.len() - 1u64)
+        if seen[k.to_u64()] == stamp { continue }
+        seen[k.to_u64()] = stamp
+        let s: Spot = p.spots[k.to_u64()]
+        match s.kind {
+            0u8 => { on.push(k) }
+            1u8 => { todo.push(s.b); todo.push(s.a) }
+            2u8 => { todo.push(s.a) }
+            3u8 => { if x.start { todo.push(s.a) } }
+            4u8 => { if x.end { todo.push(s.a) } else { on.push(k) } }
+            5u8 => { if x.last { todo.push(s.a) } else { on.push(k) } }
+            6u8 => { if x.edge { todo.push(s.a) } }
+            7u8 => { if !x.edge { todo.push(s.a) } }
+            _ => { done = true }
+        }
+    }
+    done
+}
+
+/// Builds the table. States are sets of [[Spot]]s; 0 means found.
+priv fn Pattern.tabulate(mut p: Pattern) {
+    let kinds: Vec<u8> = Vec.zeroed_u8(256u64)
+    let n: u64 = 1u64
+    for s in p.sets {
+        let to: Vec<u64> = Vec.filled(n * 2u64, 999u64)
+        let m: u64 = 0u64
+        for c in 0u64..256u64 {
+            let k = kinds[c].to_u64() * 2u64 + (if s.has(c) { 1u64 } else { 0u64 })
+            if to[k] == 999u64 { to[k] = m; m += 1u64 }
+            if m > 250u64 { return }
+            kinds[c] = to[k].to_u8()
+        }
+        n = m
+    }
+    let sample: Vec<u64> = Vec.filled(n, 0u64)
+    for c in 0u64..256u64 { sample[kinds[c].to_u64()] = c }
+    let next: Vec<u32> = Vec.filled(n, 0u32)
+    let ends: Vec<u8> = [1u8]
+    let states: Vec<Vec<u32>> = [Vec.new()]
+    let seen: Vec<u32> = Vec.filled(p.spots.len(), 0u32)
+    let stamp: u32 = 0u32
+    let first: Vec<u32> = Vec.new()
+    stamp += 1u32
+    if p.spread(mut first, mut seen, stamp, p.start, Place { start: true, end: false, last: false, edge: false }) {
+        // The empty text matches, so everything does.
+        p.classes = move kinds
+        p.width = n
+        p.next = Vec.filled(n * 2u64, 0u32)
+        p.ends = [1u8, 1u8]
+        p.tabled = true
+        return
+    }
+    states.push(move first)
+    let k: u64 = 1u64
+    while k < states.len() {
+        if states.len() > 1500u64 { return }
+        let here: Vec<u32> = std.mem.take(mut states[k])
+        // What if the text ended here?
+        stamp += 1u32
+        let rest: Vec<u32> = Vec.new()
+        let over = false
+        for x in here { if p.spots[x.to_u64()].kind != N_SET { over = p.spread(mut rest, mut seen, stamp, x, Place { start: false, end: true, last: true, edge: false }) || over } }
+        ends.push(if over { 1u8 } else { 0u8 })
+        for c in 0u64..n {
+            let to: Vec<u32> = Vec.new()
+            stamp += 1u32
+            let found = false
+            for x in here {
+                let s: Spot = p.spots[x.to_u64()]
+                if s.kind == N_SET && p.sets[s.set.to_u64()].has(sample[c]) {
+                    found = p.spread(mut to, mut seen, stamp, s.a, Place { start: false, end: false, last: false, edge: false }) || found
+                }
+            }
+            // The search may also begin after this byte.
+            found = p.spread(mut to, mut seen, stamp, p.start, Place { start: false, end: false, last: false, edge: false }) || found
+            if found { next.push(0u32); continue }
+            to.sort_unstable()
+            let at: u64 = 1u64
+            while at < states.len() && !(if at == k { same_spots(here, to) } else { same_spots(states[at], to) }) { at += 1u64 }
+            if at == states.len() { states.push(move to) }
+            next.push(at.to_u32())
+        }
+        states[k] = move here
+        k += 1u64
+    }
+    p.classes = move kinds
+    p.width = n
+    p.next = move next
+    p.ends = move ends
+    p.tabled = true
+}
+
+priv fn same_spots(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether the pattern is found anywhere in `text`.
+pub fn Pattern.finds(p: Pattern, text: [u8]) -> bool {
+    if !p.tabled { return p.walk(text) }
+    let k: u64 = 1u64
+    let n = text.len()
+    let next = p.next.view_of()
+    let kinds = p.classes.view_of()
+    for i in 0u64..n {
+        // `$` also holds before a line feed that ends the text.
+        if i + 1u64 == n && text[i] == 10u8 && p.ends[k] == 1u8 && !p.strict() { return true }
+        k = next[k * p.width + kinds[text[i].to_u64()].to_u64()].to_u64()
+        if k == 0u64 { return true }
+    }
+    p.ends[k] == 1u8
+}
+
+/// Whether `\z` is used, which does not hold before a final line feed.
+priv fn Pattern.strict(p: Pattern) -> bool {
+    for s in p.spots { if s.kind == N_LAST { return true } }
+    false
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 }
+
+/// The search without a table.
+priv fn Pattern.walk(p: Pattern, text: [u8]) -> bool {
+    let n = text.len()
+    let seen: Vec<u32> = Vec.filled(p.spots.len(), 0u32)
+    // The states wanted before the byte at `i`.
+    let want: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    loop {
+        let before = i > 0u64 && is_word(text[i - 1u64])
+        let after = i < n && is_word(text[i])
+        let x = Place { start: i == 0u64, end: i == n || (i + 1u64 == n && text[i] == 10u8), last: i == n, edge: before != after }
+        let on: Vec<u32> = Vec.new()
+        let stamp = (i % 4294967294u64).to_u32() + 1u32
+        for k in want { if p.spread(mut on, mut seen, stamp, k, x) { return true } }
+        if p.spread(mut on, mut seen, stamp, p.start, x) { return true }
+        if i == n { return false }
+        want.clear()
+        for k in on {
+            let s: Spot = p.spots[k.to_u64()]
+            if s.kind == N_SET && p.sets[s.set.to_u64()].has(text[i].to_u64()) { want.push(s.a) }
+        }
+        i += 1u64
+    }
+}
+
+/// Where the pattern fits first at `from` or after it: the first byte and the one behind the last. Of all fits that begin there
+/// the longest is taken. `finds` is faster and says whether it is worth asking.
+pub fn Pattern.place(p: Pattern, text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    let seen: Vec<u32> = Vec.filled(p.spots.len(), 0u32)
+    let stamp: u32 = 0u32
+    let on: Vec<u32> = Vec.new()
+    let want: Vec<u32> = Vec.new()
+    for a in from..=n {
+        want.clear()
+        want.push(p.start)
+        let best: Option<u64> = .None
+        let i = a
+        while want.len() > 0u64 {
+            let before = i > 0u64 && is_word(text[i - 1u64])
+            let after = i < n && is_word(text[i])
+            let x = Place { start: i == 0u64, end: i == n || (i + 1u64 == n && text[i] == 10u8), last: i == n, edge: before != after }
+            on.clear()
+            stamp += 1u32
+            for k in want { if p.spread(mut on, mut seen, stamp, k, x) { best = .Some(i) } }
+            if i == n { break }
+            want.clear()
+            for k in on {
+                let s: Spot = p.spots[k.to_u64()]
+                if s.kind == N_SET && p.sets[s.set.to_u64()].has(text[i].to_u64()) { want.push(s.a) }
+            }
+            i += 1u64
+        }
+        if best is .Some(z) { return .Some((a, z)) }
+    }
+    .None
+}
+
+test "patterns find what Perl finds" {
+    let yes = [
+        ("get", "GET / HTTP/1.1"), ("^get\\s+/", "GET / HTTP"), ("a.c", "xxabcxx"), ("colou?r", "the color"), ("^(foo|ba[rz])$", "baz"), ("^(foo|ba[rz])$", "baz\n")
+        ("[0-9]{3}-\\d{4}", "call 555-1234 now"), ("\\bcat\\b", "a cat sat"), ("x{2,}", "axxb"), ("(ab)+c", "zababc"), ("[^a-z]", "abc1"), ("\\x41\\x{42}", "zAB")
+        ("a|", "zzz"), ("(?-i)Get", "Get it"), ("^$", ""), ("e\\.com$", "example.com"), ("[[:digit:]]x", "9x"), ("a{,2}", "a{,2}"), ("(a*)*b", "aaab"), ("\\Bat", "cat"), ("a+?b", "aab"), ("x\\z", "yx")
+    ]
+    for (pattern, text) in yes {
+        match read_pattern(std.bytes.of_str(pattern)) {
+            .Ok(p) => { assert p.finds(std.bytes.of_str(text)); assert p.walk(std.bytes.of_str(text)) }
+            .Err(why) => { assert why == pattern }
+        }
+    }
+    let no = [
+        ("^et", "GET"), ("a.c", "a\nc"), ("^(foo|ba[rz])$", "bazz"), ("\\bcat\\b", "concatenate"), ("x{3}", "xxyxx"), ("(?-i)Get", "GET"), ("[^a-z]", "abcXYZ"), ("\\d", "none"), ("x\\z", "yx\n"), ("ab{2}c", "abc")
+    ]
+    for (pattern, text) in no {
+        match read_pattern(std.bytes.of_str(pattern)) {
+            .Ok(p) => { assert !p.finds(std.bytes.of_str(text)); assert !p.walk(std.bytes.of_str(text)) }
+            .Err(why) => { assert why == pattern }
+        }
+    }
+    for pattern in ["(", ")", "[a", "*a", "a**", "\\", "(?=x)", "\\1", "[z-a]", "a{3,1}"] {
+        assert read_pattern(std.bytes.of_str(pattern)) is .Err(_)
+    }
+}
+
+test "a pattern is found at its place" {
+    let cases: [(str, str, u64, u64); 6] = [("\\d+", "ab 1234 x", 3u64, 7u64), ("^get", "GET /", 0u64, 3u64), ("a.*c", "xabcabcx", 1u64, 7u64), ("\\bcat\\b", "concat cat", 7u64, 10u64), ("o$", "foo", 2u64, 3u64), ("(?-i)Get", "get Get", 4u64, 7u64)]
+    for (pattern, text, a, z) in cases {
+        let .Ok(p) = read_pattern(std.bytes.of_str(pattern)) else { assert false; return }
+        assert p.place(std.bytes.of_str(text), 0u64) is .Some((x, y)) && x == a && y == z
+    }
+    let .Ok(p) = read_pattern(std.bytes.of_str("ab")) else { assert false; return }
+    let t = std.bytes.of_str("ab ab")
+    assert p.place(t, 1u64) is .Some((x, _)) && x == 3u64
+    assert p.place(t, 4u64) is .None
+}

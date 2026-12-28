@@ -1,0 +1,160 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Which question is next
+// ============================================================================
+//
+// 1. Another file, before all that was asked of the old one, but not before work that must not be lost.
+// 2. The packet looked at, the lines on the screen, and what the filter field asks while somebody types.
+// 3. What changes the file or the settings, in the order asked.
+// 4. Reports. What is to be done with a report waits until that report was started.
+//
+// A newer question of the same kind from the same window takes the place of the older one.
+
+pub struct Queue { waiting: Vec<Order> = [] }
+
+priv const START: u32 = 3
+priv const LOOK: u32 = 12
+/// Questions with the same kind and window replace one another. Kind 0 never does.
+priv fn sort_of(a: Ask) -> (u32, u32) {
+    match a {
+        .Packet { win, .. } => (1, win)
+        .Lines { win, .. } => (2, win)
+        // A report that is not wanted any more is not started.
+        .Watch { win, .. } | .Unwatch { win } => (START, win)
+        .Filter { .. } => (4, 0)
+        .Order { .. } => (5, 0)
+        .LinesOf { win, .. } => (6, win)
+        .Times { .. } => (7, 0)
+        .Check { win, .. } => (9, win)
+        .Values { win, .. } => (10, win)
+        .Count { win, .. } => (11, win)
+        .Do { win, verb, .. } => match verb { "check-filter" => (8u32, win), "open.look" => (LOOK, win), "open.list" => (13u32, win), "export.preview" => (14u32, win), "find.count" => (15u32, win), "find.check" => (16u32, win), "find.inside" => (17u32, win), _ => (0u32, 0u32) }
+        _ => (0, 0)
+    }
+}
+
+/// A question that is about the file that is open now.
+priv fn is_of_file(a: Ask) -> bool { a is .Packet | .Lines | .LinesOf | .Find | .Mark | .Reload | .Close | .Open }
+
+priv fn is_new_file(a: Ask) -> bool { a is .Open | .Close | .Reload }
+
+/// What cannot be done with half of the file.
+priv fn needs_all(a: Ask) -> bool {
+    match a {
+        .Order { .. } => true
+        .Do { verb, .. } => verb.starts_with("export.") || verb == "open.save" || verb == "open.save-as" || verb == "open.merge"
+        _ => false
+    }
+}
+
+priv fn rank(a: Ask) -> u8 {
+    match a {
+        .Quit => 0
+        .Open { .. } | .Close | .Reload => 1
+        .Packet { win, .. } => if win == 0 { 2 } else { 3 }
+        .Lines { .. } | .LinesOf { .. } => 4
+        .Check { .. } | .Values { .. } | .Count { .. } => 4
+        // What the find bar counts can wait for everything else.
+        .Do { verb, .. } => if verb == "check-filter" || is_a_look(verb) { 4 } else if verb == "find.count" { 8 } else { 6 }
+        .Watch { .. } => 7
+        _ => 6
+    }
+}
+
+/// Work that somebody would miss if the file were closed first.
+priv fn must_be_done(a: Ask) -> bool {
+    match a {
+        .Set { .. } | .Capture { .. } => true
+        // `open.save` before the file is closed. The menu of a table has verbs with a dot too.
+        .Do { verb, .. } => verb == "apply" || (verb.contains(".") && !is_a_look(verb) && !is_for_filter(verb) && !verb.starts_with("find.") && !verb.starts_with("go."))
+        _ => false
+    }
+}
+/// Actions that only look at something.
+priv fn is_a_look(verb: str) -> bool { verb == "open.look" || verb == "open.list" || verb == "export.preview" }
+
+/// The window whose report the action is for, or 0.
+priv fn report_window(a: Ask) -> u32 {
+    match a {
+        .Do { win, verb, .. } => if verb == "check-filter" || is_a_look(verb) { 0 } else { win }
+        _ => 0
+    }
+}
+/// Where the start of the report waits that the question at `i` is for, or `i` itself.
+priv fn Queue.start_before(q: Queue, i: u64) -> u64 {
+    let of = report_window(q.waiting[i].ask)
+    if of != 0 { for k in 0..i { if q.waiting[k].ask is .Watch { win, .. } && win == of { return k } } }
+    i
+}
+/// What was to be done with a report that is not started any more goes with it.
+priv fn Queue.drop_actions(mut q: Queue, start: u64, win: u32) {
+    let kept: Vec<Order> = []
+    for k in 0..q.waiting.len() {
+        let a = q.waiting[k].ask
+        if k > start && win != 0 && report_window(a) == win && !must_be_done(a) { continue }
+        kept.push(q.waiting[k].clone())
+    }
+    q.waiting = kept
+}
+
+pub fn Queue.put(mut q: Queue, move o: Order) {
+    if is_new_file(o.ask) {
+        // Work that must be done keeps its place, and so does what is not about the old file.
+        q.waiting.retain({ w => must_be_done(w.ask) || !is_of_file(w.ask) })
+        q.waiting.push(move o)
+        return
+    }
+    let s = sort_of(o.ask)
+    if s.0 != 0 {
+        for i in 0..q.waiting.len() {
+            if sort_of(q.waiting[i].ask) != s { continue }
+            q.waiting[i] = move o
+            if s.0 == START { q.drop_actions(i, s.1) }
+            return
+        }
+    }
+    q.waiting.push(move o)
+}
+
+/// The next question, if there is one that can be answered now. `reading`: the file is not read to its end yet.
+pub fn Queue.next(mut q: Queue, reading: bool) -> Option<Order> {
+    let best: u64 = q.waiting.len()
+    let least: u8 = 255
+    for i in 0..q.waiting.len() {
+        let a = q.waiting[i].ask
+        if (reading && needs_all(a)) || q.start_before(i) != i { continue }
+        let r = rank(a)
+        if r < least { best = i; least = r }
+    }
+    if best == q.waiting.len() { return .None }
+    if least < 2 {
+        for i in 0..best { if must_be_done(q.waiting[i].ask) { best = q.start_before(i); break } }
+        // To save, the file has to be read to its end first.
+        if reading && needs_all(q.waiting[best].ask) { return .None }
+    }
+    try { .Some(q.waiting.remove(best)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Whether another file is wanted by now, or only looked at.
+pub fn Queue.has_file(q: Queue) -> bool {
+    for w in q.waiting { if w.ask is .Quit || is_new_file(w.ask) || sort_of(w.ask).0 == LOOK { return true } }
+    false
+}
+
+pub fn Queue.is_empty(q: Queue) -> bool { q.waiting.is_empty() }
+/// Whether more reports wait to be started: they share one run through the file.
+pub fn Queue.has_reports(q: Queue) -> bool {
+    for w in q.waiting { if w.ask is .Watch { return true } }
+    false
+}
+
+/// The rest of something that is being answered. A newer question of its kind has taken its place already.
+pub fn Queue.put_rest(mut q: Queue, move o: Order) {
+    let s = sort_of(o.ask)
+    for w in q.waiting { if sort_of(w.ask) == s { return } }
+    q.waiting.push(move o)
+}

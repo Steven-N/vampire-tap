@@ -1,0 +1,127 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's dumpcap.c:
+//
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace rt
+
+// ============================================================================
+// Reading a capture from a pipe
+// ============================================================================
+//
+// With several interfaces, each has a thread that reads its pipe. A thread that has to wait is dropped and called again
+// (see src/rt/threads.blood). What it has read of a block must be noted before it waits for the rest; C keeps that in a
+// variable of the function.
+//
+// It replaces a function that is `static` in C: the translator has to run again for dumpcap.c if this file is new.
+
+// Where a `capture_src` has these.
+priv const PIPE_FD: u32 = 92
+priv const PIPE_DATA: u32 = 100
+priv const PIPE_TO_READ: u32 = 112
+priv const PIPE_READ: u32 = 116
+priv const PIPE_ERROR: u32 = 128
+
+/// Puts a text into a room of a given size, cut off if it is too long.
+@overflow(wrap) priv fn fill_room(mut c: Cx, to: u32, room: u32, s: str) {
+    if room == 0 { return }
+    let n = std.num.min(s.len(), (room - 1).to_u64())
+    put_bytes(mut c, to, std.bytes.of_str(s)[0..n])
+    c.set_u8((to.to_u64() + n).to_u32(), 0)
+}
+
+/// Reads until the source has as many bytes as it wants. -1 if that fails: `cap_pipe_err` and the message say why.
+@overflow(wrap)
+pub fn Cx.cap_pipe_read_data_bytes(mut c: Cx, pcap_src: u32, errmsg: u32, errmsgl: u32) -> i32 needs { World } fails { Thrown } {
+    let fd = c.i32(pcap_src + PIPE_FD)
+    let sum: i32 = 0
+    while (c.u32(pcap_src + PIPE_TO_READ) - c.u32(pcap_src + PIPE_READ)).to_i32() > 0 {
+        if fd == -1 {
+            fill_room(mut c, errmsg, errmsgl, "Invalid file descriptor.")
+            c.set_u32(pcap_src + PIPE_ERROR, 3)
+            return -1
+        }
+        // A quarter of a second, as in C; without an answer it asks again.
+        let fp = c.enter(144)?
+        c.zero(fp, 144)
+        c.set_u32(fp + fd.to_u32() / 32 * 4, 1u32 << (fd.to_u32() % 32))
+        c.set_i32(fp + 136, 250000)
+        let chosen = c.select(fd + 1, fp, 0, 0, fp + 128)?
+        c.leave(fp)
+        if chosen < 0 {
+            fill_room(mut c, errmsg, errmsgl, "Unexpected error from select: ${say_error(mut c, c.errno())?}.")
+            c.set_u32(pcap_src + PIPE_ERROR, 2)
+            return -1
+        }
+        if chosen == 0 { continue }
+        let have = c.u32(pcap_src + PIPE_READ)
+        let n = c.read(fd, c.u32(pcap_src + PIPE_DATA) + have, c.u32(pcap_src + PIPE_TO_READ) - have)?
+        if n <= 0 {
+            fill_room(mut c, errmsg, errmsgl, if n == 0 { "End of file reading from pipe or socket." } else { "Error reading from pipe or socket: ${say_error(mut c, c.errno())?}." })
+            c.set_u32(pcap_src + PIPE_ERROR, if n == 0 { 1u32 } else { 2u32 })
+            return -1
+        }
+        c.set_u32(pcap_src + PIPE_READ, have + n.to_u32())
+        sum = sum + n
+    }
+    sum
+}
+
+// ============================================================================
+// Writing a capture into a pipe
+// ============================================================================
+//
+// While the pipe is full, the threads that read must go on: with `-N` and `-C`, dumpcap then drops what does not fit into its
+// queue. So bytes go into a pipe in pieces that never have to wait inside, and between them the others run.
+
+/// What a pipe takes at once when `poll` says that it takes something.
+priv const PIPE_PIECE: u32 = 512
+priv const POLLOUT: u32 = 4
+priv const SHORT_WRITE: i32 = -3
+
+/// Waits until a pipe takes a piece. Signals do not end that, as `fwrite` goes on after them too.
+priv fn wait_for_room(mut c: Cx, fd: i32) needs { World } fails { Thrown } {
+    let p = c.enter(8)?
+    while true {
+        c.set_i32(p, fd)
+        c.set_u32(p + 4, POLLOUT)
+        if c.poll(p, 1, -1)? >= 0 || c.errno() != EINTR { break }
+    }
+    c.leave(p)
+}
+
+/// Writes to a file, which may be a compressed one. False if that fails, and why.
+@overflow(wrap)
+pub fn Cx.ws_cwstream_write(mut c: Cx, pfile: u32, data: u32, data_length: u32, bytes_written: u32, err: u32) -> bool needs { World } fails { Thrown } {
+    let fh = c.u32(pfile)
+    let kind = c.u32(pfile + 8)
+    if kind == 1 { if c.gzwfile_write(fh, data, data_length)? == 0 { c.set_i32(err, c.gzwfile_geterr(fh)?); return false } }
+    else if kind == 2 { if c.zstdwfile_write(fh, data, data_length)? == 0 { c.set_i32(err, c.zstdwfile_geterr(fh)?); return false } }
+    else if kind == 3 { if c.lz4wfile_write(fh, data, data_length)? == 0 { c.set_i32(err, c.lz4wfile_geterr(fh)?); return false } }
+    else {
+        let fd = c.fileno(fh)
+        // Only with other threads, and not into a file on the disk.
+        let shared = c.u32(FIRST_THREAD) != 0 && c.lseek(fd, 0, 1) < 0
+        let at: u32 = 0
+        // C finds that nothing cannot be written.
+        if data_length == 0 { c.set_i32(err, SHORT_WRITE); return false }
+        while at < data_length {
+            let n = if shared { std.num.min(PIPE_PIECE, data_length - at) } else { data_length }
+            if shared { wait_for_room(mut c, fd)? }
+            if c.fwrite(data + at, n, 1, fh) != 1 || (shared && c.fflush(fh) != 0) {
+                c.set_i32(err, if c.ferror(fh) != 0 { c.errno() } else { SHORT_WRITE })
+                return false
+            }
+            at = at + n
+        }
+    }
+    c.set_u64(bytes_written, c.u64(bytes_written) + data_length.to_u64())
+    true
+}
+
+/// Stratoshark VCS version string for `dumpcap --application-flavor stratoshark` (X-DUMP-36).
+pub fn Cx.dumpcap_stratoshark_vcs_version(mut c: Cx) -> u32 {
+    new_text(mut c, b"1.0.1 (ssv1.0.1-0-ga9589dc5ca5d)")
+}

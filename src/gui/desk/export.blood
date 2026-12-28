@@ -1,0 +1,302 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark's ui/qt/export_dissection_dialog.cpp, packet_format_group_box.cpp, print_dialog.cpp and
+// wireshark_main_window.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Export and print
+// ============================================================================
+//
+//     export            a Form, the same as `save` in open.blood
+//
+// The keys of these are the packets that are selected, the values are lines, `path: /x/y`. `range` is what
+// `vamptap.range.Choice.text` writes. A switch is `1` when it is on. They answer with the path, or with Trouble.
+//
+//     export.packets    range, path, type, compression: a capture file with some of the packets
+//     export.text       range, path, summary, headings, details (none, collapsed, displayed, expanded), bytes,
+//                       sources (all of them, not only the packet itself), timestamp
+//     export.csv        range, path, utf8, bom, formulas, whitespace
+//     export.psml, export.pdml          range, path
+//     export.json       range, path, unique, compact, values, bytes
+//     export.c          range, path, sources, index
+//     export.print      as export.text, page-each
+//     export.preview    as export.print, without a path: answers with the first lines
+//     export.bytes      path; the key is a line of the details in the main window: the bytes it stands for
+
+fn export_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } { open_start(mut c, mut r, args)? }
+fn export_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } { open_body(mut c, mut r)? }
+fn export_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+fn export_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+
+@overflow(wrap)
+fn export_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    let v = pairs_in(value)
+    let path = value_in(v, "path")
+    let choice = vamptap.range.Choice.of(value_in(v, "range"))
+    if verb != "export.bytes" && verb != "export.preview" && choice.which == .Range {
+        match vamptap.range.check(choice.typed, c.u32(CF + ws.at_of.capture_file_count)) { .Err(f) => { refuse(mut c, out, win, f.why(), "“${choice.typed}”"); return }, _ => {} }
+    }
+    let ok = match verb {
+        "export.packets" => export_packets(mut c, mut s, out, win, keys, v, path)?
+        "export.bytes" => export_bytes(mut c, s, out, win, keys, path)?
+        "export.preview" => {
+            let text = printed(mut c, keys, v, PREVIEW_LINES)?
+            tell(mut c, out, .Text { win, verb: verb.clone(), text })
+            false
+        }
+        "export.print" => print_to_pdf(mut c, out, win, verb, keys, v, path)?
+        "export.text" | "export.csv" | "export.psml" | "export.pdml" | "export.json" | "export.c" => export_dissections(mut c, out, win, verb, keys, v, path)?
+        _ => false
+    }
+    if ok { tell(mut c, out, .Text { win, verb: verb.clone(), text: path }) }
+}
+
+/// Makes the range that `v` describes at `p`. [[packet_range_cleanup]] frees what hangs on it.
+@overflow(wrap)
+priv fn put_range(mut c: rt.Cx, p: u32, keys: Vec<u64>, v: Vec<(str, str)>) needs { rt.World } fails { rt.Thrown } {
+    let selected: Vec<u32> = []
+    for k in keys { selected.push(k.to_u32()) }
+    let choice = vamptap.range.Choice.of(value_in(v, "range"))
+    fill_range(mut c, p, selected, choice.typed)?
+    c.set_u32(p + ws.at_of.packet_range_t_process, match choice.which {
+        .All => ws.at_of.range_process_all
+        .Selected => ws.at_of.range_process_selected
+        .Marked => ws.at_of.range_process_marked
+        .FirstToLast => ws.at_of.range_process_marked_range
+        .Range => ws.at_of.range_process_user_range
+    })
+    c.set_bool(p + ws.at_of.packet_range_t_process_filtered, choice.displayed)
+    c.set_bool(p + ws.at_of.packet_range_t_remove_ignored, choice.no_ignored)
+    c.set_bool(p + ws.at_of.packet_range_t_include_dependents, choice.depended)
+}
+
+priv fn export_packets(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, keys: Vec<u64>, v: Vec<(str, str)>, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    if c.files_identical(c.u32(CF + ws.at_of.capture_file_filename), p)? {
+        refuse(mut c, out, win, "Unable to export to \"${name_of_path(path)}\".", "You cannot export packets to the current capture file.")
+        return false
+    }
+    let kind = give_text(mut c, value_in(v, "type"))
+    let ft = c.wtap_name_to_file_type_subtype(kind)?
+    c.free(kind)
+    if ft < 0 { refuse(mut c, out, win, "", "“${value_in(v, "type")}” is not a file format."); return false }
+    let range = c.malloc(ws.at_of.size_packet_range_t)
+    put_range(mut c, range, keys, v)?
+    let r = c.cf_export_specified_packets(CF, p, range, ft.to_u32(), packing_in(mut c, v)?)?
+    drop_range(mut c, range)?
+    if r != ws.at_of.CF_WRITE_OK { refuse(mut c, out, win, "", if r == ws.at_of.CF_WRITE_ABORTED { "Exporting was stopped." } else { "The packets were not exported." }); return false }
+    vamptap.over.note_file(mut c, p)?
+    note_folder(mut c, path)?
+    remember(mut c, mut s, out)?
+    true
+}
+
+priv fn is_on(v: Vec<(str, str)>, id: str) -> bool { let t = value_in(v, id); t == "1" || t.lower() == "true" }
+
+/// A `print_args_t` with everything but the stream.
+@overflow(wrap)
+priv fn new_args(mut c: rt.Cx, verb: str, keys: Vec<u64>, v: Vec<(str, str)>, file: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let a = c.malloc(ws.at_of.size_print_args_t)
+    c.memset(a, 0, ws.at_of.size_print_args_t)
+    put_range(mut c, a + ws.at_of.print_args_t_range, keys, v)?
+    c.set_u32(a + ws.at_of.print_args_t_format, ws.at_of.PR_FMT_TEXT)
+    c.set_bool(a + ws.at_of.print_args_t_to_file, true)
+    c.set_u32(a + ws.at_of.print_args_t_file, file)
+    let words = verb == "export.text" || verb == "export.print"
+    // The formats without choices have a summary and what the window shows of the details.
+    c.set_bool(a + ws.at_of.print_args_t_print_summary, !words || is_on(v, "summary"))
+    c.set_bool(a + ws.at_of.print_args_t_print_col_headings, !words || is_on(v, "headings"))
+    c.set_u32(a + ws.at_of.print_args_t_print_dissections, if words {
+        match value_in(v, "details") {
+            "collapsed" => ws.at_of.print_dissections_collapsed
+            "displayed" => ws.at_of.print_dissections_as_displayed
+            "expanded" => ws.at_of.print_dissections_expanded
+            _ => ws.at_of.print_dissections_none
+        }
+    } else if verb == "export.json" && !is_on(v, "values") { ws.at_of.print_dissections_none } else if verb == "export.json" { ws.at_of.print_dissections_expanded } else { ws.at_of.print_dissections_as_displayed })
+    c.set_bool(a + ws.at_of.print_args_t_print_hex, (words || verb == "export.json") && is_on(v, "bytes"))
+    c.set_u32(a + ws.at_of.print_args_t_hexdump_options, if words { (if is_on(v, "sources") { 0u32 } else { ONLY_PACKET }) | (if is_on(v, "timestamp") { WITH_TIME } else { 0u32 }) } else { 0u32 })
+    c.set_bool(a + ws.at_of.print_args_t_print_formfeed, is_on(v, "page-each"))
+    c.set_bool(a + ws.at_of.print_args_t_no_duplicate_keys, is_on(v, "unique"))
+    c.set_bool(a + ws.at_of.print_args_t_json_compact, is_on(v, "compact"))
+    c.set_bool(a + ws.at_of.print_args_t_csv_args_print_utf8, is_on(v, "utf8"))
+    c.set_bool(a + ws.at_of.print_args_t_csv_args_print_bom, is_on(v, "bom"))
+    c.set_bool(a + ws.at_of.print_args_t_csv_args_escape_wsp, is_on(v, "whitespace"))
+    c.set_bool(a + ws.at_of.print_args_t_csv_args_escape_formulas, is_on(v, "formulas"))
+    c.set_bool(a + ws.at_of.print_args_t_carrays_args_print_index, is_on(v, "index"))
+    c.set_bool(a + ws.at_of.print_args_t_carrays_args_print_secondary_data_sources, is_on(v, "sources"))
+    a
+}
+@overflow(wrap)
+priv fn drop_args(mut c: rt.Cx, a: u32) needs { rt.World } fails { rt.Thrown } { c.packet_range_cleanup(a + ws.at_of.print_args_t_range)?; c.free(a) }
+/// C's HEXDUMP_SOURCE_PRIMARY and HEXDUMP_TIMESTAMP.
+priv const ONLY_PACKET: u32 = 4
+priv const WITH_TIME: u32 = 8
+
+priv fn export_dissections(mut c: rt.Cx, out: Post, win: u32, verb: str, keys: Vec<u64>, v: Vec<(str, str)>, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    let a = new_args(mut c, verb, keys, v, p)?
+    let r = match verb {
+        "export.text" => {
+            let stream = c.print_stream_text_new(true, p)?
+            c.set_u32(a + ws.at_of.print_args_t_stream, stream)
+            if stream == 0 { ws.at_of.CF_PRINT_OPEN_ERROR } else { c.cf_print_packets(CF, a, true)? }
+        }
+        "export.csv" => c.cf_write_csv_packets(CF, a)?
+        "export.psml" => c.cf_write_psml_packets(CF, a)?
+        "export.pdml" => c.cf_write_pdml_packets(CF, a)?
+        "export.json" => c.cf_write_json_packets(CF, a)?
+        _ => c.cf_write_carrays_packets(CF, a)?
+    }
+    let why = c.errno()
+    drop_args(mut c, a)?
+    if r != ws.at_of.CF_PRINT_OK {
+        if r == ws.at_of.CF_PRINT_OPEN_ERROR { c.report_open_failure(p, why, true)? } else { c.report_write_failure(p, why)? }
+        refuse(mut c, out, win, "", "The packets were not exported.")
+        return false
+    }
+    note_folder(mut c, path)?
+    true
+}
+
+/// Prints into a PDF. Without a path it goes to a folder that only the user can read, for a program that knows printers.
+@overflow(wrap)
+priv fn print_to_pdf(mut c: rt.Cx, out: Post, win: u32, verb: str, keys: Vec<u64>, v: Vec<(str, str)>, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let name = name_of_path(text_at(c, c.u32(CF + ws.at_of.capture_file_filename)))
+    let to = path.clone()
+    if path.is_empty() {
+        let form = give_text(mut c, "${text_at(c, c.g_get_tmp_dir()?)}/vamptap_print_XXXXXX")
+        let dir = c.g_mkdtemp(form)?
+        if dir != 0 { to = "${text_at(c, dir)}/$name.pdf" }
+        c.free(form)
+        if to.is_empty() { refuse(mut c, out, win, "", "There is no folder for the pages."); return false }
+    }
+    let text = printed(mut c, keys, v, 0xffffffff)?
+    let head = if is_on(v, "header") { vamptap.screen.export.header_of(name, c.u32(CF + ws.at_of.capture_file_count), c.u32(CF + ws.at_of.capture_file_displayed_count)) } else { "" }
+    let fonts: Vec<Vec<u8>> = []
+    if !is_ascii(text) {
+        for f in vamptap.paper.font_files() { let b = bytes_of_file(f); if !b.is_empty() { fonts.push(move b); break } }
+    }
+    let pages = vamptap.screen.export.pages(text, value_in(v, "paper"), name, head, move fonts)
+    if !write_whole(mut c, to, pages[0..pages.len()])? { refuse(mut c, out, win, "", "The pages were not written."); return false }
+    if path.is_empty() { tell(mut c, out, .Text { win, verb: verb.clone(), text: to }); return false }
+    note_folder(mut c, path)?
+    true
+}
+
+@overflow(wrap)
+priv fn export_bytes(mut c: rt.Cx, s: Lib, out: Post, win: u32, keys: Vec<u64>, path: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    if keys.is_empty() || keys[0] >= s.fields.len() { return false }
+    let fi = s.fields[keys[0]]
+    let tvb = c.u32(fi + ws.at_of.field_info_ds_tvb)
+    let n = c.i32(fi + ws.at_of.field_info_length)
+    if tvb == 0 || n <= 0 { refuse(mut c, out, win, "", "This line stands for no bytes."); return false }
+    let from = c.tvb_get_ptr(tvb, c.u32(fi + ws.at_of.field_info_start), n.to_u32())?
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    let how = give_text(mut c, "wb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    if f == 0 { c.report_open_failure(p, c.errno(), true)?; refuse(mut c, out, win, "", "The bytes were not exported."); return false }
+    let good = c.fwrite(from, 1, n.to_u32(), f) == n.to_u32()
+    let why = c.errno()
+    if c.fclose(f) != 0 || !good { c.report_write_failure(p, why)?; refuse(mut c, out, win, "", "The bytes were not exported."); return false }
+    note_folder(mut c, path)?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Print into memory
+// ---------------------------------------------------------------------------
+//
+// A `print_stream_t` of our own. Its data are a GString and how many lines may still come. When there are enough, it says
+// that it cannot go on, and the library stops.
+
+priv const PREVIEW_LINES: u32 = 150
+
+/// The first lines that printing gives, `\f` where a page ends.
+@overflow(wrap)
+fn printed(mut c: rt.Cx, keys: Vec<u64>, v: Vec<(str, str)>, most: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let own = c.malloc(ws.at_of.size_print_stream_t + 8 + ws.at_of.size_print_stream_ops_t)
+    let data = own + ws.at_of.size_print_stream_t
+    let ops = data + 8
+    let text = c.g_string_new(0)?
+    c.set_u32(own + ws.at_of.print_stream_t_ops, ops)
+    c.set_u32(own + ws.at_of.print_stream_t_data, data)
+    c.set_u32(data, text)
+    c.set_u32(data + 4, most)
+    c.memset(ops, 0, ws.at_of.size_print_stream_ops_t)
+    c.set_u32(ops + ws.at_of.print_stream_ops_t_print_line, ws.f.cb_print_line)
+    c.set_u32(ops + ws.at_of.print_stream_ops_t_new_page, ws.f.cb_print_page)
+    let a = new_args(mut c, "export.print", keys, v, 0)?
+    c.set_u32(a + ws.at_of.print_args_t_stream, own)
+    let _ = c.cf_print_packets(CF, a, false)?
+    drop_args(mut c, a)?
+    let t = gstring(c, text)
+    let _ = c.g_string_free(text, 1)?
+    c.free(own)
+    t
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_print_line(mut c: rt.Cx, stream: u32, indent: i32, line: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let data = c.u32(stream + ws.at_of.print_stream_t_data)
+    if c.u32(data + 4) == 0 { return false }
+    c.set_u32(data + 4, c.u32(data + 4) - 1)
+    for _ in 0i32..std.num.min(indent * 4, 1024) { let _ = c.g_string_append_c(c.u32(data), 32)? }
+    let _ = c.g_string_append(c.u32(data), line)?
+    let _ = c.g_string_append_c(c.u32(data), 10)?
+    true
+}
+@overflow(wrap)
+pub fn rt.Cx.cb_print_page(mut c: rt.Cx, stream: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let _ = c.g_string_append_c(c.u32(c.u32(stream + ws.at_of.print_stream_t_data)), 12)?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Whole files
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii(s: str) -> bool { for i in 0..s.len() { if s.byte(i) >= 128 { return false } }; true }
+
+/// The bytes of a file, none if it cannot be read.
+priv fn bytes_of_file(path: str) -> Vec<u8> needs { rt.Os } {
+    let v = std.bytes.Bytes.with_capacity(65536)
+    let fd = rt.Os.open(std.bytes.of_str(path), 0, 0)
+    if fd < 0 { return [] }
+    let b = Vec.zeroed_u8(65536)
+    while true {
+        let n = rt.Os.read(fd, mut b[0..65536])
+        if n <= 0 { break }
+        v.push_bytes(b[0..n.to_u64()])
+    }
+    let _ = rt.Os.close(fd)
+    v.view_of().to_vec()
+}
+
+/// Writes a file; what goes wrong is told as the library tells it.
+priv fn write_whole(mut c: rt.Cx, path: str, from: [u8]) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, path)
+    defer c.free(p)
+    let how = give_text(mut c, "wb")
+    let f = c.fopen(p, how)
+    c.free(how)
+    if f == 0 { c.report_open_failure(p, c.errno(), true)?; return false }
+    let fd = c.fileno(f)
+    let at: u64 = 0
+    while at < from.len() {
+        let n = rt.Os.write(fd, from[at..from.len()])
+        if n <= 0 { break }
+        at = at + n.to_u64()
+    }
+    let why = c.errno()
+    if c.fclose(f) != 0 || at < from.len() { c.report_write_failure(p, why)?; return false }
+    true
+}

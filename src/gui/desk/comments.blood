@@ -1,0 +1,212 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark's file.c (cf_set_modified_block, cf_update_section_comments), ui/qt/models/packet_list_model.cpp,
+// ui/qt/capture_comment_dialog.cpp and wireshark_main_window_slots.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Comments on packets and files, and decryption secrets
+// ============================================================================
+//
+//     comments,FRAME    a Form with the comments of this packet: an item for each, `id` counts from 0
+//     comments,file     a Form with those of the capture: a heading `S` for each section of the file, then its comments, `S,N`
+//     comments          a Sheet: the packets that have comments, and what they say
+//
+// The keys of these are packets by their number:
+//
+//     comments.add         the value is a new comment for all of them
+//     comments.set         the value is `N`, a new line, and what comment N of this packet shall say; nothing removes it
+//     comments.remove      all comments of these packets
+//     comments.remove-all  those of all packets
+//     comments.file        the value is the number of a section, a new line, and its comments with `COMMENT_END` between them
+//     secrets.add          the value is TLS or ESP: puts the keys in use into the file. Answers with how many there were
+//     secrets.remove       takes all decryption secrets out of the file. Answers with 1, or 0 if there were none
+
+/// More does not fit into an option of pcapng.
+pub const COMMENT_MOST: u64 = 65535
+priv const COMMENT_OPT: u32 = 1
+
+fn comments_start(mut c: rt.Cx, mut r: Report, _args: str) -> str needs { rt.World } fails { rt.Thrown } { r.heed = .File; "" }
+fn comments_stop(mut c: rt.Cx, mut _r: Report) needs { rt.World } fails { rt.Thrown } {}
+fn comments_do(mut c: rt.Cx, mut _r: Report, _verb: str, _keys: Vec<u64>, _value: str) -> Done needs { rt.World } fails { rt.Thrown } { .Nothing }
+
+priv fn comment_item(id: str, label: str, control: vamptap.data.Control, v: str) -> vamptap.data.Item {
+    vamptap.data.Item { id: id.clone(), label: label.clone(), help: "", control: control.clone(), value: v.clone(), first: v.clone(), fault: "" }
+}
+
+@overflow(wrap)
+fn comments_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let what = if r.name.len() > 9 { r.name[9..r.name.len()].clone() } else { "" }
+    let open = state_of(c) != ws.at_of.FILE_CLOSED
+    if what.is_empty() { return [.Sheet { of: comments_sheet(mut c, open)? }] }
+    let items: Vec<vamptap.data.Item> = []
+    if open && what == "file" {
+        let w = c.u32(file_of_file())
+        for s in 0..c.wtap_file_get_num_shbs(w)? {
+            items.push(comment_item("$s", "Section ${s + 1}", .Heading, ""))
+            let said = comments_of(mut c, c.wtap_file_get_shb(w, s)?)?
+            for n in 0..said.len() { items.push(comment_item("$s,$n", "Comment ${n + 1}", .Lines, said[n])) }
+        }
+    } else if open {
+        let said = comments_at_frame(mut c, (std.num.parse_u64(what) ?? 0u64).to_u32())?
+        for n in 0..said.len() { items.push(comment_item("$n", "Comment ${n + 1}", .Lines, said[n])) }
+    }
+    [.Form { of: vamptap.data.Form { title: what, items: move items, ok: "" } }]
+}
+
+@overflow(wrap)
+priv fn comments_at_frame(mut c: rt.Cx, frame: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let fd = frame_at(mut c, frame)?
+    if fd == 0 { return [] }
+    let b = c.cf_get_packet_block(CF, fd)?
+    let said = comments_of(mut c, b)?
+    c.wtap_block_unref(b)?
+    said
+}
+
+@overflow(wrap)
+priv fn comments_sheet(mut c: rt.Cx, open: bool) -> vamptap.data.Sheet needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([col("packet", "Packet", .Real { digits: 0 }), col("comment", "Comment", .Text)])
+    if open {
+        // Every packet has to be read for this, so only as many as are needed.
+        let left = c.u32(CF + ws.at_of.capture_file_packet_comment_count)
+        let i: u32 = 1
+        while left > 0 && i <= count_of(c) {
+            for x in comments_at_frame(mut c, i)? {
+                f.row(f.sheet.keys.len(), i)
+                f.num(i.to_f64())
+                f.text(x)
+                left = left.saturating_sub(1)
+            }
+            i = i + 1
+            if i % 1024 == 0 && vamptap.over.is_halted(mut c) { break }
+        }
+    }
+    f.sheet
+}
+
+/// Puts back the options of a packet after they were changed. `by`: how many comments more or fewer it has.
+@overflow(wrap)
+priv fn comments_done(mut c: rt.Cx, fd: u32, block: u32, by: i32) needs { rt.World } fails { rt.Thrown } {
+    // False: they were the changed ones already, and the count is ours to keep.
+    if !c.cf_set_modified_block(CF, fd, block)? {
+        let at = CF + ws.at_of.capture_file_packet_comment_count
+        c.set_u32(at, c.u32(at) + by.to_u32())
+        c.expert_update_comment_count(c.u32(at).to_u64())?
+    }
+}
+
+@overflow(wrap)
+priv fn comments_drop(mut c: rt.Cx, fd: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let b = c.cf_get_packet_block(CF, fd)?
+    let n = c.wtap_block_count_option(b, COMMENT_OPT)?
+    if n == 0 { c.wtap_block_unref(b)?; return false }
+    for _ in 0..n { let _ = c.wtap_block_remove_nth_option_instance(b, COMMENT_OPT, 0)? }
+    comments_done(mut c, fd, b, 0 - n.to_i32())?
+    true
+}
+
+/// Verifies an RSA key file (and optional password) via Wireshark's `secrets_verify_key` (P-PAGE-64).
+/// Input: `uri\u{1f}password`. Reply: `ok|need|err\u{1f}uri\u{1f}password_or_error`.
+@overflow(wrap)
+priv fn verify_rsa_key(mut c: rt.Cx, out: Post, win: u32, value: str) needs { rt.World } fails { rt.Thrown } {
+    let sep = std.bytes.find_byte(std.bytes.of_str(value), 0, value.len(), 0x1fu8)
+    let uri = value[0..sep].clone()
+    let pwd = if sep < value.len() { value[sep + 1..value.len()].clone() } else { "" }
+    let uri_p = give_text(mut c, uri)
+    let pwd_p = if pwd.is_empty() { 0u32 } else { give_text(mut c, pwd) }
+    let fp = c.enter(8)?
+    c.set_bool(fp, false)
+    c.set_u32(fp + 4, 0)
+    let ok = c.secrets_verify_key(uri_p, pwd_p, fp, fp + 4)?
+    let need = c.bool(fp)
+    let err_p = c.u32(fp + 4)
+    let err = if err_p != 0 { text_at(c, err_p) } else { "" }
+    c.g_free(err_p)?
+    c.leave(fp)
+    c.free(uri_p)
+    if pwd_p != 0 { c.free(pwd_p) }
+    let reply = if ok { "ok\u{1f}$uri\u{1f}$pwd" } else if need { "need\u{1f}$uri\u{1f}$err" } else { "err\u{1f}$uri\u{1f}$err" }
+    tell(mut c, out, .Text { win, verb: "secrets.verify-key", text: move reply })
+}
+
+@overflow(wrap)
+fn comments_act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    if verb == "secrets.verify-key" { verify_rsa_key(mut c, out, win, value)?; return }
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    let w = c.u32(file_of_file())
+    // What stands before the first line end, and what after.
+    let cut = std.bytes.find(std.bytes.of_str(value), 0, value.len(), b"\n")
+    let number = (std.num.parse_u64(value[0..std.num.min(cut, value.len())]) ?? 0u64).to_u32()
+    let rest = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+    let answer = ""
+    let changed = false
+    match verb {
+        "comments.add" | "comments.set" => {
+            let text = if verb == "comments.add" { value.clone() } else { rest.clone() }
+            if text.len() > COMMENT_MOST { tell(mut c, out, .Trouble { win, title: "", text: "That comment is too large to save in a capture file." }); return }
+            if verb == "comments.add" && text.is_empty() { return }
+            let p = give_text(mut c, text)
+            for k in keys {
+                let fd = frame_at(mut c, k.to_u32())?
+                if fd == 0 { continue }
+                let b = c.cf_get_packet_block(CF, fd)?
+                if verb == "comments.set" && number >= c.wtap_block_count_option(b, COMMENT_OPT)? {
+                    c.wtap_block_unref(b)?
+                    c.free(p)
+                    tell(mut c, out, .Trouble { win, title: "", text: "The packet has no such comment." })
+                    return
+                }
+                changed = true
+                if verb == "comments.add" { let _ = c.wtap_block_add_string_option(b, COMMENT_OPT, p, text.len().to_u32())?; comments_done(mut c, fd, b, 1)? }
+                else if text.is_empty() { let _ = c.wtap_block_remove_nth_option_instance(b, COMMENT_OPT, number)?; comments_done(mut c, fd, b, -1)? }
+                else { let _ = c.wtap_block_set_nth_string_option_value(b, COMMENT_OPT, number, p, text.len().to_u32())?; comments_done(mut c, fd, b, 0)? }
+            }
+            c.free(p)
+        }
+        "comments.remove" => { for k in keys { let fd = frame_at(mut c, k.to_u32())?; if fd != 0 && comments_drop(mut c, fd)? { changed = true } } }
+        "comments.remove-all" => {
+            // Every packet has to be read for this, so only as many as are needed.
+            let i: u32 = 1
+            while c.u32(CF + ws.at_of.capture_file_packet_comment_count) > 0 && i <= count_of(c) { if comments_drop(mut c, frame_at(mut c, i)?)? { changed = true }; i = i + 1 }
+        }
+        "comments.file" => {
+            let shb = c.wtap_file_get_shb(w, number)?
+            if shb == 0 { return }
+            let new_ = if rest.is_empty() { Vec<str>.new() } else { rest.split(COMMENT_END) }
+            for x in new_ { if x.len() > COMMENT_MOST { tell(mut c, out, .Trouble { win, title: "", text: "That comment is too large to save in a capture file." }); return } }
+            // cf_update_section_comments writes every changed comment over the first one. Here each goes to its own place.
+            let old = comments_of(mut c, shb)?
+            for n in 0..new_.len() {
+                if n < old.len() && old[n] == new_[n] { continue }
+                let p = give_text(mut c, new_[n])
+                if n < old.len() { let _ = c.wtap_block_set_nth_string_option_value(shb, COMMENT_OPT, n.to_u32(), p, new_[n].len().to_u32())? }
+                else { let _ = c.wtap_block_add_string_option(shb, COMMENT_OPT, p, new_[n].len().to_u32())? }
+                c.free(p)
+                changed = true
+            }
+            for n in new_.len()..old.len() { let _ = c.wtap_block_remove_nth_option_instance(shb, COMMENT_OPT, (old.len() - 1 - (n - new_.len())).to_u32())?; changed = true }
+            if changed { c.set_bool(CF + ws.at_of.capture_file_unsaved_changes, true) }
+        }
+        "secrets.add" => {
+            let name = give_text(mut c, value)
+            let n = c.secrets_get_count(name)?
+            let how = c.secrets_export_dsb(name, w)?
+            c.free(name)
+            if how == ws.at_of.SECRETS_EXPORT_SUCCESS { c.set_bool(CF + ws.at_of.capture_file_unsaved_changes, true); changed = true; answer = "$n" }
+            else if how == ws.at_of.SECRETS_NO_SECRETS { answer = "0" }
+            else { tell(mut c, out, .Trouble { win, title: "", text: "The keys for $value can’t be put into a file." }); return }
+        }
+        "secrets.remove" => {
+            answer = "0"
+            if c.wtap_file_discard_decryption_secrets(w)? { c.set_bool(CF + ws.at_of.capture_file_unsaved_changes, true); changed = true; answer = "1" }
+        }
+        _ => return
+    }
+    // A comment can be in a column, in a colour rule and in the details.
+    if changed { if verb.starts_with("comments.") && verb != "comments.file" { list_anew(mut c, mut s, out)? } else { tell_facts(mut c, s, out)? } }
+    tell(mut c, out, .Text { win, verb: verb.clone(), text: answer })
+}

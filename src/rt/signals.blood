@@ -1,0 +1,333 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// signal.h, and the calls that a signal can end
+// ============================================================================
+//
+// A signal cannot call a C function in the middle of another. It is noted when it comes, and its
+// handler runs when the main thread next waits for something: in `poll`, `select`, `read`, `recv`, `accept`,
+// `sleep`, `nanosleep` and `waitpid`. Those then end with EINTR, as they do in C. Reading through a
+// FILE does not look.
+
+/// A `struct sigaction` (12 bytes) for each of the 32 signals: function, mask, flags.
+priv const HANDLERS: u32 = 0x5d00
+/// The signals that are held back, by `sigprocmask`.
+priv const SIGNAL_MASK: u32 = 0x5d00
+/// The file where signals are noted, plus 1; 0 if there is none.
+priv const SIGNAL_FILE: u32 = 0x5e80
+/// Signals that came while they were held back.
+priv const SIGNALS_HELD: u32 = 0x5e84
+/// A `siginfo_t` with nothing in it but the number.
+priv const SIGNAL_INFO: u32 = 0x5ec0
+
+priv const SA_RESTART: u32 = 2
+priv const SA_RESETHAND: u32 = 4
+priv const SA_SIGINFO: u32 = 0x40
+
+priv fn is_signal(mut c: Cx, s: i32) -> bool { if s < 1 || s > 31 { c.set_errno(EINVAL); false } else { true } }
+
+/// Tells the system what is to become of a signal from now on.
+@overflow(wrap) priv fn use_handler(mut c: Cx, s: i32) needs { Os } {
+    let watched: u32 = 0
+    for i in 1u32..32 { if c.u32(HANDLERS + i * 12) > 1 { watched = watched | (1u32 << i) } }
+    let f = c.u32(HANDLERS + s.to_u32() * 12)
+    let file = Os.watch_signal(c.i32(SIGNAL_FILE) - 1, s, if f > 1 { 2 } else { f.to_i32() }, watched)
+    if file >= 0 { c.set_i32(SIGNAL_FILE, file + 1) }
+}
+
+@overflow(wrap) pub fn Cx.signal(mut c: Cx, s: i32, f: u32) -> u32 needs { Os } {
+    // Nobody can catch SIGKILL and SIGSTOP.
+    if !is_signal(mut c, s) || s == 9 || s == 17 { c.set_errno(EINVAL); return 0xffffffff }
+    let at = HANDLERS + s.to_u32() * 12
+    let old = c.u32(at)
+    c.set_u32(at, f)
+    c.set_u32(at + 4, 0)
+    c.set_u32(at + 8, SA_RESTART)
+    if f != old { use_handler(mut c, s) }
+    old
+}
+@overflow(wrap) pub fn Cx.sigaction(mut c: Cx, s: i32, new: u32, old: u32) -> i32 needs { Os } {
+    if !is_signal(mut c, s) { return -1 }
+    let at = HANDLERS + s.to_u32() * 12
+    let kept = (c.u64(at), c.u32(at + 8))
+    if new != 0 {
+        if s == 9 || s == 17 { c.set_errno(EINVAL); return -1 }
+        c.set_u64(at, c.u64(new))
+        c.set_u32(at + 8, c.u32(new + 8))
+        if c.u32(at) != (kept.0 & 0xffffffff).to_u32() { use_handler(mut c, s) }
+    }
+    if old != 0 { c.set_u64(old, kept.0); c.set_u32(old + 8, kept.1) }
+    0
+}
+pub fn Cx.sigemptyset(mut c: Cx, set: u32) -> i32 { c.set_u32(set, 0); 0 }
+pub fn Cx.sigfillset(mut c: Cx, set: u32) -> i32 { c.set_u32(set, 0xffffffff); 0 }
+@overflow(wrap) pub fn Cx.sigaddset(mut c: Cx, set: u32, s: i32) -> i32 { if !is_signal(mut c, s) { return -1 }; c.set_u32(set, c.u32(set) | (1u32 << (s.to_u32() - 1))); 0 }
+@overflow(wrap) pub fn Cx.sigdelset(mut c: Cx, set: u32, s: i32) -> i32 { if !is_signal(mut c, s) { return -1 }; c.set_u32(set, c.u32(set) & ~(1u32 << (s.to_u32() - 1))); 0 }
+@overflow(wrap) pub fn Cx.sigismember(mut c: Cx, set: u32, s: i32) -> i32 { if !is_signal(mut c, s) { return -1 }; ((c.u32(set) >> (s.to_u32() - 1)) & 1).to_i32() }
+@overflow(wrap) pub fn Cx.sigprocmask(mut c: Cx, how: i32, set: u32, old: u32) -> i32 {
+    let now = c.u32(SIGNAL_MASK)
+    if set != 0 {
+        let v = c.u32(set)
+        c.set_u32(SIGNAL_MASK, if how == 1 { now | v } else if how == 2 { now & ~v } else if how == 3 { v } else { c.set_errno(EINVAL); return -1 })
+    }
+    if old != 0 { c.set_u32(old, now) }
+    0
+}
+pub fn Cx.pthread_sigmask(mut c: Cx, how: i32, set: u32, old: u32) -> i32 { if c.sigprocmask(how, set, old) == 0 { 0 } else { EINVAL } }
+
+/// Nothing is noted for a machine that has just woken: whoever wrote its image set the handlers.
+priv fn forget_signals(mut c: Cx) { let _ = c.memset(HANDLERS, 0, 0x188); c.set_u32(BPF_WAITS, 0) }
+
+/// Runs the handlers of the signals that have come. 0: there were none; 1: there were, but the call that
+/// was waiting may go on; 2: it has to end.
+@overflow(wrap) priv fn take_signals(mut c: Cx) -> u32 needs { World } fails { Thrown } {
+    let file = c.i32(SIGNAL_FILE) - 1
+    if file < 0 || !is_main(c) { return 0 }
+    let result: u32 = 0
+    while true {
+        let s = Os.next_signal(file)
+        if s > 0 && s < 32 { c.set_u32(SIGNALS_HELD, c.u32(SIGNALS_HELD) | (1u32 << (s.to_u32() - 1))) }
+        let ready = c.u32(SIGNALS_HELD) & ~c.u32(SIGNAL_MASK)
+        if ready == 0 { if s == 0 { return result }; continue }
+        let i = ready.trailing_zeros()
+        c.set_u32(SIGNALS_HELD, c.u32(SIGNALS_HELD) & ~(1u32 << i))
+        let at = HANDLERS + (i + 1) * 12
+        let f = c.u32(at)
+        let flags = c.u32(at + 8)
+        if f < 2 { continue }
+        if (flags & SA_RESETHAND) != 0 { c.set_u32(at, 0); use_handler(mut c, i.to_i32() + 1) }
+        // It does not interrupt itself, nor do the signals that its mask names.
+        let before = c.u32(SIGNAL_MASK)
+        let e = c.errno()
+        c.set_u32(SIGNAL_MASK, before | c.u32(at + 4) | (1u32 << i))
+        if (flags & SA_SIGINFO) != 0 {
+            c.set_u32(SIGNAL_INFO, i + 1)
+            c.call(f, [(i + 1).to_u64(), SIGNAL_INFO.to_u64(), 0])?
+        } else { c.call(f, [(i + 1).to_u64()])? }
+        c.set_u32(SIGNAL_MASK, before)
+        c.set_errno(e)
+        result = std.num.max(result, if (flags & SA_RESTART) != 0 { 1u32 } else { 2u32 })
+    }
+    result
+}
+/// Some have come and were kept because of the mask, which lets them through now.
+@inline priv fn holds_signals(c: Cx) -> bool { (c.u32(SIGNALS_HELD) & ~c.u32(SIGNAL_MASK)) != 0 }
+priv fn interrupted(mut c: Cx) -> i32 { c.set_errno(EINTR); -1 }
+/// Nothing but the file itself can end a wait: no signal and no other thread.
+@inline priv fn alone(c: Cx) -> bool { c.u32(SIGNAL_FILE) == 0 && c.u32(FIRST_THREAD) == 0 && is_main(c) }
+
+/// One round of waiting, for at most `ms`: for the files of a list, for signals, and for what the other
+/// threads wait for. Returns how many files of the list are ready, and what the signals want (as
+/// `take_signals`). Threads are only told that they may go on.
+@overflow(wrap) priv fn wait_round(mut c: Cx, mut list: Vec<u8>, ms: i32) -> (i32, u32) needs { World } fails { Thrown } {
+    let own = list.len()
+    let file = c.i32(SIGNAL_FILE) - 1
+    if file >= 0 { ask_for(mut list, file, 1) }
+    let from = list.len()
+    let left = add_waits(c, mut list, ms)
+    let r = Os.poll(mut list[0..list.len()], left)
+    if r < 0 { list.truncate(own); return (r, 0) }
+    let others = end_waits(mut c, list, from)
+    let ours = file >= 0 && list[own + 6] != 0
+    list.truncate(own)
+    let sig: u32 = if ours { take_signals(mut c)? } else { 0 }
+    (r - others - (if ours { 1i32 } else { 0i32 }), sig)
+}
+/// Adds a file to a list for `poll`.
+@overflow(wrap) priv fn ask_for(mut list: Vec<u8>, fd: i32, what: u32) { for v in [fd.to_u32(), what] { for i in 0u32..4 { list.push(((v >> (i * 8)) & 255).to_u8()) } } }
+
+/// The answer of `Os.poll` for a list. Signals can end it: then it is EINTR with a minus. With `patient`,
+/// only a signal does that whose handler does not ask to go on.
+@overflow(wrap) priv fn wait_with_signals(mut c: Cx, mut list: Vec<u8>, ms: i32, patient: bool) -> i32 needs { World } fails { Thrown } {
+    if alone(c) { return Os.poll(mut list[0..list.len()], ms) }
+    if !stays(c) { return wait_in_thread(mut c, mut list, ms)? }
+    let least: u32 = if patient { 2 } else { 1 }
+    let end = if ms < 0 { 0i64 } else { Os.ticks() + ms.to_i64() * 1000000 }
+    let left = ms
+    while true {
+        // Those that come from now on end the round below.
+        if holds_signals(c) && take_signals(mut c)? >= least { return 0i32 - EINTR }
+        let _ = run_threads(mut c)?
+        if ms < 0 && list.len() == 0 && c.i32(SIGNAL_FILE) == 0 && !any_waits(c) { return 0 }
+        let r = wait_round(mut c, mut list, left)?
+        if r.1 >= least { return 0i32 - EINTR }
+        if r.0 != 0 { return r.0 }
+        if left == 0 { return 0 }
+        if ms > 0 { left = std.num.max((end - Os.ticks() + 999999) / 1000000, 0i64).to_i32() }
+    }
+    0
+}
+
+/// There is something to read, and no signal has come: the usual case, with one question to the system.
+@overflow(wrap) priv fn has_input(c: Cx, fd: i32) -> bool needs { Os } {
+    let list: Vec<u8> = []
+    ask_for(mut list, fd, 1)
+    let file = c.i32(SIGNAL_FILE) - 1
+    if file >= 0 { ask_for(mut list, file, 1) }
+    let r = Os.poll(mut list[0..list.len()], 0)
+    r == 1 && (list[6] & 1) != 0
+}
+
+/// Waits until a file has something to read, for `ms` or for ever. False if that did not happen: errno
+/// says whether a signal came or the time was over. A file that never makes anybody wait is ready, and
+/// so is one that the system cannot wait for: reading it will tell.
+@overflow(wrap) priv fn wait_for_input(mut c: Cx, fd: i32, ms: i32) -> bool needs { World } fails { Thrown } {
+    if ms < 0 && alone(c) { return true }
+    if c.u32(FIRST_THREAD) == 0 && !holds_signals(c) && has_input(c, fd) { return true }
+    if take_signals(mut c)? == 2 { c.set_errno(EINTR); return false }
+    let how = Os.flags(fd)
+    if how < 0 || (how & 4) != 0 { return true }
+    let list: Vec<u8> = []
+    // On macOS only `select` tells that the last one who wrote to a named pipe has gone.
+    let st = no_info()
+    let pipe = fd < 1024 && Os.stat_open(fd, mut st) >= 0 && (st.mode.to_u32() & S_IFMT) == 0o010000
+    ask_for(mut list, fd, if pipe { 1 | (BY_SELECT.to_u32() << 8) } else { 1 })
+    let r = wait_with_signals(mut c, mut list, ms, true)?
+    if r < 0 { c.set_i32(ERRNO, 0i32 - r); return false }
+    if r == 0 && ms >= 0 { c.set_errno(EAGAIN); return false }
+    true
+}
+pub fn Cx.read(mut c: Cx, fd: i32, to: u32, n: u32) -> i32 needs { World } fails { Thrown } {
+    let ms = bpf_wait_of(mut c, fd)
+    if ms < 0 {
+        if !wait_for_input(mut c, fd, -1)? { return -1 }
+        return read_into(mut c, fd, to, std.num.min(n, 0x7fffffff)).to_i32()
+    }
+    if alone(c) { return read_into(mut c, fd, to, std.num.min(n, 0x7fffffff)).to_i32() }
+    let saved = c.errno()
+    if wait_for_input(mut c, fd, ms)? {
+        return read_into(mut c, fd, to, std.num.min(n, 0x7fffffff)).to_i32()
+    }
+    if c.errno() != EAGAIN { return -1 }
+    // On macOS, poll() on /dev/bpf* never fires BIOCSRTIMEOUT when 0 packets match, and packets
+    // buffered in the BPF store buffer only flush on a read. A non-blocking read rotates any
+    // buffered packets without blocking; if none arrived on a blocking BPF fd, return 0 to match
+    // BSD blocking read(2) on BIOCSRTIMEOUT expiration.
+    let flags = hurry(fd)
+    let r = read_into(mut c, fd, to, std.num.min(n, 0x7fffffff)).to_i32()
+    if flags >= 0 { let _ = Os.set_flags(fd, flags) }
+    if flags >= 0 && r < 0 && c.errno() == EAGAIN {
+        c.set_errno(saved)
+        return 0
+    }
+    r
+}
+@overflow(wrap) pub fn Cx.readv(mut c: Cx, fd: i32, parts: u32, count: i32) -> i32 needs { World } fails { Thrown } {
+    if count <= 0 || count > 1024 { c.set_errno(EINVAL); return -1 }
+    let sum: i32 = 0
+    for k in 0u32..count.to_u32() {
+        let n = c.i32(parts + k * 8 + 4)
+        let r = c.read(fd, c.u32(parts + k * 8), n.to_u32())?
+        if r < 0 { return if sum > 0 { sum } else { -1 } }
+        sum = sum + r
+        if r < n { break }
+    }
+    sum
+}
+
+/// Lets time pass, `ns` of it. Returns what was left when a signal came.
+@overflow(wrap) priv fn pass_time(mut c: Cx, ns: i64) -> i64 needs { World } fails { Thrown } {
+    if !stays(c) || (c.u32(SIGNAL_FILE) == 0 && c.u32(FIRST_THREAD) == 0) { Os.sleep(ns); return 0 }
+    let end = Os.ticks() + ns
+    while true {
+        let list: Vec<u8> = []
+        let left = end - Os.ticks()
+        let ms = std.num.min(std.num.max(left, 0i64) / 1000000, 1000000000i64)
+        if wait_with_signals(mut c, mut list, ms.to_i32(), false)? < 0 { return std.num.max(end - Os.ticks(), 1i64) }
+        let left = end - Os.ticks()
+        if left < 1000000 { Os.sleep(left); return 0 }
+        if ms == 0 { return 0 }
+    }
+    0
+}
+@overflow(wrap) pub fn Cx.nanosleep(mut c: Cx, want: u32, left: u32) -> i32 needs { World } fails { Thrown } {
+    let s = c.i64(want)
+    let ns = c.i32(want + 8)
+    if s < 0 || ns < 0 || ns >= 1000000000 { c.set_errno(EINVAL); return -1 }
+    let rest = pass_time(mut c, std.num.min(s, 9000000000i64) * 1000000000 + ns.to_i64())?
+    if left != 0 { put_timespec(mut c, left, rest) }
+    if rest != 0 { interrupted(mut c) } else { 0 }
+}
+/// The seconds that were left.
+@overflow(wrap) pub fn Cx.sleep(mut c: Cx, s: u32) -> u32 needs { World } fails { Thrown } { ((pass_time(mut c, s.to_i64() * 1000000000)? + 999999999) / 1000000000).to_u32() }
+@overflow(wrap) pub fn Cx.usleep(mut c: Cx, us: u32) -> i32 needs { World } fails { Thrown } { if pass_time(mut c, us.to_i64() * 1000)? != 0 { interrupted(mut c) } else { 0 } }
+
+@overflow(wrap) pub fn Cx.waitpid(mut c: Cx, pid: i32, status: u32, how: i32) -> i32 needs { World } fails { Thrown } {
+    let s: i32 = 0
+    let r = Os.wait(pid, if !alone(c) { how | 1 } else { how }, mut s)
+    // With signals to look for, the end of a program is asked for again and again.
+    let ns: i64 = 200000
+    while r == 0 && (how & 1) == 0 {
+        if pass_time(mut c, ns)? != 0 && !may_go_on(c) { return interrupted(mut c) }
+        ns = std.num.min(ns * 2, 20000000i64)
+        r = Os.wait(pid, how | 1, mut s)
+    }
+    if r > 0 && status != 0 { c.set_i32(status, s) }
+    answer(mut c, r)
+}
+/// May `waitpid` go on after a signal? If every handler there is says so.
+@overflow(wrap) priv fn may_go_on(c: Cx) -> bool {
+    for i in 1u32..32 { if c.u32(HANDLERS + i * 12) > 1 && (c.u32(HANDLERS + i * 12 + 8) & SA_RESTART) == 0 { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Waiting for several files
+// ---------------------------------------------------------------------------
+
+@overflow(wrap) pub fn Cx.poll(mut c: Cx, list: u32, n: u32, ms: i32) -> i32 needs { World } fails { Thrown } {
+    if n > 65536 { c.set_errno(EINVAL); return -1 }
+    // Without a file and without an end, only a signal is worth waiting for.
+    if n == 0 && ms < 0 && alone(c) { return 0 }
+    if n != 0 && !writable(mut c, list, n * 8) { c.set_errno(EFAULT); return -1 }
+    let from = if n == 0 { 0u64 } else { list.to_u64() }
+    let v: Vec<u8> = []
+    v.push_bytes(c.m[from..from + n.to_u64() * 8])
+    let r = if n == 0 { if pass_time(mut c, if ms < 0 { 0x3fffffffffffffff } else { ms.to_i64() * 1000000 })? != 0 { 0i32 - EINTR } else { 0 } } else { wait_with_signals(mut c, mut v, ms, false)? }
+    if n != 0 && r >= 0 { put_bytes(mut c, list, v) }
+    answer(mut c, r)
+}
+/// Is the file in the set?
+@overflow(wrap) priv fn in_fds(c: Cx, set: u32, fd: u32) -> bool { set != 0 && (c.u32(set + fd / 32 * 4) >> (fd % 32)) & 1 != 0 }
+@overflow(wrap) pub fn Cx.select(mut c: Cx, n: i32, reads: u32, writes: u32, errors: u32, time: u32) -> i32 needs { World } fails { Thrown } {
+    if n < 0 || n > 1024 { c.set_errno(EINVAL); return -1 }
+    let words = (n.to_u32() + 31) / 32
+    // The same question in `poll`'s words.
+    let list: Vec<u8> = []
+    for fd in 0u32..n.to_u32() {
+        let ask: u32 = (if in_fds(c, reads, fd) { 1u32 } else { 0u32 }) | (if in_fds(c, writes, fd) { 4u32 } else { 0u32 }) | (if in_fds(c, errors, fd) { 2u32 } else { 0u32 })
+        if ask != 0 { ask_for(mut list, fd.to_i32(), ask | (BY_SELECT.to_u32() << 8)) }
+    }
+    let us: i64 = if time == 0 { -1 } else { std.num.min(std.num.max(c.i64(time), 0i64), 2000000i64) * 1000000 + c.i32(time + 8).to_i64() }
+    if list.len() == 0 {
+        if us < 0 && alone(c) { return 0 }
+        if pass_time(mut c, if us < 0 { 0x3fffffffffffffff } else { us * 1000 })? != 0 { return interrupted(mut c) }
+    } else {
+        let r = wait_with_signals(mut c, mut list, if us < 0 { -1i32 } else { ((us + 999) / 1000).to_i32() }, false)?
+        if r < 0 { return answer(mut c, r) }
+        for i in 0u64..list.len() / 8 {
+            if (list[i * 8 + 6] & 0x20) == 0 { continue }
+            // A device that the system cannot wait for: reading it has a time limit of its own.
+            if Os.flags(list[i * 8..i * 8 + 4].load_i32_le(0)) < 0 { c.set_errno(EBADF); return -1 }
+            list[i * 8 + 6] = 5
+        }
+    }
+    for set in [reads, writes, errors] { if set != 0 { let _ = c.memset(set, 0, words * 4) } }
+    let ready: i32 = 0
+    for i in 0u64..list.len() / 8 {
+        let fd = list[i * 8..i * 8 + 4].load_u32_le(0)
+        let ask = list[i * 8 + 4]
+        let got = list[i * 8 + 6]
+        // The end of a pipe is something to read.
+        for (set, bit, on) in [(reads, 1u8, 0x19u8), (writes, 4u8, 0x1cu8), (errors, 2u8, 2u8)] {
+            if (ask & bit) == 0 || (got & on) == 0 { continue }
+            let at = set + fd / 32 * 4
+            c.set_u32(at, c.u32(at) | (1u32 << (fd % 32)))
+            ready = ready + 1
+        }
+    }
+    ready
+}

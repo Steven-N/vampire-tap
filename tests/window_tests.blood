@@ -1,0 +1,551 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// Using the window without a screen: pointer, wheel and keys go in, and the state is looked at
+// ============================================================================
+
+priv struct Stage { s: App, sc: ui.Scene<Act>, sh: ui.Window }
+
+priv fn Stage.new(d: [u8]) -> Stage needs { std.tasks.Tasks } {
+    let s = App.new(true)
+    if load(d) is .Ok(cap) { s.show(d, "tests/data/odd.pcap", cap, 1000u64) }
+    s.want_focus = .None
+    s.sized(1200.0, 800.0)
+    let sc = ui.Scene.open<Act>(1024u64, 1200.0, 800.0)
+    sc.prefer(.Instant)
+    let g = Stage { s, sc, sh: ui.Window.headless(.Dark) }
+    g.frame(d)
+    g
+}
+
+priv fn Stage.frame(mut g: Stage, d: [u8]) {
+    g.sc.invalidate()
+    let _ = g.sc.step_outline_with(g.s, mut g.sh, ui.OutlineText {}, |s: App, mut v: ui.View<Act>| -> () { draw(s, d, mut v) })
+}
+
+priv fn Stage.put(mut g: Stage, d: [u8], ev: ui.Input) needs { std.tasks.Tasks } {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut g.sc, ev, 0u64)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(g.s, d, mut g.sc.draft); pump = drv.after_draw(mut g.sc) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut g.sc)
+                g.s.hear(d, move msg)
+                if std.mem.replace(mut g.s.want_focus, Option<u8>.None) is .Some(pane) { sink.focus(g.s.pane_id(pane)) }
+                ui.dispatch_commit(mut g.sc, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    g.frame(d)
+}
+
+priv fn Stage.click(mut g: Stage, d: [u8], x: f32, y: f32) needs { std.tasks.Tasks } {
+    g.put(d, .Move { x, y })
+    g.put(d, .Down { x, y })
+    g.put(d, .Up { x, y })
+}
+
+priv fn Stage.press(mut g: Stage, d: [u8], key: ui.KeyIn) needs { std.tasks.Tasks } { g.put(d, .Key { key }) }
+
+priv fn Stage.type(mut g: Stage, d: [u8], text: str) needs { std.tasks.Tasks } { g.put(d, .Commit { text: text.clone() }) }
+
+test "packets are picked with the pointer and the keys" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let p = g.s.panes()
+        assert g.s.row == 0u64
+        g.click(d, 400.0, p.list_y + ROW_H * 4.5)
+        assert g.s.row == 4u64
+        assert g.sc.focused() == g.s.pane_id(PANE_LIST)
+        g.press(d, .Down)
+        g.press(d, .Down)
+        assert g.s.row == 6u64
+        g.press(d, .Up)
+        assert g.s.row == 5u64
+        g.press(d, .End)
+        assert g.s.row == g.s.picks.len() - 1u64
+        assert g.s.top > 0.0
+        g.press(d, .Home)
+        assert g.s.row == 0u64 && g.s.top == 0.0
+        // The wheel scrolls and does not pick.
+        g.put(d, .Wheel { x: 400.0, y: p.list_y + 50.0, dy: 110.0, precise: true })
+        assert g.s.top == 110.0 && g.s.row == 0u64
+        g.click(d, 400.0, p.list_y + 1.0)
+        assert g.s.row == 5u64
+    } }
+}
+
+test "a filter is typed, completed and cleared" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let all = g.s.picks.len()
+        g.put(d, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } })
+        assert g.s.pane == PANE_FILTER
+        g.type(d, "ud")
+        assert g.s.typed() == "ud"
+        assert g.s.find.lines.len() > 0u64
+        assert !(g.s.find.shown() is .Bad)
+        assert g.s.picks.len() == all
+        g.type(d, "p")
+        assert g.s.used == "udp"
+        assert g.s.picks.len() > 0u64 && g.s.picks.len() < all
+        // Down marks a suggestion, and Return takes it.
+        g.type(d, ".por")
+        g.press(d, .Down)
+        g.press(d, .Enter)
+        assert g.s.typed() == "udp.port"
+        g.type(d, " == 99999999999")
+        assert g.s.find.shown() is .Bad
+        g.press(d, .Escape)
+        g.press(d, .Escape)
+        assert g.s.pane == PANE_LIST
+        g.press(d, .Escape)
+        assert g.s.typed() == "" && g.s.picks.len() == all
+    } }
+}
+
+test "a detail shows its bytes, and a byte its detail" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let p = g.s.panes()
+        let shut = g.s.lines.len()
+        // The mark before the first line unfolds it.
+        g.click(d, 16.0, p.tree.y + 14.0)
+        assert g.s.lines.len() > shut
+        assert g.s.pane == PANE_TREE
+        g.press(d, .Left)
+        assert g.s.lines.len() == shut
+        // The first byte of the frame belongs to the destination address of the Ethernet header.
+        let x = p.hex.x + 12.0 + 6.5 * 7.0
+        g.click(d, x, p.tree.y + 14.0)
+        assert g.s.pane == PANE_HEX
+        assert g.s.line is .Some(k) && g.s.tree.nodes[k.to_u64()].at == 0u32
+    } }
+}
+
+test "splitters and columns are dragged" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let p = g.s.panes()
+        let y = p.list_y + p.list_h + SPLIT / 2.0
+        g.put(d, .Move { x: 600.0, y })
+        assert g.s.cursor == .ResizeNS
+        g.put(d, .Down { x: 600.0, y })
+        g.put(d, .Move { x: 600.0, y: y - 100.0 })
+        g.put(d, .Up { x: 600.0, y: y - 100.0 })
+        assert (g.s.panes().list_h - (p.list_h - 100.0)).abs() < 2.0
+        assert g.s.grab == GRAB_NONE
+        let x = g.s.cols[0u64].width
+        let was = g.s.cols[0u64].width
+        g.put(d, .Move { x, y: p.list_y - 10.0 })
+        g.put(d, .Down { x, y: p.list_y - 10.0 })
+        g.put(d, .Move { x: x + 40.0, y: p.list_y - 10.0 })
+        g.put(d, .Up { x: x + 40.0, y: p.list_y - 10.0 })
+        assert (g.s.cols[0u64].width - was - 40.0).abs() < 2.0
+    } }
+}
+
+test "a double click shows one conversation" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let k: u64 = 0u64
+        if g.s.cap is .Some(c) { while c.pkt(k).tp != TP_TCP { k += 1u64 } }
+        g.s.hear(d, .Pick { row: k })
+        g.s.top = 0.0
+        g.s.hear(d, .Follow)
+        assert g.s.used.starts_with("tcp.stream == ")
+        assert g.s.shown_pkt() is .Some((i, _)) && i == k
+        g.s.hear(d, .Follow)
+        assert g.s.used == ""
+    } }
+}
+
+test "every packet can be shown, however broken it is" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        for name in ["tests/data/odd.pcap", "tests/data/odd2.pcap"] {
+            let file = std.sys.Fs.read(name)?
+            let d = file.view_of()
+            let g = Stage.new(d)
+            for k in 0u64..g.s.picks.len() {
+                g.s.hear(d, .Pick { row: k })
+                g.s.hear(d, .MoveLine { by: 1000 })
+                g.s.hear(d, .Fold { open: true })
+                g.frame(d)
+                assert g.s.shown_pkt() is .Some((i, _)) && i == k
+                let _ = g.s.line_filter(d)
+                for at in 0u64..min64(g.s.size(), 80u64) { g.s.hear(d, .PickByte { at }) }
+            }
+        }
+    } }
+}
+
+test "filters made from a detail find the packet they came from" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let tried: u64 = 0u64
+        let lost: u64 = 0u64
+        for k in 0u64..g.s.picks.len() {
+            if k % 9u64 != 0u64 { continue }
+            g.s.hear(d, .Pick { row: k })
+            for j in 0u64..g.s.tree.nodes.len() {
+                if g.s.tree.nodes[j].hidden { continue }
+                g.s.line = .Some(j.to_u32())
+                let .Some(text) = g.s.line_filter(d) else { continue }
+                // Depends on which packets the filter itself lets through.
+                if text.starts_with("frame.time_delta_displayed") { continue }
+                let f = read_filter(text)
+                if f is .Err(why) { std.sys.Stdio.eprintln("packet ${k + 1u64}: $text: ${why.why}"); assert false }
+                if f is .Ok(.Some(x)) {
+                    if g.s.cap is .Some(c) {
+                        let deep = deep_all(d, c)
+                        let found = sift(x, d, c, deep, false)
+                        let hit = false
+                        for i in found { if i.to_u64() == k { hit = true } }
+                        if !hit { std.sys.Stdio.eprintln("packet ${k + 1u64} is not found by $text"); lost += 1u64 }
+                    }
+                    tried += 1u64
+                }
+            }
+        }
+        assert tried > 300u64 && lost == 0u64
+    } }
+}
+
+test "the icon in the Dock is the one in the assets" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("assets/icon.svg")? == ICON_SVG
+        let p = svg.render(std.bytes.of_str(ICON_SVG), 64u64, 64u64) catch { _ => { assert false; return } }
+        // Clear in the corner, dark inside, white on a tooth.
+        assert p.pixels[3u64] == 0u8
+        assert p.pixels[(12u64 * 64u64 + 32u64) * 4u64] < 80u8
+        assert p.pixels[(20u64 * 64u64 + 20u64) * 4u64] > 200u8
+    }
+}
+
+// ---- the list, with answers as the library gives them ----
+
+priv fn made_columns() -> Vec<vamptap.data.Column> {
+    [
+        vamptap.data.Column { id: "%m", title: "No.", unit: .Count, width: 80.0 }, vamptap.data.Column { id: "%t", title: "Time", unit: .Seconds, width: 100.0 }
+        vamptap.data.Column { id: "tcp.stream", title: "Stream", unit: .Count, width: 70.0 }, vamptap.data.Column { id: "%s", title: "Source", width: 130.0, shown: false }
+        vamptap.data.Column { id: "%i", title: "Info", width: 400.0 }
+    ]
+}
+
+priv fn made_row(i: u32, name: str) -> vamptap.desk.Line {
+    vamptap.desk.Line { frame: i + 1u32, cells: ["${i + 1u32}", "0.5", "7", "a", "$name $i"], inks: [.Exact { fg: 0u32, bg: 0xFFC7FF00u32 }], flags: 0u16, related: 0u8 }
+}
+
+priv fn asked_lines(s: App) -> u64 { let n: u64 = 0u64; for a in s.asks { if a is .Lines { .. } { n += 1u64 } }; n }
+
+test "several rows are selected with shift, with command and with the keys" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        g.s.hear(d, .Pick { row: 3u64 })
+        g.s.hear(d, .Pick { row: 6u64, how: PICK_TO })
+        assert g.s.picked.count() == 4u64 && g.s.row == 6u64 && g.s.picked.has(3u64)
+        // From the same end the other way.
+        g.s.hear(d, .Pick { row: 1u64, how: PICK_TO })
+        assert g.s.picked.count() == 3u64 && !g.s.picked.has(6u64)
+        g.s.hear(d, .Pick { row: 9u64, how: PICK_FLIP })
+        g.s.hear(d, .Pick { row: 2u64, how: PICK_FLIP })
+        assert g.s.picked.count() == 3u64 && g.s.picked.has(9u64) && !g.s.picked.has(2u64)
+        assert g.s.frames(2u64).len() == 2u64 && g.s.frames(99u64)[2u64] == 10u32
+        g.s.hear(d, .Grab { what: GRAB_NONE })
+        g.click(d, 400.0, g.s.panes().list_y + ROW_H * 2.5)
+        assert g.s.picked.count() == 1u64
+        g.put(d, .Key { key: .Down, mods: ui.Mods { shift: true } })
+        g.put(d, .Key { key: .Down, mods: ui.Mods { shift: true } })
+        assert g.s.picked.count() == 3u64
+        g.put(d, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+        assert g.s.picked.count() == g.s.picks.len()
+        // A right click among them keeps them, and one elsewhere does not.
+        g.s.hear(d, .AskMenu { of: .Packet { row: 5u64 }, x: 0.0, y: 0.0 })
+        assert g.s.picked.count() == g.s.picks.len() && g.s.want_menu is .Some(_)
+        g.s.hear(d, .Pick { row: 4u64 })
+        g.s.hear(d, .AskMenu { of: .Packet { row: 5u64 }, x: 0.0, y: 0.0 })
+        assert g.s.picked.count() == 1u64 && g.s.row == 5u64
+        g.s.want_packet = false
+        g.press(d, .Enter)
+        assert g.s.want_packet
+        // A letter begins a filter.
+        g.type(d, "u")
+        assert g.s.typed() == "u" && g.s.pane == PANE_FILTER
+        g.type(d, "dp")
+        assert g.s.used == "udp"
+    } }
+}
+
+test "a click on a heading sorts, and dragging it moves the column" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        let p = g.s.panes()
+        let y = p.list_y - 12.0
+        let place = g.s.spots(p.list_w)
+        let length = place[5u64].x + place[5u64].w / 2.0
+        g.s.hear(d, .Pick { row: 7u64 })
+        g.s.hear(d, .Grab { what: GRAB_NONE })
+        g.click(d, length, y)
+        assert g.s.order is .Some(("%L", false))
+        assert g.s.pick_at(g.s.row) is .Some(7u64)
+        if g.s.cap is .Some(c) { for k in 1u64..g.s.picks.len() { assert c.pkt(g.s.picks[k - 1u64].to_u64()).len <= c.pkt(g.s.picks[k].to_u64()).len } }
+        g.click(d, length, y)
+        assert g.s.order is .Some((_, true))
+        if g.s.cap is .Some(c) { for k in 1u64..g.s.picks.len() { assert c.pkt(g.s.picks[k - 1u64].to_u64()).len >= c.pkt(g.s.picks[k].to_u64()).len } }
+        g.click(d, length, y)
+        assert g.s.order is .Some(("%L", false))
+        let number = place[0u64].x + place[0u64].w / 2.0
+        g.click(d, number, y)
+        assert g.s.order is .Some(("%m", false)) && g.s.picks[9u64] == 9u32
+        // The protocol goes before the source.
+        g.put(d, .Move { x: place[4u64].x + 20.0, y })
+        g.put(d, .Down { x: place[4u64].x + 20.0, y })
+        g.put(d, .Move { x: place[2u64].x + 30.0, y })
+        assert g.s.carried is .Some(c) && c.moved
+        g.put(d, .Up { x: place[2u64].x + 30.0, y })
+        assert g.s.cols[2u64].id == "%p" && g.s.cols[3u64].id == "%s" && g.s.cols[5u64].id == "%L" && g.s.order is .Some(("%m", false))
+        g.s.want_fit = [2u64]
+        g.s.fit_columns(d, |t: str| -> f32 { t.len().to_f64().to_f32() * 7.0 })
+        assert g.s.cols[2u64].width < 90.0 && g.s.cols[2u64].by_hand
+    } }
+}
+
+test "what the library says takes the place of our own lines" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        g.s.told(d, .Ready { took: [] })
+        assert g.s.desk
+        g.s.told(d, .Columns { of: made_columns() })
+        assert g.s.spots(1000.0).len() == 4u64 && g.s.cols[2u64].custom && g.s.cols[2u64].own == OWN_NOT
+        g.s.needs()
+        assert asked_lines(g.s) == 0u64
+        let all: Vec<u32> = g.s.picks.clone()
+        g.s.hear(d, .Pick { row: 12u64 })
+        g.s.told(d, .File { name: g.s.path.clone(), count: 100u32, shown: 100u32, dropped: 0u32 })
+        g.s.told(d, .Shown { picks: all[0u64..100u64].to_vec(), filter: "" })
+        // It is still reading: nothing gets shorter on the screen.
+        assert g.s.picks.len() == all.len() && !g.s.lib
+        g.s.told(d, .File { name: g.s.path.clone(), count: all.len().to_u32(), shown: all.len().to_u32(), dropped: 3u32 })
+        g.s.told(d, .Shown { picks: all.clone(), filter: "" })
+        assert g.s.lib && g.s.row == 12u64 && g.s.dropped == 3u64
+        g.s.asks = []
+        g.s.needs()
+        g.s.needs()
+        assert asked_lines(g.s) == 1u64
+        let (a, b) = g.s.rows_seen()
+        if g.s.asks[0u64] is .Lines { first, count, .. } { assert first.to_u64() <= a && (first + count).to_u64() >= b && count < 100u32 }
+        // Until then our own text stands there, and nothing where only the library knows it.
+        assert g.s.cell(d, 3u64, g.s.cols[4u64]).len() > 3u64 && g.s.cell(d, 3u64, g.s.cols[2u64]) == ""
+        let lines: Vec<vamptap.desk.Line> = []
+        for i in 0u32..60u32 { lines.push(made_row(i, "row")) }
+        g.s.told(d, .Lines { win: 0u32, first: 0u32, lines })
+        assert g.s.cell(d, 3u64, g.s.cols[2u64]) == "7" && g.s.cell(d, 3u64, g.s.cols[4u64]) == "row 3"
+        assert g.s.rules(d, 3u64)[0u64] == Rule { fg: 0u32, bg: 0xC7FF00u32 }
+        g.s.asks = []
+        g.s.needs()
+        assert g.s.asks.len() == 0u64
+        // New columns: the old lines stay to be seen until the new ones come.
+        g.s.forget_lines()
+        g.s.needs()
+        assert asked_lines(g.s) == 1u64 && g.s.cell(d, 3u64, g.s.cols[4u64]) == "row 3"
+        g.frame(d)
+        // Sorting is the library's from now on.
+        g.s.asks = []
+        g.s.sort_by(d, 4u64)
+        assert g.s.asks[0u64] is .Order { column: .Some(4u16), down: false }
+        // Pinned rows are asked for by their number.
+        g.s.pins = [150u32]
+        g.s.asks = []
+        g.s.needs()
+        let pinned = false
+        for x in g.s.asks { if x is .LinesOf { frames, .. } { pinned = frames[0u64] == 151u32 } }
+        assert pinned && g.s.view_h() == g.s.panes().list_h - ROW_H - 3.0
+        g.frame(d)
+    } }
+}
+
+test "the columns are kept as Wireshark writes them" {
+    let s = App.new(true)
+    s.desk = true
+    s.take_columns(made_columns())
+    s.cols[0u64].align = .Left; s.cols[0u64].aligned = true
+    s.say_columns()
+    assert s.asks[0u64] is .Set { name, value } && name == "column.width" && value == "%m, 80:L, %t, 100, tcp.stream, 70, %s, 130, %i, 400"
+    assert s.asks[1u64] is .Set { name, value } && name == "gui.column.hide" && value == "4"
+}
+
+/// What the library says of a packet: our own details, with a second and a third array of bytes, a link and a remark.
+priv fn made_parts(s: App, d: [u8]) -> vamptap.desk.Parts {
+    let t = Tree.new()
+    let facts: Vec<vamptap.desk.Fact> = []
+    let of: Vec<u8> = []
+    let old = s.tree
+    let text = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nGrüße, 東京 ✓ \r\n"
+    for k in 0u64..old.nodes.len() {
+        let n: Node = old.nodes[k]
+        t.nodes.push(n)
+        of.push(0u8)
+        let label = old.text(k)
+        let cut: u64 = 0u64
+        while cut < label.len() && label.byte(cut) != 58u8 && label.byte(cut) != 44u8 { cut += 1u64 }
+        facts.push(vamptap.desk.Fact { name: "", about: "", filter: if old.field(k).len() > 0u64 { "${old.field(k)} == ${n.val}" } else { "" }, value: "", kind: "", branch: -1 })
+    }
+    t.o = old.o.clone()
+    t.names = old.names.clone()
+    let first = t.nodes.len()
+    let all = text.len()
+    t.depth = 0u64
+    t.proto("http", 0u64, all, "Hypertext Transfer Protocol")
+    t.down()
+    t.line("http.response.line", 0u64, 17u64, "HTTP/1.1 200 OK\\r\\n")
+    t.line("http.content_type", 17u64, 41u64, "Content-Type: text/plain; charset=utf-8\\r\\n")
+    t.line("http.request_in", 0u64, 0u64, "Request in frame: 4")
+    t.gen()
+    t.remark("http.chat", SEV_WARN, "Sequence", "Response took long", "Response took long", 0u64, 17u64)
+    t.up()
+    t.proto("data-text-lines", 61u64, all - 61u64, "Line-based text data: text/plain (1 lines)")
+    t.seal()
+    for _ in first..t.nodes.len() { of.push(2u8); facts.push(vamptap.desk.Fact { name: "", about: "", filter: "", value: "", kind: "", open: true }) }
+    let link: u32 = 0u32
+    for k in first..t.nodes.len() { if t.field(k) == "http.request_in" { link = k.to_u32() } }
+    let raw: Vec<u8> = []
+    for x in s.raw(d) { raw.push(x) }
+    let more: Vec<u8> = []
+    for k in 0u64..1460u64 { more.push((k * 37u64 % 251u64).to_u8()) }
+    let last: Vec<u8> = []
+    for x in std.bytes.of_str(text) { last.push(x) }
+    vamptap.desk.Parts {
+        tree: move t
+        sources: [vamptap.desk.Source { name: "Frame (${raw.len()} bytes)", bytes: move raw }, vamptap.desk.Source { name: "Reassembled TCP (1460 bytes)", bytes: move more }, vamptap.desk.Source { name: "De-chunked entity body ($all bytes)", bytes: move last }]
+        source_of: move of
+        links: [vamptap.desk.Link { line: link, frame: 4u32, url: "" }]
+        facts: move facts
+        streams: [vamptap.desk.Stream { name: "TCP", report: "follow,tcp,ascii,0", filter: "tcp.stream eq 0" }]
+        conv_filter: "tcp.stream eq 0"
+    }
+}
+
+priv fn line_named(s: App, name: str) -> u64 { for k in 0u64..s.tree.nodes.len() { if !s.tree.nodes[k].hidden && s.tree.field(k) == name { return k } }; 9999u64 }
+
+test "bytes are selected with the pointer and the keys, in every source" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        g.s.hear(d, .FilterOn { text: "tcp" })
+        g.s.hear(d, .Pick { row: 5u64 })
+        g.s.told(d, .Packet { win: 0u32, frame: g.s.picks[5u64] + 1u32, parts: made_parts(g.s, d) })
+        assert g.s.sources.len() == 3u64 && g.s.source == 0u64
+        // A line whose bytes are in another source opens its tab.
+        g.s.pick_line(line_named(g.s, "data-text-lines"))
+        assert g.s.source == 2u64 && g.s.size() == 82u64
+        assert g.s.chosen_bytes().0 == 61u64
+        g.frame(d)
+        let p = g.s.panes()
+        let grid = g.s.grid()
+        let step: f32 = 7.2
+        let x = p.hex.x + DUMP_X + (pt(grid.digit_at(3u64)) + 0.7) * step
+        let y = p.hex.y + DUMP_Y + HEX_H * 0.5
+        g.click(d, x, y)
+        assert g.s.cursor_byte() == 3u64 && g.s.held_range() is .None
+        g.put(d, .Key { key: .Right, mods: ui.Mods { shift: true } })
+        g.put(d, .Key { key: .Down, mods: ui.Mods { shift: true } })
+        assert g.s.chosen_bytes() == (3u64, 5u64 + grid.per)
+        assert g.s.byte_text() == "Bytes 3-${4u64 + grid.per}" || g.s.byte_text().starts_with("Byte ")
+        g.put(d, .Key { key: .End })
+        assert g.s.cursor_byte() == 81u64
+        g.put(d, .Key { key: .Home })
+        assert g.s.cursor_byte() == 0u64
+    } }
+}
+
+test "a byte is written in four ways, and a letter in three codes" {
+    let s = App.new(true)
+    let b: Vec<u8> = [0x41u8, 0u8, 0xC1u8, 0xC3u8, 0xBCu8, 0xE6u8, 0x9Du8, 0xB1u8, 0xFFu8]
+    let v = b.view_of()
+    assert s.letter(v, 0u64).0 == 0x41u32 && s.letter(v, 1u64).1 && s.letter(v, 2u64).1
+    s.view.code = .Ebcdic
+    assert s.letter(v, 2u64) == (0x41u32, false) && s.letter(v, 1u64) == (0xB7u32, true)
+    s.view.code = .Utf8
+    // A letter of two bytes stands over the first; the last one gets a bracket.
+    assert s.letter(v, 3u64) == (0xFCu32, false) && s.letter(v, 4u64) == (0x5Du32, true)
+    assert s.letter(v, 5u64) == (0x6771u32, false) && s.letter(v, 6u64) == (32u32, true) && s.letter(v, 7u64) == (0x5Du32, true)
+    assert s.letter(v, 8u64) == (0xB7u32, true) && s.letter(v, 2u64) == (0xB7u32, true)
+    for (base, want) in [(vamptap.commands.Base.Hexadecimal, "41"), (vamptap.commands.Base.Decimal, " 65"), (vamptap.commands.Base.Octal, "101"), (vamptap.commands.Base.Bits, "01000001")] {
+        let o = std.bytes.Bytes.with_capacity(16u64)
+        put_digits(mut o, base, 0x41u8)
+        assert done(move o) == want
+    }
+}
+
+test "the diagram has every field in its place, and long ones are shortened" {
+    let s = App.new(true)
+    s.view.diagram = true
+    s.tree.proto("frame", 0u64, 1000u64, "Frame 1")
+    s.tree.proto("x", 14u64, 200u64, "Ex Protocol, Src: 1")
+    s.tree.down()
+    s.tree.num("x.a", 14u64, 2u64, "A", 1u64)
+    s.tree.num("x.b", 18u64, 4u64, "B", 1u64)
+    s.tree.num("x.c", 22u64, 100u64, "C", 1u64)
+    s.tree.seal()
+    s.lay_diagram()
+    assert s.sheaves.len() == 1u64
+    let x = s.sheaves[0u64]
+    assert x.name == "Ex Protocol"
+    // A, two bytes nobody named, B, and C of which only the first and the last line are drawn.
+    assert x.cells.len() == 4u64
+    assert x.cells[1u64].line is .None && x.cells[1u64].bit == 16u64 && x.cells[1u64].bits == 16u64
+    assert x.cells[2u64].bit == 32u64 && x.cells[2u64].bits == 32u64
+    assert x.cells[3u64].cut && x.cells[3u64].bits < 100u64 * 8u64
+}
+
+test "details fold as a whole, and a link leads to its packet" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let file = std.sys.Fs.read("tests/data/odd.pcap")?
+        let d = file.view_of()
+        let g = Stage.new(d)
+        g.s.hear(d, .Pick { row: 184u64 })
+        g.s.told(d, .Packet { win: 0u32, frame: 185u32, parts: made_parts(g.s, d) })
+        g.s.hear(d, .Fold { open: false, reach: FOLD_ALL })
+        let few = g.s.lines.len()
+        g.s.hear(d, .Fold { open: true, reach: FOLD_ALL })
+        assert g.s.lines.len() > few * 3u64
+        let k = line_named(g.s, "http.request_in")
+        assert g.s.link_of(k) is .Some((frame, _)) && frame == 4u32
+        g.s.hear(d, .GoLink { line: k })
+        assert g.s.row == 3u64
+        // A field that is dragged onto the empty filter filters.
+        g.s.pick_line(line_named(g.s, "frame.len") % g.s.tree.nodes.len())
+        g.s.pick_line(2u64)
+        let want = g.s.line_filter(d)
+        g.s.hear(d, .CarryField { x: 500.0, y: 300.0 })
+        assert g.s.hand.held()
+        g.s.hear(d, .CarryField { x: 500.0, y: 20.0 })
+        assert g.s.hand.says == "Apply as filter"
+        g.s.hear(d, .LetGo { x: 500.0, y: 20.0, mods: ui.Mods {} })
+        assert !g.s.hand.held() && want is .Some(text) && g.s.typed() == text
+    } }
+}

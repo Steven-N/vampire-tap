@@ -1,0 +1,171 @@
+// Vampire Tap - network capture viewer
+// Copyright 2026 the Vampire Tap authors
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// From Wireshark: ui/qt/protocol_preferences_menu.cpp, ui/qt/preference_editor_frame.cpp, ui/qt/address_editor_frame.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Protocol Preferences: the settings of the protocols in the packet, for the menus
+// ============================================================================
+//
+// Behind each packet of the main window goes the Text `settings.lines`: the filter names of its protocols with spaces between
+// them, a line end, and pairs `LINE:PLACE`: from this line of the details on it is the protocol in that place.
+//
+// Before it, for each protocol that the window does not know yet, the Text `settings.menu`. Its first line has, with tabs
+// between them: the filter name, the title of its module, its long and its short name, and three times 0 or 1: it can be
+// turned off; it has settings; its page can be opened. Then a line for each setting: what it is (b switch, e choice, a the
+// choice for this packet alone, u number, r range, s text, f file, w file to write, d folder, p password, x dissector,
+// t table, o something else), its name, its title, its value, and for a choice the names and the words, U+001F between them.
+//
+//     setting.check    value: a name, a line end, a value. Answered with Text: 1 or 0, a line end, the value
+//     setting.frame    keys: a packet, and what TCP is to take it for
+//     names.known      value: an address. Answered with Text: the address, a line end, the name that the user gave it
+
+/// False: it was none of these.
+@overflow(wrap)
+fn proto_act(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "setting.check" => {
+            let cut = value.find("\n") ?? value.len()
+            let text = if cut < value.len() { value[cut + 1..value.len()].clone() } else { "" }
+            tell(mut c, out, .Text { win: 0, verb: "setting.check", text: "${if can_be_set(mut c, s, value[0..cut].clone(), text)? { "1" } else { "0" }}\n$text" })
+        }
+        "setting.frame" => {
+            if keys.len() < 2 { return true }
+            let fd = frame_at(mut c, keys[0].to_u32())?
+            if fd == 0 { return true }
+            let at = fd + ws.at_of.frame_data_tcp_snd_manual_analysis
+            let bits = c.u32(at)
+            let new = (bits & 0xFFFE_3FFF) | ((keys[1].to_u32() & 7) << 14)
+            if new != bits { c.set_u32(at, new); look_again(mut c, mut s, out)? }
+        }
+        "names.known" => {
+            let p = give_text(mut c, value)
+            let e = c.get_edited_resolved_name(p)?
+            c.free(p)
+            tell(mut c, out, .Text { win: 0, verb: "names.known", text: "$value\n${if e == 0 { "" } else { text_at(c, e + ws.at_of.resolved_name_t_name) }}" })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// What the menus need for the packet of the main window. `frame` is its number.
+@overflow(wrap)
+fn tell_proto_settings(mut c: rt.Cx, mut s: Lib, out: Post, frame: u32) needs { rt.World } fails { rt.Thrown } {
+    let names: Vec<str> = []
+    let at = std.bytes.Bytes.with_capacity(64)
+    let last: u64 = 0xFFFF
+    let line: u64 = 0
+    for fi in s.fields {
+        let hf = c.u32(fi + ws.at_of.field_info_hfinfo)
+        let up = c.i32(hf + ws.at_of.header_field_info_parent)
+        let name = text_at(c, if up == -1 { c.u32(hf + ws.at_of.header_field_info_abbrev) } else { c.proto_registrar_get_abbrev(up)? })
+        let k = names.len()
+        for i in 0..names.len() { if names[i] == name { k = i } }
+        if k == names.len() { names.push(name) }
+        if k != last { at.push_str("${if last == 0xFFFF { "" } else { " " }}$line:$k"); last = k }
+        line = line + 1
+    }
+    for n in names {
+        // The choice for the packet alone is another one for each.
+        if n != "tcp" && s.menus_told.contains(n) { continue }
+        s.menus_told.push(n.clone())
+        tell(mut c, out, .Text { win: 0, verb: "settings.menu", text: proto_menu(mut c, n, frame)? })
+    }
+    tell(mut c, out, .Text { win: 0, verb: "settings.lines", text: "${std.text.join(names, " ")}\n${std.text.from_utf8_lossy(at.view_of())}" })
+}
+
+priv const PROTO_APART: str = "\u{1f}"
+
+@overflow(wrap)
+priv fn proto_menu(mut c: rt.Cx, name: str, frame: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, name)
+    defer c.free(p)
+    let id = c.proto_get_id_by_filter_name(p)?
+    if id < 0 { return "$name\t\t\t\t0\t0\t0" }
+    let proto = c.find_protocol_by_id(id)?
+    let m = if c.prefs_is_registered_protocol(p)? { c.prefs_find_module(p)? } else { 0u32 }
+    let o = std.bytes.Bytes.with_capacity(2048)
+    o.push_str("$name\t${if m == 0 { "" } else { text_at(c, c.u32(m + ws.at_of.pref_module_title)) }}\t${text_at(c, c.proto_get_protocol_long_name(proto)?)}\t${text_at(c, c.proto_get_protocol_short_name(proto)?)}")
+    o.push_str("\t${if c.proto_can_toggle_protocol(id)? { "1" } else { "0" }}\t${if m == 0 { "0" } else { "1" }}\t${if m != 0 && c.bool(m + ws.at_of.pref_module_use_gui) { "1" } else { "0" }}")
+    if m == 0 { return std.text.from_utf8_lossy(o.view_of()) }
+    let front = module_name(c, m)
+    for x in list_at(c, c.u32(m + ws.at_of.pref_module_prefs)) {
+        if c.prefs_is_preference_obsolete(x)? { continue }
+        let t = c.prefs_get_type(x)?.to_u32()
+        let sort = match t {
+            ws.at_of.PREF_BOOL => "b", ws.at_of.PREF_ENUM => "e", ws.at_of.PREF_PROTO_TCP_SNDAMB_ENUM => "a", ws.at_of.PREF_UINT => "u"
+            ws.at_of.PREF_RANGE | ws.at_of.PREF_DECODE_AS_RANGE => "r", ws.at_of.PREF_STRING | ws.at_of.PREF_INT | ws.at_of.PREF_FLOAT => "s"
+            ws.at_of.PREF_OPEN_FILENAME => "f", ws.at_of.PREF_SAVE_FILENAME => "w", ws.at_of.PREF_DIRNAME => "d", ws.at_of.PREF_PASSWORD => "p"
+            ws.at_of.PREF_DISSECTOR => "x", ws.at_of.PREF_UAT => "t", ws.at_of.PREF_CUSTOM | ws.at_of.PREF_STATIC_TEXT => "", _ => "o"
+        }
+        if sort.is_empty() { continue }
+        let id = "$front.${text_at(c, c.prefs_get_name(x)?)}"
+        let now = ""
+        let more = ""
+        if sort == "t" { let u = c.prefs_get_uat_value(x)?; if u != 0 { id = text_at(c, c.u32(u)) } }
+        else if sort == "e" || sort == "a" {
+            let value = if sort == "a" { let fd = frame_at(mut c, frame)?; if fd == 0 { 0 } else { (c.u32(fd + ws.at_of.frame_data_tcp_snd_manual_analysis) >> 14 & 7).to_i32() } } else { c.prefs_get_enum_value(x, ws.at_of.pref_current)? }
+            let v = c.prefs_get_enumvals(x)?
+            while v != 0 && c.u32(v + ws.at_of.enum_val_t_name) != 0 {
+                let n = c.i32(v + ws.at_of.enum_val_t_value)
+                if n == value { now = text_at(c, c.u32(v + ws.at_of.enum_val_t_description)) }
+                more = "$more${if more.is_empty() { "" } else { PROTO_APART }}${if sort == "a" { "$n" } else { text_at(c, c.u32(v + ws.at_of.enum_val_t_name)) }}$PROTO_APART${text_at(c, c.u32(v + ws.at_of.enum_val_t_description))}"
+                v = v + ws.at_of.size_enum_val_t
+            }
+        } else if sort != "o" { now = value_of(mut c, x, ws.at_of.pref_current)?.replace("\n\t", "").replace("\n", " ").replace("\t", " ") }
+        o.push_str("\n$sort\t$id\t${text_at(c, c.prefs_get_title(x)?)}\t$now\t$more")
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+/// Whether a value fits a setting, by the rules of PreferenceEditorFrame.
+priv fn can_be_set(mut c: rt.Cx, s: Lib, name: str, text: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let dot = name.find(".") ?? name.len()
+    if dot >= name.len() { return true }
+    let a = give_text(mut c, name[0..dot].clone())
+    let b = give_text(mut c, name[dot + 1..name.len()].clone())
+    let v = give_text(mut c, text)
+    defer { c.free(a); c.free(b); c.free(v) }
+    let m = c.prefs_find_module(a)?
+    let p = if m == 0 { 0u32 } else { c.prefs_find_preference(m, b)? }
+    if p == 0 { return true }
+    match c.prefs_get_type(p)?.to_u32() {
+        // As QString::toUInt with base 0.
+        ws.at_of.PREF_UINT => text.is_empty() || is_c_number(text)
+        ws.at_of.PREF_RANGE | ws.at_of.PREF_DECODE_AS_RANGE => {
+            c.set_u32(s.room, 0)
+            let good = c.range_convert_str(0, s.room, v, c.prefs_get_max_value(p)?)? == ws.at_of.CVT_NO_ERROR
+            c.wmem_free(0, c.u32(s.room))?
+            good
+        }
+        ws.at_of.PREF_DISSECTOR => text.is_empty() || c.find_dissector(v)? != 0
+        _ => true
+    }
+}
+
+/// A whole number of C: with 0x in front of it in base 16, with 0 in base 8.
+priv fn is_c_number(t: str) -> bool {
+    let b = std.bytes.of_str(t)
+    let base = if b.len() > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') { 16u64 } else if b.len() > 1 && b[0] == '0' { 8u64 } else { 10u64 }
+    let n: u64 = 0
+    let from: u64 = if base == 16 { 2 } else { 0 }
+    if b.len() == 0 { return false }
+    for i in from..b.len() {
+        let x = b[i]
+        let d = if x >= '0' && x <= '9' { (x - '0').to_u64() } else if x >= 'a' && x <= 'f' { (x - 'a').to_u64() + 10 } else if x >= 'A' && x <= 'F' { (x - 'A').to_u64() + 10 } else { 99u64 }
+        if d >= base { return false }
+        n = n * base + d
+        if n > 0xFFFF_FFFF { return false }
+    }
+    true
+}
+
+test "numbers as C writes them" {
+    assert is_c_number("0") && is_c_number("4294967295") && is_c_number("0xff") && is_c_number("017")
+    assert !is_c_number("4294967296") && !is_c_number("08") && !is_c_number("1x") && !is_c_number("") && !is_c_number("-1")
+}

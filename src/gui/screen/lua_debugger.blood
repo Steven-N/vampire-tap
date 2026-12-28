@@ -1,0 +1,984 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Runs Lua scripts step by step: the scripts at the left, what they know at the right. Ledger: D-TOOL-21 to 48.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+//     lua_debugger_tools.blood     what lies around the script: tools, tabs, find, evaluate, the form of a breakpoint
+//     lua_debugger_code.blood      the script itself
+//     lua_debugger_side.blood      variables, watches, stack, breakpoints, files, and all menus
+//     lua_debugger_rows.blood      a list, and how the words of the desk are read
+//
+// From ui/qt/lua_debugger/lua_debugger_dialog.cpp, lua_debugger_code_editor.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+// Desk: src/gui/desk/lua_debugger.blood.
+
+namespace vamptap.screen.lua_debugger
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "LuaDebuggerDialog"
+
+@derive(Copy, Eq, Show) pub enum Bar { None, Find, Line }
+
+/// What a question is about.
+priv enum Why { None, Watch { n: Option<u64> }, ClearWatches, ClearMarks, Reload, Leave, CloseTab { path: str } }
+
+pub struct State {
+    now: Told = Told {}
+    /// As it was at this stop, and at the one before: values that differ are shown as new.
+    last: Told = Told {}
+    before: Told = Told {}
+    came: bool = false
+    open: Vec<Script> = []
+    on: u64 = 0u64
+    /// By the number of the part.
+    lists: Vec<Rows>
+    /// Folders that are folded.
+    shut: Vec<str> = []
+    menu: vamptap.menu.State
+    under: Under = .None
+    asks: Option<vamptap.window.Question> = .None
+    why: Why = .None
+    form: Option<Form> = .None
+    bar: Bar = .None
+    find: ui.TextField = ui.TextField {}
+    with: ui.TextField = ui.TextField {}
+    line: ui.TextField = ui.TextField {}
+    /// Where the words are in the script that is shown.
+    hits: Vec<(u64, u64)> = []
+    eval: vamptap.lines.Pad
+    /// What was answered.
+    data: vamptap.data.Talk
+    talk: vamptap.talk.State
+    ticking: bool = false
+    /// Goes in front of the value that was asked for, into the clipboard.
+    copies: str = ""
+    trouble: str = ""
+    /// Chosen by hand; 0: as it comes.
+    side_w: f32 = 0.0
+    eval_h: f32 = 0.0
+    pulls: bool = false
+    /// The window closes, or the scripts are loaded again, as soon as all is saved.
+    leaving: bool = false
+    reloading: bool = false
+}
+
+pub enum Act {
+    Tool { tool: Tool }
+    Enable
+    Tab { k: u64 }
+    TabMenu { k: u64, x: f32, y: f32 }
+    CloseTab { k: u64 }
+    Code { act: CodeAct }
+    Side { act: SideAct }
+    Menu { act: vamptap.menu.Act }
+    Asked { act: vamptap.window.Asked }
+    Form { act: FormAct }
+    Find { change: ui.FieldChange }
+    With { change: ui.FieldChange }
+    Line { change: ui.FieldChange }
+    GoFind
+    GoBar
+    Next
+    Previous
+    Replace
+    ReplaceAll
+    GoLine
+    CloseBar
+    Eval { act: vamptap.lines.Act }
+    Talk { act: vamptap.talk.Act }
+    Evaluate
+    ClearSaid
+    CopyError
+    Reload
+    Save
+    OpenFile
+    AddWatch
+    ToggleMark
+    ClearMarks
+    ClearWatches
+    Edit
+    CopyWatch
+    CopyTwice
+    Foot { id: str }
+    Pull { on: bool }
+    PullSide { by: f32 }
+    PullEval { by: f32 }
+}
+
+priv fn nothing_said() -> vamptap.data.Talk { vamptap.data.Talk { bytes: [], turns: [], sides: [], note: "" } }
+
+pub fn fresh() -> State {
+    let s = State { lists: [Rows {} for _ in 0u64..6u64], menu: vamptap.menu.State.new(), eval: vamptap.lines.Pad.new(), data: nothing_said(), talk: vamptap.talk.State.new(.Text) }
+    s.talk.load(s.data)
+    s
+}
+
+pub fn open(_about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    vamptap.windows.Opened { state: fresh(), title: "Lua Debugger", w: 1200.0, h: 780.0, report: "lua,debug" }
+}
+
+// ============================================================================
+// Where everything is
+// ============================================================================
+
+struct Size { side: f32, left: f32, body: f32, code_y: f32, code_h: f32, eval_h: f32 }
+
+priv const GRIP: f32 = 5.0
+
+fn State.size(s: State, w: f32, h: f32) -> Size {
+    let body = vamptap.fmax(h - vamptap.window.TITLE_H - vamptap.window.FOOT_H - vamptap.window.LINE_H, 60.0)
+    let side = (if s.side_w > 0.0 { vamptap.fclamp(s.side_w, 180.0, vamptap.fmax(w - 240.0, 180.0)) } else if w < 700.0 { w * 0.42 } else { vamptap.fclamp(w * 0.34, 290.0, 460.0) }).round()
+    let eval_h = if s.now.parts[EVAL] { vamptap.fclamp(if s.eval_h > 0.0 { s.eval_h } else { vamptap.fmin(body * 0.34, 210.0) }, 120.0, vamptap.fmax(body * 0.6, 120.0)).round() } else { EVAL_HEAD }
+    let above = (if s.open.len() > 0u64 { TABS } else { 0.0 }) + (if s.bar != .None && s.open.len() > 0u64 { BAR } else { 0.0 }) + s.bands().len().to_f64().to_f32() * BAND
+    Size { side, left: w - side - GRIP, body, code_y: vamptap.window.TITLE_H + vamptap.window.LINE_H + above, code_h: vamptap.fmax(body - above - eval_h - if s.now.parts[EVAL] { GRIP } else { 0.0 }, 20.0), eval_h }
+}
+priv fn State.shows(s: State, here: vamptap.windows.Here) -> (u64, u64) { let z = s.size(here.w, here.h); (lines_in(z.code_h), if s.on < s.open.len() { cols_in(s.open[s.on], z.left) } else { 80u64 }) }
+
+pub fn State.at_path(s: State, path: str) -> Option<u64> { for k in 0u64..s.open.len() { if s.open[k].path == path { return .Some(k) } }; .None }
+pub fn State.mark_at(s: State, path: str, line: u64) -> Option<u64> { for k in 0u64..s.now.marks.len() { if s.now.marks[k].line == line && s.now.marks[k].file == path { return .Some(k) } }; .None }
+pub fn State.on_stack(s: State, path: str) -> bool { s.now.stack.any(|f| f.script && f.place == path) }
+/// A script that stands still cannot be changed.
+pub fn State.fixed(s: State, k: u64) -> bool { k >= s.open.len() || s.now.stands() && s.on_stack(s.open[k].path) }
+
+// ============================================================================
+// The picture
+// ============================================================================
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let z = s.size(here.w, here.h)
+    let facts: Vec<str> = []
+    let some = s.on < s.open.len()
+    if some {
+        let c = s.open[s.on]
+        facts.push(c.name())
+        facts.push("line ${vamptap.commas(c.line())}")
+        if s.fixed(s.on) { facts.push("cannot be changed while it is paused") } else if c.changed() { facts.push("unsaved") }
+    }
+    let actions: Vec<vamptap.window.Action> = [vamptap.window.press("open", "Open File…"), vamptap.window.press("save", "Save", some && s.open[s.on].changed()), vamptap.window.press("reload", "Reload Lua Plugins")]
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions }, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        s.bind(mut v)
+        s.draw_tools(mut v, here.w, l)
+        v.row("both", ui.Box { w: .Fill, h: .Fixed(z.body) }) { mut v =>
+            v.col("left", ui.Box { w: .Fixed(z.left), h: .Fill }) { mut v =>
+                if s.open.len() > 0u64 { s.draw_tabs(mut v, z.left, l) }
+                if s.bar != .None && some { s.draw_bar(mut v, z.left, l) }
+                s.draw_bands(mut v, z.left, l)
+                if some && s.open[s.on].came { s.draw_script(mut v, z.left, z.code_h, l) }
+                else { v.stack("none-of", ui.Box { w: .Fixed(z.left), h: .Fixed(z.code_h) }) { mut v => vamptap.window.empty(mut v, "none", l, if some { "Reading…" } else { "No script is open" }, if some { "" } else if s.now.files.len() > 0u64 { "Choose one from Files, or open any other." } else { "Open a script, click beside a line number, and load the Lua plugins again: the script stops there." }) } }
+                if s.now.parts[EVAL] { grip(mut v, "pull-eval", z.left, GRIP, true, s.pulls, l) }
+                s.draw_eval(mut v, z.left, z.eval_h, l)
+            }
+            grip(mut v, "pull-side", GRIP, z.body, false, s.pulls, l)
+            v.scope("side-of", |move act: SideAct| -> Act { .Side { act } }, |mut v: ui.View<SideAct>| -> () { s.draw_side(mut v, z.side, z.body, l) })
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        if s.menu.is_open() { let list = s.entries(); v.scope("which-menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list.view_of(), s.menu, l) }) }
+        if s.form is .Some(f) { v.scope("form-of", |move act: FormAct| -> Act { .Form { act } }, |mut v: ui.View<FormAct>| -> () { draw_form(mut v, f, l) }) }
+        if s.asks is .Some(q) { v.scope("asked", |move act: vamptap.window.Asked| -> Act { .Asked { act } }, |mut v: ui.View<vamptap.window.Asked>| -> () { vamptap.window.ask(mut v, "ask", q, l) }) }
+    })
+}
+
+/// The line between two panes, to be pulled. `flat`: it lies.
+priv fn grip(mut v: ui.View<Act>, key: str, w: f32, h: f32, flat: bool, pulls: bool, l: vamptap.Look) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.page), hover_bg: .Some(l.head) }) }) { mut v =>
+        if flat { vamptap.parts.fill(mut v, 0.0, 2.0, w, 1.0, l.line, 0.0) } else { vamptap.parts.fill(mut v, 2.0, 0.0, 1.0, h, l.line, 0.0) }
+        v.on_input(|move e| -> ui.Reply<Act> { match e.kind { .Down { .. } => .Send(.Pull { on: true }), .Up { .. } | .Cancel => .Send(.Pull { on: false }), .Move if pulls => .Send(if flat { .PullEval { by: e.y - 2.5 } } else { .PullSide { by: e.x - 2.5 } }), _ => .Pass } })
+    }
+    v.decorative()
+}
+
+priv fn State.draw_script(s: State, mut v: ui.View<Act>, w: f32, h: f32, l: vamptap.Look) {
+    let c = s.open[s.on]
+    let dots: Vec<Dot> = [Dot { line: m.line, on: m.on, wrong: m.wrong, log: m.log.len() > 0u64, more: m.condition.len() > 0u64 || m.target > 0u64 } for m in s.now.marks if m.file == c.path]
+    let stands = if s.now.stands() && s.now.file == c.path { s.now.line } else { 0u64 }
+    let seen: u64 = 0u64
+    for f in s.now.stack { if f.chosen && f.script && f.place == c.path { seen = f.line } }
+    v.scope("code-of", |move act: CodeAct| -> Act { .Code { act } }, |mut v: ui.View<CodeAct>| -> () { draw_code(mut v, c, w, h, dots.view_of(), stands, seen, l) })
+}
+fn code_id() -> ui.Id { vamptap.window.inside().child("both").child("left").child("code-of").child("code") }
+fn bar_id(field: str) -> ui.Id { vamptap.window.inside().child("both").child("left").child("bar").child(field) }
+
+/// The keys that work everywhere in the window. They are Wireshark's.
+priv fn State.bind(s: State, mut v: ui.View<Act>) {
+    let cmd = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    let plain = ui.Mods {}
+    v.key(.F { n: 5u8 }, plain, .Tool { tool: .Go })
+    v.key(.F { n: 10u8 }, plain, .Tool { tool: .Over })
+    v.key(.F { n: 10u8 }, cmd, .Tool { tool: .Here })
+    v.key(.F { n: 11u8 }, plain, .Tool { tool: .In })
+    v.key(.F { n: 11u8 }, ui.Mods { shift: true }, .Tool { tool: .Out })
+    v.key(.F { n: 9u8 }, plain, .ToggleMark)
+    v.key(.F { n: 9u8 }, both, .ClearMarks)
+    v.key(.F { n: 2u8 }, plain, .Edit)
+    v.key(.Char { ch: 'b' }, both, .ToggleMark)
+    v.key(.Char { ch: 's' }, cmd, .Save)
+    v.key(.Char { ch: 'o' }, cmd, .OpenFile)
+    v.key(.Char { ch: 'f' }, cmd, .GoFind)
+    v.key(.Char { ch: 'g' }, cmd, .GoBar)
+    v.key(.Char { ch: 'l' }, both, .Reload)
+    v.key(.Char { ch: 'w' }, both, .AddWatch)
+    v.key(.Char { ch: 'k' }, both, .ClearWatches)
+    v.key(.Char { ch: 'c' }, both, .CopyWatch)
+    v.key(.Char { ch: 'd' }, both, .CopyTwice)
+    v.key(.Enter, cmd, .Evaluate)
+}
+
+// ============================================================================
+// What happens
+// ============================================================================
+
+fn do_it(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: "debugger.$verb", keys: [], value: value.clone() } } }
+fn mark_it(here: vamptap.windows.Here, m: Mark, what: str, value: str) -> vamptap.windows.Effect { do_it(here, "mark", "${m.file}\t${m.line}\t$what\t$value") }
+
+/// Shows a script, and a line of it.
+fn State.show(mut s: State, here: vamptap.windows.Here, path: str, line: u64) -> Vec<vamptap.windows.Effect> {
+    if s.at_path(path) is .Some(k) {
+        s.on = k
+        s.seek()
+        let (shows, _) = s.shows(here)
+        if line > 0u64 { if s.open[k].came { s.open[k].go(line, shows) } else { s.open[k].want = line } }
+        return []
+    }
+    let c = Script.new(path)
+    c.want = line
+    s.open.push(move c)
+    s.on = s.open.len() - 1u64
+    s.hits = []
+    [do_it(here, "read", path)]
+}
+
+fn State.close_tab(mut s: State, k: u64) {
+    if k >= s.open.len() { return }
+    let _ = try std.Vec.remove(mut s.open, k)
+    if s.on > k || s.on >= s.open.len() { s.on = vamptap.sat_sub(s.on, 1u64) }
+    s.seek()
+}
+
+/// The places of the words in the script that is shown, in upper and lower case.
+fn State.seek(mut s: State) {
+    s.hits = []
+    if s.bar != .Find || s.on >= s.open.len() || s.find.value.len() == 0u64 { return }
+    s.hits = places(s.open[s.on].pad.text, s.find.value)
+}
+priv fn low(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+pub fn places(text: str, words: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let t = std.bytes.of_str(text)
+    let w = std.bytes.of_str(words)
+    let at: u64 = 0u64
+    while w.len() > 0u64 && at + w.len() <= t.len() {
+        let same = true
+        for k in 0u64..w.len() { if low(t[at + k]) != low(w[k]) { same = false; break } }
+        if same { out.push((at, at + w.len())); at += w.len() } else { at += 1u64 }
+    }
+    out
+}
+/// The next place after the caret, or before it; from the end it goes on at the start.
+fn State.step(mut s: State, here: vamptap.windows.Here, back: bool) {
+    if s.hits.len() == 0u64 || s.on >= s.open.len() { return }
+    let p = s.open[s.on].pad
+    let (low, high) = (vamptap.min64(p.anchor, p.caret), vamptap.max64(p.anchor, p.caret))
+    let k: u64 = 0u64
+    if back { k = s.hits.len() - 1u64; for i in 0u64..s.hits.len() { if s.hits[i].1 <= low { k = i } } }
+    else { for i in 0u64..s.hits.len() { if s.hits[i].0 >= high { k = i; break } } }
+    let (from, to) = s.hits[k]
+    let (shows, cols) = s.shows(here)
+    s.open[s.on].pick(from, to, shows, cols)
+}
+
+fn State.save(mut s: State, here: vamptap.windows.Here, k: u64) -> vamptap.windows.Effect {
+    s.trouble = ""
+    s.open[k].sent = s.open[k].pad.text.clone()
+    do_it(here, "save", "${s.open[k].path}\n${s.open[k].sent}")
+}
+fn State.unsaved(s: State) -> Vec<u64> { [k for k in 0u64..s.open.len() if s.open[k].changed()] }
+
+/// Closes, or loads the scripts again, once nothing waits to be saved.
+fn State.go_on(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if s.unsaved().len() > 0u64 { return [] }
+    if s.leaving { return [.Close] }
+    if s.reloading { s.reloading = false; return [do_it(here, "reload", "1")] }
+    []
+}
+
+fn State.ask(mut s: State, move why: Why, move q: vamptap.window.Question) -> Vec<vamptap.windows.Effect> {
+    let field = q.label.len() > 0u64
+    s.why = why
+    s.asks = .Some(q)
+    if field { [.Focus { id: vamptap.window.ask_field(vamptap.window.above().child("asked"), "ask") }] } else { [] }
+}
+fn State.ask_watch(mut s: State, n: Option<u64>, text: str) -> Vec<vamptap.windows.Effect> {
+    let edit = n is .Some(_)
+    s.ask(.Watch { n }, vamptap.window.Question { title: if edit { "Edit Watch" } else { "Add Watch" }, text: "A path as in Variables, such as Locals.x or Globals.t.k, or any Lua expression. It is worked out again at every stop.", label: "Watch", hint: "Locals.x or #host + 1", value: holding(text.clone()), needs: true, answers: [vamptap.window.cancel(), vamptap.window.agree("ok", if edit { "Save" } else { "Add" })] })
+}
+fn State.ask_reload(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let n = s.unsaved().len()
+    let answers: Vec<vamptap.window.Answer> = [vamptap.window.cancel()]
+    if n > 0u64 { answers.push(vamptap.window.answer("only", "Reload")); answers.push(vamptap.window.agree("save", "Save and Reload")) } else { answers.push(vamptap.window.agree("only", "Reload")) }
+    s.ask(.Reload, vamptap.window.Question { title: "Reload Lua Plugins", text: "All Lua scripts start again, and the packets are read again with them.${if n > 0u64 { " ${unsaved_words(s)}" } else { "" }}", answers: move answers })
+}
+fn unsaved_words(s: State) -> str { let u = s.unsaved(); if u.len() == 1u64 { "${s.open[u[0u64]].name()} has unsaved changes." } else { "${u.len()} open files have unsaved changes." } }
+
+fn State.press_tool(mut s: State, here: vamptap.windows.Here, t: Tool) -> Vec<vamptap.windows.Effect> {
+    if !s.now.stands() { return [] }
+    match t {
+        .Go => [do_it(here, "go", "continue")]
+        .Over => [do_it(here, "go", "over")]
+        .In => [do_it(here, "go", "in")]
+        .Out => [do_it(here, "go", "out")]
+        .Here => if s.on < s.open.len() { [do_it(here, "run", "${s.open[s.on].line()}\t${s.open[s.on].path}")] } else { [] }
+    }
+}
+
+/// A breakpoint is set or taken away. With Shift it is set without being active, or its state changes.
+fn State.toggle(s: State, here: vamptap.windows.Here, line: u64, shift: bool) -> Vec<vamptap.windows.Effect> {
+    if s.on >= s.open.len() || line == 0u64 || line > s.open[s.on].pad.rows.len() { return [] }
+    let path = s.open[s.on].path
+    match s.mark_at(path, line) {
+        .Some(k) => { let m = s.now.marks[k]; [if shift { mark_it(here, m, "active", if m.on { "0" } else { "1" }) } else { mark_it(here, m, "remove", "") }] }
+        .None => { let m = Mark { file: path.clone(), line, on: true }; if shift { [mark_it(here, m, "add", ""), mark_it(here, m, "active", "0")] } else { [mark_it(here, m, "add", "")] } }
+    }
+}
+/// The nearest line without a breakpoint.
+fn State.free_line(s: State, path: str, line: u64) -> u64 {
+    let n = s.open[s.on].pad.rows.len()
+    for d in 0u64..n { if line + d <= n && s.mark_at(path, line + d) is .None { return line + d }; if line > d && s.mark_at(path, line - d) is .None { return line - d } }
+    line
+}
+fn State.edit_mark(mut s: State, move f: Form) -> Vec<vamptap.windows.Effect> { s.form = .Some(f); [.Focus { id: form_field() }] }
+
+fn State.evaluate(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if !s.now.stands() || s.eval.text.trim().len() == 0u64 { return [] }
+    let text = s.eval.text.clone()
+    s.eval.anchor = 0u64
+    s.eval.caret = text.len()
+    [do_it(here, "eval", text)]
+}
+fn State.say(mut s: State, move act: vamptap.talk.Act) -> Vec<vamptap.windows.Effect> {
+    s.talk.hear(s.data, move act)
+    let w = s.talk.take_wants()
+    let out: Vec<vamptap.windows.Effect> = []
+    if w.copy is .Some(text) { out.push(.Copy { text: text.clone() }) }
+    let on = w.tick || s.talk.busy()
+    if on != s.ticking { s.ticking = on; out.push(.Tick { on }) }
+    out
+}
+/// Adds lines to the output and shows the last. Very old ones go.
+fn State.print(mut s: State, here: vamptap.windows.Here, text: str) -> Vec<vamptap.windows.Effect> {
+    if s.data.bytes.len() > 400000u64 { let half = s.data.bytes.len() / 2u64; let cut = std.bytes.find_byte(s.data.bytes.view_of(), half, s.data.bytes.len(), 10u8); s.data.bytes = s.data.bytes[vamptap.min64(cut + 1u64, s.data.bytes.len())..].to_vec() }
+    s.data.bytes.push_str(text)
+    if !text.ends_with("\n") { s.data.bytes.push(10u8) }
+    s.fit(here.w, here.h)
+    s.talk.load(s.data)
+    s.say(.Key { key: .End, mods: ui.Mods { cmd: true } })
+}
+fn State.fit(mut s: State, w: f32, h: f32) {
+    let z = s.size(w, h)
+    s.talk.sized(s.data, z.left, vamptap.fmax(z.eval_h - EVAL_HEAD - INPUT - 10.0, 10.0))
+    s.eval.sized(z.left - 20.0)
+    s.eval.shows = 2u64
+    let high = s.heights(z.body)
+    for k in 0u64..6u64 { if k != EVAL { s.lists[k].reveal_only(s.count(k), high[k] - 6.0) } }
+}
+
+// ----------------------------------------------------------------------------
+// The lists
+// ----------------------------------------------------------------------------
+
+/// The list that has the keyboard, and the line that is on.
+fn State.live(s: State) -> Option<(u64, u64)> { for k in 0u64..6u64 { if s.lists[k].live { return match s.lists[k].on { .Some(i) if i < s.count(k) => .Some((k, i)), _ => .None } } }; .None }
+
+fn State.side(mut s: State, here: vamptap.windows.Here, move act: SideAct) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Part { k } => { s.now.parts[k] = !s.now.parts[k]; s.fit(here.w, here.h); [do_it(here, "part", "$k\t${if s.now.parts[k] { "1" } else { "0" }}")] }
+        .Press { k, what } => match what {
+            "add" => s.ask_watch(.None, "")
+            "clear" => if k == MARKS { s.clear_marks() } else { s.clear_watches() }
+            "errors" => [do_it(here, "errors", if s.now.on_error { "0" } else { "1" })]
+            "all" => [do_it(here, "marks", if s.now.marks.any(|m| m.on) { "off" } else { "on" })]
+            _ => [.Choose { verb: "open", save: false, name: "" }]
+        }
+        .Rows { k, act } => {
+            let n = s.count(k)
+            let h = s.heights(s.size(here.w, here.h).body)[k] - 6.0
+            match move act {
+                .Over { k: at } => { s.lists[k].over = at; [] }
+                .Live { on } => { s.lists[k].live = on; [] }
+                .Roll { by } => { s.lists[k].roll(by, n, h); [] }
+                .Fold { k: i } => s.fold(here, k, i)
+                .Tick { k: i } => { s.lists[k].on = .Some(i); if i < s.now.marks.len() { [mark_it(here, s.now.marks[i], "active", if s.now.marks[i].on { "0" } else { "1" })] } else { [] } }
+                .Pick { k: i, clicks } => { s.lists[k].on = .Some(i); s.picked(here, k, i, clicks) }
+                .Step { by } => {
+                    if n == 0u64 { return [] }
+                    let was = s.lists[k].on
+                    let i = match was { .Some(x) => vamptap.min64(if by < 0i64 { vamptap.sat_sub(x, 1u64) } else { x + 1u64 }, n - 1u64), .None => 0u64 }
+                    s.lists[k].on = .Some(i)
+                    s.lists[k].reveal(n, h)
+                    if k == STACK && !(was is .Some(x) && x == i) { s.picked(here, k, i, 1u32) } else { [] }
+                }
+                .Right { k: at, x, y } => {
+                    let some = at is .Some(i) && i < n
+                    if some { s.lists[k].on = at }
+                    let i = at ?? 0u64
+                    s.under = match k { 0u64 if some => .Var { k: i }, 5u64 => .Watch { k: if some { at } else { .None } }, 1u64 if some => .Stack { k: i }, 2u64 => .Mark { k: if some { at } else { .None } }, 3u64 if some => .File { k: i }, _ => return [] }
+                    let z = s.size(here.w, here.h)
+                    s.menu.open_at(z.left + GRIP + x, vamptap.window.TITLE_H + vamptap.window.LINE_H + s.list_y(z.body, k) + y)
+                    []
+                }
+                .Key { what } => {
+                    let .Some(i) = s.lists[k].on else { return [] }
+                    if i >= n { return [] }
+                    match what {
+                        "copy" => match k { 0u64 => s.chosen(here, 1u32), 5u64 => s.chosen_in(here, .Watch { k: .Some(i) }, 2u32), 1u64 => s.chosen_in(here, .Stack { k: i }, 1u32), 3u64 => s.chosen_in(here, .File { k: i }, 2u32), _ => [.Copy { text: "${s.now.marks[i].file}:${s.now.marks[i].line}" }] }
+                        "fold" => s.fold(here, k, i)
+                        "space" => if k == MARKS { [mark_it(here, s.now.marks[i], "active", if s.now.marks[i].on { "0" } else { "1" })] } else { s.fold(here, k, i) }
+                        "enter" => if k == WATCH { s.edit() } else { s.picked(here, k, i, 2u32) }
+                        _ => match k { 5u64 => s.chosen_in(here, .Watch { k: .Some(i) }, 5u32), 2u64 => [mark_it(here, s.now.marks[i], "remove", "")], _ => [] }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// From the top of the column to the first line of a list.
+fn State.list_y(s: State, body: f32, part: u64) -> f32 {
+    let high = s.heights(body)
+    let y: f32 = 0.0
+    for k in ORDER { y += HEAD; if k == part { return y + 3.0 }; y += high[k] }
+    y
+}
+
+fn State.fold(mut s: State, here: vamptap.windows.Here, k: u64, i: u64) -> Vec<vamptap.windows.Effect> {
+    match k {
+        0u64 => if i < s.now.vars.len() && s.now.vars[i].more || i < s.now.vars.len() && s.now.vars[i].kind == "section" { [do_it(here, "fold", s.now.vars[i].key)] } else { [] }
+        5u64 => if i < s.now.watches.len() && s.now.watches[i].more { [do_it(here, "fold", s.now.watches[i].key)] } else { [] }
+        3u64 => {
+            let all = s.leaves()
+            if i >= all.len() || !all[i].folder { return [] }
+            if s.shut.contains(all[i].path) { s.shut = [x.clone() for x in s.shut if x != all[i].path] } else { s.shut.push(all[i].path.clone()) }
+            s.fit(here.w, here.h)
+            []
+        }
+        _ => []
+    }
+}
+
+/// A line of a list is pressed.
+fn State.picked(mut s: State, here: vamptap.windows.Here, k: u64, i: u64, clicks: u32) -> Vec<vamptap.windows.Effect> {
+    match k {
+        1u64 => {
+            if i >= s.now.stack.len() { return [] }
+            let f = s.now.stack[i]
+            let out = [do_it(here, "level", "$i")]
+            if f.script { out.append_move(s.show(here, f.place, f.line)) }
+            out
+        }
+        2u64 => if i < s.now.marks.len() { let m = s.now.marks[i]; s.show(here, m.file, m.line) } else { [] }
+        3u64 => { let all = s.leaves(); if i >= all.len() { return [] }; if all[i].folder { s.fold(here, k, i) } else { s.show(here, all[i].path, 0u64) } }
+        5u64 => if clicks == 2u32 { s.edit() } else { [] }
+        _ => if clicks == 2u32 { s.fold(here, k, i) } else { [] }
+    }
+}
+
+/// F2: the watch or the breakpoint that is on.
+fn State.edit(mut s: State) -> Vec<vamptap.windows.Effect> {
+    match s.live() {
+        .Some((5u64, i)) => s.ask_watch(.Some(s.now.watches[i].watch), root(s.now.watches[i]))
+        .Some((2u64, i)) => s.edit_mark(form_of(s.now.marks[i]))
+        _ => []
+    }
+}
+/// The words of the watch a line belongs to.
+fn root(x: Var) -> str { let k = x.key[1u64..x.key.len()].clone(); k.split("\u{1}")[0u64].clone() }
+
+fn State.clear_marks(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let n = s.now.marks.len()
+    if n == 0u64 { return [] }
+    s.ask(.ClearMarks, vamptap.window.Question { title: "Remove All Breakpoints", text: "Are you sure you want to remove ${if n == 1u64 { "1 breakpoint" } else { "$n breakpoints" }}?", answers: [vamptap.window.cancel(), vamptap.window.danger("ok", "Remove All")] })
+}
+fn State.clear_watches(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let n = s.now.watched()
+    if n == 0u64 { return [] }
+    s.ask(.ClearWatches, vamptap.window.Question { title: "Remove All Watches", text: "Are you sure you want to remove ${if n == 1u64 { "1 watch" } else { "$n watches" }}?", answers: [vamptap.window.cancel(), vamptap.window.danger("ok", "Remove All")] })
+}
+
+/// An entry of the menu that is open.
+fn State.chosen(mut s: State, here: vamptap.windows.Here, what: u32) -> Vec<vamptap.windows.Effect> {
+    if s.lists[VARS].live && s.lists[VARS].on is .Some(i) && !s.menu.is_open() && i < s.now.vars.len() { return s.chosen_in(here, .Var { k: i }, what) }
+    let u: Under = match s.under { .None => Under.None, .Var { k } => Under.Var { k }, .Watch { k } => Under.Watch { k }, .Stack { k } => Under.Stack { k }, .Mark { k } => Under.Mark { k }, .File { k } => Under.File { k }, .Code => Under.Code, .Tab { k } => Under.Tab { k } }
+    s.chosen_in(here, move u, what)
+}
+
+fn State.chosen_in(mut s: State, here: vamptap.windows.Here, move under: Under, what: u32) -> Vec<vamptap.windows.Effect> {
+    match under {
+        .None => []
+        .Var { k } => {
+            if k >= s.now.vars.len() { return [] }
+            let x = s.now.vars[k]
+            match what {
+                0u32 => [.Copy { text: x.name.clone() }]
+                1u32 => { s.copies = ""; [do_it(here, "value", x.key)] }
+                2u32 => { s.copies = "${x.name} = "; [do_it(here, "value", x.key)] }
+                3u32 => [.Copy { text: x.key[1u64..x.key.len()].clone() }]
+                4u32 => [do_it(here, "watch", "add\t0\t${x.key[1u64..x.key.len()]}")]
+                _ => s.fold(here, VARS, k)
+            }
+        }
+        .Watch { k } => {
+            if what == 7u32 { return s.ask_watch(.None, "") }
+            if what == 6u32 { return s.clear_watches() }
+            let .Some(i) = k else { return [] }
+            if i >= s.now.watches.len() { return [] }
+            let x = s.now.watches[i]
+            match what {
+                0u32 => s.ask_watch(.Some(x.watch), root(x))
+                1u32 => [do_it(here, "watch", "copy\t${x.watch}\t")]
+                2u32 => { s.copies = ""; [do_it(here, "value", x.key)] }
+                3u32 => [do_it(here, "watch", "move\t${x.watch}\t${vamptap.sat_sub(x.watch, 1u64)}")]
+                4u32 => [do_it(here, "watch", "move\t${x.watch}\t${x.watch + 1u64}")]
+                _ => if x.depth == 0u32 { [do_it(here, "watch", "remove\t${x.watch}\t")] } else { [] }
+            }
+        }
+        .Stack { k } => {
+            if k >= s.now.stack.len() { return [] }
+            let f = s.now.stack[k]
+            if what == 1u32 { return [.Copy { text: if f.line > 0u64 && f.script { "${f.place}:${f.line}" } else { f.place.clone() } }] }
+            if f.script { s.picked(here, STACK, k, 2u32) } else { [] }
+        }
+        .Mark { k } => {
+            match what {
+                5u32 => return [do_it(here, "marks", "on")]
+                6u32 => return [do_it(here, "marks", "off")]
+                7u32 => return [do_it(here, "marks", "reset")]
+                8u32 => return s.clear_marks()
+                9u32 => return [do_it(here, "errors", if s.now.on_error { "0" } else { "1" })]
+                _ => {}
+            }
+            let .Some(i) = k else { return [] }
+            if i >= s.now.marks.len() { return [] }
+            let m = s.now.marks[i].clone()
+            match what {
+                0u32 => s.edit_mark(form_of(m))
+                1u32 => [mark_it(here, m, "active", if m.on { "0" } else { "1" })]
+                2u32 => s.show(here, m.file, m.line)
+                3u32 => [mark_it(here, m, "reset", "")]
+                _ => [mark_it(here, m, "remove", "")]
+            }
+        }
+        .File { k } => {
+            let all = s.leaves()
+            if k >= all.len() { return [] }
+            match what { 0u32 => s.show(here, all[k].path, 0u64), 1u32 => [.Reveal { path: all[k].path.clone() }], _ => [.Copy { text: all[k].path.clone() }] }
+        }
+        .Tab { k } => {
+            if k >= s.open.len() { return [] }
+            match what {
+                0u32 => s.leave_tab(k)
+                1u32 => { let keep = s.open[k].path.clone(); let i: u64 = 0u64; while i < s.open.len() { if s.open[i].path != keep && !s.open[i].changed() { s.close_tab(i) } else { i += 1u64 } }; s.on = s.at_path(keep) ?? 0u64; s.seek(); [] }
+                _ => [.Copy { text: s.open[k].path.clone() }]
+            }
+        }
+        .Code => {
+            if s.on >= s.open.len() { return [] }
+            let line = s.open[s.on].line()
+            let path = s.open[s.on].path.clone()
+            match what {
+                0u32 => s.code(here, .Pad { act: .Edit { key: .Undo } })
+                1u32 => s.code(here, .Pad { act: .Edit { key: .Redo } })
+                2u32 => s.code(here, .Pad { act: .Edit { key: .Cut } })
+                3u32 => s.code(here, .Pad { act: .Edit { key: .Copy } })
+                4u32 => [.Paste { verb: "code" }]
+                5u32 => s.code(here, .Pad { act: .Edit { key: .SelectAll } })
+                6u32 => s.toggle(here, line, false)
+                7u32 => { let f = match s.mark_at(path, line) { .Some(m) => form_of(s.now.marks[m]), .None => Form { file: path, line, fresh: true } }; s.edit_mark(move f) }
+                8u32 => s.toggle(here, line, true)
+                9u32 => s.press_tool(here, .Here)
+                10u32 => s.watch_word(here)
+                11u32 => s.go_find()
+                _ => s.go_bar()
+            }
+        }
+    }
+}
+
+/// The name at the caret becomes a watch; without one it is asked for.
+fn State.watch_word(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let word = if s.on < s.open.len() { s.open[s.on].word() } else { "" }
+    if word.len() > 0u64 && word.len() < 60u64 { [do_it(here, "watch", "add\t0\t$word")] } else { s.ask_watch(.None, "") }
+}
+fn State.go_find(mut s: State) -> Vec<vamptap.windows.Effect> {
+    if s.on >= s.open.len() { return [] }
+    let picked = s.open[s.on].pad.selected()
+    if picked.len() > 0u64 && picked.len() < 200u64 && !picked.contains("\n") { s.find = holding(picked) }
+    s.bar = .Find
+    s.seek()
+    [.Focus { id: bar_id("find") }]
+}
+fn State.go_bar(mut s: State) -> Vec<vamptap.windows.Effect> { if s.on >= s.open.len() { return [] }; s.bar = .Line; s.line = ui.TextField {}; [.Focus { id: bar_id("line") }] }
+
+/// A tab goes. If it has something unsaved it asks first.
+fn State.leave_tab(mut s: State, k: u64) -> Vec<vamptap.windows.Effect> {
+    if k >= s.open.len() { return [] }
+    if !s.open[k].changed() { s.close_tab(k); return [] }
+    s.on = k
+    s.ask(.CloseTab { path: s.open[k].path.clone() }, vamptap.window.Question { title: "Save changes to ${s.open[k].name()} before closing?", answers: [vamptap.window.Answer { id: "drop", words: "Don’t Save", weight: .Danger, apart: true }, vamptap.window.cancel(), vamptap.window.agree("save", "Save")] })
+}
+
+/// What a text cannot do itself. What is pasted comes back with `verb`.
+fn wished(move list: Vec<vamptap.lines.Wish>, verb: str) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move list { match w { .Copy { text } => { out.push(.Copy { text: text.clone() }) }, .Paste => { out.push(.Paste { verb: verb.clone() }) }, .Came => {} } }
+    out
+}
+
+/// Something is done in the script.
+fn State.code(mut s: State, here: vamptap.windows.Here, move act: CodeAct) -> Vec<vamptap.windows.Effect> {
+    if s.on >= s.open.len() { return [] }
+    let fixed = s.fixed(s.on)
+    let (shows, cols) = s.shows(here)
+    let extra: Vec<vamptap.windows.Effect> = match act {
+        .Margin { from, line, mods } => {
+            let path = s.open[s.on].path
+            if from == line { s.toggle(here, line, mods.shift) }
+            else if s.mark_at(path, from) is .Some(m) { let to = s.free_line(path, line); [mark_it(here, s.now.marks[m], "move", "$to")] }
+            else { [] }
+        }
+        .Right { at, .. } => { let z = s.size(here.w, here.h); s.under = .Code; s.menu.open_at(at.x, z.code_y + at.y); [] }
+        _ => []
+    }
+    let n = s.open[s.on].pad.text.len()
+    let text = s.bar == .Find
+    let out = wished(s.open[s.on].hear(move act, shows, cols, fixed), "code")
+    if text && s.open[s.on].pad.text.len() != n { s.seek() }
+    out.append_move(extra)
+    out
+}
+
+priv fn State.answered(mut s: State, here: vamptap.windows.Here, g: vamptap.window.Given) -> Vec<vamptap.windows.Effect> {
+    let why = std.mem.replace(mut s.why, Why.None)
+    s.asks = .None
+    if g.id == "cancel" { s.leaving = false; s.reloading = false; return [] }
+    match move why {
+        .None => []
+        .Watch { n } => match n { .Some(k) => [do_it(here, "watch", "set\t$k\t${g.text.trim()}")], .None => [do_it(here, "watch", "add\t0\t${g.text.trim()}")] }
+        .ClearWatches => [do_it(here, "watch", "clear\t0\t")]
+        .ClearMarks => [do_it(here, "marks", "remove")]
+        .Reload => {
+            if g.id == "only" { return [do_it(here, "reload", "1")] }
+            s.reloading = true
+            [s.save(here, k) for k in s.unsaved()]
+        }
+        .Leave => {
+            s.leaving = true
+            if g.id == "drop" { return [.Close] }
+            [s.save(here, k) for k in s.unsaved()]
+        }
+        .CloseTab { path } => {
+            let .Some(k) = s.at_path(path) else { return [] }
+            if g.id == "drop" { s.close_tab(k); return [] }
+            // It goes when it is saved.
+            s.open[k].going = true
+            [s.save(here, k)]
+        }
+    }
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Tool { tool } => s.press_tool(here, tool)
+        .Enable => if s.now.state == "held" { [] } else { [do_it(here, "on", if s.now.state == "off" { "1" } else { "0" })] }
+        .Tab { k } => { if k < s.open.len() { s.on = k; s.seek() }; [.Focus { id: code_id() }] }
+        .TabMenu { k, x, y } => { if k < s.open.len() { s.under = .Tab { k }; s.menu.open_at(x, y) }; [] }
+        .CloseTab { k } => s.leave_tab(k)
+        .Code { act } => s.code(here, move act)
+        .Side { act } => s.side(here, move act)
+        .Menu { act } => { let list = s.entries(); let .Some(what) = s.menu.hear(list.view_of(), act) else { return [] }; s.chosen(here, what) }
+        .Asked { act } => {
+            let .Some(q) = move std.mem.replace(mut s.asks, Option<vamptap.window.Question>.None) else { return [] }
+            let given = q.hear(move act)
+            s.asks = .Some(q)
+            match given { .Some(g) => s.answered(here, g), .None => [] }
+        }
+        .Form { act } => s.formed(here, move act)
+        .Find { change } => { s.find.apply_change(change); s.seek(); [] }
+        .With { change } => { s.with.apply_change(change); [] }
+        .Line { change } => { s.line.apply_change(change); [] }
+        .GoFind => s.go_find()
+        .GoBar => s.go_bar()
+        .Next => { s.step(here, false); [] }
+        .Previous => { s.step(here, true); [] }
+        .Replace => {
+            if s.fixed(s.on) || s.hits.len() == 0u64 { return [] }
+            let p = s.open[s.on].pad
+            let (low, high) = (vamptap.min64(p.anchor, p.caret), vamptap.max64(p.anchor, p.caret))
+            if s.hits.any(|x| x.0 == low && x.1 == high) { s.open[s.on].put(s.with.value); s.seek() }
+            s.step(here, false)
+            []
+        }
+        .ReplaceAll => {
+            if s.fixed(s.on) || s.hits.len() == 0u64 { return [] }
+            let n = s.hits.len()
+            let text = s.open[s.on].pad.text.clone()
+            let o = std.bytes.Bytes.with_capacity(text.len())
+            let at: u64 = 0u64
+            for (from, to) in s.hits { o.push_str(text[at..from]); o.push_str(s.with.value); at = to }
+            o.push_str(text[at..text.len()])
+            s.open[s.on].replaced(std.text.from_utf8_lossy(o.view_of()))
+            s.seek()
+            s.trouble = ""
+            let _ = n
+            []
+        }
+        .GoLine => {
+            let n = std.num.parse_u64(s.line.value.trim()) ?? 0u64
+            if n == 0u64 || s.on >= s.open.len() { return [] }
+            let (shows, _) = s.shows(here)
+            s.bar = .None
+            s.open[s.on].go(n, shows)
+            [.Focus { id: code_id() }]
+        }
+        .CloseBar => { s.bar = .None; s.hits = []; [.Focus { id: code_id() }] }
+        .Eval { act } => wished(s.eval.hear(move act), "pad")
+        .Talk { act } => s.say(move act)
+        .Evaluate => s.evaluate(here)
+        .ClearSaid => { s.data = nothing_said(); s.talk.load(s.data); [] }
+        .CopyError => [.Copy { text: s.now.error.clone() }]
+        .Reload => s.ask_reload()
+        .Save => if s.on < s.open.len() && s.open[s.on].changed() { [s.save(here, s.on)] } else { [] }
+        .OpenFile => [.Choose { verb: "open", save: false, name: "" }]
+        .AddWatch => match s.live() { .Some((0u64, i)) if s.now.vars[i].kind != "section" => s.chosen_in(here, .Var { k: i }, 4u32), _ => if s.on < s.open.len() && s.open[s.on].pad.live { s.watch_word(here) } else { s.ask_watch(.None, "") } }
+        .ToggleMark => match s.live() { .Some((2u64, i)) => [mark_it(here, s.now.marks[i], "remove", "")], _ => if s.on < s.open.len() { s.toggle(here, s.open[s.on].line(), false) } else { [] } }
+        .ClearMarks => s.clear_marks()
+        .ClearWatches => s.clear_watches()
+        .Edit => s.edit()
+        .CopyWatch => match s.live() { .Some((5u64, i)) => s.chosen_in(here, .Watch { k: .Some(i) }, 2u32), .Some((0u64, i)) => s.chosen_in(here, .Var { k: i }, 1u32), _ => [] }
+        .CopyTwice => match s.live() { .Some((5u64, i)) => s.chosen_in(here, .Watch { k: .Some(i) }, 1u32), _ => [] }
+        .Foot { id } => match id { "open" => [.Choose { verb: "open", save: false, name: "" }], "save" => if s.on < s.open.len() { [s.save(here, s.on)] } else { [] }, _ => s.ask_reload() }
+        .Pull { on } => { s.pulls = on; [] }
+        .PullSide { by } => { s.side_w = s.size(here.w, here.h).side - by; s.fit(here.w, here.h); [] }
+        .PullEval { by } => { s.eval_h = s.size(here.w, here.h).eval_h - by; s.fit(here.w, here.h); [] }
+    }
+}
+
+priv fn State.formed(mut s: State, here: vamptap.windows.Here, move act: FormAct) -> Vec<vamptap.windows.Effect> {
+    let .Some(f) = move std.mem.replace(mut s.form, Option<Form>.None) else { return [] }
+    let out: Vec<vamptap.windows.Effect> = []
+    match move act {
+        .Condition { change } => { f.condition.apply_change(change); f.fault = ""; let t = f.condition.value.trim(); if t.len() > 0u64 { out.push(do_it(here, "check", t)) } }
+        .Count { change } => { f.count.apply_change(change) }
+        .Log { change } => { f.log.apply_change(change) }
+        .Mode { k } => { f.mode = k }
+        .Pause => { f.pause = !f.pause }
+        .On => { f.on = !f.on }
+        .Cancel => return []
+        .Ok if !f.count_wrong() => {
+            let m = Mark { file: f.file.clone(), line: f.line, on: f.on }
+            return [mark_it(here, m, what, value) for (what, value) in f.orders()]
+        }
+        .Ok => {}
+    }
+    s.form = .Some(f)
+    out
+}
+
+// ============================================================================
+// What the desk says
+// ============================================================================
+
+/// The state of the debugger is here.
+fn State.take(mut s: State, here: vamptap.windows.Here, move t: Told) -> Vec<vamptap.windows.Effect> {
+    let first = !s.came
+    s.came = true
+    let news = t.stands() && (!s.now.stands() || t.stop != s.now.stop)
+    if news { s.before = s.last.clone() }
+    if t.stands() { s.last = t.clone() }
+    s.now = move t
+    // A menu whose line has gone goes too.
+    if s.menu.is_open() && !(s.under is .Code) && !(s.under is .Tab { .. }) { s.menu.close() }
+    let out: Vec<vamptap.windows.Effect> = []
+    if news && s.now.file.starts_with("/") { let (path, line) = (s.now.file.clone(), s.now.line); out.append_move(s.show(here, path, line)) }
+    else if first && !news && s.open.len() == 0u64 && s.now.files.len() == 1u64 { let path = s.now.files[0u64].clone(); out.append_move(s.show(here, path, 0u64)) }
+    s.fit(here.w, here.h)
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Text { verb, text, .. } => match verb {
+            "sized" => { s.fit(here.w, here.h); [] }
+            "debugger.state" => s.take(here, told_in(text))
+            "debugger.text" => {
+                let (path, body) = head_of(text)
+                let .Some(k) = s.at_path(path) else { return [] }
+                s.open[k].set(body)
+                let (shows, _) = s.shows(here)
+                if s.open[k].want > 0u64 { let n = s.open[k].want; s.open[k].want = 0u64; s.open[k].go(n, shows) }
+                s.seek()
+                []
+            }
+            "debugger.unread" => {
+                for k in 0u64..s.open.len() { if text.starts_with(s.open[k].path) && !s.open[k].came { s.close_tab(k); break } }
+                s.trouble = text
+                []
+            }
+            "debugger.saved" => {
+                let .Some(k) = s.at_path(text) else { return [] }
+                s.open[k].saved = s.open[k].sent.clone()
+                s.open[k].newer = s.now.files.contains(text)
+                if s.open[k].going { s.close_tab(k); return [] }
+                s.go_on(here)
+            }
+            "debugger.unsaved" => { s.leaving = false; s.reloading = false; for c in mut s.open { c.going = false }; s.trouble = text; [] }
+            "debugger.said" => s.print(here, text)
+            "debugger.checked" => { if std.mem.replace(mut s.form, Option<Form>.None) is .Some(f) { s.form = .Some(Form { fault: plain_fault(text), ..f }) }; [] }
+            "debugger.value" => { let whole = "${s.copies}$text"; s.copies = ""; [.Copy { text: whole }] }
+            "lua.reloaded" => { for c in mut s.open { c.newer = false }; s.trouble = text; [] }
+            "open" => s.show(here, text, 0u64)
+            "code" => { if !s.fixed(s.on) { s.open[s.on].put(text); s.seek() }; [] }
+            "pad" => { s.eval.insert(text); [] }
+            "closing" => {
+                if s.leaving || s.unsaved().len() == 0u64 { return [] }
+                let words = "${unsaved_words(s)} Save them before closing?"
+                let _ = s.ask(.Leave, vamptap.window.Question { title: "Unsaved Lua scripts", text: words, answers: [vamptap.window.Answer { id: "drop", words: "Don’t Save", weight: .Danger, apart: true }, vamptap.window.cancel(), vamptap.window.agree("save", "Save")] })
+                [.Focus { id: vamptap.window.above() }]
+            }
+            _ => []
+        }
+        .Trouble { title, text, .. } => { s.trouble = if text.len() > 0u64 { text } else { title }; [] }
+        _ => []
+    }
+}
+/// "FILE\ntext"
+fn head_of(text: str) -> (str, str) { let at = text.find("\n") ?? text.len(); (text[0u64..at].clone(), text[vamptap.min64(at + 1u64, text.len())..text.len()].clone()) }
+/// Lua says where it was: `[string "a +"]:1: syntax error`. There is only one place it can be.
+fn plain_fault(text: str) -> str { let at = text.find("]:1: ") ?? text.len(); if text.starts_with("[string") && at < text.len() { text[at + 5u64..text.len()].clone() } else { text.clone() } }
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { s.say(.Tick) }
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv const DEMO: str = "-- a post-dissector that counts the packets of each host\nlocal seen = { count = 0, hosts = {} }\nlocal p = Proto(\"hosts\", \"Packets of each host\")\np.fields.n = ProtoField.uint32(\"hosts.n\", \"Count\")\nlocal src = Field.new(\"ip.src\")\n\nlocal function note(host, len)\n  local t = seen.hosts[host] or { packets = 0, bytes = 0 }\n  t.packets = t.packets + 1\n  t.bytes = t.bytes + len\n  seen.hosts[host] = t\n  return t\nend\n\nfunction p.dissector(tvb, pinfo, tree)\n  local host = tostring(src() or \"?\")\n  local n = tvb:len()\n  local t = note(host, n)\n  seen.count = seen.count + 1\n  tree:add(p, tvb()):add(p.fields.n, t.packets)\nend\nregister_postdissector(p)\n"
+priv const AT: str = "/home/me/plugins/hosts.lua"
+
+/// Does what a hand can do that the bench has no word for, as a right click.
+priv fn does(mut b: vamptap.windows.Bench, move act: Act) { for e in move b.wins.hear(b.here, b.id, .LuaDebugger { act }) { b.did.push(move e) }; b.frame() }
+priv fn right_code(mut b: vamptap.windows.Bench, row: u64, x: f32) { does(mut b, .Code { act: .Right { row, col: ((x - 70.0) / 7.3).to_f64().to_u64(), at: ui.Rect { x, y: 4.0 + row.to_f64().to_f32() * CODE_LINE, w: 0.0, h: 0.0 } } }) }
+/// The last question for the desk, without "debugger.".
+priv fn asked_last(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { out = "${verb[9u64..verb.len()]} $value" } }
+    out
+}
+priv fn say_state(mut b: vamptap.windows.Bench, text: str) { b.told(.Text { win: b.id, verb: "debugger.state", text: text.clone() }) }
+priv fn demo(state: str, line: u64, stop: u64, packets: u64, error: str) -> str {
+    let marks = "B\t$AT\t9\t1\t\t0\t$packets\t0\t\t0\t0\t\t0\nB\t$AT\t18\t1\tn > 1400\t0\t0\t0\t\t0\t0\t\t0\nB\t$AT\t19\t0\t\t10\t3\t1\t{n} bytes from {host}\t1\t0\t\t0\nB\t/home/me/old/rtp.lua\t4\t1\tx.y > 1\t0\t2\t0\t\t0\t1\tattempt to index a nil value\t0"
+    let files = "F\t$AT\nF\t/home/me/plugins/rtp_names.lua\nF\t/usr/share/wireshark/console.lua"
+    if state != "stands" { return "E\t$state\t0\t111101\n$marks\n$files" }
+    "E\tstands\t1\t111111\nP\t$AT\t$line\t$error\t$stop\n$marks\nS\t0\tnote\t$AT\t$line\t1\t1\nS\t1\t?\t$AT\t18\t1\t0\nV\t0\tVLocals\tLocals\t\tsection\t1\t1\nV\t1\tVLocals.host\thost\t192.168.0.10\tstring\t0\t0\nV\t1\tVLocals.len\tlen\t314\tnumber\t0\t0\nV\t1\tVLocals.t\tt\ttable[2]\ttable\t1\t1\nV\t2\tVLocals.t.bytes\tbytes\t${packets * 314u64}\tnumber\t0\t0\nV\t2\tVLocals.t.packets\tpackets\t$packets\tnumber\t0\t0\nV\t0\tVUpvalues\tUpvalues\t\tsection\t1\t1\nV\t1\tVUpvalues.seen\tseen\ttable[2]\ttable\t1\t0\nV\t0\tVGlobals\tGlobals\t\tsection\t1\t0\nW\t0\tWseen.count\tseen.count\t$packets\tnumber\t0\t0\t\t0\nW\t0\tW#host > 7\t#host > 7\ttrue\tboolean\t0\t0\t\t1\nW\t0\tWtvb:len()\ttvb:len()\t\t\t0\t0\tattempt to index a nil value (global \x27tvb\x27)\t2\n$files"
+}
+
+test "a script stops, is shown, and goes on" {
+    let b = vamptap.windows.Bench.open(.LuaDebugger, "")
+    assert b.asked("lua,debug") && b.shows("Lua Debugger")
+    say_state(mut b, "E\toff\t0\t111001\nF\t$AT\nF\t/x/two.lua")
+    assert b.shows("Disabled") && b.shows("No script is open")
+    // No key steps while nothing stands still.
+    b.press(.F { n: 10u8 })
+    assert asked_last(b) == ""
+    say_state(mut b, demo("stands", 9u64, 1u64, 1u64, ""))
+    assert asked_last(b) == "read $AT"
+    b.told(.Text { win: b.id, verb: "debugger.text", text: "$AT\n$DEMO" })
+    assert b.shows("Paused") && b.shows("t.packets = t.packets + 1") && b.shows("line 9") && b.shows("cannot be changed while it is paused")
+    assert b.shows("192.168.0.10") && b.shows("hosts.lua:18") && b.shows("3 / every 10") && b.shows("attempt to index a nil value")
+    for (key, mods, want) in [(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, "go continue"), (.F { n: 10u8 }, ui.Mods {}, "go over"), (.F { n: 11u8 }, ui.Mods {}, "go in"), (.F { n: 11u8 }, ui.Mods { shift: true }, "go out"), (.F { n: 10u8 }, ui.Mods { cmd: true }, "run 9\t$AT")] {
+        b.press(key, mods)
+        assert asked_last(b) == want
+    }
+    // What is typed does not change a script that stands still.
+    b.click(300.0, 300.0)
+    b.type("x")
+    assert !b.shows("unsaved")
+    say_state(mut b, demo("on", 0u64, 0u64, 1u64, ""))
+    assert b.shows("Running") && b.shows("Shown while a script stands still")
+    b.type("x")
+    assert b.shows("unsaved")
+    b.press(.Char { ch: 's' }, ui.Mods { cmd: true })
+    assert asked_last(b).starts_with("save $AT\n-- a post")
+    b.told(.Text { win: b.id, verb: "debugger.saved", text: AT })
+    assert !b.shows("unsaved") && b.shows("was saved after the Lua plugins were last loaded")
+    b.press(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+    assert b.shows("All Lua scripts start again")
+    b.press(.Enter)
+    assert asked_last(b) == "reload 1"
+    b.told(.Text { win: b.id, verb: "lua.reloaded", text: "" })
+    assert !b.shows("was saved after")
+}
+
+test "values that are not as they were at the last stop are new" {
+    let s = fresh()
+    let here = vamptap.windows.Here { look: vamptap.look_of(true), w: 1200.0, h: 780.0 }
+    let _ = s.take(here, told_in(demo("stands", 9u64, 1u64, 1u64, "")))
+    assert !s.rows_of(VARS).any(|r| r.ink == Ink.New)
+    let _ = s.take(here, told_in(demo("on", 0u64, 0u64, 1u64, "")))
+    let _ = s.take(here, told_in(demo("stands", 9u64, 2u64, 2u64, "")))
+    // The same stop told again changes nothing.
+    let _ = s.take(here, told_in(demo("stands", 9u64, 2u64, 2u64, "")))
+    assert [r.left.clone() for r in s.rows_of(VARS) if r.ink == Ink.New] == ["bytes", "packets"]
+    assert [r.left.clone() for r in s.rows_of(WATCH) if r.ink == Ink.New] == ["seen.count"]
+}
+
+test "breakpoints come and go in the margin" {
+    let b = vamptap.windows.Bench.open(.LuaDebugger, "")
+    say_state(mut b, "E\ton\t0\t111001\nF\t$AT\nB\t$AT\t3\t1\t\t0\t0\t0\t\t0\t0\t\t0")
+    // The only script is opened at once.
+    b.told(.Text { win: b.id, verb: "debugger.text", text: "$AT\n$DEMO" })
+    let y = vamptap.window.TITLE_H + vamptap.window.LINE_H + TABS + 4.0 + 9.0
+    b.click(12.0, y + CODE_LINE * 4.0)
+    assert asked_last(b) == "mark $AT\t5\tadd\t"
+    b.click(12.0, y + CODE_LINE * 2.0)
+    assert asked_last(b) == "mark $AT\t3\tremove\t"
+    b.drag(12.0, y + CODE_LINE * 2.0, 12.0, y + CODE_LINE * 6.0)
+    assert asked_last(b) == "mark $AT\t3\tmove\t7"
+    does(mut b, .Code { act: .Margin { from: 3u64, line: 3u64, mods: ui.Mods { shift: true } } })
+    assert asked_last(b) == "mark $AT\t3\tactive\t0"
+    // A right click, then "Add Breakpoint with Condition…".
+    right_code(mut b, 9u64, 300.0)
+    assert b.shows("Add Breakpoint with Condition…") && b.shows("Run to this line")
+    does(mut b, .Menu { act: .Close })
+    let n = b.did.len()
+    does(mut b, .Form { act: .Ok })
+    assert b.did.len() == n
+}
+
+test "words are found and replaced" {
+    assert places("aXaxa", "xA") == [(1u64, 3u64), (3u64, 5u64)] && places("a", "") == []
+    let b = vamptap.windows.Bench.open(.LuaDebugger, "")
+    say_state(mut b, "E\ton\t0\t111001\nF\t$AT")
+    b.told(.Text { win: b.id, verb: "debugger.text", text: "$AT\none two\nOne\n" })
+    b.press(.Char { ch: 'f' }, ui.Mods { cmd: true })
+    b.type("one")
+    assert b.shows("2")
+    b.press(.Enter)
+    b.press(.Enter)
+    assert b.shows("2 of 2") && b.shows("line 2")
+    b.press(.Enter)
+    assert b.shows("1 of 2") && b.shows("line 1")
+    b.click(330.0, vamptap.window.TITLE_H + vamptap.window.LINE_H + TABS + 20.0)
+    b.type("1")
+    does(mut b, .ReplaceAll)
+    assert b.shows("1 two") && b.shows("Not found") && b.shows("unsaved")
+    b.press(.Escape)
+    b.press(.Char { ch: 'g' }, ui.Mods { cmd: true })
+    b.type("2")
+    b.press(.Enter)
+    assert b.shows("line 2")
+}
+

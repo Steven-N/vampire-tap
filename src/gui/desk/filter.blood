@@ -1,0 +1,216 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Is a capture filter right: as ui/qt/models/capture_filter_validator.cpp. How many packets: as ui/packet_range.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// What a filter field and the box "Packet Range" ask while somebody types
+// ============================================================================
+
+fn answer_check(mut c: rt.Cx, s: Lib, out: Post, win: u32, text: str, capture: bool) needs { rt.World } fails { rt.Thrown } {
+    let v = if text.trim().is_empty() { vamptap.filter_field.Verdict { text: text.clone() } } else if capture { capture_verdict(mut c, s, text)? } else {
+        let (verb, said) = filter_fault(mut c, s, text)?
+        match verb {
+            "filter-ok" => vamptap.filter_field.Verdict { text: text.clone(), is: .Good }
+            "filter-old" => vamptap.filter_field.Verdict { text: text.clone(), is: .Old, why: said }
+            _ => {
+                // The place, the length, and the words behind them.
+                let words = said.split(" ")
+                let skip = std.num.min(words[0].len() + words[1].len() + 2, said.len())
+                let why = said[skip..said.len()].clone()
+                let open = why.starts_with("Unexpected end of filter")
+                vamptap.filter_field.Verdict { text: text.clone(), is: if open { .Open } else { .Bad }, at: std.num.parse_u64(words[0]) ?? 0u64, len: std.num.parse_u64(words[1]) ?? 0u64, why }
+            }
+        }
+    }
+    tell(mut c, out, .Verdict { win, of: v })
+}
+
+/// Compiles it for the link type of each interface that is selected, or for Ethernet when none is.
+@overflow(wrap)
+priv fn capture_verdict(mut c: rt.Cx, s: Lib, text: str) -> vamptap.filter_field.Verdict needs { rt.World } fails { rt.Thrown } {
+    let types: Vec<i32> = []
+    let programs: Vec<u32> = []
+    let unsure = ""
+    let all = c.u32(ws.g.global_capture_opts + ws.at_of.capture_options_tag_all_ifaces)
+    if all != 0 {
+        for i in 0..c.u32(all + 4) {
+            let p = c.u32(all) + i * ws.at_of.size_interface_tag
+            if !c.bool(p + ws.at_of.interface_tag_selected) { continue }
+            let extcap = c.u32(p + ws.at_of.interface_tag_if_info_extcap)
+            let t = c.i32(p + ws.at_of.interface_tag_active_dlt)
+            if extcap != 0 && c.u8(extcap) != 0 { programs.push(c.u32(p + ws.at_of.interface_tag_name)); continue }
+            // Types 147 to 162 mean what the user wants.
+            if t == -1 || (t >= 147 && t <= 162) { unsure = "Unable to check capture filter" } else if !types.contains(t) { types.push(t) }
+        }
+    }
+    if types.is_empty() && programs.is_empty() && unsure.is_empty() { types.push(1) }
+    let f = give_text(mut c, text)
+    defer c.free(f)
+    for t in types {
+        let pd = c.pcap_open_dead(t, 65535)?
+        if pd == 0 { break }
+        let bad = c.pcap_compile(pd, s.room, f, 1, 0xFFFFFFFF)? != 0
+        let why = if bad { text_at(c, c.pcap_geterr(pd)?) } else { c.pcap_freecode(s.room)?; "" }
+        c.pcap_close(pd)?
+        if why.contains("when reading savefiles") || why.contains("not a live capture") { unsure = "Unable to check capture filter (BPF extensions require a live handle)" } else if bad {
+            return vamptap.filter_field.Verdict { text: text.clone(), is: .Bad, why }
+        }
+    }
+    // An external program is started and says itself what it thinks of it.
+    for name in programs {
+        c.set_u32(s.room, 0)
+        let r = c.extcap_verify_capture_filter(name, f, s.room)?
+        let why = if c.u32(s.room) != 0 { take_text(mut c, c.u32(s.room)) } else { "" }
+        if r == ws.at_of.EXTCAP_FILTER_INVALID { return vamptap.filter_field.Verdict { text: text.clone(), is: .Bad, why } }
+        if r != ws.at_of.EXTCAP_FILTER_VALID { unsure = "Unable to check capture filter" }
+    }
+    vamptap.filter_field.Verdict { text: text.clone(), is: if unsure.is_empty() { .Good } else { .Old }, why: unsure }
+}
+
+// ---------------------------------------------------------------------------
+// The names of values
+// ---------------------------------------------------------------------------
+
+/// C's flags in `header_field_info.display`.
+priv const RANGES: u32 = 0x100
+priv const EXTENDED: u32 = 0x200
+priv const WIDE: u32 = 0x400
+
+/// More than anybody reads.
+priv const MANY: u64 = 2000
+
+fn answer_values(mut c: rt.Cx, out: Post, win: u32, field: str) needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<vamptap.filter_field.Value> = []
+    let p = give_text(mut c, field)
+    let hf = c.proto_registrar_get_byname(p)?
+    c.free(p)
+    if hf != 0 { note_values(mut c, mut v, hf)? }
+    tell(mut c, out, .Values { win, field: field.clone(), values: move v })
+}
+
+@overflow(wrap)
+priv fn note_values(mut c: rt.Cx, mut v: Vec<vamptap.filter_field.Value>, hf: u32) needs { rt.World } fails { rt.Thrown } {
+    let p = c.u32(hf + ws.at_of.header_field_info_strings)
+    let kind = c.u32(hf + ws.at_of.header_field_info_type)
+    let how = c.u32(hf + ws.at_of.header_field_info_display)
+    if kind == ws.at_of.FT_BOOLEAN {
+        let names = if p != 0 { (text_at(c, c.u32(p)), text_at(c, c.u32(p + 4))) } else { ("True", "False") }
+        v.push(vamptap.filter_field.Value { text: "1", label: names.0 })
+        v.push(vamptap.filter_field.Value { text: "0", label: names.1 })
+        return
+    }
+    let base = how & 0xFF
+    // The pointer of other kinds leads to a unit, a protocol or a function.
+    if p == 0 || !(is_integer(kind) || kind == ws.at_of.FT_UINT64) || kind == ws.at_of.FT_FRAMENUM || base == ws.at_of.BASE_CUSTOM || (how & 0x5000) != 0 { return }
+    let hex = base == ws.at_of.BASE_HEX || base == ws.at_of.BASE_HEX_DEC
+    let at = p
+    let wide = (how & WIDE) != 0
+    if (how & RANGES) != 0 {
+        while c.u32(at + ws.at_of.range_string_strptr) != 0 && v.len() < MANY {
+            let low = c.u64(at)
+            let high = c.u64(at + ws.at_of.range_string_value_max)
+            let label = text_at(c, c.u32(at + ws.at_of.range_string_strptr))
+            v.push(vamptap.filter_field.Value { text: if low == high { shown(low, hex) } else { "{${shown(low, hex)}..${shown(high, hex)}}" }, label })
+            at = at + ws.at_of.size_range_string
+        }
+        return
+    }
+    if (how & EXTENDED) != 0 { at = c.u32(p + (if wide { ws.at_of.val64_string_ext__vs_p } else { ws.at_of.value_string_ext__vs_p })) }
+    while v.len() < MANY {
+        let name = c.u32(at + (if wide { ws.at_of.val64_string_strptr } else { ws.at_of.value_string_strptr }))
+        if name == 0 { return }
+        v.push(vamptap.filter_field.Value { text: shown(if wide { c.u64(at) } else { c.u32(at).to_u64() }, hex), label: text_at(c, name) })
+        at = at + (if wide { ws.at_of.size_val64_string } else { ws.at_of.size_value_string })
+    }
+}
+
+priv fn shown(n: u64, hex: bool) -> str {
+    if !hex { return "$n" }
+    let o = std.bytes.Bytes.with_capacity(18)
+    o.push_str("0x")
+    let at: u32 = 60
+    while at > 0 && (n >> at) == 0 { at = at - 4 }
+    while true { o.push_byte(b"0123456789abcdef"[(n >> at) & 15]); if at == 0 { break }; at = at - 4 }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// How many packets
+// ---------------------------------------------------------------------------
+
+/// Makes a `packet_range_t` for the open file. `selected` are packets, `typed` is what stands in the field for a range.
+@overflow(wrap)
+pub fn new_range(mut c: rt.Cx, selected: [u32], typed: str) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let p = c.malloc(ws.at_of.size_packet_range_t)
+    fill_range(mut c, p, selected, typed)?
+    p
+}
+fn fill_range(mut c: rt.Cx, p: u32, selected: [u32], typed: str) needs { rt.World } fails { rt.Thrown } {
+    c.packet_range_init(p, CF)?
+    let list = give_text(mut c, range_text(selected))
+    c.packet_range_convert_selection_str(p, list)?
+    c.free(list)
+    let t = give_text(mut c, typed)
+    c.packet_range_convert_str(p, t)?
+    c.free(t)
+}
+pub fn drop_range(mut c: rt.Cx, p: u32) needs { rt.World } fails { rt.Thrown } { c.packet_range_cleanup(p)?; c.free(p) }
+
+/// `3,7-9`. The packets need not be in order.
+pub fn range_text(frames: [u32]) -> str {
+    let v = frames.to_vec()
+    v.sort()
+    let o = std.bytes.Bytes.with_capacity(v.len() * 7)
+    let i: u64 = 0
+    while i < v.len() {
+        let k = i
+        while k + 1 < v.len() && v[k + 1] <= v[k] + 1 { k = k + 1 }
+        if i > 0 { o.push_str(",") }
+        o.push_str("${v[i]}")
+        if v[k] > v[i] { o.push_str("-${v[k]}") }
+        i = k + 1
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+@overflow(wrap)
+fn answer_count(mut c: rt.Cx, out: Post, win: u32, selected: [u32], typed: str) needs { rt.World } fails { rt.Thrown } {
+    let n = vamptap.range.Counts.none()
+    n.typed = typed.clone()
+    if state_of(c) != ws.at_of.FILE_CLOSED {
+        let p = new_range(mut c, selected, typed)?
+        let all = count_of(c)
+        let shown = c.u32(p + ws.at_of.packet_range_t_displayed_cnt)
+        n.all = vamptap.range.Row {
+            captured: all, displayed: shown, captured_more: all, displayed_more: c.u32(p + ws.at_of.packet_range_t_displayed_plus_dependents_cnt)
+            captured_ignored: c.u32(p + ws.at_of.packet_range_t_ignored_cnt), displayed_ignored: c.u32(p + ws.at_of.packet_range_t_displayed_ignored_cnt)
+        }
+        // Without a selection C takes the current packet for one.
+        if !selected.is_empty() { n.selected = vamptap.range.Row {
+            captured: c.u32(p + ws.at_of.packet_range_t_selection_range_cnt), displayed: c.u32(p + ws.at_of.packet_range_t_displayed_selection_range_cnt)
+            captured_more: c.u32(p + ws.at_of.packet_range_t_selected_plus_depends_cnt), displayed_more: c.u32(p + ws.at_of.packet_range_t_displayed_selected_plus_depends_cnt)
+            captured_ignored: c.u32(p + ws.at_of.packet_range_t_ignored_selection_range_cnt), displayed_ignored: c.u32(p + ws.at_of.packet_range_t_displayed_ignored_selection_range_cnt)
+        } }
+        n.marked = vamptap.range.Row {
+            captured: c.u32(CF + ws.at_of.capture_file_marked_count), displayed: c.u32(p + ws.at_of.packet_range_t_displayed_marked_cnt)
+            captured_more: c.u32(p + ws.at_of.packet_range_t_marked_plus_depends_cnt), displayed_more: c.u32(p + ws.at_of.packet_range_t_displayed_marked_plus_depends_cnt)
+            captured_ignored: c.u32(p + ws.at_of.packet_range_t_ignored_marked_cnt), displayed_ignored: c.u32(p + ws.at_of.packet_range_t_displayed_ignored_marked_cnt)
+        }
+        n.first_to_last = vamptap.range.Row {
+            captured: c.u32(p + ws.at_of.packet_range_t_mark_range_cnt), displayed: c.u32(p + ws.at_of.packet_range_t_displayed_mark_range_cnt)
+            captured_more: c.u32(p + ws.at_of.packet_range_t_mark_range_plus_depends_cnt), displayed_more: c.u32(p + ws.at_of.packet_range_t_displayed_mark_range_plus_depends_cnt)
+            captured_ignored: c.u32(p + ws.at_of.packet_range_t_ignored_mark_range_cnt), displayed_ignored: c.u32(p + ws.at_of.packet_range_t_displayed_ignored_mark_range_cnt)
+        }
+        n.range = vamptap.range.Row {
+            captured: c.u32(p + ws.at_of.packet_range_t_user_range_cnt), displayed: c.u32(p + ws.at_of.packet_range_t_displayed_user_range_cnt)
+            captured_more: c.u32(p + ws.at_of.packet_range_t_user_range_plus_depends_cnt), displayed_more: c.u32(p + ws.at_of.packet_range_t_displayed_user_range_plus_depends_cnt)
+            captured_ignored: c.u32(p + ws.at_of.packet_range_t_ignored_user_range_cnt), displayed_ignored: c.u32(p + ws.at_of.packet_range_t_displayed_ignored_user_range_cnt)
+        }
+        drop_range(mut c, p)?
+    }
+    tell(mut c, out, .Counts { win, of: n })
+}

@@ -1,0 +1,120 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What the list shows of a packet: what the library said of it, or what v0.1's own code can say at once.
+
+namespace vamptap
+
+/// More lines than this are not kept (`gui.packet_list_cached_rows_max`).
+pub const KEEP_LINES: u64 = 10000u64
+
+/// All lines have to be made anew. The old ones stay on the screen until then.
+pub fn App.forget_lines(mut s: App) {
+    if s.kept.len() > 0u64 { s.stale = std.mem.replace(mut s.kept, Map.new<u32, vamptap.desk.Line>()) }
+    s.asked = (0u64, 0u64)
+}
+
+pub fn App.keep_lines(mut s: App, move lines: Vec<vamptap.desk.Line>) {
+    if s.kept.len() + lines.len() > KEEP_LINES { s.forget_lines() }
+    for x in move lines {
+        if x.frame == 0u32 { continue }
+        for k in x.inks { if k is .Exact { fg, bg } { s.keep_sign(Rule { fg: fg & 0xFFFFFFu32, bg: bg & 0xFFFFFFu32 }) } }
+        s.kept.insert(x.frame - 1u32, move x)
+    }
+}
+
+/// What the library said of packet `i`, even if it may have changed since.
+pub fn App.line_at_pick(s: App, i: u64) -> Option<view vamptap.desk.Line> from { s } {
+    let k = i.to_u32()
+    if s.kept.contains(k) { s.kept.get_view(k) } else { s.stale.get_view(k) }
+}
+
+/// Whether v0.1's code can show this packet.
+pub fn App.owns(s: App, i: u64) -> bool { if s.cap is .Some(c) { i < c.count } else { false } }
+
+/// The text of one cell. Empty when nobody knows it yet.
+pub fn App.cell(s: App, d: [u8], i: u64, col: Col) -> str {
+    if s.line_at_pick(i) is .Some(x) {
+        if col.own == OWN_TIME && s.refs.has(i) { return "*REF*" }
+        return if col.cell < x.cells.len() { x.cells[col.cell].clone() } else { "" }
+    }
+    if col.own == OWN_NUMBER { return "${i + 1u64}" }
+    let o = std.bytes.Bytes.with_capacity(160u64)
+    if s.cap is .Some(c) && i < c.count {
+        let p = c.pkt(i)
+        let b = bytes_of(d, p)
+        let link = c.ifaces[p.iface.to_u64()].link
+        match col.own {
+            OWN_TIME => {
+                if s.refs.has(i) { return "*REF*" }
+                put_signed(mut o, p.ts.to_i64() - c.pkt(s.refs.before(i) ?? 0u64).ts.to_i64(), 6u64)
+            }
+            OWN_SOURCE => { put_addr(mut o, b, p, link, false) }
+            OWN_TARGET => { put_addr(mut o, b, p, link, true) }
+            OWN_PROTO => { put_proto(mut o, b, p, link) }
+            OWN_LENGTH => { o.push_u64(p.len.to_u64()) }
+            OWN_INFO => { if s.ignored.has(i) { return "<Ignored>" }; put_info(mut o, d, c, i, p) }
+            _ => {}
+        }
+    }
+    done(move o)
+}
+
+/// The rules that colour a packet, the one that counts first.
+pub fn App.rules(s: App, d: [u8], i: u64) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    if s.line_at_pick(i) is .Some(x) {
+        for k in x.inks { if k is .Exact { fg, bg } { out.push(Rule { fg: fg & 0xFFFFFFu32, bg: bg & 0xFFFFFFu32 }) } }
+        return out
+    }
+    if s.cap is .Some(c) && i < c.count { let p = c.pkt(i); if own_rule(bytes_of(d, p), p) is .Some(r) { out.push(r) } }
+    out
+}
+
+/// Conversations that only the library knows are counted from here.
+pub const OTHER_CONV: u64 = 0x100000000u64
+
+/// The conversation packet `i` belongs to, 0 for none. Only to be compared with that of another packet.
+pub fn App.conv_at(s: App, i: u64) -> u64 {
+    if s.cap is .Some(c) && i < c.count {
+        let p = c.pkt(i)
+        if p.conv != NO_CONV { return p.conv.to_u64() * 2u64 + (if (p.dir & D_UDP) != 0u8 { 2u64 } else { 1u64 }) }
+    }
+    if s.line_at_pick(i) is .Some(x) && x.conv > 0u32 { OTHER_CONV + x.conv.to_u64() } else { 0u64 }
+}
+
+/// The rows on the screen: the first, and the one after the last.
+pub fn App.rows_seen(s: App) -> (u64, u64) {
+    let n = s.picks.len()
+    let first = min64((s.top / s.look.row_h.to_f64()).to_u64(), n)
+    (first, min64(first + (s.panes().list_h / s.look.row_h).to_u64() + 2u64, n))
+}
+
+/// Asks the library for the lines on the screen that it has not told yet, and for some around them.
+pub fn App.needs(mut s: App) {
+    if !s.desk || !s.lib { return }
+    let (a, b) = s.rows_seen()
+    let missing = false
+    for k in a..b { if !s.kept.contains(s.picks[k]) { missing = true; break } }
+    if missing {
+        let page = b - a
+        let lo = if a > page / 2u64 { a - page / 2u64 } else { 0u64 }
+        let hi = min64(b + page, s.picks.len())
+        while lo < a && s.kept.contains(s.picks[lo]) { lo += 1u64 }
+        while hi > b && s.kept.contains(s.picks[hi - 1u64]) { hi -= 1u64 }
+        if s.asked.0 != lo || s.asked.1 != hi {
+            s.asked = (lo, hi)
+            // The library counts by its own filter.
+            if s.own_live || !(s.sent is .None) { s.asks.push(.LinesOf { win: 0u32, frames: [s.picks[k] + 1u32 for k in lo..hi] }) } else { s.asks.push(.Lines { win: 0u32, first: lo.to_u32(), count: (hi - lo).to_u32() }) }
+        }
+    }
+    let frames: Vec<u32> = []
+    for i in s.pins { if !s.kept.contains(i) { frames.push(i + 1u32) } }
+    if frames.len() > 0u64 && !s.asked_pins { s.asked_pins = true; s.asks.push(.LinesOf { win: 0u32, frames }) }
+}
+
+/// What the library said of a packet is no longer so, but it is shown until there is something newer.
+pub fn App.stale_line(mut s: App, i: u32) {
+    if s.kept.remove(i) is .Some(x) { s.stale.insert(i, move x) }
+    s.asked = (0u64, 0u64)
+}

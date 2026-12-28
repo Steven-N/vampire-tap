@@ -1,0 +1,387 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Where everything of a table is: columns, rows, scroll bars, and what lies under the pointer.
+// `draw` and `hear` both ask here, so that what is seen is what is hit.
+
+namespace vamptap.table
+
+pub const HEAD_H: f32 = 26.0
+pub const ROW_H: f32 = 22.0
+/// Space at both sides of a cell's text.
+pub const PAD: f32 = 8.0
+/// One level of a tree, and the room for the mark that unfolds.
+pub const STEP: f32 = 16.0
+
+fn pt(v: u64) -> f32 { v.to_f64().to_f32() }
+fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+// ----------------------------------------------------------------------------
+// Rows
+// ----------------------------------------------------------------------------
+
+/// Sorted order, and which rows match what is looked for.
+fn Table.put_order(mut t: Table, s: vamptap.data.Sheet) {
+    let none: Vec<Sort> = []
+    t.order = if t.rows_change { order_of(s, none) } else { order_of(s, t.sort) }
+    t.put_marks(s)
+}
+
+fn Table.put_marks(mut t: Table, s: vamptap.data.Sheet) {
+    t.marks = []
+    t.found = s.len()
+    let finds = t.find.len() > 0u64
+    let limits = t.limit is .Some(l) && l.text.trim().len() > 0u64
+    if !finds && !limits { return }
+    if finds {
+        if t.hay.ends.len() != s.len() || s.len() == 0u64 { t.hay = Hay.of(s, t.searched(s)) }
+        t.marks = t.hay.look(t.find)
+    } else { t.marks = Vec.filled(s.len(), 0u8) }
+    if t.limit is .Some(l) { l.cut(s, mut t.marks, !finds) }
+    let n: u64 = 0u64
+    for m in t.marks { if m & HIT != 0u8 { n += 1u64 } }
+    t.found = n
+    spread(s, mut t.marks)
+}
+
+fn Table.searched(t: Table, s: vamptap.data.Sheet) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in 0u64..s.columns.len() { if t.find_in.len() == 0u64 || t.find_in.contains(s.columns[c].id) { out.push(c.to_u32()) } }
+    out
+}
+
+/// Whether the rows below a row are shown.
+pub fn Table.is_open(t: Table, s: vamptap.data.Sheet, row: u64) -> bool {
+    let key = s.keys[row]
+    // What was found has to be seen, unless it was folded while looking.
+    if row < t.marks.len() && t.marks[row] & ABOVE_HIT != 0u8 { return !t.shut.contains(key) }
+    (s.deep(row) < (t.open_now ?? 255u8).to_u64()) != t.turned.contains(key)
+}
+
+/// The rows to see from the top, the sums, and where the current row now is.
+fn Table.put_rows(mut t: Table, s: vamptap.data.Sheet) {
+    let seen = if t.tree { unfolded(s, t.order, t.marks, |r| t.is_open(s, r)) } else if t.marks.len() == 0u64 { t.order.clone() } else { unfolded(s, t.order, t.marks, |_| true) }
+    t.seen = move seen
+    t.put_at(s)
+    t.put_chosen(s)
+    t.bound()
+}
+
+/// Finds the current row among those on show.
+fn Table.put_at(mut t: Table, s: vamptap.data.Sheet) {
+    t.at = .None
+    if t.current is .Some(key) { for k in 0u64..t.seen.len() { if s.keys[t.seen[k].to_u64()] == key { t.at = .Some(k); break } } }
+}
+
+/// Counts what is selected, and adds up.
+fn Table.put_chosen(mut t: Table, s: vamptap.data.Sheet) {
+    let picked: Vec<u32> = []
+    if t.picked.len() > 0u64 { for r in 0u64..s.len() { if t.picked.contains(s.keys[r]) { picked.push(r.to_u32()) } } }
+    t.chosen = picked.len()
+    if t.totals.len() == 0u64 { return }
+    let all: Vec<u32> = []
+    if t.chosen < 2u64 { for r in t.order { if t.marks.len() == 0u64 || t.marks[r.to_u64()] & HIT != 0u8 { all.push(r) } } }
+    for c in 0u64..s.columns.len() { if t.totals.contains(s.columns[c].id) { t.sums[c] = sum_of(s, c, if t.chosen < 2u64 { all } else { picked }) } }
+}
+
+fn Table.open_above(mut t: Table, s: vamptap.data.Sheet, key: u64) {
+    let up = parents_of(s)
+    let row: u64 = s.len()
+    for r in 0u64..s.len() { if s.keys[r] == key { row = r; break } }
+    if row == s.len() { return }
+    while up[row] != NO_ROW {
+        row = up[row].to_u64()
+        if !t.is_open(s, row) { t.fold_row(s, row, true) }
+    }
+}
+
+fn Table.fold_row(mut t: Table, s: vamptap.data.Sheet, row: u64, open: bool) {
+    if t.is_open(s, row) == open { return }
+    let key = s.keys[row]
+    if row < t.marks.len() && t.marks[row] & ABOVE_HIT != 0u8 { flip(mut t.shut, key); return }
+    flip(mut t.turned, key)
+}
+
+/// Puts a key into a set, or takes it out if it is there.
+fn flip(mut s: std.Set<u64>, key: u64) { if s.contains(key) { let _ = s.remove(key) } else { let _ = s.insert(key) } }
+
+// ----------------------------------------------------------------------------
+// Columns
+// ----------------------------------------------------------------------------
+
+/// Makes places for columns that have none yet, each after its neighbour in the sheet.
+fn Table.add_places(mut t: Table, s: vamptap.data.Sheet) {
+    let after: Option<u64> = .None
+    for c in s.columns {
+        let have: Option<u64> = .None
+        for k in 0u64..t.places.len() { if t.places[k].id == c.id { have = .Some(k); break } }
+        if have is .None {
+            let to = if after is .Some(a) { a + 1u64 } else { 0u64 }
+            try t.places.insert(to, Place { id: c.id.clone(), w: if c.width == 120.0 { 0.0 } else { c.width }, shown: c.shown })
+            have = .Some(to)
+        }
+        after = have
+    }
+}
+
+/// The column that takes the space left over.
+fn Table.wide_one(t: Table, s: vamptap.data.Sheet) -> Option<u64> {
+    if t.wide.len() > 0u64 { return s.column(t.wide) }
+    if t.tree { return if s.columns.len() > 0u64 { .Some(0u64) } else { .None } }
+    if !t.rows_change { return .None }
+    let last: Option<u64> = .None
+    for k in 0u64..s.columns.len() { let c = s.columns[k]; if c.unit is .Text && !(c.cell is .Switch) && !(c.cell is .Colour) { last = .Some(k) } }
+    last
+}
+
+fn Table.put_slots(mut t: Table, s: vamptap.data.Sheet) {
+    t.slots = []
+    let x: f32 = 0.0
+    let wide = t.wide_one(s)
+    let grows: Option<u64> = .None
+    for p in t.places {
+        if !p.shown { continue }
+        if s.column(p.id) is .Some(c) {
+            let w = if p.w > 0.0 { p.w } else { t.widest[c] }
+            // A width set by hand stays.
+            if wide is .Some(g) && g == c && p.w == 0.0 { grows = .Some(t.slots.len()) }
+            t.slots.push(Slot { column: c.to_u32(), x, w })
+            x += w
+        }
+    }
+    t.stretch = grows
+    t.natural = x
+    t.set_slots_again()
+}
+
+/// Gives the space left over to its column.
+fn Table.set_slots_again(mut t: Table) {
+    let .Some(g) = t.stretch else { return }
+    if g >= t.slots.len() { return }
+    let own = t.widest[t.slots[g].column.to_u64()]
+    let w = fmax(own, own + (t.w - EDGE - t.natural))
+    t.slots[g].w = w
+    let x = t.slots[g].x + w
+    for k in (g + 1u64)..t.slots.len() { t.slots[k].x = x; x += t.slots[k].w }
+}
+
+/// How wide all columns are together.
+pub fn Table.across(t: Table) -> f32 { if t.slots.len() == 0u64 { 0.0 } else { let z = t.slots[t.slots.len() - 1u64]; z.x + z.w } }
+
+pub fn Table.slot_of(t: Table, s: vamptap.data.Sheet, column: str) -> Option<u64> {
+    for k in 0u64..t.slots.len() { if s.columns[t.slots[k].column.to_u64()].id == column { return .Some(k) } }
+    .None
+}
+
+/// The first shown column of a tree has the marks that unfold.
+pub fn Table.tree_slot(t: Table) -> u64 {
+    if t.tree { for k in 0u64..t.slots.len() { if t.slots[k].column == 0u32 { return k } } }
+    t.slots.len()
+}
+
+// ----------------------------------------------------------------------------
+// Scrolling
+// ----------------------------------------------------------------------------
+
+pub fn Table.foot_h(t: Table) -> f32 { if t.totals.len() > 0u64 { FOOT_H } else { 0.0 } }
+
+/// The height of the part with rows.
+pub fn Table.body_h(t: Table) -> f32 { fmax(t.h - HEAD_H - t.foot_h(), 0.0) }
+
+fn Table.most_top(t: Table) -> f64 {
+    // Room below the last row for the bar at the bottom.
+    let all = t.seen.len().to_f64() * ROW_H.to_f64() + (if t.most_left() > 0.0 { 10.0 } else { 0.0 }) - t.body_h().to_f64()
+    if all > 0.0 { all } else { 0.0 }
+}
+
+fn Table.most_left(t: Table) -> f32 { let over = t.across() + EDGE - t.w; if t.slots.len() > 0u64 && over > EDGE { over } else { 0.0 } }
+
+fn Table.bound(mut t: Table) {
+    let most = t.most_top()
+    if t.top > most { t.top = most }
+    if t.top < 0.0 { t.top = 0.0 }
+    let far = t.most_left()
+    if t.left > far { t.left = far }
+    if t.left < 0.0 { t.left = 0.0 }
+}
+
+/// Brings the current row into view.
+fn Table.reveal(mut t: Table) {
+    if t.at is .Some(k) {
+        let y = k.to_f64() * ROW_H.to_f64()
+        let view = t.body_h().to_f64()
+        if y < t.top { t.top = y } else if y + ROW_H.to_f64() > t.top + view { t.top = y + ROW_H.to_f64() - view }
+        t.bound()
+    }
+}
+
+fn Table.reveal_slot(mut t: Table, slot: u64) {
+    if slot >= t.slots.len() { return }
+    let c = t.slots[slot]
+    if c.x < t.left { t.left = c.x } else if c.x + c.w > t.left + t.w - EDGE { t.left = fmin(c.x, c.x + c.w - t.w + EDGE) }
+    t.bound()
+}
+
+/// A scroll bar: where it starts and how long it is.
+pub fn Table.bar_down(t: Table) -> Option<(f32, f32)> {
+    let most = t.most_top()
+    if most <= 0.0 { return .None }
+    let view = t.body_h()
+    let h = fmax((view.to_f64() / (most + view.to_f64())).to_f32() * view, 24.0)
+    .Some((HEAD_H + 2.0 + (t.top / most).to_f32() * (view - h - 4.0), h))
+}
+
+pub fn Table.bar_along(t: Table) -> Option<(f32, f32)> {
+    let most = t.most_left()
+    if most <= 0.0 { return .None }
+    let view = t.w - EDGE
+    let w = fmax(view / (most + view) * view, 24.0)
+    .Some((2.0 + t.left / most * (view - w - 4.0), w))
+}
+
+// ----------------------------------------------------------------------------
+// What is under the pointer
+// ----------------------------------------------------------------------------
+
+pub fn Table.spot(t: Table, x: f32, y: f32) -> Spot {
+    if x < 0.0 || y < 0.0 || x >= t.w || y >= t.h { return .None }
+    let along = x + t.left
+    if y < HEAD_H {
+        // A line between two columns belongs to the left one.
+        for back in 0u64..t.slots.len() {
+            let k = t.slots.len() - 1u64 - back
+            let end = t.slots[k].x + t.slots[k].w
+            if along >= end - 4.0 && along <= end + 4.0 { return .Edge { slot: k.to_u32() } }
+        }
+        return .Head { slot: t.slot_at(along) }
+    }
+    if y >= HEAD_H + t.body_h() { return .Foot }
+    if x >= t.w - EDGE && t.bar_down() is .Some(_) { return .Down }
+    if y >= HEAD_H + t.body_h() - 10.0 && t.bar_along() is .Some(_) { return .Along }
+    let k = ((t.top + (y - HEAD_H).to_f64()) / ROW_H.to_f64()).to_u64()
+    if k >= t.seen.len() { return .None }
+    .Row { at: k.to_u32(), slot: t.slot_at(along) }
+}
+
+fn Table.slot_at(t: Table, along: f32) -> u32 {
+    for k in 0u64..t.slots.len() { if along >= t.slots[k].x && along < t.slots[k].x + t.slots[k].w { return k.to_u32() } }
+    NO_SLOT
+}
+
+/// Whether `x` is on the mark that unfolds a row.
+fn Table.on_fold(t: Table, s: vamptap.data.Sheet, row: u64, slot: u32, x: f32) -> bool {
+    if !t.tree || slot.to_u64() != t.tree_slot() || !s.has_more(row) { return false }
+    let from = t.slots[slot.to_u64()].x + PAD - 4.0 + pt(s.deep(row)) * STEP
+    x + t.left >= from && x + t.left < from + 20.0
+}
+
+/// Where a cell is in the block: x, y, width.
+pub fn Table.cell_box(t: Table, s: vamptap.data.Sheet, key: u64, column: str) -> Option<(f32, f32, f32)> {
+    let .Some(slot) = t.slot_of(s, column) else { return .None }
+    // Mostly it is the current row, and then nothing has to be looked for.
+    if t.at is .Some(k) && k < t.seen.len() && s.keys[t.seen[k].to_u64()] == key { return .Some((t.slots[slot].x - t.left, HEAD_H + (k.to_f64() * ROW_H.to_f64() - t.top).to_f32(), t.slots[slot].w)) }
+    for k in 0u64..t.seen.len() {
+        if s.keys[t.seen[k].to_u64()] == key {
+            return .Some((t.slots[slot].x - t.left, HEAD_H + (k.to_f64() * ROW_H.to_f64() - t.top).to_f32(), t.slots[slot].w))
+        }
+    }
+    .None
+}
+
+/// The place between two rows nearest to `y`, not below rows that are fixed.
+fn Table.gap_at(t: Table, s: vamptap.data.Sheet, y: f32) -> u32 {
+    let k = ((t.top + (y - HEAD_H).to_f64()) / ROW_H.to_f64() + 0.5).to_i64()
+    let most = free_rows(s).to_i64()
+    (if k < 0 { 0 } else if k > most { most } else { k }).to_u64().to_u32()
+}
+
+/// How many rows can be moved: those that are fixed come after them.
+fn free_rows(s: vamptap.data.Sheet) -> u64 {
+    for r in 0u64..s.fixed.len() { if s.fixed[r] { return r } }
+    s.len()
+}
+
+// ----------------------------------------------------------------------------
+// How wide content is
+// ----------------------------------------------------------------------------
+
+/// The width of a text in the system font at 12 points with digits of one width, near enough to make room for it.
+/// `fill` has no window to measure with; a test compares it with the real font.
+pub fn width_of(text: [u8]) -> f32 {
+    let w: f32 = 0.0
+    for b in text {
+        if b >= 32u8 && b < 127u8 { w += WIDE[b.to_u64() - 32u64] } else if b >= 192u8 { w += 8.0 }
+    }
+    w
+}
+
+priv const WIDE: [f32; 95] = [
+    3.4, 3.9, 5.4, 7.6, 7.6, 11.1, 8.6, 3.2, 4.5, 4.5, 5.3, 7.6, 3.4, 5.6, 3.4, 3.8
+    7.6, 7.6, 7.6, 7.6, 7.6, 7.6, 7.6, 7.6, 7.6, 7.6, 3.4, 3.4, 7.6, 7.6, 7.6, 6.3
+    11.0, 8.2, 8.0, 8.7, 8.8, 7.3, 7.0, 9.0, 9.0, 3.2, 6.6, 8.0, 6.9, 10.6, 9.0, 9.3
+    7.7, 9.3, 7.9, 7.8, 7.7, 9.0, 8.2, 11.8, 8.3, 8.0, 8.1, 4.5, 3.8, 4.5, 7.6, 6.8
+    6.4, 6.7, 7.4, 6.8, 7.4, 6.9, 4.4, 7.4, 7.1, 2.9, 2.9, 6.6, 2.9, 10.5, 7.1, 7.2
+    7.4, 7.4, 4.6, 6.3, 4.4, 7.1, 6.7, 9.4, 6.5, 6.8, 6.6, 4.5, 3.4, 4.5, 7.6
+]
+
+/// How wide each column has to be for what is in it and for its name.
+fn widths_of(s: vamptap.data.Sheet) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let tree = s.is_tree()
+    for c in 0u64..s.columns.len() {
+        let col = s.columns[c]
+        // The name, and room for the sign of a sorted column.
+        let w = width_of(std.bytes.of_str(col.title)) * 0.96 + 14.0
+        let cells = s.cells[c]
+        let o = std.bytes.Bytes.with_capacity(64u64)
+        if cells.ends.len() == 0u64 {
+            // Numbers: the longest are at the two ends.
+            let lo: f64 = 0.0
+            let hi: f64 = 0.0
+            for n in cells.num { if n < lo { lo = n }; if n > hi { hi = n } }
+            for n in [lo, hi] { o.clear(); col.unit.put(mut o, n, false); w = fmax(w, width_of(o.view_of())) }
+            // `9,999 bytes` is wider than `99 MB`.
+            if (col.unit is .Bytes || col.unit is .BitsPerSecond) && hi >= 10000.0 { o.clear(); col.unit.put(mut o, 9999.0, false); w = fmax(w, width_of(o.view_of())) }
+        } else {
+            let longest: u64 = 0u64
+            let from: u32 = 0u32
+            for e in cells.ends { let n = (e - from).to_u64(); if n > longest { longest = n }; from = e }
+            from = 0u32
+            let left: u64 = 2000u64
+            for r in 0u64..cells.ends.len() {
+                let e = cells.ends[r]
+                let deep = if tree && c == 0u64 { pt(s.deep(r)) * STEP } else { 0.0 }
+                if left > 0u64 && ((e - from).to_u64() * 3u64 >= longest * 2u64 || deep > 0.0) { left -= 1u64; w = fmax(w, width_of(cells.text.view_of()[from.to_u64()..e.to_u64()]) + deep) }
+                from = e
+            }
+        }
+        if tree && c == 0u64 { w += STEP + 4.0 }
+        match col.cell {
+            .Switch => { w = fmax(w, 20.0) }
+            .Choice { .. } | .File { .. } | .Folder => { w += 18.0 }
+            .Colour => { w = fmax(w, 60.0) + 30.0 }
+            _ => {}
+        }
+        let most: f32 = if col.cell is .Note { 460.0 } else { 360.0 }
+        out.push((fmin(fmax(w, 26.0), most) + 2.0 * PAD).ceil())
+    }
+    out
+}
+
+fn reach_of(s: vamptap.data.Sheet, p: Span) -> (f64, f64) {
+    let .Some(a) = s.column(p.start) else { return (0.0, 0.0) }
+    let .Some(b) = s.column(p.length) else { return (0.0, 0.0) }
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    let any = false
+    for r in 0u64..s.len() {
+        let from = s.num(r, a)
+        let long = s.num(r, b)
+        if std.f64.is_nan(from) || std.f64.is_nan(long) { continue }
+        if !any || from < lo { lo = from }
+        if !any || from + long > hi { hi = from + long }
+        any = true
+    }
+    (lo, hi)
+}

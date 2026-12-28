@@ -1,0 +1,579 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Menus: ticks, dots, colours, shortcuts, menus in menus, keys, type to find, and room at the edges of the window.
+// This block knows nothing of commands. `menus.blood` makes entries from commands.blood; make your own for anything else.
+//
+//   in your state    menu: vamptap.menu.State = State.new()
+//   to open          s.menu.open_at(x, y)              a context menu, at the pointer
+//                    s.menu.open_under(rect)           under a button (or over it, if there is no room under it)
+//   in your draw     as the LAST thing in the outermost `stack` of the window, so that it lies over everything:
+//                    v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () {
+//                        vamptap.menu.draw(mut v, "menu", entries, s.menu, look)
+//                    })
+//   in your hear     .Menu { act } => if s.menu.hear(entries, act) is .Some(what) { … }     `what` is Entry.what
+//
+// The entries must be the same in `draw` and in `hear`. The menu takes the keys while it is open: it needs no focus, and
+// what had the keyboard before has it again afterwards. x and y are those of the window.
+
+namespace vamptap.menu
+
+pub enum Kind { Entry, Line, Heading }
+/// What stands before the words: nothing, or room for a tick or a dot that is there or not.
+pub enum Mark { None, Tick, Dot }
+
+pub struct Entry {
+    words: str = ""
+    kind: Kind = .Entry
+    /// What `hear` gives back when it is chosen. Yours to number.
+    what: u32 = 0u32
+    /// The shortcut, only to be shown.
+    key: str = ""
+    mark: Mark = .None
+    on: bool = false
+    enabled: bool = true
+    /// A colour before the words.
+    colour: Option<ui.Color> = .None
+    /// It takes something away for good.
+    danger: bool = false
+    /// Not empty: a menu in the menu.
+    under: Vec<Entry> = []
+}
+
+pub fn entry(words: str, what: u32) -> Entry { Entry { words: words.clone(), what } }
+pub fn line() -> Entry { Entry { kind: .Line, enabled: false } }
+/// Small dimmed words over a group.
+pub fn heading(words: str) -> Entry { Entry { words: words.clone(), kind: .Heading, enabled: false } }
+pub fn inside(words: str, move under: Vec<Entry>) -> Entry { Entry { words: words.clone(), under: move under } }
+
+/// One open menu: the first is level 0, a menu in it is level 1.
+@derive(Copy)
+pub struct Level {
+    /// The entry under the pointer or the keys.
+    marked: Option<u32>
+    /// Points scrolled, for a menu that is higher than the window.
+    top: f32
+}
+
+pub struct State {
+    /// Where it opens: the button's place, or a point.
+    at: ui.Rect
+    levels: Vec<Level>
+    /// Letters typed to find an entry.
+    typed: str
+    /// Where the pointer was last, to let it cross other entries on its way into the menu beside.
+    was_x: f32
+    was_y: f32
+}
+
+pub enum Act {
+    /// The pointer is over an entry, or over a menu but no entry.
+    Over { level: u32, row: Option<u32>, x: f32, y: f32 }
+    /// The button was let go over an entry.
+    Take { level: u32, row: u32 }
+    Up
+    Down
+    First
+    Last
+    /// Into the menu beside, and back out of it.
+    Into
+    Back
+    Choose
+    Type { ch: u32 }
+    Scroll { level: u32, by: f32, most: f32 }
+    Close
+}
+
+pub fn State.new() -> State {
+    State { at: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, levels: [], typed: "", was_x: 0.0, was_y: 0.0 }
+}
+
+pub fn State.is_open(s: State) -> bool { s.levels.len() > 0u64 }
+pub fn State.open_at(mut s: State, x: f32, y: f32) { s.open_under(ui.Rect { x, y, w: 0.0, h: 0.0 }) }
+
+pub fn State.open_under(mut s: State, at: ui.Rect) {
+    s.at = at
+    s.levels = [Level { marked: .None, top: 0.0 }]
+    s.typed = ""
+    s.was_x = at.x
+    s.was_y = at.y
+}
+
+pub fn State.close(mut s: State) { s.levels = []; s.typed = "" }
+
+// ============================================================================
+// What happens
+// ============================================================================
+
+/// The entries of an open menu.
+priv fn entries_of(all: [Entry], levels: [Level], level: u64) -> [Entry] {
+    let at = all
+    for i in 0u64..level {
+        match levels[i].marked {
+            .Some(k) if k.to_u64() < at.len() => { at = at[k.to_u64()].under.view_of() }
+            _ => { return at[0u64..0u64] }
+        }
+    }
+    at
+}
+
+priv fn can(e: Entry) -> bool { e.enabled && e.kind is .Entry }
+
+/// Something was done. Gives back the number of the entry that was chosen; the menu is closed then.
+pub fn State.hear(mut s: State, all: [Entry], act: Act) -> Option<u32> {
+    if s.levels.len() == 0u64 { return .None }
+    let last = s.levels.len() - 1u64
+    match act {
+        .Over { level, row, x, y } => {
+            let deep = level.to_u64()
+            if deep > last { return .None }
+            s.typed = ""
+            if s.levels[deep].marked != row {
+                s.levels.truncate(deep + 1u64)
+                s.levels[deep].marked = row
+                s.open_beside(all, deep, false)
+            } else {
+                // Back on the entry whose menu is open: what was open inside that one closes.
+                if last > deep + 1u64 { s.levels.truncate(deep + 2u64) }
+                if last > deep { s.levels[deep + 1u64].marked = .None }
+            }
+            s.was_x = x
+            s.was_y = y
+        }
+        .Take { level, row } => {
+            if level.to_u64() > last { return .None }
+            s.levels[level.to_u64()].marked = .Some(row)
+            return s.choose(all, level.to_u64())
+        }
+        .Up => s.step(all, false)
+        .Down => s.step(all, true)
+        .First => { s.levels[last].marked = .None; s.step(all, true) }
+        .Last => { s.levels[last].marked = .None; s.step(all, false) }
+        .Into => { s.typed = ""; s.open_beside(all, last, true) }
+        .Back => { if last > 0u64 { s.levels.truncate(last); s.typed = "" } }
+        .Choose => {
+            // A menu that the pointer has opened but not entered is not where the keys are.
+            return s.choose(all, if s.levels[last].marked is .None && last > 0u64 { last - 1u64 } else { last })
+        }
+        .Type { ch } => s.find(all, ch)
+        .Scroll { level, by, most } => {
+            if level.to_u64() > last { return .None }
+            s.levels.truncate(level.to_u64() + 1u64)
+            s.levels[level.to_u64()] = Level { marked: .None, top: vamptap.fclamp(s.levels[level.to_u64()].top + by, 0.0, most) }
+        }
+        .Close => s.close()
+    }
+    .None
+}
+
+/// Opens the menu beside the marked entry, if it has one.
+priv fn State.open_beside(mut s: State, all: [Entry], deep: u64, first: bool) {
+    let .Some(k) = s.levels[deep].marked else { return }
+    let list = entries_of(all, s.levels.view_of(), deep)
+    let has = k.to_u64() < list.len() && can(list[k.to_u64()]) && list[k.to_u64()].under.len() > 0u64
+    if !has { return }
+    s.levels.push(Level { marked: .None, top: 0.0 })
+    if first { s.step(all, true) }
+}
+
+priv fn State.choose(mut s: State, all: [Entry], deep: u64) -> Option<u32> {
+    let .Some(k) = s.levels[deep].marked else { return .None }
+    let list = entries_of(all, s.levels.view_of(), deep)
+    if k.to_u64() >= list.len() || !can(list[k.to_u64()]) { return .None }
+    let what = list[k.to_u64()].what
+    if list[k.to_u64()].under.len() > 0u64 {
+        s.levels.truncate(deep + 1u64)
+        s.open_beside(all, deep, true)
+        return .None
+    }
+    s.close()
+    .Some(what)
+}
+
+/// To the next entry that can be used, round the ends.
+priv fn State.step(mut s: State, all: [Entry], down: bool) {
+    let deep = s.levels.len() - 1u64
+    s.typed = ""
+    let found: Option<u32> = .None
+    {
+        let list = entries_of(all, s.levels.view_of(), deep)
+        let n = list.len()
+        let at: u64 = match s.levels[deep].marked { .Some(k) => k.to_u64(), .None => if down { n } else { 0u64 } }
+        for _ in 0u64..n {
+            at = if down { if at + 1u64 >= n { 0u64 } else { at + 1u64 } } else { if at == 0u64 { n - 1u64 } else { at - 1u64 } }
+            if can(list[at]) { found = .Some(at.to_u32()); break }
+        }
+    }
+    if found is .Some(_) { s.levels[deep].marked = found }
+}
+
+/// Goes to the entry that begins with the letters typed, or has a word that does. When none has, the last letter begins anew.
+priv fn State.find(mut s: State, all: [Entry], ch: u32) {
+    let deep = s.levels.len() - 1u64
+    let letter = std.text.from_scalar(lower(ch))
+    let marked = s.levels[deep].marked
+    let found: Option<u32> = .None
+    let now = ""
+    {
+        let list = entries_of(all, s.levels.view_of(), deep)
+        for again in [false, true] {
+            if again && s.typed.len() == 0u64 { break }
+            let want = if again { letter.clone() } else { "${s.typed}$letter" }
+            // With more letters the entry found may stay; with a new one the search goes on after it.
+            let from: u64 = match marked { .Some(k) => if want.len() > letter.len() { k.to_u64() } else { k.to_u64() + 1u64 }, .None => 0u64 }
+            for anywhere in [false, true] {
+                for i in 0u64..list.len() {
+                    let k = (from + i) % list.len()
+                    if found is .None && can(list[k]) && begins(list[k].words, want, anywhere) { found = .Some(k.to_u32()); now = want.clone() }
+                }
+            }
+            if found is .Some(_) { break }
+        }
+    }
+    s.typed = now
+    if found is .Some(_) { s.levels[deep].marked = found }
+}
+
+priv fn lower(c: u32) -> u32 { if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c } }
+
+/// Do the words begin with these letters? With `anywhere`, one of the words may. Signs before the first letter do not count.
+pub fn begins(words: str, letters: str, anywhere: bool) -> bool {
+    let start = true
+    let i = if words.starts_with("…") { 3u64 } else { 0u64 }
+    while i < words.len() {
+        let c = words.byte(i)
+        let letter = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c >= 128u8
+        if letter && start {
+            let same = i + letters.len() <= words.len()
+            if same { for k in 0u64..letters.len() { if lower(words.byte(i + k).to_u32()) != letters.byte(k).to_u32() { same = false } } }
+            if same { return true }
+            if !anywhere { return false }
+        }
+        start = !letter && c != 39u8
+        i += 1u64
+    }
+    false
+}
+
+// ============================================================================
+// Where everything is
+// ============================================================================
+
+pub const ROW: f32 = 24.0
+priv const LINE: f32 = 11.0
+priv const TITLE: f32 = 24.0
+/// Round the entries.
+priv const PAD: f32 = 5.0
+/// From the edge of the window.
+priv const EDGE: f32 = 6.0
+priv const WIDEST: f32 = 480.0
+priv const SIDE: f32 = 10.0
+
+/// The place of one open menu.
+@derive(Copy)
+pub struct Panel {
+    at: ui.Rect
+    /// Its height if the window had room for all of it.
+    all: f32
+    top: f32
+    /// Where the words begin.
+    left: f32
+    /// Room for the shortcuts, at the right.
+    keys: f32
+}
+
+priv fn less(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn high(e: Entry) -> f32 { match e.kind { .Entry => ROW, .Line => LINE, .Heading => TITLE } }
+
+/// The place of every open menu. `wide` measures words, or a shortcut.
+/// No menu is cut to less than this to stand beside another.
+priv const NARROW: f32 = 260.0
+
+pub fn panels(all: [Entry], s: State, w: f32, h: f32, wide: |str, bool| -> f32) -> Vec<Panel> {
+    let out: Vec<Panel> = []
+    for level in 0u64..s.levels.len() {
+        let list = entries_of(all, s.levels.view_of(), level)
+        if list.len() == 0u64 { break }
+        let words: f32 = 0.0
+        let keys: f32 = 0.0
+        let tall: f32 = PAD * 2.0
+        let marks = false
+        let colours = false
+        let more = false
+        for e in list {
+            let has = wide(e.words, false)
+            if has > words { words = has }
+            if e.key.len() > 0u64 { let k = wide(e.key, true); if k > keys { keys = k } }
+            tall += high(e)
+            if !(e.mark is .None) { marks = true }
+            if e.colour is .Some(_) { colours = true }
+            if e.under.len() > 0u64 { more = true }
+        }
+        let left = SIDE + if marks { 17.0 } else { 0.0 } + if colours { 21.0 } else { 0.0 }
+        let right = if keys > 0.0 { keys + 28.0 } else if more { 26.0 } else { 6.0 }
+        let pw = less(vamptap.fmax(words + left + right + SIDE + PAD * 2.0, 140.0), less(WIDEST, w - EDGE * 2.0))
+        let ph = less(tall, h - EDGE * 2.0)
+        let x = s.at.x
+        let y = s.at.bottom()
+        if level == 0u64 {
+            let button = s.at.w > 0.0 || s.at.h > 0.0
+            let gap: f32 = if button { 4.0 } else { 0.0 }
+            if x + pw > w - EDGE { x = if button { s.at.right() - pw } else { x - pw } }
+            y += gap
+            if y + ph > h - EDGE {
+                let over = s.at.y - ph - gap
+                y = if over >= EDGE { over } else { h - EDGE - ph }
+            }
+        } else {
+            let p = out[level - 1u64]
+            let row = place(entries_of(all, s.levels.view_of(), level - 1u64), p, s.levels[level - 1u64].marked ?? 0u32)
+            x = p.at.right() - 4.0
+            let after = w - EDGE - x
+            let before = p.at.x + 4.0 - EDGE
+            // Too wide for both sides: long words are cut, so that the menu it comes from stays in sight.
+            if pw > after && pw > before { pw = vamptap.fmax(vamptap.fmax(after, before), less(pw, NARROW)) }
+            if pw > after { x = p.at.x - pw + 4.0 }
+            y = p.at.y + row.y - PAD
+        }
+        x = vamptap.fclamp(x, EDGE, w - EDGE - pw)
+        y = vamptap.fclamp(y, EDGE, h - EDGE - ph)
+        // The marked entry is in sight, also when the keys have gone past the edge.
+        let top = vamptap.fclamp(s.levels[level].top, 0.0, tall - ph)
+        if tall > ph && s.levels[level].marked is .Some(k) {
+            let r = place(list, Panel { at: ui.Rect { x, y, w: pw, h: ph }, all: tall, top: 0.0, left, keys }, k)
+            if r.y < top + ARROW { top = r.y - ARROW }
+            if r.y + r.h > top + ph - ARROW { top = r.y + r.h - ph + ARROW }
+            top = vamptap.fclamp(top, 0.0, tall - ph)
+        }
+        out.push(Panel { at: ui.Rect { x, y, w: pw, h: ph }, all: tall, top, left, keys })
+    }
+    out
+}
+
+/// At the top and the bottom of a menu that is higher than the window: a sign that there is more.
+priv const ARROW: f32 = 18.0
+
+/// The place of an entry in its menu, from the menu's corner.
+priv fn place(list: [Entry], p: Panel, row: u32) -> ui.Rect {
+    let y = PAD - p.top
+    for i in 0u64..row.to_u64() { if i < list.len() { y += high(list[i]) } }
+    ui.Rect { x: PAD, y, w: p.at.w - PAD * 2.0, h: if row.to_u64() < list.len() { high(list[row.to_u64()]) } else { ROW } }
+}
+
+/// Is an entry in sight, and not under the sign for more?
+priv fn seen(p: Panel, r: ui.Rect) -> bool {
+    let from: f32 = if p.top > 0.5 { ARROW } else { 0.0 }
+    let to = p.at.h - if p.top + p.at.h < p.all - 0.5 { ARROW } else { 0.0 }
+    r.y >= from - 0.5 && r.y + r.h <= to + 0.5
+}
+
+/// The menu and the entry at a point. The one opened last lies on top.
+pub fn hit(all: [Entry], s: State, places: [Panel], x: f32, y: f32) -> Option<(u32, Option<u32>)> {
+    for back in 0u64..places.len() {
+        let level = places.len() - 1u64 - back
+        let p = places[level]
+        if !p.at.contains(x, y) { continue }
+        let list = entries_of(all, s.levels.view_of(), level)
+        for i in 0u64..list.len() {
+            let r = place(list, p, i.to_u32())
+            if y - p.at.y >= r.y && y - p.at.y < r.y + r.h {
+                return .Some((level.to_u32(), if list[i].kind is .Entry && seen(p, r) { .Some(i.to_u32()) } else { .None }))
+            }
+        }
+        return .Some((level.to_u32(), .None))
+    }
+    .None
+}
+
+/// Is the pointer on its way into the menu beside? Then what it crosses does not open. It is, while it stays between the
+/// lines from where it was to the two near corners of that menu.
+pub fn on_the_way(s: State, places: [Panel], x: f32, y: f32) -> bool {
+    let n = places.len()
+    if n < 2u64 { return false }
+    let p = places[n - 1u64].at
+    let near = if p.x > places[n - 2u64].at.x { p.x } else { p.right() }
+    let far = (near - s.was_x).abs()
+    let left = (near - x).abs()
+    if left >= far || far < 1.0 { return false }
+    let share = (far - left) / far
+    y > s.was_y + (p.y - s.was_y) * share - 3.0 && y < s.was_y + (p.bottom() - s.was_y) * share + 3.0
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+priv fn words_font() -> ui.Font { vamptap.face(12.5, ui.FACE_REGULAR) }
+priv fn key_font() -> ui.Font { vamptap.face(12.0, ui.FACE_REGULAR) }
+
+/// Shortens a text to a width. A path loses its middle, so that the name of the file can be read.
+pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
+    if v.measure_text(text, font) <= w { return text.clone() }
+    let path = text.starts_with("/") || text.starts_with("~")
+    let low = 0u64
+    let high = text.len()
+    let best = "…"
+    while low < high {
+        let mid = (low + high + 1u64) / 2u64
+        let t = cut(text, mid, path)
+        if v.measure_text(t, font) <= w { low = mid; best = t } else { high = mid - 1u64 }
+    }
+    best
+}
+
+/// `keep` bytes of a text and “…”: from its start, or for a path a quarter from the start and the rest from the end.
+priv fn cut(text: str, keep: u64, path: bool) -> str {
+    let head = text.floor_char_boundary(if path { keep / 4u64 } else { keep })
+    if !path { return "${text[0u64..head].trim()}…" }
+    let tail = text.floor_char_boundary(text.len() - (keep - keep / 4u64))
+    "${text[0u64..head]}…${text[tail..text.len()]}"
+}
+
+/// How a menu, a sheet or a list of offers lies over the window.
+pub fn float_style(l: vamptap.Look, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(if l.dark { l.head } else { l.page }), border_w: 1.0, border: .Some(if l.dark { ui.Color.with_alpha(l.text, 0.09) } else { ui.Color.with_alpha(l.text, 0.14) }), radius
+        shadow_blur: if l.dark { 30.0 } else { 26.0 }, shadow_dy: 10.0, shadow_alpha: if l.dark { 0.55 } else { 0.20 }, fade_enter: true
+    }
+}
+
+pub fn draw(mut v: ui.View<Act>, key: str, all: [Entry], s: State, l: vamptap.Look) {
+    if !s.is_open() { return }
+    let room = v.vp()
+    let places = panels(all, s, room.w, room.h, |text: str, short: bool| -> f32 { v.measure_text(text, if short { key_font() } else { words_font() }) })
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        keys(mut v)
+        for level in 0u64..places.len() {
+            let p = places[level]
+            v.col_ix(level, ui.Box { h: .Fill, pad: ui.Insets { left: p.at.x, top: p.at.y } }) { mut v =>
+                v.stack("panel", ui.Box { w: .Fixed(p.at.w), h: .Fixed(p.at.h), style: v.style(float_style(l, 9.0)) }) { mut v =>
+                    draw_panel(mut v, entries_of(all, s.levels.view_of(), level), p, s.levels[level].marked, level + 1u64 < s.levels.len() && s.levels[level + 1u64].marked is .Some(_), l)
+                }
+            }
+        }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        match e.kind {
+            .Move => {
+                let at = hit(all, s, places, e.x, e.y)
+                if at is .Some((level, row)) {
+                    let same = s.levels[level.to_u64()].marked == row && level.to_u64() + 2u64 > s.levels.len()
+                    if same { return .Take }
+                    // Between two entries the last one stays marked, and so does one whose menu is being entered.
+                    if level.to_u64() + 2u64 == places.len() && on_the_way(s, places, e.x, e.y) { return .Take }
+                    return .Send(.Over { level, row, x: e.x, y: e.y })
+                }
+                .Take
+            }
+            .Down { .. } => if hit(all, s, places, e.x, e.y) is .Some(_) { .Take } else { .Send(.Close) }
+            .Up { .. } => {
+                if hit(all, s, places, e.x, e.y) is .Some((level, .Some(row))) { .Send(.Take { level, row }) } else { .Take }
+            }
+            .Wheel { dy, .. } => {
+                if hit(all, s, places, e.x, e.y) is .Some((level, _)) {
+                    let p = places[level.to_u64()]
+                    if p.all > p.at.h { return .Send(.Scroll { level, by: p.top - s.levels[level.to_u64()].top + dy, most: p.all - p.at.h }) }
+                }
+                .Take
+            }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn keys(mut v: ui.View<Act>) {
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Close)
+    v.key(.Up, none, .Up)
+    v.key(.Down, none, .Down)
+    v.key(.Home, none, .First)
+    v.key(.End, none, .Last)
+    v.key(.PageUp, none, .First)
+    v.key(.PageDown, none, .Last)
+    v.key(.Right, none, .Into)
+    v.key(.Left, none, .Back)
+    v.key(.Enter, none, .Choose)
+    v.key(.Space, none, .Choose)
+    v.key(.Tab, none, .Down)
+    v.key(.Tab, ui.Mods { shift: true }, .Up)
+    for ch in 97u32..123u32 {
+        v.key(.Char { ch }, none, .Type { ch })
+        v.key(.Char { ch: ch - 32u32 }, ui.Mods { shift: true }, .Type { ch })
+    }
+    for ch in 48u32..58u32 { v.key(.Char { ch }, none, .Type { ch }) }
+}
+
+/// `parent`: the menu beside it is open. Its entry is then shown quietly, so that only one is red.
+priv fn draw_panel(mut v: ui.View<Act>, list: [Entry], p: Panel, marked: Option<u32>, parent: bool, l: vamptap.Look) {
+    // Under everything: the marked entry.
+    if marked is .Some(k) && k.to_u64() < list.len() {
+        let r = place(list, p, k)
+        if seen(p, r) { let _ = v.paint_rect(ui.PaintRect { at: r, fill: if parent { l.red_soft } else { l.red }, radius: 5.0 }) }
+    }
+    for i in 0u64..list.len() {
+        let e = list[i]
+        let r = place(list, p, i.to_u32())
+        if !seen(p, r) { continue }
+        match e.kind {
+            .Line => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x + SIDE, y: r.y + LINE / 2.0 - 0.5, w: r.w - SIDE * 2.0, h: 1.0 }, fill: ui.Color.with_alpha(l.text, if l.dark { 0.055 } else { 0.10 }) }) }
+            _ => {}
+        }
+        if e.colour is .Some(c) {
+            let x = r.x + p.left - 21.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: r.y + 6.0, w: 12.0, h: 12.0 }, fill: c, radius: 3.0, border_w: 1.0, border_color: ui.Color.with_alpha(l.text, 0.22) })
+        }
+    }
+    v.canvas_static("signs", ui.Size { w: p.at.w, h: p.at.h }) { mut c =>
+        for i in 0u64..list.len() {
+            let e = list[i]
+            let r = place(list, p, i.to_u32())
+            if !seen(p, r) { continue }
+            let ink = ink_of(e, !parent && marked == .Some(i.to_u32()), l)
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+            let y = r.y + r.h / 2.0
+            if e.on && e.mark is .Tick {
+                c.line(pt(r.x + 9.5, y + 0.3), pt(r.x + 12.6, y + 3.6), st)
+                c.line(pt(r.x + 12.6, y + 3.6), pt(r.x + 18.2, y - 3.8), st)
+            }
+            if e.on && e.mark is .Dot { c.line(pt(r.x + 13.8, y), pt(r.x + 13.9, y), ui.canvas.StrokeStyle { width: 5.5, ink, caps: ui.CAP_ROUND }) }
+            if e.under.len() > 0u64 {
+                let x = r.x + r.w - 11.0
+                c.line(pt(x, y - 3.8), pt(x + 3.6, y), st)
+                c.line(pt(x + 3.6, y), pt(x, y + 3.8), st)
+            }
+        }
+        let more = ui.canvas.StrokeStyle { width: 1.5, ink: l.soft, caps: ui.CAP_ROUND }
+        let mid = p.at.w / 2.0
+        if p.top > 0.5 { c.line(pt(mid - 4.0, 11.0), pt(mid, 7.0), more); c.line(pt(mid, 7.0), pt(mid + 4.0, 11.0), more) }
+        if p.top + p.at.h < p.all - 0.5 {
+            let y = p.at.h - 7.0
+            c.line(pt(mid - 4.0, y - 4.0), pt(mid, y), more)
+            c.line(pt(mid, y), pt(mid + 4.0, y - 4.0), more)
+        }
+    }
+    v.decorative()
+    // The words are texts of their own, so that they can be read aloud.
+    for i in 0u64..list.len() {
+        let e = list[i]
+        let r = place(list, p, i.to_u32())
+        if e.kind is .Line || !seen(p, r) { continue }
+        let ink = ink_of(e, !parent && marked == .Some(i.to_u32()), l)
+        let font = if e.kind is .Heading { vamptap.face(11.0, ui.FACE_SEMIBOLD) } else { words_font() }
+        let room = p.at.w - PAD * 2.0 - p.left - if e.key.len() > 0u64 { p.keys + 20.0 } else if e.under.len() > 0u64 { 18.0 } else { SIDE - 2.0 }
+        v.row_ix(i, ui.Box { h: .Fixed(r.y + r.h), align: .End, pad: ui.Insets { left: r.x + if e.kind is .Heading { SIDE } else { p.left }, right: PAD + SIDE } }) { mut v =>
+            v.text_box("words", fit(mut v, e.words, font, room), .Fill, .Fixed(r.h), v.style(ui.Style { color: .Some(ink), font, pad: ui.Insets { top: (r.h - 16.0) / 2.0 - 2.0 } }))
+            if e.key.len() > 0u64 {
+                let soft = if !parent && marked == .Some(i.to_u32()) && can(e) { ink } else { ui.Color.with_alpha(ink, 0.62) }
+                v.text_box("key", e.key, .Hug, .Fixed(r.h), v.style(ui.Style { color: .Some(soft), font: key_font(), pad: ui.Insets { top: (r.h - 16.0) / 2.0 - 2.0 } }))
+            }
+        }
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+priv fn ink_of(e: Entry, marked: bool, l: vamptap.Look) -> ui.Color {
+    if e.kind is .Heading { return l.soft }
+    if !e.enabled { return if marked { ui.Color.with_alpha(l.on_red, 0.7) } else { l.faint } }
+    if marked { l.on_red } else if e.danger { l.bad } else { l.text }
+}

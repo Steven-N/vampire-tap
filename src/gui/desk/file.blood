@@ -1,0 +1,372 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Reading is Wireshark's cf_read (file.c), cut into short pieces.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// The capture file: open, read, filter, close
+// ============================================================================
+//
+// Wireshark reads a file in one go and lets its window work in between. Here a piece of about 10 ms is read, then the
+// desk looks whether there is a question. So the first packets can be read, and looked at, while the rest comes in.
+
+/// A file that is being read.
+pub struct Reading {
+    /// The question that opened it: giving that up stops the reading.
+    no: u32
+    /// A `wtap_rec`, a `fifo_string_cache_t` behind it, and the `err` of C behind that.
+    rec: u32
+    /// A checksum, when packets that were seen before are to be ignored; or 0.
+    sum: u32 = 0
+    size: i64
+    dsbs: u32
+    begun: u64
+    /// When the window was told how far it is, and how many packets it knows.
+    told_at: u64 = 0
+    told: u32 = 0
+}
+
+priv const PIECE_NS: u64 = 10000000
+priv const TELL_NS: u64 = 100000000
+
+@inline pub fn frames_of_file() -> u32 { CF + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_frames }
+@inline pub fn file_of_file() -> u32 { CF + ws.at_of.capture_file_provider + ws.at_of.packet_provider_data_wth }
+pub fn count_of(c: rt.Cx) -> u32 { c.u32(CF + ws.at_of.capture_file_count) }
+pub fn state_of(c: rt.Cx) -> u32 { c.u32(CF + ws.at_of.capture_file_state) }
+/// The `frame_data` of a packet, 0 if there is no such packet.
+pub fn frame_at(mut c: rt.Cx, frame: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    if frame == 0 || frame > count_of(c) || c.u32(frames_of_file()) == 0 { return 0 }
+    c.frame_data_sequence_find(c.u32(frames_of_file()), frame)?
+}
+
+/// Opens a file and begins to read it. `filter`: only packets that match are kept. `temporary`: the file is removed when it is
+/// closed. Says whether it could be opened; what was wrong is told already, and then the old file is still there.
+pub fn open_path(mut c: rt.Cx, mut s: Lib, out: Post, path: str, as_type: u32, filter: str, temporary: bool) -> bool needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(s.room, 0)
+    if !filter.trim().is_empty() {
+        let (verb, said) = filter_fault(mut c, s, filter)?
+        if verb == "filter-bad" {
+            tell(mut c, out, .Trouble { win: 0, title: "Invalid Read Filter", text: "The filter expression \"$filter\" isn't a valid read filter.\n(${words_of_fault(said)})." })
+            return false
+        }
+    }
+    live_end(mut c, mut s)?
+    if state_of(c) != ws.at_of.FILE_CLOSED {
+        let old = text_at(c, c.u32(CF + ws.at_of.capture_file_filename))
+        if !old.is_empty() { s.prev_file = old }
+    }
+    let name = give_text(mut c, path)
+    let r = c.cf_open(CF, name, as_type, temporary, s.room)?
+    c.free(name)
+    if r != ws.at_of.CF_OK {
+        // Wireshark closes the old file before it opens another, so none is open now.
+        close_file(mut c, mut s, out)?
+        return false
+    }
+    if path != s.prev_file { s.profile_switched = false }
+    if !filter.trim().is_empty() {
+        let f = give_text(mut c, filter)
+        c.set_u32(s.room, 0)
+        let _ = c.dfilter_compile_full(f, s.room, 0, 6, CF)?
+        c.free(f)
+        c.cf_set_rfcode(CF, c.u32(s.room))?
+    }
+    begin_reading(mut c, mut s, out, .None)?
+    true
+}
+
+/// The file is open; from now on it is read.
+@overflow(wrap)
+fn begin_reading(mut c: rt.Cx, mut s: Lib, out: Post, order: Option<(u16, bool)>) needs { rt.World } fails { rt.Thrown } {
+    drop_reading(mut c, mut s)?
+    forget(mut s)
+    vamptap.over.row_cache_clear(mut c)
+    s.walked = 0
+    s.shown = []
+    s.order = order
+    s.fields = []
+    c.set_u32(CF + ws.at_of.capture_file_redissection_queued, ws.at_of.RESCAN_NONE)
+    // The filter stays from file to file, but what it is made of may have changed.
+    let text = c.u32(CF + ws.at_of.capture_file_dfilter)
+    c.set_u32(s.room, 0)
+    if text != 0 { let _ = c.dfilter_compile_full(text, s.room, 0, 6, CF)? }
+    c.dfilter_free(c.u32(CF + ws.at_of.capture_file_dfcode))?
+    c.set_u32(CF + ws.at_of.capture_file_dfcode, c.u32(s.room))
+    c.tap_load_main_filter(c.u32(s.room))?
+    c.reset_tap_listeners()?
+    c.set_bool(CF + ws.at_of.capture_file_stop_flag, false)
+
+    let w = c.u32(file_of_file())
+    let rec = c.malloc(ws.at_of.size_wtap_rec + 32)
+    c.memset(rec, 0, ws.at_of.size_wtap_rec + 32)
+    c.wtap_rec_init(rec, 2048)?
+    let r = Reading { no: c.u32(vamptap.over.JOB), rec, size: c.wtap_file_size(w, 0)?, dsbs: c.wtap_file_get_num_dsbs(w)?, begun: now() }
+    if c.bool(ws.g.prefs + ws.at_of.e_prefs_ignore_dup_frames) {
+        c.fifo_string_cache_init(rec + ws.at_of.size_wtap_rec, c.u32(ws.g.prefs + ws.at_of.e_prefs_ignore_dup_frames_cache_entries), ws.f.g_free)?
+        r.sum = c.g_checksum_new(2)?
+    }
+    s.reading = .Some(r)
+    read_on(mut c, mut s, out)?
+}
+
+/// Frees what reading needs, without ending it properly: another file takes its place.
+@overflow(wrap)
+fn drop_reading(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    if s.reading is .Some(r) {
+        if r.sum != 0 {
+            c.fifo_string_cache_free(r.rec + ws.at_of.size_wtap_rec)?
+            c.g_checksum_free(r.sum)?
+        }
+        c.wtap_rec_cleanup(r.rec)?
+        c.free(r.rec)
+    }
+    s.reading = .None
+}
+
+/// Reads the next piece.
+@overflow(wrap)
+fn read_on(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let r = match s.reading { .Some(r) => r.clone(), .None => { return } }
+    c.set_u32(vamptap.over.JOB, r.no)
+    let from = now()
+    let ended = false
+    let failed = false
+    // A read filter drops packets: then fewer new ones do not mean the end of the file.
+    // Each record gets a name when it is read, so it is seen one by one whether there was another.
+    let drops = c.u32(CF + ws.at_of.capture_file_rfcode) != 0
+    let named = r.rec + ws.at_of.wtap_rec_rec_type_name
+    let n: u32 = if drops { 1 } else { 16 }
+    while !ended && now() - from < PIECE_NS {
+        let before = count_of(c)
+        c.set_u32(named, 0)
+        let how = c.cf_continue_tail(CF, n.to_i32(), r.rec, r.rec + ws.at_of.size_wtap_rec + 16, r.rec + ws.at_of.size_wtap_rec, r.sum)?
+        failed = how != ws.at_of.CF_READ_OK
+        ended = failed || (if drops { c.u32(named) == 0 } else { count_of(c) - before < n })
+        if !drops { n = 64 }
+    }
+    let halted = !ended && vamptap.over.is_halted(mut c)
+    if ended || halted { finish_reading(mut c, mut s, out, r, halted)?; return }
+
+    let t = now()
+    // The first packets at once, then not more often than they can be looked at.
+    let few = r.told == 0
+    if few || t - r.told_at > TELL_NS {
+        tell_file(mut c, out)?
+        if few || count_of(c) > r.told + r.told / 2 { tell_shown(mut c, mut s, out)?; r.told = count_of(c) }
+        if r.size > 0 {
+            tell_progress(mut c, out, (c.wtap_read_so_far(c.u32(file_of_file()))?.to_f64() / r.size.to_f64()).to_f32(), "Reading")
+        }
+        r.told_at = t
+        s.reading = .Some(r)
+    }
+}
+
+/// What cf_read does after the last packet.
+@overflow(wrap)
+fn finish_reading(mut c: rt.Cx, mut s: Lib, out: Post, r: Reading, halted: bool) needs { rt.World } fails { rt.Thrown } {
+    let w = c.u32(file_of_file())
+    // Secrets in the middle of the file may be for packets before them.
+    let again = c.wtap_file_get_num_dsbs(w)? != r.dsbs
+    drop_reading(mut c, mut s)?
+    c.set_u32(CF + ws.at_of.capture_file_state, ws.at_of.FILE_READ_DONE)
+    c.wtap_sequential_close(w)?
+    c.postseq_cleanup_all_protocols()?
+    c.set_u32(CF + ws.at_of.capture_file_computed_elapsed, ((now() - r.begun) / 1000000).to_u32())
+    c.set_i32(CF + ws.at_of.capture_file_lnk_t, c.wtap_file_encap(w)?)
+    if again { s.fields = []; c.cf_redissect_packets(CF)?; forget(mut s); vamptap.over.row_cache_clear(mut c); s.walked = 0; s.shown = [] }
+    let name = c.u32(CF + ws.at_of.capture_file_filename)
+    if !c.bool(CF + ws.at_of.capture_file_is_tempfile) { vamptap.over.note_file(mut c, name)?; remember(mut c, mut s, out)? }
+    let switched = if !halted { auto_switch_profile(mut c, mut s, out)? } else { false }
+    if !switched {
+        if s.order is .Some(_) { note_shown(mut c, mut s)?; let _ = sort_shown(mut c, mut s, out)? }
+        // The file first: a window that has not heard of it forgets what it has when it does.
+        tell_file(mut c, out)?
+        tell_shown(mut c, mut s, out)?
+        tell_facts(mut c, s, out)?
+        tell_times(mut c, s, out)?
+        packets_went_by(mut c, mut s)?
+    }
+    if can_resolve_async(c) { note_resolve_work(mut s) }
+    go_where_told(mut c, mut s, out)?
+    if halted {
+        tell(mut c, out, .Trouble { win: 0, title: "File loading was cancelled.", text: "The remaining packets in the file were discarded.\n\nAs a lot of packets from the original file will be missing,\nremember to be careful when saving the current content to a file.\n" })
+    }
+}
+
+/// Orders auto-switch profile filters so sub-profiles are checked before their parents, matching Qt's ProfileSwitcher.
+fn order_profile_filters(items: Vec<(str, str)>) -> Vec<(str, str)> {
+    let ordered: Vec<(str, str)> = []
+    for item in items {
+        let pos = ordered.len()
+        for i in 0..ordered.len() {
+            if item.0.starts_with("${ordered[i].0}/") { pos = i; break }
+        }
+        ordered.insert(pos, (item.0.clone(), item.1.clone())) ?? ()
+    }
+    ordered
+}
+
+/// Switches to the first profile whose auto-switch filter matches one of the first N packets (ui/qt/utils/profile_switcher.cpp).
+@overflow(wrap)
+priv fn auto_switch_profile(mut c: rt.Cx, mut s: Lib, out: Post) -> bool needs { rt.World } fails { rt.Thrown } {
+    if s.profile_switched || count_of(c) == 0 { return false }
+    // Don't switch while a Profiles window is open and editing profiles.
+    for r in s.reports { if r.group is .Profiles { return false } }
+    let check_count = c.i32(ws.g.recent.wrapping_add(ws.at_of.recent_settings_t_gui_profile_switch_check_count))
+    if check_count <= 0 { return false }
+    c.profile_empty_list()?
+    c.profile_init(c.application_configuration_environment_prefix()?)?
+    let seen_names: Vec<str> = []
+    let raw: Vec<(str, str)> = []
+    for p in list_at(c, c.profile_get_list()?) {
+        let pname = text_at(c, c.u32(p.wrapping_add(ws.at_of.profile_def_name)))
+        if seen_names.contains(pname) { continue }
+        seen_names.push(pname.clone())
+        let flt = text_at(c, c.u32(p.wrapping_add(ws.at_of.profile_def_auto_switch_filter)))
+        if !flt.is_empty() { raw.push((move pname, move flt)) }
+    }
+    if raw.is_empty() { return false }
+    let ordered = order_profile_filters(raw)
+    let compiled: Vec<(str, u32)> = []
+    for item in ordered {
+        let p = give_text(mut c, item.1)
+        c.set_u32(s.room, 0)
+        let ok = c.dfilter_compile_full(p, s.room, 0, 6, CF)?
+        c.free(p)
+        let code = c.u32(s.room)
+        if ok && code != 0 { compiled.push((item.0.clone(), code)) } else if code != 0 { c.dfilter_free(code)? }
+    }
+    if compiled.is_empty() { return false }
+    let limit = std.num.min(count_of(c), check_count.to_u32())
+    let fp = c.enter(ws.at_of.size_epan_dissect + ws.at_of.size_wtap_rec + 16)?
+    let edt = fp
+    let rec = fp + ws.at_of.size_epan_dissect
+    c.wtap_rec_init(rec, 2048)?
+    let chosen = ""
+    let epan = c.u32(CF + ws.at_of.capture_file_epan)
+    let cd_t = c.u16(CF + ws.at_of.capture_file_cd_t).to_i32()
+    let frame = 1u32
+    while frame <= limit && chosen.is_empty() {
+        let fd = frame_at(mut c, frame)?
+        if fd != 0 && c.cf_read_record_no_alert(CF, fd, rec)? {
+            for entry in compiled {
+                c.epan_dissect_init(edt, epan, true, false)?
+                c.epan_dissect_prime_with_dfilter(edt, entry.1)?
+                c.epan_dissect_run(edt, cd_t, rec, fd, 0)?
+                let hit = c.dfilter_apply_edt(entry.1, edt)?
+                c.epan_dissect_cleanup(edt)?
+                if hit { chosen = entry.0.clone(); break }
+            }
+        }
+        frame = frame + 1
+    }
+    c.wtap_rec_cleanup(rec)?
+    c.leave(fp)
+    for entry in compiled { c.dfilter_free(entry.1)? }
+    if chosen.is_empty() { return false }
+    s.profile_switched = true
+    s.prev_file = text_at(c, c.u32(CF + ws.at_of.capture_file_filename))
+    if chosen == text_at(c, c.get_profile_name()?) { return false }
+    change_profile_with(mut c, mut s, out, chosen, false)?
+    true
+}
+
+fn close_file(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    live_end(mut c, mut s)?
+    drop_reading(mut c, mut s)?
+    if state_of(c) != ws.at_of.FILE_CLOSED {
+        let old = text_at(c, c.u32(CF + ws.at_of.capture_file_filename))
+        if !old.is_empty() { s.prev_file = old }
+    }
+    c.cf_close(CF)?
+    forget(mut s)
+    vamptap.over.row_cache_clear(mut c)
+    s.walked = 0
+    s.shown = []
+    s.order = .None
+    s.fields = []
+    s.resolve_next = 0
+    s.resolve_fast = 0
+    tell_shown(mut c, mut s, out)?
+    tell_file(mut c, out)?
+    tell_facts(mut c, s, out)?
+}
+
+/// Reads the file again from the start, as cf_reload does.
+fn reload_file(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if state_of(c) == ws.at_of.FILE_CLOSED { return }
+    live_end(mut c, mut s)?
+    let name = c.g_strdup(c.u32(CF + ws.at_of.capture_file_filename))?
+    // cf_open closes the old file first, and closing removes one that is only for a time.
+    let temporary = c.bool(CF + ws.at_of.capture_file_is_tempfile)
+    c.set_bool(CF + ws.at_of.capture_file_is_tempfile, false)
+    let r = c.cf_open(CF, name, c.u32(CF + ws.at_of.capture_file_open_type), temporary, s.room)?
+    c.g_free(name)?
+    if r == ws.at_of.CF_OK {
+        let order = s.order
+        begin_reading(mut c, mut s, out, order)?
+    } else { c.set_bool(CF + ws.at_of.capture_file_is_tempfile, temporary) }
+}
+
+fn filter_file(mut c: rt.Cx, mut s: Lib, out: Post, text: str) needs { rt.World } fails { rt.Thrown } {
+    let p = if text.trim().is_empty() { 0u32 } else { give_text(mut c, text) }
+    let r = c.cf_filter_packets(CF, p, false)?
+    if p != 0 && r == ws.at_of.CF_OK { let _ = c.dfilter_recent_add(p)?; s.unsaved_list = true }
+    let has_filter = p != 0u32
+    c.free(p)
+    // What was wrong with it is said already.
+    if r != ws.at_of.CF_OK { return }
+    // Preserve column strings freshly cached by `rescan_packets` for this display filter.
+    if has_filter && vamptap.over.row_cache_len(c) > 0u32 {
+        vamptap.over.row_cache_set_fresh(mut c, true)
+    }
+    // A packet's place among those shown is in some columns.
+    list_anew(mut c, mut s, out)?
+}
+
+/// More packets were read, by a live capture: tells what is new. Not oftener than ten times a second, since the list goes whole.
+/// Tap/statistics redraws are scheduled separately by `statistics.update_interval` in `capture_live.blood` (C-RUN-04).
+pub fn packets_came(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    if s.order is .Some(_) { note_shown(mut c, mut s)?; if !sort_shown(mut c, mut s, out)? { s.order = .None } }
+    tell_file(mut c, out)?
+    tell_shown(mut c, mut s, out)?
+    tell_facts(mut c, s, out)?
+    tell_times(mut c, s, out)?
+    if can_resolve_async(c) { note_resolve_work(mut s) }
+}
+
+/// The library has written the open file and read it again by itself, as `cf_save_records` does: every packet may be another one.
+pub fn written(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    drop_reading(mut c, mut s)?
+    s.fields = []
+    list_anew(mut c, mut s, out)?
+}
+
+/// Brings the list of packets shown up to date.
+@overflow(wrap)
+fn note_shown(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    let n = count_of(c)
+    let all = c.u32(CF + ws.at_of.capture_file_dfcode) == 0
+    if s.walked == 0 { s.groups.clear() }
+    while s.walked < n {
+        s.walked = s.walked + 1
+        if all || vamptap.over.is_shown(c, frame_at(mut c, s.walked)?) { note_one(mut c, mut s, s.walked)? }
+    }
+}
+fn tell_shown(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    note_shown(mut c, mut s)?
+    tell(mut c, out, .Shown { picks: s.shown.clone(), filter: text_at(c, c.u32(CF + ws.at_of.capture_file_dfilter)) })
+}
+
+fn tell_file(mut c: rt.Cx, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let name = if state_of(c) == ws.at_of.FILE_CLOSED { "" } else {
+        if c.bool(CF + ws.at_of.capture_file_is_tempfile) { take_text(mut c, c.cf_get_display_name(CF)?) } else { text_at(c, c.u32(CF + ws.at_of.capture_file_filename)) }
+    }
+    tell(mut c, out, .File {
+        name: move name, count: count_of(c), shown: if count_of(c) == 0 { 0u32 } else { c.u32(CF + ws.at_of.capture_file_displayed_count) }
+        dropped: if c.bool(CF + ws.at_of.capture_file_drops_known) { c.u32(CF + ws.at_of.capture_file_drops) } else { 0 }
+    })
+}

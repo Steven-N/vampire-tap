@@ -1,0 +1,385 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Stands in for what Wireshark's window defines (ui/qt/simple_dialog.cpp, progress_frame.cpp, packet_list.cpp,
+// file_set_dialog.cpp, capture_info_dialog.cpp) and for ui/cli/simple_dialog.c.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.over
+
+// ============================================================================
+// The functions that the library calls when it wants something of the window
+// ============================================================================
+//
+// All programs are one program, so each of these works in two ways. With a window there is a pipe to it, the
+// bell. What cannot wait goes through it at once: how far a job is, and what went wrong. The rest is only noted
+// here, and the desk looks at the notes when the library returns (src/gui/desk/desk.blood). Without a window
+// they do what Wireshark's programs for the command line do.
+//
+// The notes lie in the machine's memory, in the page that belongs to `rt`, because these functions get nothing
+// but the machine.
+
+/// The bell: the pipe's writing end and 1, or 0 for no window.
+pub const BELL: u32 = 0xf800
+/// The door: the pipe through which the window knocks, its reading end and 1. Each knock is a number of four bytes: 0
+/// says that there is a question, any other that all questions up to that number are to be given up.
+pub const DOOR: u32 = 0xf804
+/// The number of the question that is being answered.
+pub const JOB: u32 = 0xf808
+/// Questions up to this number are to be given up.
+pub const HALTED: u32 = 0xf80c
+/// Not 0 when the packets shown, or their colours, may be others than before.
+pub const LIST_CHANGED: u32 = 0xf810
+/// The packet the library wants to be selected, 0 for none, and the field in it (a `field_info`).
+pub const GO_FRAME: u32 = 0xf814
+pub const GO_FIELD: u32 = 0xf818
+/// Files of the set, a GPtrArray of `fileset_entry`; and whether the list is new.
+pub const SET_FILES: u32 = 0xf81c
+pub const SET_CHANGED: u32 = 0xf820
+/// The `capture_info` of a capture that runs, and whether its numbers are new.
+pub const COUNTS: u32 = 0xf824
+pub const COUNTS_CHANGED: u32 = 0xf828
+/// Filters used before, the oldest first: a GList of texts.
+pub const FILTERS_USED: u32 = 0xf82c
+/// Files opened before, the oldest first: a GList of texts.
+pub const FILES_USED: u32 = 0xf830
+/// Reports that have new numbers: a GSList of what their taps count in.
+pub const DRAWN: u32 = 0xf838
+/// When somebody last looked whether the window wants a stop, in µs.
+pub const LOOKED: u32 = 0xf840
+
+pub const BELL_LOOK: u8 = 0
+pub const BELL_PROGRESS: u8 = 1
+pub const BELL_TROUBLE: u8 = 2
+pub const BELL_FOOT: u8 = 3
+pub const BELL_QUIT: u8 = 4
+pub const BELL_GONE: u8 = 5
+
+pub fn has_window(c: rt.Cx) -> bool { c.u32(BELL) != 0 }
+
+/// Sends `kind`, the length and the bytes to the window. Only the desk's thread writes, so nothing gets between.
+pub fn ring(mut c: rt.Cx, kind: u8, body: [u8]) needs { rt.Os } {
+    if !has_window(c) { return }
+    let fd = c.u32(BELL).to_i32() - 1
+    let b = std.bytes.Bytes.with_capacity(body.len() + 5)
+    b.push_byte(kind)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+    let v = b.view_of()
+    let at: u64 = 0
+    while at < v.len() {
+        let n = rt.Os.write(fd, v[at..v.len()])
+        if n <= 0 { return }
+        at = at + n.to_u64()
+    }
+}
+
+/// Whether the window wants the question that is being answered to be given up.
+pub fn is_halted(mut c: rt.Cx) -> bool needs { rt.Os } {
+    if c.u32(DOOR) != 0 {
+        let fd = c.u32(DOOR).to_i32() - 1
+        let b = [0u8; 64]
+        while true {
+            let n = rt.Os.read(fd, mut b[0..64])
+            if n < 4 { break }
+            for i in 0..n.to_u64() / 4 {
+                let w = b[0..64].load_u32_le(i * 4)
+                // The top bit: not a number, but a piece of a text. See slips.blood.
+                if w >= 0x8000_0000 { keep_slip(mut c, w) } else { c.set_u32(HALTED, std.num.max(c.u32(HALTED), w)) }
+            }
+        }
+    }
+    c.u32(HALTED) != 0 && c.u32(JOB) <= c.u32(HALTED)
+}
+
+/// What C's `printf` makes of a format and its arguments.
+@overflow(wrap) priv fn formatted(mut c: rt.Cx, fmt: u32, va: u32) -> Vec<u8> {
+    let p = c.malloc(8192)
+    if p == 0 { return [] }
+    let n = std.num.min(c.vsnprintf(p, 8192, fmt, va).to_u32(), 8191u32)
+    let v = c.m[p.to_u64()..(p + n).to_u64()].to_vec()
+    c.free(p)
+    v
+}
+
+/// A message with a headline. `kind` is C's ESD_TYPE_E.
+priv fn trouble(mut c: rt.Cx, kind: u32, title: [u8], text: [u8]) needs { rt.Os } {
+    let b = std.bytes.Bytes.with_capacity(title.len() + text.len() + 2)
+    b.push_byte(kind.to_u8())
+    b.push_bytes(title)
+    b.push_byte(0)
+    b.push_bytes(text)
+    ring(mut c, BELL_TROUBLE, b.view_of())
+}
+
+/// The first line of a message is its headline.
+priv fn trouble_in(mut c: rt.Cx, kind: u32, text: [u8]) needs { rt.Os } {
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let from = end
+    while from < text.len() && text[from] == '\n' { from = from + 1 }
+    trouble(mut c, kind, text[0..end], text[from..text.len()])
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+priv const INFO: u32 = ws.at_of.ESD_TYPE_INFO
+priv const WARN: u32 = ws.at_of.ESD_TYPE_WARN
+priv const FAILED: u32 = ws.at_of.ESD_TYPE_ERROR
+
+priv fn to_stderr(mut c: rt.Cx, b: [u8]) needs { rt.Os } {
+    let p = c.malloc(b.len().to_u32() + 1)
+    if p == 0 { return }
+    c.m.copy_from_slice(p.to_u64(), b, 0, b.len())
+    c.set_u8(p + b.len().to_u32(), 0)
+    c.fputs(p, c.u32(rt.var_stderr))
+    c.free(p)
+}
+
+@overflow(wrap)
+pub fn rt.Cx.simple_dialog(mut c: rt.Cx, type_: u32, btn_mask: i32, msg_format: u32, va: u32) -> u32 needs { rt.Os } {
+    let text = formatted(mut c, msg_format, va)
+    if has_window(c) { trouble_in(mut c, type_, text) } else { to_stderr(mut c, text) }
+    0
+}
+@overflow(wrap)
+pub fn rt.Cx.simple_dialog_async(mut c: rt.Cx, type_: u32, btn_mask: i32, msg_format: u32, va: u32) -> u32 needs { rt.Os } { c.simple_dialog(type_, btn_mask, msg_format, va) }
+
+@overflow(wrap)
+pub fn rt.Cx.simple_message_box(mut c: rt.Cx, type_: u32, notagain: u32, secondary_msg: u32, msg_format: u32, va: u32) needs { rt.Os } {
+    let text = formatted(mut c, msg_format, va)
+    let more = c.m[secondary_msg.to_u64()..(secondary_msg + c.strlen(secondary_msg)).to_u64()].to_vec()
+    if has_window(c) { trouble(mut c, type_, text, more); return }
+    text.push_bytes(more)
+    text.push('\n')
+    to_stderr(mut c, text)
+}
+
+pub fn rt.Cx.vsimple_error_message_box(mut c: rt.Cx, msg_format: u32, ap: u32) needs { rt.Os } {
+    let text = formatted(mut c, msg_format, ap)
+    if has_window(c) { trouble_in(mut c, FAILED, text) } else { to_stderr(mut c, text) }
+}
+pub fn rt.Cx.simple_error_message_box(mut c: rt.Cx, msg_format: u32, va: u32) needs { rt.Os } {
+    let text = formatted(mut c, msg_format, va)
+    if has_window(c) { trouble_in(mut c, FAILED, text) } else { text.push('\n'); to_stderr(mut c, text) }
+}
+pub fn rt.Cx.vsimple_warning_message_box(mut c: rt.Cx, msg_format: u32, ap: u32) needs { rt.Os } {
+    let text = formatted(mut c, msg_format, ap)
+    if has_window(c) { trouble_in(mut c, WARN, text) } else { text.push('\n'); to_stderr(mut c, text) }
+}
+
+/// The text as it is: nothing here reads marks in it.
+@overflow(wrap)
+pub fn rt.Cx.simple_dialog_format_message(mut c: rt.Cx, msg: u32) -> u32 {
+    if msg == 0 { return 0 }
+    let p = c.malloc(c.strlen(msg) + 1)
+    if p != 0 { c.strcpy(p, msg) }
+    p
+}
+
+/// A line in the foot of the window.
+pub fn rt.Cx.statusbar_push_temporary_msg(mut c: rt.Cx, msg_format: u32, va: u32) needs { rt.Os } {
+    let text = formatted(mut c, msg_format, va)
+    ring(mut c, BELL_FOOT, text)
+}
+
+pub fn rt.Cx.exit_application(mut c: rt.Cx, status: i32) needs { rt.World } fails { rt.Thrown } {
+    ring(mut c, BELL_QUIT, b"")
+    c.exit(status)?
+}
+
+// ---------------------------------------------------------------------------
+// Progress, and stop
+// ---------------------------------------------------------------------------
+//
+// A `progdlg_t` is three words here: where the flag to stop is, the name of the job, and 0.
+
+@overflow(wrap)
+pub fn rt.Cx.delayed_create_progress_dlg(mut c: rt.Cx, top_level_window: u32, task_title: u32, item_title: u32, terminate_is_stop: bool, stop_flag: u32, progress: f32) -> u32 needs { rt.Os } {
+    if !has_window(c) { return 0 }
+    let dlg = c.malloc(16)
+    if dlg == 0 { return 0 }
+    c.set_u32(dlg, stop_flag)
+    c.set_u32(dlg + 4, 0)
+    if task_title != 0 {
+        let name = c.malloc(c.strlen(task_title) + if item_title == 0 { 0u32 } else { c.strlen(item_title) } + 2)
+        c.strcpy(name, task_title)
+        if item_title != 0 { c.set_u16(name + c.strlen(name), 32); c.strcat(name, item_title) }
+        c.set_u32(dlg + 4, name)
+    }
+    c.update_progress_dlg(dlg, progress, 0)
+    dlg
+}
+/// The long loops of the library ask at each packet how long it is since they told how far they are, and look for a stop
+/// only when that is 0.15 s. When there is one, it is that long.
+@overflow(wrap)
+pub fn rt.Cx.g_timer_elapsed(mut c: rt.Cx, timer: u32, microseconds: u32) -> f64 needs { rt.World } fails { rt.Thrown } {
+    if timer == 0 { return 0.0 }
+    if (c.u32(timer + 16) & 1) != 0 { c.set_u64(timer + 8, c.g_get_monotonic_time()?.to_u64()) }
+    let now = c.u64(timer + 8)
+    let us = (now - c.u64(timer)).to_i64()
+    if microseconds != 0 { c.set_u32(microseconds, (us % 1000000).to_u32()) }
+    let s = us.to_f64() / 1.0e6
+    if !has_window(c) || now - c.u64(LOOKED) < LOOK_EVERY { return s }
+    c.set_u64(LOOKED, now)
+    if is_halted(mut c) { std.f64.max(s, 1.0) } else { s }
+}
+priv const LOOK_EVERY: u64 = 10000
+
+pub fn rt.Cx.create_progress_dlg(mut c: rt.Cx, top_level_window: u32, task_title: u32, item_title: u32, terminate_is_stop: bool, stop_flag: u32) -> u32 needs { rt.Os } {
+    c.delayed_create_progress_dlg(top_level_window, task_title, item_title, terminate_is_stop, stop_flag, 0.0)
+}
+
+pub fn rt.Cx.update_progress_dlg(mut c: rt.Cx, dlg: u32, percentage: f32, status: u32) needs { rt.Os } {
+    if dlg == 0 { return }
+    say_progress(mut c, percentage, c.u32(dlg + 4), status)
+    if is_halted(mut c) && c.u32(dlg) != 0 { c.set_bool(c.u32(dlg), true) }
+}
+
+@overflow(wrap) priv fn say_progress(mut c: rt.Cx, share: f32, name: u32, status: u32) needs { rt.Os } {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u32_le(std.f32.to_bits(share))
+    for p in [name, status] {
+        if p == 0 { continue }
+        if b.len() > 4 { b.push_str(" ") }
+        b.push_bytes(c.m[p.to_u64()..(p + c.strlen(p)).to_u64()])
+    }
+    ring(mut c, BELL_PROGRESS, b.view_of())
+}
+
+pub fn rt.Cx.destroy_progress_dlg(mut c: rt.Cx, dlg: u32) {
+    if dlg == 0 { return }
+    c.free(c.u32(dlg + 4))
+    c.free(dlg)
+}
+
+/// While a file is read. The progress says it all.
+pub fn rt.Cx.packets_bar_update(mut c: rt.Cx) {}
+
+// ---------------------------------------------------------------------------
+// The list of packets
+// ---------------------------------------------------------------------------
+
+/// Whether a packet is shown: it passed the filter, or time is counted from it (`frame_data`).
+pub fn is_shown(c: rt.Cx, fdata: u32) -> bool { (c.u32(fdata + ws.at_of.frame_data_passed_dfilter) & 0x21) != 0 }
+
+pub fn rt.Cx.packet_list_append(mut c: rt.Cx, cinfo: u32, fdata: u32) -> u32 { c.set_u32(LIST_CHANGED, 1); c.u32(fdata) }
+pub fn rt.Cx.packet_list_clear(mut c: rt.Cx) { c.set_u32(LIST_CHANGED, 1) }
+pub fn rt.Cx.packet_list_freeze(mut c: rt.Cx) {}
+pub fn rt.Cx.packet_list_thaw(mut c: rt.Cx) { c.set_u32(LIST_CHANGED, 1) }
+pub fn rt.Cx.packet_list_queue_draw(mut c: rt.Cx) { c.set_u32(LIST_CHANGED, 1) }
+pub fn rt.Cx.packet_list_recreate_visible_rows(mut c: rt.Cx) { c.set_u32(LIST_CHANGED, 1) }
+pub fn rt.Cx.packet_list_need_recreate_visible_rows(mut c: rt.Cx) { c.set_u32(LIST_CHANGED, 1) }
+
+/// Selects a packet; false when it is not in the list. Without one it means the first, and that the window
+/// decides by itself.
+pub fn rt.Cx.packet_list_select_row_from_data(mut c: rt.Cx, fdata_needle: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if fdata_needle == 0 { return c.u32(ws.g.cfile + ws.at_of.capture_file_displayed_count) != 0 }
+    if !is_shown(c, fdata_needle) { return false }
+    c.set_u32(GO_FRAME, c.u32(fdata_needle))
+    c.set_u32(GO_FIELD, 0)
+    // Finding a text in the details goes on in the tree of the packet that was selected.
+    c.cf_select_packet(ws.g.cfile, fdata_needle)?
+    true
+}
+pub fn rt.Cx.packet_list_select_finfo(mut c: rt.Cx, fi: u32) -> bool {
+    let frame = c.u32(ws.g.cfile + ws.at_of.capture_file_current_frame)
+    if frame == 0 { return false }
+    c.set_u32(GO_FRAME, c.u32(frame))
+    c.set_u32(GO_FIELD, fi)
+    true
+}
+pub fn rt.Cx.packet_list_multi_select_active(mut c: rt.Cx) -> bool { false }
+
+// ---------------------------------------------------------------------------
+// What is written to `recent` and `recent_common`
+// ---------------------------------------------------------------------------
+
+/// Adds a text to the end of a list, or moves it there, and lets the oldest go when there are more than `most`.
+priv fn note_used(mut c: rt.Cx, list: u32, text: u32, most: u32) needs { rt.World } fails { rt.Thrown } {
+    let at = c.u32(list)
+    while at != 0 {
+        if c.strcmp(c.u32(at), text) == 0 { c.g_free(c.u32(at))?; c.set_u32(list, c.g_list_delete_link(c.u32(list), at)?); break }
+        at = c.u32(at + 4)
+    }
+    c.set_u32(list, c.g_list_append(c.u32(list), c.g_strdup(text)?)?)
+    while most != 0 && c.g_list_length(c.u32(list))? > most {
+        let first = c.u32(list)
+        c.g_free(c.u32(first))?
+        c.set_u32(list, c.g_list_delete_link(first, first)?)
+    }
+}
+
+pub fn rt.Cx.dfilter_recent_add(mut c: rt.Cx, filter: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    if c.u8(filter) == 0 { return false }
+    note_used(mut c, FILTERS_USED, filter, c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_recent_df_entries_max))?
+    true
+}
+/// The same for a file that was opened.
+pub fn note_file(mut c: rt.Cx, path: u32) needs { rt.World } fails { rt.Thrown } {
+    note_used(mut c, FILES_USED, path, c.u32(ws.g.prefs + ws.at_of.e_prefs_gui_recent_files_count_max))?
+}
+
+priv fn write_used(mut c: rt.Cx, list: u32, key: str, rf: u32) needs { rt.Os } {
+    let at = c.u32(list)
+    while at != 0 {
+        let b = std.bytes.of_str(key)
+        b.push_bytes(c.m[c.u32(at).to_u64()..(c.u32(at) + c.strlen(c.u32(at))).to_u64()])
+        b.push('\n')
+        write_to(mut c, rf, b)
+        at = c.u32(at + 4)
+    }
+}
+priv fn write_to(mut c: rt.Cx, f: u32, b: [u8]) needs { rt.Os } {
+    let p = c.malloc(b.len().to_u32() + 1)
+    if p == 0 { return }
+    c.m.copy_from_slice(p.to_u64(), b, 0, b.len())
+    c.set_u8(p + b.len().to_u32(), 0)
+    c.fputs(p, f)
+    c.free(p)
+}
+pub fn rt.Cx.menu_recent_file_write_all(mut c: rt.Cx, rf: u32) needs { rt.Os } { write_used(mut c, FILES_USED, "recent.capture_file: ", rf) }
+pub fn rt.Cx.dfilter_recent_write_all(mut c: rt.Cx, rf: u32) needs { rt.Os } { write_used(mut c, FILTERS_USED, "recent.display_filter: ", rf) }
+/// The widths of the columns, as Wireshark's ui/qt/packet_list.cpp writes them.
+pub fn rt.Cx.packet_list_recent_write_all(mut c: rt.Cx, rf: u32) needs { rt.World } fails { rt.Thrown } {
+    if !has_window(c) { return }
+    let o = std.bytes.of_str("column.width:\n")
+    let n = c.i32(ws.g.prefs + ws.at_of.e_prefs_num_cols)
+    for i in 0..n {
+        if i > 0 { o.push_bytes(b",\n") }
+        let fmt = c.get_column_format(i)?
+        o.push_bytes(b"        ")
+        if fmt == ws.at_of.COL_CUSTOM.to_i32() {
+            o.push_bytes(b"\"%Cus:")
+            let p = c.get_column_custom_fields(i)?
+            o.push_bytes(c.m[p.to_u64()..(p + c.strlen(p)).to_u64()])
+            o.push('"')
+        } else {
+            let p = c.col_format_to_string(fmt)?
+            o.push_bytes(c.m[p.to_u64()..(p + c.strlen(p)).to_u64()])
+        }
+        o.push_bytes(std.bytes.of_str(", ${c.recent_get_column_width(i)?}"))
+        let side = c.recent_get_column_xalign(i)?.to_u8()
+        if side != 0 { o.push(':'); o.push(side) }
+    }
+    o.push('\n')
+    write_to(mut c, rf, o)
+}
+
+// ---------------------------------------------------------------------------
+// The File Set window, and that of a capture that runs
+// ---------------------------------------------------------------------------
+
+pub fn rt.Cx.fileset_dlg_begin_add_file(mut c: rt.Cx, window: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(SET_FILES) != 0 { c.g_ptr_array_free(c.u32(SET_FILES), 1)? }
+    c.set_u32(SET_FILES, c.g_ptr_array_new()?)
+}
+pub fn rt.Cx.fileset_dlg_add_file(mut c: rt.Cx, entry: u32, window: u32) needs { rt.World } fails { rt.Thrown } {
+    if c.u32(SET_FILES) != 0 { c.g_ptr_array_add(c.u32(SET_FILES), entry)? }
+}
+pub fn rt.Cx.fileset_dlg_end_add_file(mut c: rt.Cx, window: u32) { c.set_u32(SET_CHANGED, 1) }
+
+pub fn rt.Cx.capture_info_ui_create(mut c: rt.Cx, cap_info: u32, cap_session: u32) { c.set_u32(COUNTS, cap_info); c.set_u32(COUNTS_CHANGED, 1) }
+pub fn rt.Cx.capture_info_ui_update(mut c: rt.Cx, cap_info: u32) { c.set_u32(COUNTS, cap_info); c.set_u32(COUNTS_CHANGED, 1) }
+pub fn rt.Cx.capture_info_ui_destroy(mut c: rt.Cx, cap_info: u32) { c.set_u32(COUNTS, 0); c.set_u32(COUNTS_CHANGED, 1) }

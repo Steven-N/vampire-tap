@@ -1,0 +1,42 @@
+/* cenv/include/limits.h: written by hand for the 32-bit target of the port. Constants and layouts follow macOS. */
+#pragma once
+#define CHAR_BIT 8
+#define SCHAR_MIN (-128)
+#define SCHAR_MAX 127
+#define UCHAR_MAX 255
+#define CHAR_MIN (-128)
+#define CHAR_MAX 127
+#define MB_LEN_MAX 6
+#define SHRT_MIN (-32768)
+#define SHRT_MAX 32767
+#define USHRT_MAX 65535
+#define INT_MAX 2147483647
+#define INT_MIN (-INT_MAX - 1)
+#define UINT_MAX 0xffffffff
+#define LONG_MAX 2147483647L
+#define LONG_MIN (-LONG_MAX - 1L)
+#define ULONG_MAX 4294967295UL
+#define LLONG_MAX 9223372036854775807LL
+#define LLONG_MIN (-LLONG_MAX - 1LL)
+#define ULLONG_MAX 18446744073709551615ULL
+#define LONG_LONG_MAX LLONG_MAX
+#define LONG_LONG_MIN LLONG_MIN
+#define ULONG_LONG_MAX ULLONG_MAX
+#define UQUAD_MAX ULLONG_MAX
+#define QUAD_MAX LLONG_MAX
+#define SSIZE_MAX LONG_MAX
+#define SIZE_T_MAX ULONG_MAX
+#define PATH_MAX 1024
+#define NAME_MAX 255
+#define OPEN_MAX 10240
+#define ARG_MAX (1024 * 1024)
+#define PIPE_BUF 512
+#define IOV_MAX 1024
+#define _POSIX_PATH_MAX 256
+#define NGROUPS_MAX 16
+#define PTHREAD_KEYS_MAX 512
+#define PTHREAD_STACK_MIN 16384
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#define _POSIX_THREAD_KEYS_MAX 128
+#define _POSIX_THREAD_DESTRUCTOR_ITERATIONS 4
+#define _POSIX_HOST_NAME_MAX 255

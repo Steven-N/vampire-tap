@@ -1,0 +1,1161 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// Statements
+// ============================================================================
+//
+// Blood has no `goto`, no labels on loops and no falling through. What C does with them is written
+// with `match`, and where that is not enough with a loop that runs once (`while true { .. break }`)
+// and a variable that says where to go on.
+
+pub fn G.line(mut g: G, s: str) {
+    if s.is_empty() || s == "()" { return }
+    if s.contains("\x07") {
+        // a line of its own for each part, but not inside braces
+        let b = std.bytes.of_str(s)
+        let deep: u64 = 0u64
+        for i in 0u64..b.len() {
+            if b[i] == '{' { deep += 1u64 }
+            if b[i] == '}' { deep -= 1u64 }
+            if b[i] != 7u8 || deep > 0u64 { continue }
+            let remarks = std.mem.take(mut g.remarks)
+            g.line(s[0u64..i])
+            g.remarks = move remarks
+            g.line(s[i + 1u64..s.len()])
+            return
+        }
+        g.line(s.replace("\x07", "; "))
+        return
+    }
+    for i in 0u64..g.depth { let _ = i; g.out.push_str("    ") }
+    g.out.push_str(s)
+    if !g.remarks.is_empty() {
+        g.out.push_str("  // ")
+        g.out.push_str(std.text.join(g.remarks, ", "))
+        g.remarks.clear()
+    }
+    g.out.push_byte('\n')
+}
+
+/// A condition or value as the head of `if`, `while` or `match`: braces need parentheses there.
+fn head(s: str) -> str { if s.contains("{") { "($s)" } else { s.clone() } }
+
+// ---------------------------------------------------------------------------
+// What a statement does
+// ---------------------------------------------------------------------------
+
+/// Known never-returning fatal/throwing C functions (`WS_NORETURN` / `G_NORETURN` / C11 `_Noreturn`).
+pub fn is_fatal_call(name: str) -> bool {
+    match name {
+        "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap"
+        | "abort" | "exit" | "_exit" | "_Exit" | "pthread_exit"
+        | "except_throw" | "except_throwd" | "except_throwf" | "except_vthrowf" | "except_rethrow" | "__port_rethrow"
+        | "proto_report_dissector_bug" | "ws_log_fatal_full" | "g_assertion_message_expr" | "g_assertion_message"
+        | "__assert_rtn" => true
+        _ => false
+    }
+}
+
+/// Terminal `return` statement appended after known fatal calls so LLVM drops fallthrough merge edges.
+pub fn G.terminal_return(g: G) -> str {
+    let q = g.y.at(g.ret)
+    if g.ret_struct { "return ret" } else if q.shape == .Void { "return" } else { "return ${zero_of(g.y, g.ret)}" }
+}
+
+/// Whether control never gets past the end of a statement.
+pub fn G.ends(mut g: G, n: u32) -> bool {
+    let x = g.t.at(n)
+    match x.kind {
+        .Return | .Break | .Continue | .Goto => true
+        .Compound => {
+            let k = x.child
+            while k != 0u32 { if g.ends(k) { return true }; k = g.t.at(k).next }
+            false
+        }
+        .If => {
+            let q = g.constant(x.child)
+            let yes = g.t.at(x.child).next
+            if q is .Some(v) { if v != 0i64 { return g.ends(yes) } ; return x.has(F_ELSE) && g.ends(g.t.at(yes).next) }
+            x.has(F_ELSE) && g.ends(yes) && g.ends(g.t.at(yes).next)
+        }
+        .Attributed | .LabelStmt => { let k = g.last_child(n); k != 0u32 && g.ends(k) }
+        .Call => is_fatal_call(g.callee(n))
+        _ => false
+    }
+}
+
+pub fn G.last_child(g: G, n: u32) -> u32 {
+    let k = g.t.at(n).child
+    let last = k
+    while k != 0u32 { last = k; k = g.t.at(k).next }
+    last
+}
+
+pub fn G.children(g: G, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k = g.t.at(n).child
+    while k != 0u32 { out.push(k); k = g.t.at(k).next }
+    out
+}
+
+/// Whether a `break` (or with `cont` a `continue`) in `n` means the construct around `n`.
+fn G.breaks(g: G, n: u32, cont: bool) -> bool {
+    let x = g.t.at(n)
+    match x.kind {
+        .Break => !cont
+        .Continue => cont
+        .While | .Do | .For => false
+        .Switch => {
+            if !cont { return false }
+            let k = x.child
+            while k != 0u32 { if g.breaks(k, cont) { return true }; k = g.t.at(k).next }
+            false
+        }
+        .Compound | .If | .Case | .Default | .LabelStmt | .Attributed => {
+            let k = x.child
+            while k != 0u32 { if g.breaks(k, cont) { return true }; k = g.t.at(k).next }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether there is a label or case in `n`, so that it can be jumped into.
+fn G.entered(g: G, n: u32, cases: bool) -> bool {
+    let x = g.t.at(n)
+    if x.kind == .LabelStmt && !cases { return true }
+    if cases && (x.kind == .Case || x.kind == .Default) { return true }
+    if cases && x.kind == .Switch { return false }
+    match x.kind {
+        .While | .Do | .For | .Switch | .Compound | .If | .Case | .Default | .LabelStmt | .Attributed => {
+            let k = x.child
+            while k != 0u32 { if g.entered(k, cases) { return true }; k = g.t.at(k).next }
+            false
+        }
+        _ => false
+    }
+}
+
+fn G.weight(g: G, n: u32) -> u32 {
+    let sum: u32 = 1u32
+    let k = g.t.at(n).child
+    while k != 0u32 { sum += g.weight(k); k = g.t.at(k).next }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Loops of the Blood code, and jumps out of them
+// ---------------------------------------------------------------------------
+
+/// Begins the body of a Blood loop. `back` is what runs before going round again.
+fn G.open_loop(mut g: G, back: str) -> std.bytes.Bytes {
+    g.frames.push(Frame { back: back.clone(), var: "", used: false, passes: Vec.new<u64>() })
+    g.depth += 1u64
+    std.mem.replace(mut g.out, std.bytes.Bytes.new())
+}
+
+/// Ends it: writes the loop, and after it the jumps that go further out.
+fn G.close_loop(mut g: G, move before: std.bytes.Bytes, cond: str) {
+    let body = std.mem.replace(mut g.out, move before)
+    g.depth -= 1u64
+    let f = g.frames.pop() catch { NotFound => { return } }
+    if f.used { g.line("let ${f.var}: u32 = 0") }
+    g.line("while ${head(cond)} {")
+    g.out.push_bytes(body.view_of())
+    g.line("}")
+    let top = g.frames.len()
+    for t in f.passes {
+        let v = g.frames[t].var.clone()
+        if t + 1u64 == top {
+            g.line("if $v == 1 { break }")
+            let back = g.frames[t].back.clone()
+            if back.is_empty() { g.line("if $v == 2 { $v = 0; continue }") } else { g.line("if $v == 2 { $v = 0; $back; continue }") }
+        } else { g.line("if $v != 0 { break }") }
+    }
+}
+
+/// Leaves loop `k` (`on` false) or goes round again (`on` true), from inside any number of loops.
+fn G.jump(mut g: G, k: u64, on: bool) {
+    let top = g.frames.len() - 1u64
+    if k == top {
+        if on {
+            let back = g.frames[k].back.clone()
+            g.line(back)
+            g.line("continue")
+        } else { g.line("break") }
+        return
+    }
+    if !g.frames[k].used {
+        g.frames[k].used = true
+        g.frames[k].var = g.fresh()
+    }
+    let v = g.frames[k].var.clone()
+    let mode: u32 = if on { 2u32 } else { 1u32 }
+    g.line("$v = $mode")
+    g.line("break")
+    let i = k + 1u64
+    while i <= top {
+        if !g.frames[i].passes.contains(k) { g.frames[i].passes.push(k) }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lists of statements
+// ---------------------------------------------------------------------------
+
+fn G.is_label(g: G, n: u32) -> bool { g.t.at(n).kind == .LabelStmt }
+
+/// Statements one after another. `tail` says that a `break` only has to fall out of the end.
+pub fn G.list(mut g: G, items: Vec<u32>, from: u64) {
+    let i = from
+    while i < items.len() {
+        if g.is_label(items[i]) && g.label_used(items[i]) { g.machine(items, from); return }
+        i += 1u64
+    }
+    g.run(items, from, items.len())
+}
+
+fn G.label_used(g: G, n: u32) -> bool { g.labels.contains(g.t.at(n).to) || g.labels.contains(g.t.at(n).id) }
+
+fn G.run(mut g: G, items: Vec<u32>, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let n = items[i]
+        let x = g.t.at(n)
+        g.flush_notes(x)
+        if x.kind == .Compound && g.is_try(n) { g.protected(n); i += 1u64; continue }
+        let leap = if x.kind == .If { g.leap_buffer(x.child) } else { 0u32 }
+        if leap != 0u32 {
+            if x.has(F_ELSE) || to < items.len() { g.trouble(n, "setjmp with an else or before a label") }
+            g.leap(leap, g.t.at(x.child).next, items, i + 1u64, to)
+            return
+        }
+        if x.kind == .Compound {
+            // the names in a function are all different, so blocks can be dissolved
+            let kids = g.children(n)
+            let whole: Vec<u32> = []
+            if g.brk is .Tail && g.breaks(n, false) {
+                for k in kids { whole.push(k) }
+                let j = i + 1u64
+                while j < to { whole.push(items[j]); j += 1u64 }
+                g.list(whole, 0u64)
+                return
+            }
+            let mark = g.y.hidden.len()
+            g.list(kids, 0u64)
+            g.y.forget(mark)
+            if g.ends(n) { return }
+            i += 1u64
+            continue
+        }
+        if x.kind == .If && g.brk is .Tail && g.breaks(n, false) && g.constant(x.child) is .None {
+            // `if (a) { ..; break; } rest` is `if a { .. } else { rest }`
+            let yes = g.t.at(x.child).next
+            let no = if x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            let rest: Vec<u32> = []
+            let j = i + 1u64
+            while j < to { rest.push(items[j]); j += 1u64 }
+            let a: Vec<u32> = [yes]
+            let b: Vec<u32> = []
+            if no != 0u32 { b.push(no) }
+            if !g.ends(yes) { for r in rest { a.push(r) } }
+            if no == 0u32 || !g.ends(no) { for r in rest { b.push(r) } }
+            let q = g.cond(x.child)
+            g.either(q, a, b)
+            return
+        }
+        g.stmt(n)
+        if g.ends(n) { return }
+        i += 1u64
+    }
+}
+
+/// `if q { a } else { b }`, leaving out empty halves.
+fn G.either(mut g: G, q: E, a: Vec<u32>, b: Vec<u32>) {
+    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    g.depth += 1u64
+    g.list(a, 0u64)
+    let first = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    g.list(b, 0u64)
+    let second = std.mem.replace(mut g.out, move before)
+    g.depth -= 1u64
+    if first.is_empty() && second.is_empty() { g.line("let _ = ${q.s}"); return }
+    if first.is_empty() {
+        g.line("if !${q.within(0u8)} {")
+        g.out.push_bytes(second.view_of())
+        g.line("}")
+        return
+    }
+    g.line("if ${head(q.s)} {")
+    g.out.push_bytes(first.view_of())
+    if second.is_empty() { g.line("}"); return }
+    g.line("} else {")
+    g.out.push_bytes(second.view_of())
+    g.line("}")
+}
+
+/// Whether every `break` in these statements can simply end the arm of a `match`: it can when code
+/// after it moves into the other branch of an `if`.
+fn G.tail_ok(mut g: G, items: Vec<u32>, from: u64) -> bool {
+    let i = from
+    while i < items.len() {
+        let n = items[i]
+        let x = g.t.at(n)
+        if x.kind == .Break { return true }
+        if g.breaks(n, false) {
+            if x.kind == .Compound && g.is_try(n) { return false }
+            if x.kind == .Compound {
+                let all = g.children(n)
+                let j = i + 1u64
+                while j < items.len() { all.push(items[j]); j += 1u64 }
+                return g.tail_ok(all, 0u64)
+            }
+            if x.kind != .If { return false }
+            let yes = g.t.at(x.child).next
+            let no = if x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            let rest: Vec<u32> = []
+            let j = i + 1u64
+            while j < items.len() { rest.push(items[j]); j += 1u64 }
+            let ends_yes = g.ends(yes)
+            let ends_no = no != 0u32 && g.ends(no)
+            // both halves going on would double the rest
+            if !ends_yes && !ends_no {
+                let w: u32 = 0u32
+                for r in rest { w += g.weight(r) }
+                if w > 12u32 { return false }
+            }
+            let a: Vec<u32> = [yes]
+            if !ends_yes { for r in rest { a.push(r) } }
+            let b: Vec<u32> = []
+            if no != 0u32 { b.push(no) }
+            if !ends_no { for r in rest { b.push(r) } }
+            return g.tail_ok(a, 0u64) && g.tail_ok(b, 0u64)
+        }
+        if g.ends(n) { return true }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Labels
+// ---------------------------------------------------------------------------
+
+/// Statements with labels between them: each stretch runs when the place to go on is at or before it.
+fn G.machine(mut g: G, items: Vec<u32>, from: u64) {
+    for i in from..items.len() { g.hoist(items[i]) }
+    let at = g.fresh()
+    let flat: Vec<u32> = []
+    let starts: Vec<u64> = [0u64]
+    let k = g.frames.len()
+    for i in from..items.len() {
+        let n = items[i]
+        // `a: b: stmt`
+        while g.is_label(n) {
+            let x = g.t.at(n)
+            if g.label_used(n) {
+                if starts[starts.len() - 1u64] != flat.len() || starts.len() == 1u64 { starts.push(flat.len()) }
+                let id = if g.labels.contains(x.to) { x.to } else { x.id }
+                g.labels.insert(id, (k, (starts.len() - 1u64).to_u32()))
+            }
+            n = g.last_child(n)
+        }
+        if n != 0u32 { flat.push(n) }
+    }
+    g.label_vars_insert(k, at)
+    g.line("let $at: u32 = 0")
+    let old_brk = g.brk
+    let old_cont = g.cont
+    // `break` in here has to leave the machine's loop first
+    if g.brk is .Tail { g.brk = .Loop { k } }
+    let before = g.open_loop("")
+    let count = starts.len()
+    for s in 0u64..count {
+        let a = starts[s]
+        let b = if s + 1u64 < count { starts[s + 1u64] } else { flat.len() }
+        if a == b { continue }
+        if count == 1u64 { g.run(flat, a, b); continue }
+        let save = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+        g.depth += 1u64
+        g.run(flat, a, b)
+        g.depth -= 1u64
+        let body = std.mem.replace(mut g.out, move save)
+        if body.is_empty() { continue }
+        if s + 1u64 == count { let t = body.to_str() ?? ""; g.out.push_str(dedent(t)) } else {
+            g.line("if $at <= $s {")
+            g.out.push_bytes(body.view_of())
+            g.line("}")
+        }
+    }
+    let last_ends = if flat.is_empty() { false } else { g.ends(flat[flat.len() - 1u64]) }
+    if !last_ends { g.line("break") }
+    g.close_loop(move before, "true")
+    g.brk = old_brk
+    g.cont = old_cont
+}
+
+fn dedent(s: str) -> str {
+    let o = ""
+    for l in s.lines() { if l.starts_with("    ") { o.push(l[4u64..l.len()].clone()) } else { o.push(l) }; o.push("\n") }
+    o
+}
+
+fn G.label_vars_insert(mut g: G, k: u64, at: str) { g.label_at.insert(k, at.clone()) }
+
+/// Declares the variables of these statements ahead, for code that is entered at several places.
+fn G.hoist(mut g: G, n: u32) {
+    let x = g.t.at(n)
+    if x.kind == .DeclStmt {
+        for d in g.children(n) {
+            let v = g.t.at(d)
+            if v.kind == .Record || v.kind == .Enum || v.kind == .Typedef { g.collect(d); continue }
+            if v.kind != .Var || v.has(F_STATIC) || v.has(F_EXTERN) { continue }
+            g.declare(d)
+            if g.hoisted.contains(v.id) { continue }
+            g.hoisted.insert(v.id)
+            if g.locals.get_view(v.id) is .Some(l) {
+                if !l.mem { let what = "let ${l.name}: ${g.y.blood(l.ty)} = ${zero_of(g.y, l.ty)}"; g.line(what) } else {
+                    let size = g.y.size(g.t, l.ty)
+                    if size > 0u32 && !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }
+                }
+            }
+        }
+        return
+    }
+    match x.kind {
+        .Compound | .LabelStmt | .Attributed | .Case | .Default => { for d in g.children(n) { g.hoist(d) } }
+        .If | .While | .Do | .For | .Switch => if g.entered(n, false) { for d in g.children(n) { g.hoist(d) } }
+        _ => {}
+    }
+}
+
+pub fn zero_of(y: Types, ty: u32) -> str {
+    match y.at(ty).shape { .Bool => "false", .Float => "0.0", _ => "0" }
+}
+
+// ---------------------------------------------------------------------------
+// One statement
+// ---------------------------------------------------------------------------
+
+pub fn G.stmt(mut g: G, n: u32) {
+    let x = g.t.at(n)
+    match x.kind {
+        .Null | .NullStmt => {}
+        .Other => g.trouble(n, "statement of an unknown kind")
+        .Compound => { if g.is_try(n) { g.protected(n) } else { let kids = g.children(n); let mark = g.y.hidden.len(); g.list(kids, 0u64); g.y.forget(mark) } }
+        .Attributed => { let k = g.last_child(n); if k != 0u32 { g.stmt(k) } }
+        .LabelStmt => { if g.label_used(n) { g.machine([n], 0u64) } else { g.stmt(g.last_child(n)) } }
+        .DeclStmt => { for d in g.children(n) { g.declaration(d) } }
+        .If => {
+            let q = g.constant(x.child)
+            let yes = g.t.at(x.child).next
+            let no = if x.has(F_ELSE) { g.t.at(yes).next } else { 0u32 }
+            if q is .Some(v) {
+                if v != 0i64 { g.list([yes], 0u64) } else if no != 0u32 { g.list([no], 0u64) }
+                return
+            }
+            let c = g.cond(x.child)
+            if no != 0u32 { g.either(c, [yes], [no]) } else { g.either(c, [yes], []) }
+        }
+        .While => {
+            let body = g.last_child(n)
+            let old = (g.brk, g.cont)
+            let k = g.frames.len()
+            let q = g.cond(x.child)
+            let before = g.open_loop("")
+            g.brk = .Loop { k }
+            g.cont = .Loop { k }
+            g.list([body], 0u64)
+            let (b, c) = old
+            g.brk = b
+            g.cont = c
+            g.close_loop(move before, q.s)
+        }
+        .Do => {
+            let body = x.child
+            let probe = g.t.at(body).next
+            let never = g.constant(probe)
+            let once = if never is .Some(v) { v == 0i64 } else { false }
+            if once && !g.breaks(body, false) && !g.breaks(body, true) { g.list([body], 0u64); return }
+            let old = (g.brk, g.cont)
+            let k = g.frames.len()
+            let q = if once { atom("false", T_BOOL) } else { g.cond(probe) }
+            let always = q.s == "true"
+            let stop: str = if once { "break" } else if always { "" } else { "if !${q.within(0u8)} { break }" }
+            let before = g.open_loop(stop)
+            g.brk = .Loop { k }
+            g.cont = .Loop { k }
+            g.list([body], 0u64)
+            let (b, c) = old
+            g.brk = b
+            g.cont = c
+            if !g.ends(body) { g.line(stop) }
+            g.close_loop(move before, "true")
+        }
+        .For => {
+            // init, variable of the condition, condition, step, body: some may be missing
+            let kids = g.children(n)
+            if kids.len() < 5u64 { g.trouble(n, "for"); return }
+            if g.t.at(kids[0]).kind == .DeclStmt { g.stmt(kids[0]) } else if g.t.at(kids[0]).kind != .Null { let s = g.effect(kids[0]); g.line(s) }
+            let q = if g.t.at(kids[2]).kind == .Null { atom("true", T_BOOL) } else { g.cond(kids[2]) }
+            let step = if g.t.at(kids[3]).kind == .Null { "" } else { g.effect(kids[3]) }
+            let old = (g.brk, g.cont)
+            let k = g.frames.len()
+            let before = g.open_loop(step)
+            g.brk = .Loop { k }
+            g.cont = .Loop { k }
+            g.list([kids[4]], 0u64)
+            let (b, c) = old
+            g.brk = b
+            g.cont = c
+            if !g.ends(kids[4]) { g.line(step) }
+            g.close_loop(move before, q.s)
+        }
+        .Switch => g.switch(n)
+        .Break => match g.brk {
+            .Tail => {}
+            .Loop { k } => g.jump(k, false)
+            .Piece { p } => g.to_piece(p)
+            .Nowhere => g.trouble(n, "break out of nothing")
+        }
+        .Continue => match g.cont {
+            .Loop { k } => g.jump(k, true)
+            .Piece { p } => g.to_piece(p)
+            _ => g.trouble(n, "continue of nothing")
+        }
+        .Goto => {
+            let l = g.labels.lookup(x.to)
+            if l is .Some(where) {
+                let (k, seg) = where
+                if seg == 0u32 || k >= g.frames.len() { g.trouble(n, "goto into a block"); g.line("c.unreachable()?"); g.give(0u32); return }
+                let at = g.label_at.lookup(k) ?? "_none"
+                g.line("$at = $seg")
+                g.jump(k, true)
+            } else { g.trouble(n, "goto"); }
+        }
+        .Return => g.give(x.child)
+        .Case | .Default => g.trouble(n, "case inside another statement")
+        // what is left on this target are empty ones that keep a compiler from reordering
+        .Asm => {}
+        _ => { let s = g.effect(n); g.line(s) }
+    }
+}
+
+/// `return`. The mark is resolved at the end, when it is known whether the function has a frame.
+fn G.give(mut g: G, n: u32) {
+    if n == 0u32 {
+        // a function with a result may leave without one: its caller must not look at it
+        let q = g.y.at(g.ret)
+        g.line(if g.ret_struct { "\x01ret" } else if q.shape == .Void { "\x01" } else { "\x01${zero_of(g.y, g.ret)}" })
+        return
+    }
+    let e = g.value(n)
+    if g.ret_struct {
+        let size = g.y.size(g.t, g.ret)
+        g.line("c.copy_to(ret, ${e.s}, $size)")
+        g.line("\x01ret")
+        return
+    }
+    if g.y.at(g.ret).shape == .Void { let s = g.effect(n); g.line(s); g.line("\x01"); return }
+    let v = g.convert(e, g.ret)
+    if v.s.contains("\n") {
+        let whole = g.fresh()
+        g.line("let $whole: ${g.y.blood(g.ret)} = ${v.s}")
+        g.line("\x01$whole")
+        return
+    }
+    g.line("\x01${v.s}")
+}
+
+// ---------------------------------------------------------------------------
+// switch
+// ---------------------------------------------------------------------------
+
+priv struct Arm { labels: Vec<(u32, u32)>, other: bool, items: Vec<u32> }
+
+fn G.switch(mut g: G, n: u32) {
+    let x = g.t.at(n)
+    let probe = x.child
+    let body = g.last_child(n)
+    let arms: Vec<Arm> = []
+    let kids: Vec<u32> = if g.t.at(body).kind == .Compound { g.children(body) } else { [body] }
+    for k in kids {
+        let y = g.t.at(k)
+        let node = k
+        if y.kind != .Case && y.kind != .Default {
+            if arms.is_empty() { if y.kind == .DeclStmt { g.hoist(k) } } else { let last = arms.len() - 1u64; arms[last].items.push(k) }
+            if g.entered(k, true) { g.trouble(k, "case inside another statement") }
+            continue
+        }
+        let arm = Arm { labels: Vec.new<(u32, u32)>(), other: false, items: Vec.new<u32>() }
+        while true {
+            let z = g.t.at(node)
+            if z.kind == .Case {
+                let sub = g.last_child(node)
+                let hi = if z.has(F_RANGE) { g.t.at(z.child).next } else { 0u32 }
+                arm.labels.push((z.child, hi))
+                node = sub
+            } else if z.kind == .Default { arm.other = true; node = z.child } else { break }
+        }
+        if node != 0u32 { arm.items.push(node); if g.entered(node, true) { g.trouble(node, "case inside another statement") } }
+        arms.push(move arm)
+    }
+    let v = g.value(probe)
+    let ty = g.type_of(probe)
+    if arms.is_empty() { g.line("let _ = ${v.typed(g.y)}"); return }
+    // an arm that runs into the next one takes a copy of it, when that is small
+    let count = arms.len()
+    let joined: Vec<Vec<u32>> = []
+    let arm_tail_ok: Vec<bool> = []
+    let simple = true
+    for i in 0u64..count {
+        let all: Vec<u32> = []
+        let j = i
+        let copied: u32 = 0u32
+        while j < count {
+            let done = false
+            for s in arms[j].items {
+                all.push(s)
+                if j > i { copied += g.weight(s) }
+                if g.ends(s) { done = true }
+            }
+            if done { break }
+            j += 1u64
+        }
+        if copied > 60u32 { simple = false }
+        if j > i && g.has_labels(all) { simple = false }
+        if !simple { break }
+        arm_tail_ok.push(g.tail_ok(all, 0u64))
+        joined.push(move all)
+    }
+    let old = g.brk
+    if simple {
+        // what one arm declares, outside braces, the arms after it can use
+        for i in 0u64..count {
+            for s in arms[i].items {
+                if g.t.at(s).kind != .DeclStmt { continue }
+                for d in g.children(s) {
+                    let id = g.t.at(d).id
+                    let used = false
+                    for j in 0u64..count { if j != i { for q in arms[j].items { if !used && g.mentions(q, id) { used = true } } } }
+                    if used { g.hoist(s); break }
+                }
+            }
+        }
+        g.line("match ${head(v.typed(g.y))} {")
+        g.depth += 1u64
+        let rest = false
+        for i in 0u64..count {
+            let pat = g.pattern(arms[i], ty)
+            if arms[i].other { continue }
+            g.arm(pat, joined[i], arm_tail_ok[i])
+        }
+        for i in 0u64..count { if arms[i].other { g.arm("_", joined[i], arm_tail_ok[i]); rest = true } }
+        if !rest { g.line("_ => {}") }
+        g.depth -= 1u64
+        g.line("}")
+        g.brk = old
+        return
+    }
+    // otherwise: find the arm first, then dispatch disjoint fallthrough chains via `match`
+    for a in arms { for s in a.items { g.hoist(s) } }
+    let at = g.fresh()
+    let other = count
+    g.line("let $at: u32 = match ${head(v.typed(g.y))} {")
+    g.depth += 1u64
+    for i in 0u64..count {
+        if arms[i].other { other = i; continue }
+        let pat = g.pattern(arms[i], ty)
+        g.line("$pat => $i")
+    }
+    g.line("_ => $other")
+    g.depth -= 1u64
+    g.line("}")
+    // Partition arms 0..count into minimal fallthrough chains [start..=end].
+    let arm_ends: Vec<bool> = []
+    for i in 0u64..count {
+        let e = false
+        for s in arms[i].items { if g.ends(s) { e = true } }
+        arm_ends.push(e)
+    }
+    g.line("match $at {")
+    g.depth += 1u64
+    let ci: u64 = 0u64
+    while ci < count {
+        let end = ci
+        while end + 1u64 < count && !arm_ends[end] { end += 1u64 }
+        if ci == end {
+            // Standalone non-fallthrough arm: direct match arm (zero `if _at <= k` overhead).
+            let ok = g.tail_ok(arms[ci].items, 0u64)
+            g.arm("$ci", arms[ci].items, ok)
+        } else {
+            let pat = ""
+            for m in ci..end + 1u64 {
+                if !pat.is_empty() { pat.push(" | ") }
+                pat.push("$m")
+            }
+            g.line("$pat => {")
+            g.depth += 1u64
+            let k = g.frames.len()
+            let before = g.open_loop("")
+            g.brk = .Loop { k }
+            for m in ci..end + 1u64 {
+                if arms[m].items.is_empty() { continue }
+                g.line("if $at <= $m {")
+                g.depth += 1u64
+                g.list(arms[m].items, 0u64)
+                g.depth -= 1u64
+                g.line("}")
+            }
+            g.line("break")
+            g.close_loop(move before, "true")
+            g.brk = old
+            g.depth -= 1u64
+            g.line("}")
+        }
+        ci = end + 1u64
+    }
+    g.line("_ => {}")
+    g.depth -= 1u64
+    g.line("}")
+    g.brk = old
+}
+
+fn G.mentions(g: G, n: u32, id: u64) -> bool {
+    let x = g.t.at(n)
+    if x.kind == .Ref && x.to == id { return true }
+    let k = x.child
+    while k != 0u32 { if g.mentions(k, id) { return true }; k = g.t.at(k).next }
+    false
+}
+
+fn G.has_labels(g: G, items: Vec<u32>) -> bool {
+    for s in items { if g.entered(s, false) { return true } }
+    false
+}
+
+fn G.arm(mut g: G, pat: str, items: Vec<u32>, tail: bool) {
+    let old_brk = g.brk
+    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    g.depth += 1u64
+    if tail {
+        g.brk = .Tail
+        g.list(items, 0u64)
+    } else {
+        // Arm has an internal `break` (e.g. inside a nested `if`), so wrap only this arm in a 1-shot loop.
+        let k = g.frames.len()
+        let loop_before = g.open_loop("")
+        g.brk = .Loop { k }
+        g.list(items, 0u64)
+        let ends_arm = !items.is_empty() && g.ends(items[items.len() - 1u64])
+        if !ends_arm { g.line("break") }
+        g.close_loop(move loop_before, "true")
+    }
+    g.brk = old_brk
+    g.depth -= 1u64
+    let body = std.mem.replace(mut g.out, move before)
+    if body.is_empty() { g.line("$pat => {}"); return }
+    g.line("$pat => {")
+    g.out.push_bytes(body.view_of())
+    g.line("}")
+}
+
+/// The values of an arm: `1 | 2`, or with ranges `v if v >= 1 && v <= 5`.
+fn G.pattern(mut g: G, a: Arm, ty: u32) -> str {
+    let ranges = false
+    for l in a.labels { let (_, hi) = l; if hi != 0u32 { ranges = true } }
+    let o = ""
+    let signed = g.y.at(ty).signed
+    for l in a.labels {
+        let (lo, hi) = l
+        let v = g.constant(lo) ?? 0i64
+        let e = g.constant_text(lo, v, ty)
+        let s = e.typed(g.y)
+        if ranges {
+            if !o.is_empty() { o.push(" || ") }
+            if hi == 0u32 { o.push("v == $s"); continue }
+            let w = g.constant(hi) ?? 0i64
+            let f = g.constant_text(hi, w, ty)
+            let _ = signed
+            o.push("v >= $s && v <= ${f.typed(g.y)}")
+        } else {
+            if !o.is_empty() { o.push(" | ") }
+            o.push(s)
+        }
+    }
+    if ranges { "v if $o" } else { o }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations inside functions
+// ---------------------------------------------------------------------------
+
+/// Gives a local variable its name and place.
+pub fn G.declare(mut g: G, n: u32) {
+    let v = g.t.at(n)
+    if g.locals.contains(v.id) { return }
+    let ty = g.type_of(n)
+    g.y.spare = T_BAD
+    let q = g.y.at(ty)
+    let name = g.local_name(g.t.text(v.name))
+    let mem = q.shape == .Arr || q.shape == .Rec || g.mem_ids.contains(v.id)
+    let off: u32 = 0u32
+    let _ = off
+    g.locals.insert(v.id, Local { name, ty, mem, off: 0u32 })
+    g.local_ids.push(v.id)
+}
+
+/// `let name = fp + off` for a variable that lives in memory.
+fn G.settle(mut g: G, id: u64, size: u32) {
+    if g.locals.get_view(id) is .Some(l) {
+        let align = g.y.alignment(g.t, l.ty)
+        let a = if align < 4u32 && size >= 4u32 { 4u32 } else { align }
+        g.frame = round_up(g.frame, a)
+        let off = g.frame
+        g.frame += size
+        g.has_frame = true
+        // written at the top of the function, where every branch can see it
+        g.tops.push("let ${l.name} = ${if off == 0u32 { "fp" } else { "fp + $off" }}")
+    }
+}
+
+fn G.declaration(mut g: G, n: u32) {
+    let v = g.t.at(n)
+    if v.kind == .Record || v.kind == .Enum || v.kind == .Typedef { g.collect(n); return }
+    if v.kind != .Var { return }
+    if v.has(F_STATIC) || v.has(F_EXTERN) { g.static_local(n); return }
+    g.declare(n)
+    let ty = g.type_of(n)
+    let init = g.initializer(n)
+    let mem = false
+    let name = ""
+    if g.locals.get_view(v.id) is .Some(l) { mem = l.mem; name = l.name.clone() }
+    if !mem {
+        let kind = g.y.blood(ty)
+        if g.hoisted.contains(v.id) {
+            if init != 0u32 { let e = g.value(init); let e = g.convert(e, ty); g.line("$name = ${e.s}") }
+            return
+        }
+        if init == 0u32 { g.line("let $name: $kind = ${zero_of(g.y, ty)}"); return }
+        let e = g.value(init)
+        let e = g.convert(e, ty)
+        g.line("let $name: $kind = ${e.s}")
+        return
+    }
+    let size = g.y.size(g.t, ty)
+    let q = g.y.at(ty)
+    if q.shape == .Arr && size == 0u32 {
+        // a variable array
+        let count = g.variable_size(n)
+        let each = g.y.size(g.t, q.of)
+        g.has_frame = true
+        g.line("let $name = c.enter(${count.within(2u8)} * $each)?")
+        return
+    }
+    if !g.settled.contains(v.id) { g.settled.insert(v.id); g.settle(v.id, size) }
+    if init != 0u32 { let s = g.init_text(name, 0u32, ty, init); g.line(s) }
+}
+
+/// The length expression of a variable array.
+fn G.variable_size(mut g: G, n: u32) -> E {
+    let k = g.t.at(n).child
+    while k != 0u32 {
+        let x = g.t.at(k)
+        if x.kind != .TypeNode && x.kind != .Other { let e = g.value(k); return g.convert(e, T_U32) }
+        k = x.next
+    }
+    // clang keeps it in the type: read it from the text of the type
+    let text = g.t.text(g.t.at(n).ty)
+    let open = text.find("[") catch { NotFound => { g.trouble(n, "variable array"); return atom("64", T_U32) } }
+    let word = text[open + 1u64..text.len() - 1u64].clone()
+    for id in g.local_ids.clone() {
+        let found: Option<(u32, bool)> = .None
+        if g.locals.get_view(id) is .Some(l) { if l.name == word { found = .Some((l.ty, l.mem)) } }
+        if found is .Some(f) {
+            let (vt, mem) = f
+            let e = if mem { g.load(.Mem { base: word.clone(), rank: 0u8, off: 0u32, ty: vt }) } else { atom(word.clone(), vt) }
+            return g.convert(e, T_U32)
+        }
+    }
+    g.trouble(n, "variable array $text")
+    atom("64", T_U32)
+}
+
+/// The initializer of a variable, or 0.
+pub fn G.initializer(g: G, n: u32) -> u32 {
+    let v = g.t.at(n)
+    if !v.has(F_INIT) { return 0u32 }
+    let k = v.child
+    let out: u32 = 0u32
+    while k != 0u32 {
+        let x = g.t.at(k)
+        if x.kind != .TypeNode && x.kind != .Other && x.kind != .Aligned && x.kind != .Packed && x.kind != .MaxAlign && x.kind != .Null { out = k }
+        k = x.next
+    }
+    out
+}
+
+/// Fills memory at `base + off` from an initializer.
+pub fn G.init_text(mut g: G, base: str, off: u32, ty: u32, init: u32) -> str {
+    g.init_text_in(base, off, ty, init, false)
+}
+
+/// Fills memory at `base + off`; when `zeroed` is true, the parent range was already zeroed with `c.zero`.
+priv fn G.init_text_in(mut g: G, base: str, off: u32, ty: u32, init: u32, zeroed: bool) -> str {
+    let x = g.t.at(g.bare(init))
+    let q = g.y.at(ty)
+    let size = g.y.size(g.t, ty)
+    if g.y.is_scalar(ty) {
+        let k = if x.kind == .InitList { x.child } else { init }
+        if k == 0u32 || x.kind == .ImplicitInit {
+            if zeroed { return "" }
+            let e = g.lit(0i64, ty)
+            return g.store(.Mem { base: base.clone(), rank: 0u8, off, ty }, e)
+        }
+        if zeroed && q.shape != .Float {
+            let kb = g.bare(k)
+            let kx = g.t.at(kb)
+            if (kx.kind == .Int || kx.kind == .Char || kx.kind == .NullPtr || kx.kind == .ImplicitInit) && g.constant(k) is .Some(0i64) {
+                return ""
+            }
+        }
+        let e = g.value(k)
+        let e = g.convert(e, ty)
+        return g.store(.Mem { base: base.clone(), rank: 0u8, off, ty }, e)
+    }
+    if x.kind == .ImplicitInit || (x.kind == .InitList && x.child == 0u32) {
+        if zeroed { return "" }
+        return "c.zero(${address(base, 0u8, off).s}, $size)"
+    }
+    if x.kind != .InitList && x.kind != .Str {
+        // another struct
+        let e = g.value(init)
+        return "c.copy_to(${address(base, 0u8, off).s}, ${e.s}, $size)"
+    }
+    // constant all through: copy it from the static data
+    let mark = g.ro.len()
+    let relocs = g.relocs.len()
+    let at = g.place_ro(size, 4u32)
+    if g.fill(true, at, ty, init) {
+        let zero = g.relocs.len() == relocs
+        if zero { for i in at.to_u64()..at.to_u64() + size.to_u64() { if g.ro[i] != 0u8 { zero = false; break } } }
+        if zero {
+            g.take_back(mark, at + size)
+            if zeroed { return "" }
+            return "c.zero(${address(base, 0u8, off).s}, $size)"
+        }
+        return "c.copy_to(${address(base, 0u8, off).s}, S + $at, $size)"
+    }
+    g.take_back(mark, at + size)
+    g.relocs.truncate(relocs)
+    let o = if zeroed { "" } else { "c.zero(${address(base, 0u8, off).s}, $size)" }
+    let k = x.child
+    if q.shape == .Arr {
+        if x.has(F_FILLER) { k = g.t.at(k).next }
+        let each = g.y.size(g.t, q.of)
+        let i: u32 = 0u32
+        while k != 0u32 {
+            if g.t.at(k).kind != .ImplicitInit {
+                let s = g.init_text_in(base, off + i * each, q.of, k, true)
+                if !s.is_empty() { if !o.is_empty() { o.push("; ") }; o.push(s) }
+            }
+            i += 1u32
+            k = g.t.at(k).next
+        }
+        return o
+    }
+    if q.shape == .Rec {
+        let r = q.of.to_u64()
+        if g.y.recs[r].is_union {
+            let m = g.union_member(q.of, x)
+            if k != 0u32 {
+                let s = g.init_member(base, off, m, k, true)
+                if !s.is_empty() { if !o.is_empty() { o.push("; ") }; o.push(s) }
+            }
+            return o
+        }
+        let count = g.y.recs[r].members.len()
+        let i: u64 = 0u64
+        while k != 0u32 && i < count {
+            let m = g.y.recs[r].members[i]
+            i += 1u64
+            if m.is_bits && m.name.len == 0u32 { continue }
+            if g.t.at(k).kind != .ImplicitInit {
+                let s = g.init_member(base, off, m, k, true)
+                if !s.is_empty() { if !o.is_empty() { o.push("; ") }; o.push(s) }
+            }
+            k = g.t.at(k).next
+        }
+    }
+    o
+}
+
+fn G.init_member(mut g: G, base: str, off: u32, m: Member, k: u32, zeroed: bool) -> str {
+    if m.is_bits {
+        if zeroed && g.t.at(k).kind == .ImplicitInit { return "" }
+        let e = g.value(k)
+        let e = g.convert(e, m.ty)
+        return g.store(.Bits { base: base.clone(), rank: 0u8, off: off + m.off, ty: m.ty, bit: m.bit, width: m.width }, e)
+    }
+    g.init_text_in(base, off + m.off, m.ty, k, zeroed)
+}
+
+/// The member of a union that an initializer list is for.
+pub fn G.union_member(mut g: G, rec: u32, x: Node) -> Member {
+    let count = g.y.recs[rec.to_u64()].members.len()
+    for i in 0u64..count { let m = g.y.recs[rec.to_u64()].members[i]; if m.id == x.to { return m } }
+    g.y.recs[rec.to_u64()].members[0]
+}
+
+/// `({ ..; value; })`
+pub fn G.statement_value(mut g: G, n: u32, ty: u32) -> E {
+    let body = g.t.at(n).child
+    let kids = g.children(body)
+    if kids.is_empty() { return atom("()", ty) }
+    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    g.depth += 1u64
+    let last = kids[kids.len() - 1u64]
+    g.run(kids, 0u64, kids.len() - 1u64)
+    let e = if g.y.at(ty).shape == .Void { g.stmt(last); atom("()", ty) } else { g.value(last) }
+    g.line(e.typed(g.y))
+    g.depth -= 1u64
+    let body = std.mem.replace(mut g.out, move before)
+    let text = body.to_str() ?? ""
+    let pad = ""
+    for i in 0u64..g.depth { let _ = i; pad.push("    ") }
+    atom("{\n$text$pad}", ty)
+}
+
+// ---------------------------------------------------------------------------
+// TRY, CATCH, FINALLY (the shape is described in cenv/TRY.md)
+// ---------------------------------------------------------------------------
+
+fn G.is_try(g: G, n: u32) -> bool {
+    let a = g.t.at(n).child
+    if a == 0u32 { return false }
+    let x = g.t.at(a)
+    if x.kind != .DeclStmt || x.child == 0u32 { return false }
+    g.t.raw(g.t.at(x.child).name) == b"__port_exc"
+}
+
+/// 0: nothing was thrown, 1: thrown and not handled, 2: handled.
+priv fn G.protected(mut g: G, n: u32) {
+    let kids = g.children(n)
+    g.stmt(kids[0])
+    g.stmt(kids[1])
+    let held = g.t.at(kids[1]).child
+    let exc = "exc"
+    if g.locals.get_view(g.t.at(held).id) is .Some(l) { exc = l.name.clone() }
+    let state = g.fresh()
+    let mark = g.fresh()
+    g.line("let $state: u32 = 0")
+    g.line("let $mark = c.mark()")
+    g.tries.push(exc.clone())
+    let old = g.brk
+    if g.brk is .Tail && g.breaks(n, false) { g.trouble(n, "TRY in the arm of a switch") }
+    g.region(state, mark, exc) { g => { let body = g.t.at(g.t.at(kids[2]).child).next; g.list([body], 0u64) } }
+    let handlers: Vec<u32> = []
+    let last: u32 = 0u32
+    for i in 3u64..kids.len() {
+        let k = g.t.at(kids[i])
+        if k.kind != .If { continue }
+        if g.callee(k.child) == "__port_finally" { last = kids[i] } else { handlers.push(kids[i]) }
+    }
+    if last != 0u32 && !handlers.is_empty() { g.region(state, mark, exc) { g => { g.handle(handlers, state) } } } else { g.handle(handlers, state) }
+    if last != 0u32 { let body = g.t.at(g.t.at(last).child).next; g.list([body], 0u64) }
+    g.line("c.endtry($state, $exc)?")
+    let _ = g.tries.pop() catch { NotFound => "" }
+    g.brk = old
+}
+
+priv fn G.region(mut g: G, state: str, mark: str, exc: str, f: (mut G) -> ()) { let _ = g.caught_by("c.caught($mark, $exc)?; $state = 1", f) }
+
+/// What `f` writes, with a handler around it. False when nothing in it can throw: then there is none.
+priv fn G.caught_by(mut g: G, handler: str, f: (mut G) -> ()) -> bool {
+    let before = std.mem.replace(mut g.out, std.bytes.Bytes.new())
+    g.depth += 1u64
+    f(mut g)
+    g.depth -= 1u64
+    let body = std.mem.replace(mut g.out, move before)
+    let text = body.to_str() ?? ""
+    let throws = false
+    let may = text.contains("\x03")
+    for l in text.lines() { let cut = l.find("  // ") catch { NotFound => l.len() }; if l[0u64..cut].contains("?") { throws = true; break } }
+    // Blood refuses to catch what cannot be thrown
+    if !throws && !may { g.out.push_str(dedent(text)); return false }
+    g.line("try {")
+    if !throws { g.line("    c.may_throw()?") }
+    g.out.push_bytes(body.view_of())
+    g.line("} catch { rt.Thrown { .. } => { $handler } }")
+    true
+}
+
+priv fn G.handle(mut g: G, handlers: Vec<u32>, state: str) {
+    for h in handlers {
+        let q = g.t.at(h).child
+        let c = g.cond(q)
+        let what = if c.s == "true" { "$state == 1" } else { "$state == 1 && ${c.within(8u8)}" }
+        g.line("if $what {")
+        g.depth += 1u64
+        g.line("$state = 2")
+        g.list([g.t.at(q).next], 0u64)
+        g.depth -= 1u64
+        g.line("}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// setjmp and longjmp
+// ---------------------------------------------------------------------------
+
+/// `if (setjmp(BUF)) A` and `if (setjmp(BUF) != 0) A`: gives BUF, or 0 when it is something else.
+pub fn G.leap_buffer(g: G, cond: u32) -> u32 {
+    let k = g.bare(cond)
+    let x = g.t.at(k)
+    if x.kind == .Binary && g.t.raw(x.val) == b"!=" { k = g.bare(x.child) }
+    if g.t.at(k).kind != .Call { return 0u32 }
+    let name = g.callee(k)
+    if name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" { g.t.at(g.t.at(k).child).next } else { 0u32 }
+}
+
+/// What follows such an `if` in its block runs protected; a `longjmp` to BUF ends it and leads to A.
+priv fn G.leap(mut g: G, buf: u32, landing: u32, items: Vec<u32>, from: u64, to: u64) {
+    let e = g.value(buf)
+    let mark = g.fresh()
+    let env = e.s.clone()
+    // the address is needed again at the end, when a variable in it may have changed
+    if !g.stays(buf) { env = g.fresh(); g.line("let $env = ${e.s}") }
+    g.line("let $mark = c.mark()")
+    let ends = to > from && g.ends(items[to - 1u64])
+    let leapt = if ends { "" } else { g.fresh() }
+    if !ends { g.line("let $leapt = false") }
+    let handler = if ends { "c.landed($mark, $env)?" } else { "c.landed($mark, $env)?; $leapt = true" }
+    let caught = g.caught_by(handler) { g => { g.run(items, from, to) } }
+    if ends { if caught { g.list([landing], 0u64) }; return }
+    g.line("if $leapt {")
+    g.depth += 1u64
+    g.list([landing], 0u64)
+    g.depth -= 1u64
+    g.line("}")
+}
+
+/// Whether the address of `env` or `state->env` is the same all through the function.
+priv fn G.stays(g: G, n: u32) -> bool {
+    let k = g.past_decay(n)
+    while g.t.at(k).kind == .Member {
+        let x = g.t.at(k)
+        k = x.child
+        if x.has(F_ARROW) {
+            let v = g.base_ref(k)
+            return v != 0u64 && !g.params_set.contains(v) && !g.mem_ids.contains(v) && g.t.at(g.past_decay(k)).kind == .Ref
+        }
+    }
+    g.t.at(k).kind == .Ref
+}
+
+/// Undoes the last `place_ro`, unless strings were pooled behind it: those are known by address.
+fn G.take_back(mut g: G, mark: u64, end: u32) { if g.ro.len() == end.to_u64() { g.ro.truncate(mark) } }

@@ -1,0 +1,282 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The command finder: type some words, see the command, its menu and its key, and run it. ⇧⌘/ or Ctrl+Shift+/.
+//
+//     s.finder.show(facts, live)                                       opens it; then `Effect.Focus { id: vamptap.finder.field_id(parent, "finder") }`
+//     vamptap.finder.draw(mut v, "finder", s.finder, here.look)        in a scope, above everything in the window
+//     if s.finder.hear(act) is .Some(run) { … }                        the command to run. It has closed itself
+//
+// It has every entry of the main menu, also those that are made while running: recent files, conversations, statistics of the
+// library, plugins. A command that cannot be used now is shown too, and says why.
+
+namespace vamptap.finder
+
+pub struct Item {
+    words: str
+    /// Its menu: `Statistics › TCP Stream Graphs`.
+    place: str
+    key: str
+    on: bool
+    enabled: bool
+    /// Why it cannot be used now.
+    why: str
+    run: vamptap.commands.Run
+}
+
+pub struct Finder {
+    open: bool = false
+    text: ui.TextField = ui.TextField {}
+    all: Vec<Item> = []
+    /// Places in `all`, the best first.
+    hits: Vec<u32> = []
+    at: u64 = 0u64
+    top: u64 = 0u64
+    rolled: f32 = 0.0
+    /// Words of the commands run last, the newest first. They come first while nothing is typed.
+    last: Vec<str> = []
+}
+
+pub enum Act {
+    Type { change: ui.FieldChange }
+    Move { by: i64 }
+    Over { hit: u64 }
+    Run { hit: u64 }
+    Return
+    Roll { by: f32 }
+    Close
+}
+
+pub const ROWS: u64 = 11u64
+
+pub fn Finder.new() -> Finder { Finder {} }
+
+pub fn Finder.show(mut f: Finder, facts: vamptap.commands.Facts, live: Vec<vamptap.commands.Found>) {
+    let menu = vamptap.menus.main_menu(facts, live)
+    f.all = []
+    // The finder itself is the first entry, and a line follows it.
+    for k in 2u64..menu.entries.len() { gather(mut f.all, menu.entries[k].under.view_of(), menu.entries[k].words, menu.runs.view_of()) }
+    // And those that have only a key.
+    for c in vamptap.commands.COMMANDS {
+        if c.at.len() > 0u64 || !c.real() { continue }
+        let enabled = facts.allows(c.when)
+        f.all.push(Item { words: c.words.clone(), place: "Keyboard", key: c.key(), on: false, enabled, why: if enabled { "" } else { c.when.why() }, run: c.run.clone() })
+    }
+    f.text.set("")
+    f.open = true
+    f.again()
+}
+
+priv fn gather(mut out: Vec<Item>, list: [vamptap.menu.Entry], place: str, runs: [vamptap.commands.Run]) {
+    for e in list {
+        if !(e.kind is .Entry) { continue }
+        if e.under.len() > 0u64 { gather(mut out, e.under.view_of(), "$place › ${e.words}", runs); continue }
+        let run = runs[e.what.to_u64()].clone()
+        let why = if e.enabled { "" } else if vamptap.commands.doing(run) is .Some(c) { c.when.why() } else { "" }
+        out.push(Item { words: e.words.clone(), place: place.clone(), key: e.key.clone(), on: e.on && !(e.mark is .None), enabled: e.enabled, why, run })
+    }
+}
+
+// ============================================================================
+// Finding
+// ============================================================================
+
+/// Without the signs inside words, so that `io` finds `I/O` and `80211` finds `802.11`.
+priv fn plain(text: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(text.len())
+    let k = 0u64
+    while k < text.len() {
+        let c = text.byte(k)
+        if c == 0xE2u8 && k + 2u64 < text.len() && text.byte(k + 1u64) == 0x80u8 && text.byte(k + 2u64) == 0xA6u8 { k += 3u64; continue }
+        if !(c == 47u8 || c == 46u8 || c == 45u8 || c == 34u8) { o.push_byte(c) }
+        k += 1u64
+    }
+    vamptap.lower_case(o.into_str_lossy())
+}
+
+/// How well a command fits: 0 is best, `.None` not at all. All words typed have to be in its name or in the name of its menu.
+pub fn fits(words: str, place: str, typed: str) -> Option<u32> {
+    let raw = vamptap.lower_case(typed.trim())
+    let bare = plain(raw)
+    if bare.len() == 0u64 { return .Some(0u32) }
+    let short = plain(words)
+    let menu = plain(place)
+    if vamptap.menu.begins(words, raw, false) || vamptap.menu.begins(short, bare, false) { return .Some(0u32) }
+    let worst = 1u32
+    for part in bare.split(" ") {
+        if part.len() == 0u64 || vamptap.menu.begins(words, part, true) || vamptap.menu.begins(short, part, true) { continue }
+        let mine = if vamptap.files.has(short, part) { 2u32 } else if vamptap.menu.begins(place, part, true) || vamptap.menu.begins(menu, part, true) { 3u32 } else { return .None }
+        if mine > worst { worst = mine }
+    }
+    .Some(worst)
+}
+
+/// Looks again for what stands in the field.
+pub fn Finder.again(mut f: Finder) {
+    f.hits = []
+    f.at = 0u64
+    f.top = 0u64
+    let typed = f.text.value.clone()
+    if typed.trim().len() == 0u64 {
+        for w in f.last { for k in 0u64..f.all.len() { if "${f.all[k].place} ${f.all[k].words}" == w { f.hits.push(k.to_u32()) } } }
+        for k in 0u64..f.all.len() {
+            let had = false
+            for h in f.hits { if h == k.to_u32() { had = true } }
+            if !had { f.hits.push(k.to_u32()) }
+        }
+        return
+    }
+    // Those that can be used come before those that cannot, whatever fits better. Of two that fit as well, the shorter name is meant.
+    let marks: Vec<u64> = Vec.filled(f.all.len(), 0u64)
+    for k in 0u64..f.all.len() {
+        let i = f.all[k]
+        if fits(i.words, i.place, typed) is .Some(n) { marks[k] = (if i.enabled { n } else { n + 4u32 }).to_u64() * 1000u64 + vamptap.min64(i.words.len(), 999u64); f.hits.push(k.to_u32()) }
+    }
+    f.hits.sort_by({ (a: u32, b: u32) -> Ordering => if marks[a.to_u64()] == marks[b.to_u64()] { a.cmp(b) } else { marks[a.to_u64()].cmp(marks[b.to_u64()]) } })
+}
+
+pub fn Finder.hear(mut f: Finder, move act: Act) -> Option<vamptap.commands.Run> {
+    match move act {
+        .Type { change } => {
+            let before = f.text.value.clone()
+            let _ = f.text.apply_change(change)
+            if f.text.value != before { f.again() }
+        }
+        .Move { by } => {
+            if f.hits.len() == 0u64 { return .None }
+            let last = f.hits.len().to_i64() - 1i64
+            let to = f.at.to_i64() + by
+            // The arrows go round, whole pages stop at the ends.
+            let to = if to < 0i64 { if by == -1i64 { last } else { 0i64 } } else if to > last { if by == 1i64 { 0i64 } else { last } } else { to }
+            f.at = to.to_u64()
+            if f.at < f.top { f.top = f.at } else if f.at >= f.top + ROWS { f.top = f.at + 1u64 - ROWS }
+        }
+        .Over { hit } => { if hit < f.hits.len() { f.at = hit } }
+        .Roll { by } => {
+            f.rolled += by
+            while f.rolled >= ROW && f.top + ROWS < f.hits.len() { f.rolled -= ROW; f.top += 1u64 }
+            while f.rolled <= 0.0 - ROW && f.top > 0u64 { f.rolled += ROW; f.top -= 1u64 }
+            f.rolled = vamptap.fclamp(f.rolled, 0.0 - ROW, ROW)
+        }
+        .Run { hit } => { f.at = hit; return f.run() }
+        .Return => return f.run()
+        .Close => { f.open = false }
+    }
+    .None
+}
+
+priv fn Finder.run(mut f: Finder) -> Option<vamptap.commands.Run> {
+    if f.at >= f.hits.len() { return .None }
+    let i = f.all[f.hits[f.at].to_u64()].clone()
+    if !i.enabled { return .None }
+    let name = "${i.place} ${i.words}"
+    let last: Vec<str> = [name.clone()]
+    for w in f.last { if w != name && last.len() < 5u64 { last.push(w.clone()) } }
+    f.last = last
+    f.open = false
+    .Some(i.run)
+}
+
+pub fn field_id(parent: ui.Id, key: str) -> ui.Id { parent.child(key).child("middle").child("panel").child("top").child("text") }
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+priv const ROW: f32 = 28.0
+priv const TOP: f32 = 48.0
+priv const PAD: f32 = 6.0
+
+pub fn draw(mut v: ui.View<Act>, key: str, f: Finder, l: vamptap.Look) {
+    if !f.open { return }
+    let none = ui.Mods {}
+    let room = v.vp()
+    let w = vamptap.fclamp(room.w - 40.0, 260.0, 600.0)
+    let y = vamptap.fclamp(room.h * 0.12, 20.0, 110.0)
+    let n = vamptap.min64(f.hits.len(), ROWS)
+    let rows = if n == 0u64 { ROW + PAD * 2.0 } else { n.to_f64().to_f32() * ROW + PAD * 2.0 }
+    let x = std.f32.round((room.w - w) / 2.0)
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, none, .Close)
+        v.key(.Up, none, .Move { by: -1i64 })
+        v.key(.Down, none, .Move { by: 1i64 })
+        v.key(.Enter, none, .Return)
+        v.spacer("above", .Fixed(1.0), .Fixed(y))
+        v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(TOP + rows), style: v.style(vamptap.menu.float_style(l, 12.0)) }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TOP - 1.0, w, h: 1.0 }, fill: ui.Color.with_alpha(l.text, if l.dark { 0.08 } else { 0.12 }) })
+                v.row("top", ui.Box { w: .Fill, h: .Fixed(TOP), align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 18.0, right: 14.0 } }) }) { mut v =>
+                    glass(mut v, l.soft)
+                    let blank = f.text.value.len() == 0u64
+                    let font = vamptap.face(15.0, ui.FACE_REGULAR)
+                    v.text_field("text", "Find a command", f.text, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), font: .Some(font), style: v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: .Some(if blank { l.faint } else { l.text }), font, pad: ui.Insets.xy(4.0, 0.0), caret_ink: .Some(l.accent)
+                    }) }) { move change => .Type { change } }
+                    v.on_key(.Up, none, .Move { by: -1i64 })
+                    v.on_key(.Down, none, .Move { by: 1i64 })
+                    v.on_key(.PageUp, none, .Move { by: 0i64 - ROWS.to_i64() })
+                    v.on_key(.PageDown, none, .Move { by: ROWS.to_i64() })
+                    v.on_key(.Enter, none, .Return)
+                    v.on_key(.Escape, none, .Close)
+                    if !blank { v.text("count", "${vamptap.commas(f.hits.len())}", v.style(ui.Style { color: .Some(l.faint), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+                }
+                v.col("rows", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(PAD) }) }) { mut v =>
+                    if n == 0u64 {
+                        v.row("none", ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 12.0 } }) { mut v =>
+                            v.text("words", "No command has these words.", v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.5, ui.FACE_REGULAR) }))
+                        }
+                    }
+                    for k in f.top..vamptap.min64(f.top + ROWS, f.hits.len()) { line(mut v, k, f.all[f.hits[k].to_u64()], k == f.at, w - PAD * 2.0, l) }
+                }
+            }
+        }
+    }
+    v.on_input(|move e| -> ui.Reply<Act> {
+        let inside = e.x >= x && e.x < x + w && e.y >= y && e.y < y + TOP + rows
+        let row: Option<u64> = if inside && e.y >= y + TOP + PAD { .Some(f.top + ((e.y - y - TOP - PAD) / ROW).to_f64().to_u64()) } else { .None }
+        match e.kind {
+            .Move => { if row is .Some(k) { if k != f.at && k < f.hits.len() { return .Send(.Over { hit: k }) } }; .Take }
+            .Down { .. } => if inside { if e.y < y + TOP { .Pass } else { .Take } } else { .Send(.Close) }
+            .Up { .. } => { if row is .Some(k) { if k < f.hits.len() { return .Send(.Run { hit: k }) } }; .Take }
+            .Wheel { dy, precise, .. } => .Send(.Roll { by: if precise { dy } else { dy * ROW } })
+            _ => .Pass
+        }
+    })
+}
+
+priv fn line(mut v: ui.View<Act>, k: u64, i: Item, on: bool, w: f32, l: vamptap.Look) {
+    let font = vamptap.face(12.5, ui.FACE_REGULAR)
+    let small = vamptap.face(12.0, ui.FACE_REGULAR)
+    let ink = if on { if i.enabled { l.on_red } else { l.text } } else if i.enabled { l.text } else { l.faint }
+    let dim = if on && i.enabled { ui.Color.with_alpha(l.on_red, 0.72) } else if i.enabled { l.soft } else { l.faint }
+    // A command that cannot be used is never red, and says why when one is on it.
+    let end = if on && !i.enabled { i.why.clone() } else { i.key.clone() }
+    let end_w = if end.len() > 0u64 { v.measure_text(end, small) + 14.0 } else { 0.0 }
+    let room = w - 24.0 - end_w - if i.on { 20.0 } else { 0.0 }
+    let words = vamptap.menu.fit(mut v, i.words, font, room)
+    let rest = room - v.measure_text(words, font) - 10.0
+    v.row_ix(k, ui.Box { w: .Fill, h: .Fixed(ROW), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(if on { if i.enabled { l.red } else { l.line } } else { ui.Color.clear() }), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+        if i.on {
+            v.canvas_static("tick", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt { x: 1.0, y: 5.4 }, ui.canvas.Pt { x: 3.8, y: 8.4 }, st)
+                c.line(ui.canvas.Pt { x: 3.8, y: 8.4 }, ui.canvas.Pt { x: 9.0, y: 1.6 }, st)
+            }
+            v.decorative()
+        }
+        v.text("words", words, v.style(ui.Style { color: .Some(ink), font }))
+        if rest > 40.0 { v.text("place", vamptap.menu.fit(mut v, i.place, small, rest), v.style(ui.Style { color: .Some(dim), font: small })) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if end.len() > 0u64 { v.text("key", end, v.style(ui.Style { color: .Some(dim), font: small })) }
+    }
+    v.describe(if on { ui.SELECTED } else { 0u8 }, i.words)
+}
+
+priv fn glass(mut v: ui.View<Act>, ink: ui.Color) {
+    v.canvas_static("glass", ui.Size { w: 17.0, h: 17.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt { x: 7.2, y: 7.2 }, 5.0, 0.0, 6.2832, st)
+        c.line(ui.canvas.Pt { x: 11.0, y: 11.0 }, ui.canvas.Pt { x: 15.0, y: 15.0 }, st)
+    }
+    v.decorative()
+}

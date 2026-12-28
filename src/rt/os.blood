@@ -1,0 +1,735 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// The outside world. Everything C code asks of the system goes through `Os`
+// ============================================================================
+//
+// Numbers are macOS's on every system: error codes, open flags, file modes. An operation that can
+// fail gives the error code with a minus in front, as Linux's own system calls do.
+
+/// What `stat` tells about a file.
+@derive(Copy) pub struct FileInfo {
+    pub dev: u32 = 0u32
+    pub ino: u64 = 0u64
+    pub mode: u16 = 0u16
+    pub nlink: u16 = 0u16
+    pub uid: u32 = 0u32
+    pub gid: u32 = 0u32
+    pub rdev: u32 = 0u32
+    /// Seconds and nanoseconds.
+    pub atime: (i64, i64)
+    pub mtime: (i64, i64)
+    pub ctime: (i64, i64)
+    pub birth: (i64, i64)
+    pub size: i64 = 0i64
+    pub blocks: i64 = 0i64
+    pub blksize: u32 = 4096u32
+}
+
+/// Calls through pointers. A program lists its C functions in a layer of this service. It is a service
+/// because every C function can lead there, and from there anywhere: Blood checks a service by its
+/// signature alone, and so has no circle to solve.
+pub shareable service Calls {
+    /// Calls the C function with the number `f`.
+    fn call(mut c: Cx, f: u32, a: [u64]) -> u64 fails { Thrown }
+}
+
+/// What a C function needs.
+pub bundle World = { Os, Calls, std.tasks.Tasks }
+
+/// The outside world: only `rt` calls it.
+pub shareable service Os {
+    /// Nanoseconds since 1970.
+    fn now() -> i64
+    /// Nanoseconds of a clock that never goes back.
+    fn ticks() -> i64
+    fn sleep(ns: i64)
+    fn random(mut into: [u8])
+
+    fn open(path: [u8], flags: i32, mode: u32) -> i32
+    fn close(fd: i32) -> i32
+    /// How many bytes were read; 0 at the end.
+    fn read(fd: i32, mut into: [u8]) -> i64
+    fn read_at(fd: i32, mut into: [u8], at: i64) -> i64
+    /// Lays the beginning of a file over that memory. It is read only where somebody looks, unchanged parts belong to all
+    /// processes that do the same, and what is written there stays here. False if the system cannot: then nothing has changed.
+    fn lay_over(fd: i32, mut into: [u8]) -> bool
+    /// Like [[Os.lay_over]], starting at byte `offset` in the file (`offset` must be page-aligned).
+    fn lay_over_at(fd: i32, offset: i64, mut into: [u8]) -> bool
+    fn write(fd: i32, b: [u8]) -> i64
+    fn write_at(fd: i32, b: [u8], at: i64) -> i64
+    fn seek(fd: i32, at: i64, whence: i32) -> i64
+    fn truncate(fd: i32, size: i64) -> i32
+    fn sync(fd: i32) -> i32
+    fn is_tty(fd: i32) -> bool
+    /// How the file was opened: what `fcntl(fd, F_GETFL)` says.
+    fn flags(fd: i32) -> i32
+    /// Of the flags, only `O_NONBLOCK` and `O_APPEND` can be changed.
+    fn set_flags(fd: i32, flags: i32) -> i32
+    /// 1 if programs that are started do not get the file, 0 if they do. `set` below 0 only asks.
+    /// At first they get none.
+    fn close_on_exec(fd: i32, set: i32) -> i32
+    /// Another number for the same file, `least` or above.
+    fn duplicate(fd: i32, least: i32) -> i32
+
+    fn stat(path: [u8], follow: bool, mut st: FileInfo) -> i32
+    fn stat_open(fd: i32, mut st: FileInfo) -> i32
+    fn unlink(path: [u8]) -> i32
+    fn rename(from: [u8], to: [u8]) -> i32
+    fn mkdir(path: [u8], mode: u32) -> i32
+    /// A named pipe.
+    fn mkfifo(path: [u8], mode: u32) -> i32
+    fn rmdir(path: [u8]) -> i32
+    fn chmod(path: [u8], mode: u32) -> i32
+    fn link(from: [u8], to: [u8]) -> i32
+    fn symlink(text: [u8], at: [u8]) -> i32
+    /// When the file was read and changed last, in nanoseconds since 1970.
+    fn set_times(path: [u8], read: i64, changed: i64) -> i32
+    fn read_link(path: [u8], mut into: Vec<u8>) -> i32
+    /// The names in a directory: for each a byte for its kind (as `d_type`), the name, a zero.
+    fn list(path: [u8], mut into: Vec<u8>) -> i32
+
+    fn cwd() -> Vec<u8>
+    fn pid() -> i32
+    fn uid() -> u32
+    fn gid() -> u32
+    /// What `uname` tells: system, computer, release, version, machine, each with a zero after it.
+    fn system_name() -> Vec<u8>
+    /// Where the running program is.
+    fn self_path() -> Vec<u8>
+
+    /// A new pipe: the end to read from and the end to write to.
+    fn pipe(mut ends: (i32, i32)) -> i32
+    /// A connected pair of `AF_UNIX` `SOCK_STREAM` descriptors (`socketpair(2)`), or `-ENOSYS` when unsupported.
+    fn socket_pair(mut ends: (i32, i32)) -> i32
+    /// Logical CPUs this process may run on, at least 1.
+    fn cpu_count() -> u64
+    /// True only when this process has a single OS thread and POSIX `fork(2)` (`split`) is safe.
+    fn is_single_threaded() -> bool
+    /// Starts a program and gives its number. `files` says which of our files it gets, and as which
+    /// number; -1 is /dev/null. Without a word about 0, 1 and 2 it gets ours.
+    fn spawn(path: str, args: Vec<str>, env: Vec<str>, dir: str, files: Vec<(i32, i32)>) -> i32
+    /// `waitpid`. `status` is as macOS writes it.
+    fn wait(pid: i32, how: i32, mut status: i32) -> i32
+    fn kill(pid: i32, signal: i32) -> i32
+    /// What macOS tells about processes, at most `room` bytes of it: 1 their numbers, 2 the files of `pid`, 3 the
+    /// socket that is its file `fd`, 4 its name, 5 where its program is, 6 its `kinfo_proc`, 7 the words it was
+    /// started with. Gives what the system's own function gives.
+    fn process_info(what: i32, pid: i32, fd: i32, room: u32, mut into: Vec<u8>) -> i32
+    /// A second copy of this process, with all its memory: 0 in the copy, the copy's number here, below 0 if there can be none.
+    /// The copy has only this one thread. So it may compute, read, write and [[Os.leave]]: no window, no tasks, no locks.
+    fn split() -> i32
+    /// Ends such a copy at once.
+    fn leave(status: i32)
+    /// `poll`, with C's list as it is: 8 bytes for each file; those marked `BY_SELECT` are asked about in
+    /// the way of `select`.
+    fn poll(mut list: [u8], ms: i32) -> i32
+
+    /// Notes a signal in `file`, or stops doing so; see `note_signal`.
+    fn watch_signal(file: i32, signal: i32, how: i32, watched: u32) -> i32
+    /// The next signal that was noted, or 0.
+    fn next_signal(file: i32) -> i32
+
+    // Sockets. Addresses are as macOS lays them out.
+    fn socket(family: i32, kind: i32, proto: i32) -> i32
+    fn bind(fd: i32, at: [u8]) -> i32
+    fn connect(fd: i32, to: [u8]) -> i32
+    fn listen(fd: i32, waiting: i32) -> i32
+    fn accept(fd: i32, mut from: Vec<u8>) -> i32
+    fn shutdown(fd: i32, how: i32) -> i32
+    /// Our own address, or that of the `other` side.
+    fn socket_name(fd: i32, other: bool, mut into: Vec<u8>) -> i32
+    fn set_option(fd: i32, level: i32, name: i32, value: i32) -> i32
+    /// Sets a socket option with raw host level, option name, and byte payload. When `more` is
+    /// non-empty, `more` is copied into host memory and its 64-bit pointer is written at `at`.
+    fn set_option_bytes(fd: i32, level: i32, name: i32, value: [u8], at: u64, more: [u8]) -> i32
+    fn option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32
+    fn send_to(fd: i32, b: [u8], to: [u8]) -> i64
+    fn receive_from(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64
+    /// Raw `recvfrom(2)` with host flags, storing raw host `sockaddr` bytes in `from`.
+    fn recv_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64
+    /// `more` is what the value points to, if anything: `at` says where in the value its address goes.
+    fn ioctl(fd: i32, what: u32, mut value: [u8], at: u64, mut more: [u8]) -> i32
+
+    /// The network interfaces of this computer.
+    fn interfaces(mut into: Vec<Interface>) -> i32
+    /// `getaddrinfo` for a name, with flags, family, kind and protocol. Names end with a zero. The
+    /// answer is 0 or a number of `gai_strerror`.
+    fn find_host(node: [u8], service: [u8], wish: (i32, i32, i32, i32), mut into: Vec<Found>) -> i32
+    /// `getnameinfo`: the name of an address and of its port.
+    fn name_host(a: [u8], flags: i32, mut host: Vec<u8>, mut service: Vec<u8>) -> i32
+    /// What the system says about itself under a name, which ends with a zero.
+    fn setting(name: [u8], mut into: Vec<u8>) -> i32
+    /// Resource limits (`getrlimit`/`setrlimit`), using macOS `RLIMIT_*` numbers and `RLIM_INFINITY`.
+    fn getrlimit(what: i32, mut cur: u64, mut max: u64) -> i32
+    fn setrlimit(what: i32, cur: u64, max: u64) -> i32
+}
+
+// ---------------------------------------------------------------------------
+// macOS and Linux
+// ---------------------------------------------------------------------------
+
+/// The real system. Nothing here is bound to the main thread: the environment, which is, comes from
+/// `host_environ`. `main` provides it as `provide { std.sys.Host, rt.System }`.
+pub layer HostOs: Os needs { std.os.Libc, std.os.FdAtSys, std.sys.FsSys, std.sys.Clock, std.os.RandomSys, std.sys.Stdio, std.sys.ProcSys, std.os.UnameSys, std.os.KqueueSys, std.os.EpollSys, HostSys } {
+    fn now() -> i64 { std.sys.Clock.wall().ns }
+    fn ticks() -> i64 { std.sys.Clock.now().to_i64() }
+    fn sleep(ns: i64) { if ns > 0i64 { std.sys.Clock.sleep(std.time.nanos(ns.to_u64())) } }
+    fn random(mut into: [u8]) {
+        // At most 256 bytes at a time.
+        let i = 0u64
+        while i < into.len() {
+            let end = std.num.min(i + 256u64, into.len())
+            let _ = std.os.RandomSys.getentropy(mut into[i..end]) ?? 0i32
+            i = end
+        }
+    }
+    fn open(path: [u8], flags: i32, mode: u32) -> i32 {
+        while true {
+            let r = try { std.os.into_raw(std.os.open_bytes(path, host_flags(flags | 0x1000000i32), mode)?) } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+            if r != 0i32 - EINTR { return r }
+        }
+        0i32
+    }
+    fn lay_over(fd: i32, mut into: [u8]) -> bool {
+        if std.os.target() is .Windows { return false }
+        // To be read and written; a copy of our own, at this place. The place must begin with a page, or the system says no.
+        let n = into.len()
+        HostSys.lay_over(mut into, n, 3, 0x12, fd, 0) != 0xffffffffffffffffu64
+    }
+    fn lay_over_at(fd: i32, offset: i64, mut into: [u8]) -> bool {
+        if std.os.target() is .Windows || offset < 0i64 || into.len() == 0u64 { return false }
+        let n = into.len()
+        HostSys.lay_over(mut into, n, 3, 0x12, fd, offset) != 0xffffffffffffffffu64
+    }
+    fn close(fd: i32) -> i32 {
+        try { std.os.close(std.os.from_raw(fd))?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn read(fd: i32, mut into: [u8]) -> i64 {
+        while true {
+            let r = try { std.os.Libc.read(fd, mut into)? } catch { std.os.Errno { code } => minus(code) }
+            if r != 0i64 - EINTR.to_i64() { return r }
+        }
+        0i64
+    }
+    fn read_at(fd: i32, mut into: [u8], at: i64) -> i64 {
+        while true {
+            let r = try { std.os.Libc.pread(fd, mut into, at)? } catch { std.os.Errno { code } => minus(code) }
+            if r != 0i64 - EINTR.to_i64() { return r }
+        }
+        0i64
+    }
+    fn write(fd: i32, b: [u8]) -> i64 {
+        while true {
+            let r = try { std.os.Libc.write(fd, b)? } catch { std.os.Errno { code } => minus(code) }
+            if r != 0i64 - EINTR.to_i64() { return r }
+        }
+        0i64
+    }
+    fn write_at(fd: i32, b: [u8], at: i64) -> i64 {
+        while true {
+            let r = try { std.os.FdAtSys.pwrite(fd, b, at)? } catch { std.os.Errno { code } => minus(code) }
+            if r != 0i64 - EINTR.to_i64() { return r }
+        }
+        0i64
+    }
+    fn seek(fd: i32, at: i64, whence: i32) -> i64 {
+        try { std.os.FdAtSys.lseek(fd, at, whence)? } catch { std.os.Errno { code } => minus(code) }
+    }
+    fn truncate(fd: i32, size: i64) -> i32 {
+        try { std.sys.FsSys.ftruncate(fd, size)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn sync(fd: i32) -> i32 {
+        try { std.os.Libc.fsync(fd)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+    fn flags(fd: i32) -> i32 {
+        let r = try { std.os.Libc.fcntl(fd, 3i32, 0i32)? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+        mac_flags(r)
+    }
+    fn set_flags(fd: i32, flags: i32) -> i32 {
+        try { std.os.Libc.fcntl(fd, 4i32, host_flags(flags & 0xci32))? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn close_on_exec(fd: i32, set: i32) -> i32 {
+        try { if set < 0i32 { std.os.Libc.fcntl(fd, 1i32, 0i32)? } else { std.os.Libc.fcntl(fd, 2i32, set & 1i32)? } } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn duplicate(fd: i32, least: i32) -> i32 {
+        try { std.os.Libc.fcntl(fd, if std.os.linux() { 1030i32 } else { 67i32 }, least)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+
+    fn stat(path: [u8], follow: bool, mut st: FileInfo) -> i32 {
+        if has_zero(path) || path.len() == 0u64 { return 0i32 - ENOENT }
+        let cs = std.sys.zero_stat()
+        let r = provide { std.mem.Arena } {
+            try {
+                let name = std.ffi.CStr.from_bytes(path)?
+                std.os.FdAtSys.fstatat(std.os.AT_FDCWD, name, mut cs, if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW })?
+            } catch {
+                std.os.Errno { code } => 0i32 - mac_code(code)
+                std.Malformed { .. } => 0i32 - ENOENT
+            }
+        }
+        if r == 0i32 { st = info_of(cs) }
+        r
+    }
+    fn stat_open(fd: i32, mut st: FileInfo) -> i32 {
+        let cs = std.sys.zero_stat()
+        let r = try { std.os.Libc.fstat(fd, mut cs)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+        if r == 0i32 { st = info_of(cs) }
+        r
+    }
+    fn unlink(path: [u8]) -> i32 {
+        try { std.os.unlink_bytes(path)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn rename(from: [u8], to: [u8]) -> i32 {
+        try { std.os.rename_bytes(from, to)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn mkdir(path: [u8], mode: u32) -> i32 {
+        try { std.os.mkdir_bytes(path, mode)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn mkfifo(path: [u8], mode: u32) -> i32 {
+        if has_zero(path) || path.len() == 0u64 { return 0i32 - ENOENT }
+        let name: Vec<u8> = []
+        name.push_bytes(path)
+        name.push(0u8)
+        try { HostSys.mkfifo(name[0u64..name.len()], mode)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn rmdir(path: [u8]) -> i32 {
+        try { std.os.rmdir_bytes(path)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn chmod(path: [u8], mode: u32) -> i32 {
+        try {
+            let fd = std.os.into_raw(std.os.open_bytes(path, std.os.O_RDONLY, 0u32)?)
+            let r = try { std.os.fchmod(fd, mode)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+            std.os.close_quiet(std.os.from_raw(fd))
+            r
+        } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn set_times(path: [u8], read: i64, changed: i64) -> i32 {
+        let times = std.os.FileTimes { access: moment(read), modified: moment(changed) }
+        try { std.os.utimens(std.bytes.to_str(path) ?? "", times, 0i32)?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn link(from: [u8], to: [u8]) -> i32 {
+        try { std.sys.FsSys.link(std.bytes.to_str(from) ?? "", std.bytes.to_str(to) ?? "")? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn symlink(text: [u8], at: [u8]) -> i32 {
+        try { std.os.symlink(std.bytes.to_str(text) ?? "", std.bytes.to_str(at) ?? "")?; 0i32 } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn read_link(path: [u8], mut into: Vec<u8>) -> i32 {
+        let b: [u8; 1024] = [0u8; 1024]
+        let name = std.bytes.to_str(path) ?? ""
+        let n = try { std.sys.FsSys.readlink(name, mut b)? } catch { std.os.Errno { code } => minus(code) }
+        if n < 0i64 { return n.to_i32() }
+        into.push_bytes(b[0u64..std.num.min(n.to_u64(), 1024u64)])
+        0i32
+    }
+    fn list(path: [u8], mut into: Vec<u8>) -> i32 {
+        let name = std.bytes.to_str(path) ?? ""
+        let all = try std.os.list_dir_lossless(name)
+        match move all {
+            .Err(e) => 0i32 - mac_code(e.code)
+            .Ok(l) => {
+                for e in l.entries {
+                    into.push(match e.kind { .File => 8u8, .Dir => 4u8, .Symlink => 10u8, .Other => 0u8 })
+                    into.push_bytes(e.name)
+                    into.push(0u8)
+                }
+                for raw in l.invalid { into.push(0u8); into.push_bytes(raw); into.push(0u8) }
+                0i32
+            }
+        }
+    }
+
+    fn cwd() -> Vec<u8> { std.bytes.of_str(std.sys.cwd() ?? "/") }
+    fn pid() -> i32 { std.sys.FsSys.getpid() }
+    fn uid() -> u32 { owner().0 }
+    fn gid() -> u32 { owner().1 }
+    fn system_name() -> Vec<u8> {
+        let u = std.os.UtsName { bytes: [0u8; 1536] }
+        let _ = std.os.UnameSys.uname(mut u)
+        let field = if std.os.linux() { 65u64 } else { 256u64 }
+        let v: Vec<u8> = []
+        for i in 0u64..5u64 {
+            let end = std.bytes.find_byte(u.bytes, i * field, (i + 1u64) * field, 0u8)
+            v.push_bytes(u.bytes[i * field..end])
+            v.push(0u8)
+        }
+        v
+    }
+    fn self_path() -> Vec<u8> { std.bytes.of_str(std.os.self_path() ?? "") }
+
+    fn pipe(mut ends: (i32, i32)) -> i32 {
+        let p = std.sys.PipePair { read: 0i32, write: 0i32 }
+        let r = try {
+            if std.os.linux() { std.sys.ProcSys.pipe2(mut p, std.os.O_CLOEXEC)? } else {
+                std.sys.ProcSys.pipe(mut p)?
+                std.os.Libc.fcntl(p.read, 2i32, 1i32)?
+                std.os.Libc.fcntl(p.write, 2i32, 1i32)?
+            }
+        } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+        if r >= 0i32 { ends = (p.read, p.write); 0i32 } else { r }
+    }
+    fn socket_pair(mut ends: (i32, i32)) -> i32 {
+        try {
+            let (a, b) = std.os.unix_pair()?
+            ends = (std.os.into_raw(move a), std.os.into_raw(move b))
+            0i32
+        } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn cpu_count() -> u64 { std.os.cpu_count() }
+    fn is_single_threaded() -> bool { process_is_single_threaded() }
+    fn spawn(path: str, args: Vec<str>, env: Vec<str>, dir: str, files: Vec<(i32, i32)>) -> i32 { start_program(path, args, env, dir, files) }
+    fn wait(pid: i32, how: i32, mut status: i32) -> i32 {
+        while true {
+            let s = std.sys.SpawnStatus { value: 0i32 }
+            let r = try { std.sys.ProcSys.wait(pid, mut s, how)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+            if r == 0i32 - EINTR { continue }
+            if r > 0i32 { status = mac_status(s.value) }
+            return r
+        }
+        0i32
+    }
+    fn kill(pid: i32, signal: i32) -> i32 {
+        try { std.sys.ProcSys.send_signal(pid, host_signal(signal))? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn process_info(what: i32, pid: i32, fd: i32, room: u32, mut into: Vec<u8>) -> i32 { ask_process(what, pid, fd, room, mut into) }
+    fn split() -> i32 {
+        if std.os.target() is .Windows || !process_is_single_threaded() { return 0i32 - ENOSYS }
+        try { HostSys.fork()? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn leave(status: i32) { std.sys.ProcSys._exit(status) }
+    fn poll(mut list: [u8], ms: i32) -> i32 { if !std.os.linux() && any_by_select(list) { wait_by_select(mut list, ms) } else { wait_for(mut list, ms) } }
+
+    fn watch_signal(file: i32, signal: i32, how: i32, watched: u32) -> i32 { note_signal(file, signal, how, watched) }
+    fn next_signal(file: i32) -> i32 { noted_signal(file) }
+
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 { new_socket(family, kind, proto) }
+    fn bind(fd: i32, at: [u8]) -> i32 {
+        try { std.os.Libc.bind(fd, host_address(at), std.num.min(at.len(), 128u64).to_u32())? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn connect(fd: i32, to: [u8]) -> i32 {
+        try { std.os.Libc.connect(fd, host_address(to), std.num.min(to.len(), 128u64).to_u32())? } catch { std.os.Errno { code } => 0i32 - mac_code(code) }
+    }
+    fn listen(fd: i32, waiting: i32) -> i32 { try { std.os.Libc.listen(fd, waiting)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) } }
+    fn accept(fd: i32, mut from: Vec<u8>) -> i32 { take_guest(fd, mut from) }
+    fn shutdown(fd: i32, how: i32) -> i32 { try { std.os.Libc.shutdown(fd, how)? } catch { std.os.Errno { code } => 0i32 - mac_code(code) } }
+    fn socket_name(fd: i32, other: bool, mut into: Vec<u8>) -> i32 { name_of_socket(fd, other, mut into) }
+    fn set_option(fd: i32, level: i32, name: i32, value: i32) -> i32 { set_socket_option(fd, level, name, value) }
+    fn set_option_bytes(fd: i32, level: i32, name: i32, value: [u8], at: u64, more: [u8]) -> i32 { set_socket_option_bytes(fd, level, name, value, at, more) }
+    fn option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32 { socket_option(fd, level, name, mut into) }
+    fn send_to(fd: i32, b: [u8], to: [u8]) -> i64 { send_packet(fd, b, to) }
+    fn receive_from(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 { receive_packet(fd, mut into, mut from) }
+    fn recv_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64 { recv_raw_packet(fd, mut into, flags, mut from) }
+    fn ioctl(fd: i32, what: u32, mut value: [u8], at: u64, mut more: [u8]) -> i32 { control(fd, what, mut value, at, mut more) }
+    fn interfaces(mut into: Vec<Interface>) -> i32 { list_interfaces(mut into) }
+    fn find_host(node: [u8], service: [u8], wish: (i32, i32, i32, i32), mut into: Vec<Found>) -> i32 { find_host(node, service, wish, mut into) }
+    fn name_host(a: [u8], flags: i32, mut host: Vec<u8>, mut service: Vec<u8>) -> i32 { name_host(a, flags, mut host, mut service) }
+    fn setting(name: [u8], mut into: Vec<u8>) -> i32 { read_setting(name, mut into) }
+    fn getrlimit(what: i32, mut cur: u64, mut max: u64) -> i32 { read_rlimit(what, mut cur, mut max) }
+    fn setrlimit(what: i32, cur: u64, max: u64) -> i32 { write_rlimit(what, cur, max) }
+}
+
+priv fn has_zero(b: [u8]) -> bool { std.bytes.find_byte(b, 0u64, b.len(), 0u8) != b.len() }
+priv fn minus(code: i32) -> i64 { 0i64 - mac_code(code).to_i64() }
+
+priv fn moment(ns: i64) -> std.os.Timespec {
+    let sec = if ns >= 0i64 { ns / 1000000000i64 } else { (ns - 999999999i64) / 1000000000i64 }
+    std.os.Timespec { sec, nsec: ns - sec * 1000000000i64 }
+}
+
+/// Open flags as this system wants them.
+priv fn host_flags(f: i32) -> i32 {
+    if !std.os.linux() { return f }
+    let r = f & 3i32
+    if (f & 4i32) != 0i32 { r = r | std.os.O_NONBLOCK }
+    if (f & 8i32) != 0i32 { r = r | std.os.O_APPEND }
+    if (f & 0x200i32) != 0i32 { r = r | std.os.O_CREAT }
+    if (f & 0x400i32) != 0i32 { r = r | std.os.O_TRUNC }
+    if (f & 0x800i32) != 0i32 { r = r | std.os.O_EXCL }
+    if (f & 0x1000000i32) != 0i32 { r = r | std.os.O_CLOEXEC }
+    r
+}
+
+priv fn mac_flags(f: i32) -> i32 {
+    if !std.os.linux() { return f }
+    let r = f & 3i32
+    if (f & std.os.O_NONBLOCK) != 0i32 { r = r | 4i32 }
+    if (f & std.os.O_APPEND) != 0i32 { r = r | 8i32 }
+    r
+}
+
+/// Linux's error codes 1 to 125 by macOS's numbers. The first 34 are the same but for 11 (EAGAIN).
+priv const FROM_LINUX: [u8; 91] = [
+    11u8, 63u8, 77u8, 78u8, 66u8, 62u8, 22u8, 91u8, 90u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 22u8, 99u8, 96u8, 101u8, 98u8, 22u8, 22u8, 71u8,
+    97u8, 22u8, 22u8, 22u8, 100u8, 95u8, 22u8, 94u8, 84u8, 22u8, 9u8, 22u8, 22u8, 22u8, 22u8, 22u8,
+    22u8, 92u8, 4u8, 32u8, 68u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 102u8, 46u8, 47u8, 48u8,
+    49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8, 64u8, 65u8, 37u8,
+    36u8, 70u8, 22u8, 22u8, 22u8, 22u8, 5u8, 69u8, 22u8, 22u8, 89u8
+]
+priv fn mac_code(code: i32) -> i32 {
+    if !std.os.linux() { return code }
+    if code == 11i32 { return EAGAIN }
+    if code < 35i32 { return code }
+    if code > 125i32 { return EINVAL }
+    FROM_LINUX[(code - 35i32).to_u64()].to_i32()
+}
+
+priv fn info_of(s: std.sys.CStat) -> FileInfo {
+    let a = std.sys.stat_atime(s)
+    let m = std.sys.stat_mtime(s)
+    let t = std.sys.stat_ctime(s)
+    let b = std.sys.stat_birth(s) ?? t
+    FileInfo {
+        dev: std.sys.stat_dev(s).to_u32(), ino: std.sys.stat_ino(s), mode: std.sys.stat_mode(s), nlink: std.sys.stat_nlink(s).to_u16(),
+        uid: std.sys.stat_uid(s), gid: std.sys.stat_gid(s), rdev: std.sys.stat_rdev(s).to_u32(),
+        atime: (a.sec, a.nsec), mtime: (m.sec, m.nsec), ctime: (t.sec, t.nsec), birth: (b.sec, b.nsec),
+        size: std.sys.stat_size(s), blocks: std.sys.stat_blocks(s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// No system at all
+// ---------------------------------------------------------------------------
+
+/// A world with nothing in it, where it is always the same time. For tests, and for work that
+/// must not touch anything.
+priv layer NoOsImpl: Os {
+    fn now() -> i64 { 1700000000000000000i64 }
+    fn ticks() -> i64 { 0i64 }
+    fn sleep(ns: i64) {}
+    fn random(mut into: [u8]) { for i in 0u64..into.len() { into[i] = 4u8 } }
+    fn open(path: [u8], flags: i32, mode: u32) -> i32 { 0i32 - ENOENT }
+    fn close(fd: i32) -> i32 { 0i32 }
+    fn lay_over(fd: i32, mut into: [u8]) -> bool { false }
+    fn lay_over_at(fd: i32, offset: i64, mut into: [u8]) -> bool { false }
+    fn read(fd: i32, mut into: [u8]) -> i64 { 0i64 }
+    fn read_at(fd: i32, mut into: [u8], at: i64) -> i64 { 0i64 }
+    fn write(fd: i32, b: [u8]) -> i64 { b.len().to_i64() }
+    fn write_at(fd: i32, b: [u8], at: i64) -> i64 { b.len().to_i64() }
+    fn seek(fd: i32, at: i64, whence: i32) -> i64 { 0i64 - ESPIPE.to_i64() }
+    fn truncate(fd: i32, size: i64) -> i32 { 0i32 }
+    fn sync(fd: i32) -> i32 { 0i32 }
+    fn is_tty(fd: i32) -> bool { false }
+    fn flags(fd: i32) -> i32 { 0i32 - EBADF }
+    fn set_flags(fd: i32, flags: i32) -> i32 { 0i32 - EBADF }
+    fn close_on_exec(fd: i32, set: i32) -> i32 { 0i32 - EBADF }
+    fn duplicate(fd: i32, least: i32) -> i32 { 0i32 - EBADF }
+    fn stat(path: [u8], follow: bool, mut st: FileInfo) -> i32 { 0i32 - ENOENT }
+    fn stat_open(fd: i32, mut st: FileInfo) -> i32 { 0i32 - EBADF }
+    fn unlink(path: [u8]) -> i32 { 0i32 - ENOENT }
+    fn rename(from: [u8], to: [u8]) -> i32 { 0i32 - ENOENT }
+    fn mkdir(path: [u8], mode: u32) -> i32 { 0i32 - EACCES }
+    fn mkfifo(path: [u8], mode: u32) -> i32 { 0i32 - EACCES }
+    fn rmdir(path: [u8]) -> i32 { 0i32 - ENOENT }
+    fn chmod(path: [u8], mode: u32) -> i32 { 0i32 - ENOENT }
+    fn link(from: [u8], to: [u8]) -> i32 { 0i32 - ENOENT }
+    fn symlink(text: [u8], at: [u8]) -> i32 { 0i32 - EACCES }
+    fn set_times(path: [u8], read: i64, changed: i64) -> i32 { 0i32 - ENOENT }
+    fn read_link(path: [u8], mut into: Vec<u8>) -> i32 { 0i32 - ENOENT }
+    fn list(path: [u8], mut into: Vec<u8>) -> i32 { 0i32 - ENOENT }
+    fn cwd() -> Vec<u8> { std.bytes.of_str("/") }
+    fn pid() -> i32 { 1i32 }
+    fn uid() -> u32 { 501u32 }
+    fn gid() -> u32 { 20u32 }
+    fn system_name() -> Vec<u8> { std.bytes.of_str("Darwin\0localhost\0\0\0\0") }
+    fn self_path() -> Vec<u8> { [] }
+    fn pipe(mut ends: (i32, i32)) -> i32 { 0i32 - EMFILE }
+    fn socket_pair(mut ends: (i32, i32)) -> i32 { 0i32 - EMFILE }
+    fn cpu_count() -> u64 { 1u64 }
+    fn is_single_threaded() -> bool { false }
+    fn spawn(path: str, args: Vec<str>, env: Vec<str>, dir: str, files: Vec<(i32, i32)>) -> i32 { 0i32 - ENOENT }
+    fn wait(pid: i32, how: i32, mut status: i32) -> i32 { 0i32 - ECHILD }
+    fn kill(pid: i32, signal: i32) -> i32 { 0i32 - ESRCH }
+    fn process_info(what: i32, pid: i32, fd: i32, room: u32, mut into: Vec<u8>) -> i32 { into.clear(); 0i32 - ENOSYS }
+    fn split() -> i32 { 0i32 - ENOSYS }
+    fn leave(status: i32) {}
+    fn poll(mut list: [u8], ms: i32) -> i32 {
+        let n: i32 = 0
+        for i in 0u64..list.len() / 8u64 {
+            let at = i * 8u64
+            let open = list.load_i32_le(at) >= 0i32
+            list[at + 6u64] = if open { 0x20u8 } else { 0u8 }
+            list[at + 7u64] = 0u8
+            if open { n = n + 1i32 }
+        }
+        n
+    }
+    fn watch_signal(file: i32, signal: i32, how: i32, watched: u32) -> i32 { 0i32 - ENOSYS }
+    fn next_signal(file: i32) -> i32 { 0i32 }
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 { 0i32 - EMFILE }
+    fn bind(fd: i32, at: [u8]) -> i32 { 0i32 - EBADF }
+    fn connect(fd: i32, to: [u8]) -> i32 { 0i32 - EBADF }
+    fn listen(fd: i32, waiting: i32) -> i32 { 0i32 - EBADF }
+    fn accept(fd: i32, mut from: Vec<u8>) -> i32 { 0i32 - EBADF }
+    fn shutdown(fd: i32, how: i32) -> i32 { 0i32 - EBADF }
+    fn socket_name(fd: i32, other: bool, mut into: Vec<u8>) -> i32 { 0i32 - EBADF }
+    fn set_option(fd: i32, level: i32, name: i32, value: i32) -> i32 { 0i32 - EBADF }
+    fn set_option_bytes(fd: i32, level: i32, name: i32, value: [u8], at: u64, more: [u8]) -> i32 { 0i32 - EBADF }
+    fn option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32 { 0i32 - EBADF }
+    fn send_to(fd: i32, b: [u8], to: [u8]) -> i64 { 0i64 - EBADF.to_i64() }
+    fn receive_from(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 { 0i64 - EBADF.to_i64() }
+    fn recv_packet(fd: i32, mut into: [u8], flags: i32, mut from: Vec<u8>) -> i64 { 0i64 - EBADF.to_i64() }
+    fn ioctl(fd: i32, what: u32, mut value: [u8], at: u64, mut more: [u8]) -> i32 { 0i32 - EBADF }
+    fn interfaces(mut into: Vec<Interface>) -> i32 { 0i32 }
+    fn find_host(node: [u8], service: [u8], wish: (i32, i32, i32, i32), mut into: Vec<Found>) -> i32 { 8i32 }
+    fn name_host(a: [u8], flags: i32, mut host: Vec<u8>, mut service: Vec<u8>) -> i32 { 8i32 }
+    fn setting(name: [u8], mut into: Vec<u8>) -> i32 { 0i32 - ENOENT }
+    fn getrlimit(what: i32, mut cur: u64, mut max: u64) -> i32 {
+        if what < 0i32 || what > 8i32 { return 0i32 - EINVAL }
+        let v = if what == 8i32 { 256u64 } else { 0x7fffffffffffffffu64 }
+        cur = v
+        max = v
+        0i32
+    }
+    fn setrlimit(what: i32, cur: u64, max: u64) -> i32 {
+        if what < 0i32 || what > 8i32 { 0i32 - EINVAL } else if what == 8i32 && cur != 256u64 { 0i32 - EPERM } else { 0i32 }
+    }
+}
+
+/// Offline test world: `NoOsImpl` paired with deterministic single-threaded `Tasks` (zero OS threads).
+pub layer NoOs = { NoOsImpl, std.tasks.Tasks.Deterministic }
+
+/// Everything that `HostOs` stands on, but for what `std.sys.Host` has.
+pub layer System = { std.os.Libc, std.os.FdAtSys, std.sys.FsSys, std.os.RandomSys, std.sys.ProcSys, std.os.UnameSys, std.os.KqueueSys, std.os.EpollSys, std.tasks.PoolTasks, HostSys, HostOs }
+
+/// Who runs the program: user and group. A new socket belongs to whoever asks for it.
+priv fn owner() -> (u32, u32) needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let fd = std.os.Libc.socket(1, 1, 0) ?? -1i32
+    if fd < 0 { return (501, 20) }
+    let ok = (std.os.Libc.fstat(fd, mut st) ?? -1i32) == 0
+    std.os.close_quiet(std.os.from_raw(fd))
+    if ok { (std.sys.stat_uid(st), std.sys.stat_gid(st)) } else { (501, 20) }
+}
+
+// ---------------------------------------------------------------------------
+// Other programs
+// ---------------------------------------------------------------------------
+
+/// The environment of the program, each `NAME=value` with a zero after it. Only the main thread may
+/// ask for it; `Cx.load_environ` gives it to a machine on any thread.
+pub fn host_environ() -> Vec<u8> needs { std.sys.Env } {
+    let v: Vec<u8> = []
+    for e in std.sys.Env.vars_bytes() {
+        v.push_bytes(e.key.view_of())
+        v.push('=')
+        v.push_bytes(e.value.view_of())
+        v.push(0u8)
+    }
+    v
+}
+
+/// The signals 1 to 31 of macOS as Linux numbers them; 0 where Linux has none.
+priv const LINUX_SIGNALS: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29, 24, 25, 26, 27, 28, 0, 10, 12
+]
+priv fn host_signal(s: i32) -> i32 { if std.os.linux() && s > 0 && s < 32 { LINUX_SIGNALS[s.to_u64()].to_i32() } else { s } }
+priv fn mac_signal(s: i32) -> i32 {
+    if !std.os.linux() { return s }
+    for i in 0u64..32 { if s != 0 && LINUX_SIGNALS[i].to_i32() == s { return i.to_i32() } }
+    s
+}
+/// How a program ended: its answer times 256, or the signal; or 0x7f and the signal that stopped it.
+priv fn mac_status(s: i32) -> i32 {
+    let low = s & 0x7f
+    if low == 0 { s } else if low == 0x7f { (mac_signal((s >> 8) & 0xff) << 8) | 0x7f } else { mac_signal(low) | (s & 0x80) }
+}
+
+/// The signals that a program which is started must find as they are at first: a window program
+/// may have set them aside. Their numbers are the same everywhere but for SIGCHLD.
+priv fn usual_signals() -> std.sys.SigSet {
+    let v: u64 = 0
+    for s in [1i32, 2, 3, 13, 15, std.os.SIGCHLD, std.os.SIGUSR1, std.os.SIGUSR2] { v = v | (1u64 << (s - 1).to_u64()) }
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = v
+    set
+}
+
+priv fn start_program(path: str, args: Vec<str>, env: Vec<str>, dir: str, files: Vec<(i32, i32)>) -> i32 needs { std.sys.ProcSys, std.os.Libc, HostSys } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return 0i32 - ENOMEM }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 { let _ = std.sys.ProcSys.actions_destroy(mut actions); return 0i32 - ENOMEM }
+    let none = std.sys.SigSet { words: [0u64; 16] }
+    let usual = usual_signals()
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK)
+    // A file whose number is wanted, by another or by itself, must first get out of the way: a file
+    // that is given its own number would still be closed on macOS.
+    let moved: Vec<i32> = []
+    let failed: i32 = 0
+    for f in files {
+        let from = f.0
+        if from >= 0 && taken_by(files, from) {
+            from = std.os.Libc.fcntl(from, if std.os.linux() { 1030 } else { 67 }, 64) ?? -1i32
+            if from < 0 { failed = EBADF; break }
+            moved.push(from)
+        }
+        let r = if from < 0 { std.sys.ProcSys.actions_open(mut actions, f.1, "/dev/null", 2, 0) } else { std.sys.ProcSys.actions_dup(mut actions, from, f.1) }
+        if r != 0 { failed = mac_code(r) }
+    }
+    // Ours for 0, 1 and 2, if C has made one of them close when a program is started.
+    for fd in 0i32..3 {
+        if taken_by(files, fd) || ((std.os.Libc.fcntl(fd, 1, 0) ?? 0i32) & 1) == 0 { continue }
+        let copy = std.os.Libc.fcntl(fd, if std.os.linux() { 1030 } else { 67 }, 64) ?? -1i32
+        if copy >= 0 { moved.push(copy); let _ = std.sys.ProcSys.actions_dup(mut actions, copy, fd) }
+    }
+    if dir != "" && failed == 0 {
+        let bytes = std.bytes.of_str(dir)
+        if has_zero(bytes) {
+            failed = EINVAL
+        } else {
+            let name: Vec<u8> = []
+            name.push_bytes(bytes)
+            name.push(0u8)
+            failed = try { mac_code(HostSys.actions_dir(mut actions, name[0u64..name.len()])?) } catch { std.os.Errno { code } => mac_code(code) }
+        }
+    }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if failed == 0 {
+        failed = try { mac_code(std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), args, env)?) } catch { std.os.Errno { code } => mac_code(code) }
+    }
+    for fd in moved { std.os.close_quiet(std.os.from_raw(fd)) }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if failed != 0 { 0i32.wrapping_sub(failed) } else { pid.value }
+}
+priv fn taken_by(files: Vec<(i32, i32)>, fd: i32) -> bool {
+    for f in files { if f.1 == fd { return true } }
+    false
+}
+
+/// `poll` for lists of any length: the system takes 16 files at a time.
+priv fn wait_for(mut list: [u8], ms: i32) -> i32 needs { std.os.Libc, std.sys.Clock } {
+    let n = list.len() / 8
+    let end = if ms <= 0 || n <= 16 { 0i64 } else { std.sys.Clock.now().to_i64().wrapping_add(ms.to_i64() * 1000000) }
+    while true {
+        let ready: i32 = 0
+        let i: u64 = 0
+        while i < n || i == 0 {
+            let b = std.os.poll_batch(-1, 0)
+            let k = std.num.min(n - i, 16u64)
+            for j in 0u64..k {
+                let at = (i + j) * 8
+                b.items[j] = std.os.PollFd { fd: list.load_i32_le(at), events: (list.load_u16_le(at + 4) & 0xc7).to_i16(), revents: 0 }
+            }
+            // Only a short list can be waited for in one go.
+            let r = try { std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(k), if n <= 16 { ms } else { 0i32 })? } catch { std.os.Errno { code } => { return 0i32 - mac_code(code) } }
+            for j in 0u64..k {
+                let v = b.items[j].revents
+                list[(i + j) * 8 + 6] = (v & 0xff).to_u8()
+                list[(i + j) * 8 + 7] = 0
+            }
+            ready = ready + r
+            i = i + 16
+        }
+        if ready != 0 || n <= 16 || ms == 0 || (ms > 0 && std.sys.Clock.now().to_i64() >= end) { return ready }
+        std.sys.Clock.sleep(std.time.nanos(2000000))
+    }
+    0
+}

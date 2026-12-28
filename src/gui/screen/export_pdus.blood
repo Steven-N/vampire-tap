@@ -1,0 +1,219 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Export PDUs, Strip Headers, and TLS session keys. Ledger: D-FILE-54 to 60. Made of: Form.
+// The shape of a screen is described in docs/ui/SCREENS.md.
+//
+// Follows Wireshark's ui/qt/export_pdu_dialog.cpp, strip_headers_dialog.cpp and wireshark_main_window_slots.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.screen.export_pdus
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "ExportPDUDialog"
+
+pub struct State {
+    /// pdus, strip or tls.
+    job: str
+    f: vamptap.data.Form
+    form: vamptap.form.State
+    names: Vec<str> = []
+    tap: str = ""
+    filter: str = ""
+    /// The filter is wrong, in the words of the desk.
+    fault: str = ""
+    keys: u64 = 0u64
+    came: bool = false
+    going: bool = false
+    note: str = ""
+    trouble: str = ""
+}
+
+pub enum Act {
+    Form { act: vamptap.form.Act }
+    Foot { id: str }
+    Enter
+}
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let job = if about == "strip" || about == "tls" { about.clone() } else { "pdus" }
+    let s = State { job: job.clone(), f: vamptap.data.Form { title: "", items: [], ok: "" }, form: vamptap.form.State.new() }
+    s.fit(here)
+    s.build()
+    s.form.go(s.f, "filter")
+    let first: Vec<vamptap.windows.Effect> = [.Ask { ask: .Watch { win: here.win, report: "export-pdus", filter: "" } }]
+    if job != "tls" && s.form.focus(place()) is .Some(id) { first.push(.Focus { id }) }
+    vamptap.windows.Opened { state: move s, title: match job { "strip" => "Strip Headers", "tls" => "Export TLS Session Keys", _ => "Export PDUs" }, about: here.file.clone(), w: 600.0, h: if job == "tls" { 240.0 } else { 290.0 }, first }
+}
+
+priv fn place() -> ui.Id { vamptap.window.inside().child("form").child("form") }
+priv fn State.fit(mut s: State, here: vamptap.windows.Here) { let r = vamptap.window.room(here, 0u32); s.form.sized(s.f, r.w, r.h) }
+
+/// The words are Wireshark's.
+priv fn State.build(mut s: State) {
+    if s.job == "tls" { return }
+    s.f.items = [
+        vamptap.data.Item { id: "filter", label: "Display filter", help: "Only packets that match. Without a filter, all.", control: .Filter { capture: false }, value: s.filter.clone(), first: s.filter.clone(), fault: s.fault.clone() }
+        vamptap.data.Item { id: "tap", label: if s.job == "strip" { "Inner packet type" } else { "Protocol layer" }, help: if s.job == "strip" { "Writes these packets without the headers around them." } else { "Writes what this layer carries as packets of their own." }, control: .Choice { names: s.names.clone() }, value: s.tap.clone(), first: s.tap.clone(), fault: "" }
+    ]
+    s.form.show(s.f)
+}
+
+priv fn State.can(s: State, here: vamptap.windows.Here) -> bool {
+    if s.going || !s.came || here.count == 0u32 { return false }
+    if s.job == "tls" { s.keys > 0u64 } else { s.tap.len() > 0u64 && s.fault.len() == 0u64 }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let help = if s.job == "tls" { "" } else { s.form.help(s.f) }
+    let facts: Vec<str> = []
+    if s.going { facts.push("Exporting…") } else if s.note.len() > 0u64 { facts.push(s.note.clone()) } else if here.file.len() > 0u64 && help.len() > 0u64 { facts.push(help) }
+    vamptap.window.page(mut v, here, vamptap.window.Foot { facts, trouble: s.trouble.clone(), actions: [vamptap.window.press("cancel", if s.note.len() > 0u64 { "Close" } else { "Cancel" }), vamptap.window.main("export", if s.job == "tls" { "Save as…" } else { "Export" }, s.can(here))] }, |id, _at| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        v.key(.Enter, ui.Mods {}, .Enter)
+        v.key(.Escape, ui.Mods {}, .Foot { id: "cancel" })
+        if here.file.len() == 0u64 { vamptap.window.empty(mut v, "none", l, "No capture is open."); return }
+        if s.job == "tls" {
+            if s.keys > 0u64 { vamptap.window.empty(mut v, "keys", l, if s.keys == 1u64 { "1 key was found." } else { "${vamptap.commas(s.keys)} keys were found." }, "They are saved as a key log file.") }
+            else { vamptap.window.empty(mut v, "keys", l, if s.came { "There are no TLS Session Keys to save." } else { "…" }, if s.came { "A key log file can be set in the preferences of TLS." } else { "" }) }
+            return
+        }
+        v.scope("form", |move act: vamptap.form.Act| -> Act { .Form { act } }, |mut v: ui.View<vamptap.form.Act>| -> () { vamptap.form.draw(mut v, "form", s.f, s.form, l) })
+    }, |mut _v: ui.View<Act>| -> () {})
+}
+
+/// A name without its end.
+priv fn bare(name: str) -> str { let k = name.len(); while k > 1u64 { k -= 1u64; if name.byte(k) == '.' { return name[0u64..k].clone() } }; name.clone() }
+
+priv fn State.start(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    if !s.can(here) { return }
+    s.trouble = ""
+    s.note = ""
+    if s.job == "tls" { out.push(.Choose { verb: "path", save: true, name: "${bare(vamptap.files.leaf(here.file))}.keys" }); return }
+    s.going = true
+    out.push(.Ask { ask: .Do { win: here.win, verb: "export-pdus.make", keys: [], value: "tap: ${s.tap}\nfilter: ${s.filter}" } })
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move act {
+        .Form { act } => { s.form.hear(mut s.f, here.books, move act); s.heed(here, mut out) }
+        .Enter => s.start(here, mut out)
+        .Foot { id } => { if id == "export" { s.start(here, mut out) } else { out.push(.Close) } }
+    }
+    if s.job != "tls" && s.form.focus(place()) is .Some(id) { out.push(.Focus { id }) }
+    out
+}
+
+/// What the form wants done.
+priv fn State.heed(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    for w in move s.form.wanted() {
+        match move w {
+            .Changed { id } => {
+                s.trouble = ""
+                if vamptap.form.item_at(s.f, id) is .Some(k) {
+                    let t = s.f.items[k].value.clone()
+                    if id == "tap" { s.tap = t } else { s.filter = t; if s.filter.trim().len() == 0u64 { s.fault = "" } }
+                }
+            }
+            .Filter { want, .. } => {
+                match move want {
+                    .Check { text } => { if text.trim().len() > 0u64 { out.push(.Ask { ask: .Check { win: here.win, text, capture: false } }) } }
+                    .Values { field } => out.push(.Ask { ask: .Values { win: here.win, field } })
+                    .Copy { text } => out.push(.Copy { text })
+                    .Paste => out.push(.Paste { verb: "paste filter" })
+                    _ => {}
+                }
+            }
+            .Copy { text } => out.push(.Copy { text })
+            .Paste { id } => out.push(.Paste { verb: "paste $id" })
+            _ => {}
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    s.fit(here)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move t {
+        .Body { body, .. } => {
+            if body is .Form { of } {
+                let first = !s.came
+                s.came = true
+                for i in of.items {
+                    if i.id == s.job { if i.control is .Choice { names } { s.names = names.clone() }; if first { s.tap = i.value.clone() } }
+                    if i.id == "keys" { s.keys = std.num.parse_u64(i.value) ?? 0u64 }
+                }
+                s.build()
+                // As in Wireshark, one is asked at once where to put them.
+                if first && s.job == "tls" { s.start(here, mut out) }
+            }
+        }
+        .Verdict { of, .. } => { s.form.judged(s.f, here.books, "filter", of.clone()); if of.text == s.filter { s.fault = if of.is is .Bad { of.why.clone() } else { "" } }; s.heed(here, mut out) }
+        .Values { field, values, .. } => { s.form.valued(here.books, "filter", field, values.clone()); s.heed(here, mut out) }
+        .Text { verb, text, .. } => {
+            if verb == "path" { if text.len() > 0u64 { s.going = true; out.push(.Ask { ask: .Do { win: here.win, verb: "export-pdus.keys", keys: [], value: "path: $text" } }) } }
+            else if verb == "export-pdus.keys" { s.going = false; s.note = if text == "1" { "1 key was saved." } else { "$text keys were saved." } }
+            else if verb == "export-pdus.make" { out.push(.Close) }
+            else if verb.starts_with("paste ") { s.form.pasted(mut s.f, here.books, verb[6u64..verb.len()], text); s.heed(here, mut out) }
+        }
+        .Trouble { title, text, .. } => { s.going = false; s.trouble = if text.len() > 0u64 { text } else { title } }
+        _ => {}
+    }
+    out
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ---------------------------------------------------------------- Tests
+
+priv fn bench(dark: bool, about: str, keys: str) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(dark), file: "office.pcapng", count: 5000u32, shown: 5000u32, frame: 7u32 }, .ExportPdus, about)
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Form { of: vamptap.data.Form { title: "", ok: "Export", items: [item("pdus", ["OSI layer 7", "OSI layer 4", "OSI layer 3", "DLT User"], "OSI layer 7"), item("strip", ["Ethernet", "IP", "MP2T"], "Ethernet"), item("keys", [], keys)] } } })
+    b
+}
+priv fn item(id: str, names: Vec<str>, v: str) -> vamptap.data.Item { vamptap.data.Item { id: id.clone(), label: "", help: "", control: .Choice { names: names.clone() }, value: v.clone(), first: v.clone(), fault: "" } }
+priv fn sent(b: vamptap.windows.Bench) -> str { let out = ""; for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { out = "$verb\n$value" } }; out }
+priv fn shut(b: vamptap.windows.Bench) -> bool { for e in b.did { if e is .Close { return true } }; false }
+
+test "a layer is exported, of the packets that match" {
+    let b = bench(true, "pdus", "0")
+    assert b.shows("Protocol layer") && b.shows("OSI layer 7") && b.shows("Export PDUs")
+    b.click(420.0, 97.0)
+    b.type("dns")
+    let _ = b.act("export")
+    assert sent(b) == "export-pdus.make\ntap: OSI layer 7\nfilter: dns"
+    assert b.shows("Exporting…") && !shut(b)
+    b.told(.Trouble { win: b.id, title: "", text: "No packet has anything to export." })
+    assert b.shows("No packet has anything to export.")
+    let _ = b.act("export")
+    b.told(.Text { win: b.id, verb: "export-pdus.make", text: "12" })
+    assert shut(b)
+}
+
+test "a filter that is wrong exports nothing" {
+    let b = bench(true, "strip", "0")
+    assert b.shows("Inner packet type") && b.shows("Ethernet")
+    b.click(420.0, 97.0)
+    b.type("dns &&")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "dns &&", is: .Bad, why: "Unexpected end of filter expression." } })
+    let _ = b.act("export")
+    assert sent(b) == ""
+}
+
+test "the keys go into the file that was chosen" {
+    let b = bench(true, "tls", "7")
+    assert b.shows("7 keys were found.")
+    let name = ""
+    for e in b.did { if e is .Choose { name: n, save, .. } { if save { name = n.clone() } } }
+    assert name == "office.keys"
+    b.told(.Text { win: b.id, verb: "path", text: "/tmp/office.keys" })
+    assert sent(b) == "export-pdus.keys\npath: /tmp/office.keys"
+    b.told(.Text { win: b.id, verb: "export-pdus.keys", text: "7" })
+    assert b.shows("7 keys were saved.") && b.shows("Close")
+    let none = bench(true, "tls", "0")
+    assert none.shows("There are no TLS Session Keys to save.")
+}

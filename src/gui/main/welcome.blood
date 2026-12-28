@@ -1,0 +1,406 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The first page: the last files at the left, the interfaces at the right
+// ============================================================================
+
+const WELCOME_ROW: f32 = 42.0
+const INTERFACE_ROW: f32 = 34.0
+
+pub enum HelloAct {
+    File { path: str }
+    FileMenu { path: str, x: f32, y: f32 }
+    /// `more`: together with those that are selected already.
+    Interface { name: str, more: bool }
+    /// Two clicks: a capture on this one.
+    Tap { name: str }
+    InterfaceMenu { name: str, x: f32, y: f32 }
+    /// Which types of interfaces are listed.
+    Types { x: f32, y: f32 }
+    Options { name: str }
+    Start
+    /// The capture filter.
+    Filter { act: vamptap.filter_field.Act }
+    Page { url: str }
+    Refresh
+    HideCaptureNote
+}
+
+/// The interfaces that are listed, with interfaces that have seen live traffic sorted first (stable, C-IF-06).
+pub fn App.listed(s: App) -> Vec<u64> {
+    let active: Vec<u64> = []
+    let idle: Vec<u64> = []
+    for k in 0u64..s.interfaces.len() {
+        if !(s.view.hidden_interfaces || !(s.interfaces[k].hidden || s.type_hidden(s.interfaces[k].kind))) { continue }
+        if k < s.traffic_seen.len() && s.traffic_seen[k] { active.push(k) } else { idle.push(k) }
+    }
+    for k in idle { active.push(k) }
+    active
+}
+
+/// Wireshark keeps the types that are not shown by their numbers.
+pub fn App.type_hidden(s: App, kind: str) -> bool {
+    let n = kind_number(kind)
+    for x in s.hidden_types.split(",") { if x.trim() == n { return true } }
+    false
+}
+
+/// The setting after a type was switched.
+pub fn App.types_with(s: App, kind: str) -> str {
+    let n = kind_number(kind)
+    let out: Vec<str> = [x.trim() for x in s.hidden_types.split(",") if x.trim().len() > 0u64 && x.trim() != n]
+    if !s.type_hidden(kind) { out.push(n) }
+    std.text.join(out, ",")
+}
+
+/// The numbers of capture/capture_ifinfo.h.
+priv fn kind_number(kind: str) -> str {
+    match kind {
+        "Wired" => "0", "AirPCAP" => "1", "Pipe" => "2", "STDIN" => "3", "Bluetooth" => "4", "Wireless" => "5", "Dial-Up" => "6", "USB" => "7"
+        "External Capture" => "8", "Virtual" => "9", "Loopback Devices" => "10", "Tunnel Interfaces" => "11", _ => "-1"
+    }
+}
+
+pub fn App.hello(mut s: App, move act: HelloAct) {
+    match move act {
+        .File { path } => { s.want_open = .Some(path) }
+        .FileMenu { path, x, y } => { s.want_menu = .Some((.Recent { path }, x, y)) }
+        .Interface { name, more } => {
+            let now: Vec<str> = if more { [x.clone() for x in s.chosen if x != name] } else { [] }
+            if !more || !s.chosen.contains(name) { now.push(name) }
+            s.choose(move now)
+        }
+        .Tap { name } => { s.choose([name]); s.start_capture() }
+        .InterfaceMenu { name, x, y } => {
+            if !s.chosen.contains(name) { s.choose([name.clone()]) }
+            s.want_menu = .Some((.Interface { name }, x, y))
+        }
+        .Types { x, y } => { s.want_menu = .Some((.Types, x, y)) }
+        .Options { name } => { s.todo.push(.Window { kind: .Extcap, about: name }) }
+        .Start => { s.start_capture() }
+        .Filter { act } => {
+            let before = s.sieve.value()
+            let left = act is .Live { on: false, .. }
+            s.sieve.hear(s.books.capture, move act)
+            if s.sieve.value() != before { s.sieve_mixed = false; s.sieve.hint = "" }
+            if left { s.give_sieve() }
+            s.sieve_wants()
+        }
+        .Page { url } => {
+            if url == "chmodbpf:" { s.asks.push(.Do { win: 0u32, verb: "interfaces.watch_bpf", keys: [], value: "" }) }
+            s.todo.push(.Page { url })
+        }
+        .Refresh => { s.asks.push(.Do { win: 0u32, verb: "interfaces.again", keys: [], value: "" }) }
+        .HideCaptureNote => {
+            s.warn_no_capture = false
+            s.asks.push(.Set { name: "sys.warn_if_no_capture", value: "FALSE" })
+        }
+    }
+}
+
+/// Each interface has its own capture filter, and the field shows that of those that are selected, as in Wireshark
+/// (capture_card_widget.cpp). What was typed while none was selected is for the first one.
+pub fn App.choose(mut s: App, move names: Vec<str>) {
+    s.give_sieve()
+    let first = s.chosen.len() == 0u64 && s.sieve.value().trim().len() > 0u64
+    s.chosen = move names
+    if first { s.give_sieve() } else { s.sieve_follows() }
+}
+
+/// The field takes over the filter of the interfaces that are selected; without any, one that all of them have.
+pub fn App.sieve_follows(mut s: App) {
+    let none = s.chosen.len() == 0u64
+    let text: Option<str> = .None
+    let mixed = false
+    for i in s.interfaces {
+        if !none && !s.chosen.contains(i.name) { continue }
+        if text is .Some(x) { if x != i.filter { mixed = true } } else { text = .Some(i.filter.clone()) }
+    }
+    s.sieve_mixed = mixed && !none
+    s.sieve.hint = if s.sieve_mixed { "Multiple filters selected. Override them here or leave this blank to preserve them." } else { "" }
+    let now = if mixed { "" } else { text ?? "" }
+    if s.sieve.value() != now { s.sieve.write(s.books.capture, now); s.sieve_wants() }
+}
+
+/// The interfaces that are selected get the filter in the field.
+pub fn App.give_sieve(mut s: App) {
+    if s.sieve_mixed { return }
+    let text = s.sieve.value().trim().clone()
+    let keys: Vec<u64> = []
+    for k in 0u64..s.interfaces.len() {
+        if !s.chosen.contains(s.interfaces[k].name) || s.interfaces[k].filter == text { continue }
+        s.interfaces[k].filter = text.clone()
+        keys.push(vamptap.desk.device_key(s.interfaces[k].name))
+    }
+    if keys.len() > 0u64 { s.asks.push(.Do { win: 0u32, verb: "interfaces.cell", keys, value: "filter\t$text" }) }
+}
+
+/// Starts on the interfaces that are selected; the library takes the default one if there is none.
+pub fn App.start_capture(mut s: App) {
+    if !s.sieve.good() { s.say("Invalid capture filter."); return }
+    s.give_sieve()
+    let text = s.sieve.value().trim().clone()
+    let v = if text.len() > 0u64 { "filter: $text" } else { "" }
+    // Without a filter the last one goes, unless there are several: they stay then.
+    if s.chosen.len() > 0u64 { v = "interfaces: ${std.text.join(s.chosen, "\t")}${if s.sieve_mixed { "" } else { "\nfilter: $text" }}" }
+    if text.len() > 0u64 { s.books.capture.used(text) }
+    s.asks.push(.Do { win: 0u32, verb: "capture.start", keys: [], value: v })
+}
+
+pub fn App.sieve_wants(mut s: App) {
+    for w in move std.mem.replace(mut s.sieve.wants, []) {
+        match move w {
+            .Check { text } => { if s.desk { s.asks.push(.Check { win: 0u32, text, capture: true }) } }
+            .Apply { .. } => { s.start_capture() }
+            .Save { text } => { s.todo.push(.Window { kind: .Filters, about: "capture,add,$text" }) }
+            .Manage => { s.todo.push(.Window { kind: .Filters, about: "capture" }) }
+            .Copy { text } => { s.want_copy = .Some(text) }
+            .Paste => { s.want_paste = true }
+            .Focus => { s.want_focus = .Some(PANE_SIEVE) }
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+/// Minimum content width to place Open and Capture side-by-side when `gui.welcome_page.side_by_side` is enabled.
+priv const WELCOME_SIDE_BY_SIDE_W: f32 = 680.0
+
+priv fn welcome_uses_side_by_side(s: App, w: f32) -> bool { s.side_by_side && w >= WELCOME_SIDE_BY_SIDE_W }
+priv fn welcome_shows_foot(s: App) -> bool { s.learn || (s.has_tips() && s.w > 960.0) }
+
+priv fn draw_welcome(s: App, l: Look, mut v: ui.View<Act>) {
+    let w = fmin(s.w - 48.0, 1040.0)
+    let gap: f32 = 28.0
+    let side = welcome_uses_side_by_side(s, w)
+    let show_tips = s.has_tips() && s.w > 960.0
+    let show_foot = welcome_shows_foot(s)
+    let foot_h: f32 = if show_foot { 40.0 } else { 0.0 }
+    let left = std.f32.round((w - gap) * 0.44)
+    let right = w - gap - left
+    let room = fmax(s.h - BAR_H - s.bars_h() - 150.0 - foot_h, 120.0)
+    v.col("welcome", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.scope("in", |move act: HelloAct| -> Act { .Hello { act } }, |mut v: ui.View<HelloAct>| -> () {
+            v.row("top", ui.Box { w: .Fixed(w), h: .Fixed(150.0), align: .Center, gap: 18.0 }) { mut v =>
+                draw_mark(l, 60.0, mut v)
+                v.col("words", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.row("name", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 10.0 }) { mut v =>
+                        v.text("title", "Vampire Tap", v.style(ui.Style { color: .Some(l.text), font: face(26.0, ui.FACE_BOLD) }))
+                        v.text("version", "$VERSION, as Wireshark 5.0.1", v.style(ui.Style { color: .Some(l.faint), font: face(11.5, ui.FACE_REGULAR), pad: ui.Insets { bottom: 5.0 } }))
+                    }
+                    v.text("line", if s.trouble.len() > 0u64 { s.trouble.clone() } else { "Sink your teeth into the network." }, v.style(ui.Style { color: .Some(if s.trouble.len() > 0u64 { l.warn } else { l.soft }), font: face(13.5, ui.FACE_REGULAR) }))
+                }
+            }
+            if side {
+                v.row("two", ui.Box { w: .Fixed(w), h: .Fixed(room), gap }) { mut v =>
+                    v.col("files", ui.Box { w: .Fixed(left), h: .Fill }) { mut v => s.draw_files(l, left, mut v) }
+                    v.col("taps", ui.Box { w: .Fixed(right), h: .Fill }) { mut v => s.draw_taps(l, right, room, mut v) }
+                }
+            } else {
+                let stack_gap: f32 = 16.0
+                let avail = fmax(room - stack_gap, 120.0)
+                let open_h = std.f32.round(avail * 0.42)
+                let cap_h = avail - open_h
+                v.col("two", ui.Box { w: .Fixed(w), h: .Fixed(room), gap: stack_gap }) { mut v =>
+                    v.col("files", ui.Box { w: .Fixed(w), h: .Fixed(open_h) }) { mut v => s.draw_files(l, w, mut v) }
+                    v.col("taps", ui.Box { w: .Fixed(w), h: .Fixed(cap_h) }) { mut v => s.draw_taps(l, w, cap_h, mut v) }
+                }
+            }
+            if show_foot {
+                v.row("learn", ui.Box { w: .Fixed(w), h: .Fixed(foot_h), align: .Center, gap: 4.0 }) { mut v =>
+                    for k in 0u64..(if s.learn { LEARN.len } else { 0u64 }) {
+                        let name = LEARN[k].0.clone()
+                        let url = LEARN[k].1.clone()
+                        v.button_styled(name, name, v.style(ui.Style { color: .Some(l.soft), hover_color: .Some(l.text), pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, hover_bg: .Some(l.hover), font: face(12.0, ui.FACE_REGULAR) }), .Page { url })
+                    }
+                    if show_tips {
+                        v.spacer("gap", .Fill, .Fixed(1.0))
+                        let (what, how) = s.tip_words()
+                        v.text("tip", what, v.style(ui.Style { color: .Some(l.soft), font: face(12.0, ui.FACE_MEDIUM) }))
+                        v.text("how", how, v.style(ui.Style { color: .Some(l.faint), font: face(12.0, ui.FACE_REGULAR) }))
+                    }
+                }
+            }
+        })
+    }
+}
+
+priv const LEARN: [(str, str); 6] = [
+    ("User's Guide", "https://www.wireshark.org/docs/wsug_html_chunked/")
+    ("Wiki", "https://wiki.wireshark.org/")
+    ("Questions and Answers", "https://ask.wireshark.org/")
+    ("Mailing Lists", "https://www.wireshark.org/lists/")
+    ("SharkFest", "https://sharkfest.wireshark.org/")
+    ("Wireshark Foundation", "https://wiresharkfoundation.org/")
+]
+
+priv fn heading(text: str, l: Look, mut v: ui.View<HelloAct>) { v.text("name", text, v.style(ui.Style { color: .Some(l.text), font: face(15.0, ui.FACE_SEMIBOLD) })) }
+
+priv fn App.draw_files(s: App, l: Look, w: f32, mut v: ui.View<HelloAct>) {
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center }) { mut v =>
+        heading("Open", l, mut v)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        v.button_styled("open", "Open a capture…", v.style(ui.Style {
+            bg: .Some(l.accent), hover_bg: .Some(ui.Color.over_srgb(l.accent, l.on_accent, 0.12)), color: .Some(l.on_accent), radius: 7.0, pad: ui.Insets.xy(14.0, 6.0), font: face(12.5, ui.FACE_SEMIBOLD)
+        }), .File { path: "" })
+    }
+    v.spacer("under", .Fixed(1.0), .Fixed(8.0))
+    if s.recent.len() == 0u64 || !s.show_recent {
+        v.text("none", "The files you open are listed here. pcap, pcapng and everything else Wireshark reads.", v.style(ui.Style { color: .Some(l.soft), font: face(12.5, ui.FACE_REGULAR) }))
+        return
+    }
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for k in 0u64..min64(s.recent.len(), 60u64) {
+            let r = s.recent[k].clone()
+            v.stack("f$k", ui.Box { w: .Fixed(w), h: .Fixed(WELCOME_ROW), style: v.style(ui.Style { hover_bg: .Some(l.hover), radius: 6.0 }) }) { mut v =>
+                let size = if r.missing { "not found" } else { bytes_text(r.size) }
+                let name = if r.missing { l.faint } else { l.text }
+                write_at(mut v, base_name(r.path), 36.0, 5.0, w - 130.0, face(13.0, ui.FACE_MEDIUM), name)
+                write_at(mut v, folder_text(r.path), 36.0, 23.0, w - 56.0, face(11.0, ui.FACE_REGULAR), l.faint)
+                write_at(mut v, size, w - 88.0, 6.0, 80.0, ui.Font { align: .Right, ..face(11.5, ui.FACE_REGULAR) }, l.soft)
+                placed(mut v, "sign", 8.0, 11.0) { mut v => vamptap.parts.icon(mut v, "in", .File, 20.0, if r.missing { l.faint } else { l.soft }) }
+            }
+            v.describe(0u8, "${base_name(r.path)}, ${if r.missing { "not found" } else { bytes_text(r.size) }}")
+            v.on_input(|move e| -> ui.Reply<HelloAct> {
+                match e.kind {
+                    .Down { button, .. } => if button is .Right { .Send(.FileMenu { path: r.path.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) } else { .Take }
+                    .Up { button } => if button is .Left && e.x >= 0.0 && e.y >= 0.0 && e.x < e.rect.w && e.y < e.rect.h { .Send(.File { path: r.path.clone() }) } else { .Pass }
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+priv fn App.draw_taps(s: App, l: Look, w: f32, room: f32, mut v: ui.View<HelloAct>) {
+    let listed = s.listed()
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 10.0 }) { mut v =>
+        heading("Capture", l, mut v)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if s.interfaces.len() > 0u64 {
+            let hidden = s.interfaces.len() - listed.len()
+            v.row("types", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { color: .Some(l.soft), hover_color: .Some(l.text), pad: ui.Insets.xy(8.0, 5.0), radius: 6.0, hover_bg: .Some(l.hover), font: face(12.0, ui.FACE_REGULAR) }) }) { mut v =>
+                v.text("shown", if hidden > 0u64 { "${listed.len()} shown, $hidden hidden ⌄" } else { "${listed.len()} shown ⌄" }, v.style(ui.Style { color: .Some(l.soft), font: face(12.0, ui.FACE_REGULAR) }))
+                v.on_input(|move e| -> ui.Reply<HelloAct> { if e.kind is .Down { .. } { .Send(.Types { x: e.rect.x, y: e.rect.y + e.rect.h + 2.0 }) } else { .Pass } })
+            }
+        }
+        vamptap.parts.button(mut v, "start", if s.chosen.len() > 1u64 { "Start on ${s.chosen.len()}" } else { "Start" }, .Plain, s.chosen.len() > 0u64 && s.sieve.good(), l, HelloAct.Start)
+    }
+    v.spacer("under", .Fixed(1.0), .Fixed(8.0))
+    v.scope("sieve", |move act: vamptap.filter_field.Act| -> HelloAct { .Filter { act } }, |mut v: ui.View<vamptap.filter_field.Act>| -> () { vamptap.filter_field.draw(mut v, "sieve", s.sieve, l, w) })
+    v.spacer("over", .Fixed(1.0), .Fixed(8.0))
+    if s.interfaces_note.len() > 0u64 && s.warn_no_capture {
+        v.text("note", s.interfaces_note, v.style(ui.Style { color: .Some(l.warn), font: face(12.5, ui.FACE_REGULAR) }))
+        v.spacer("note-gap", .Fixed(1.0), .Fixed(4.0))
+        v.row("note-acts", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if s.interfaces_note.starts_with("ChmodBPF is installed") {
+                v.button_styled("refresh", "Refresh interfaces", v.style(ui.Style { color: .Some(l.text), bg: .Some(l.hover), hover_bg: .Some(l.red_soft), pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, font: face(12.5, ui.FACE_MEDIUM) }), .Refresh)
+            } else if s.interfaces_note.contains("ChmodBPF") || s.interfaces_note.contains("permission") {
+                v.button_styled("fix", if std.os.target() is .MacOs { "Install ChmodBPF…" } else { "How to allow it" }, v.style(ui.Style { color: .Some(l.text), bg: .Some(l.hover), hover_bg: .Some(l.red_soft), pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, font: face(12.5, ui.FACE_MEDIUM) }), .Page { url: "chmodbpf:" })
+            }
+            v.button_styled("no-warn", "Don’t show this again", v.style(ui.Style { color: .Some(l.soft), hover_color: .Some(l.text), pad: ui.Insets.xy(4.0, 5.0), font: face(12.0, ui.FACE_REGULAR) }), .HideCaptureNote)
+        }
+        v.spacer("note-end", .Fixed(1.0), .Fixed(6.0))
+    } else if s.interfaces.len() == 0u64 { v.text("wait", if s.desk { "Looking for interfaces…" } else { "" }, v.style(ui.Style { color: .Some(l.soft), font: face(12.5, ui.FACE_REGULAR) })) }
+    let _ = room
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for k in listed {
+            let i = s.interfaces[k].clone()
+            let on = s.chosen.contains(i.name)
+            let line_w: f32 = 120.0
+            let more = if i.title != i.name && i.title.len() > 0u64 { i.name.clone() } else { "" }
+            let title = if i.title.len() > 0u64 { i.title.clone() } else { i.name.clone() }
+            v.stack("i-${i.name}", ui.Box { w: .Fixed(w), h: .Fixed(INTERFACE_ROW), style: v.style(ui.Style { bg: .Some(if on { l.red_soft } else { ui.Color.clear() }), hover_bg: .Some(if on { l.red_soft } else { l.hover }), radius: 6.0 }) }) { mut v =>
+                let ink = if i.hidden { l.faint } else if on { l.text } else { l.text }
+                let right = w - line_w - (if i.extcap { 40.0 } else { 12.0 })
+                write_at(mut v, title, 12.0, 8.5, right - 24.0, face(13.0, ui.FACE_MEDIUM), ink)
+                if i.filter.len() > 0u64 { write_at(mut v, i.filter, right - 170.0, 10.0, 160.0, ui.Font { align: .Right, ..face(11.0, ui.FACE_MONO) }, if on { l.text } else { l.soft }) }
+                if !i.extcap && k < s.traffic.len() { vamptap.spark.line(mut v, s.traffic[k][..], TRAFFIC, right, 7.0, line_w, INTERFACE_ROW - 14.0, if on { l.text } else { l.red }) }
+                if i.extcap { placed(mut v, "gear", w - 32.0, 6.0) { mut v => vamptap.parts.sign_button(mut v, "options", "Options of $title", .Edit, true, l, HelloAct.Options { name: i.name.clone() }) } }
+            }
+            let said = "$title $more"
+            for a in i.addresses { said = "$said, $a" }
+            v.describe(0u8, said)
+            v.on_input(|move e| -> ui.Reply<HelloAct> {
+                match e.kind {
+                    .Down { button, clicks } => {
+                        if button is .Right { return .Send(.InterfaceMenu { name: i.name.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                        if clicks == 2u32 { return .Send(.Tap { name: i.name.clone() }) }
+                        .Send(.Interface { name: i.name.clone(), more: e.mods.cmd || e.mods.shift || e.mods.ctrl })
+                    }
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+/// `1.4 kB`, as the list of files has it.
+priv fn bytes_text(n: u64) -> str {
+    if n < 1000u64 { return "$n bytes" }
+    let v = n.to_f64()
+    let unit = "kB"
+    v = v / 1000.0
+    if v >= 1000.0 { v = v / 1000.0; unit = "MB" }
+    if v >= 1000.0 { v = v / 1000.0; unit = "GB" }
+    if v < 10.0 { "${(v * 10.0 + 0.5).to_u64() / 10u64}.${(v * 10.0 + 0.5).to_u64() % 10u64} $unit" } else { "${(v + 0.5).to_u64()} $unit" }
+}
+
+/// The folder of a file.
+priv fn folder_text(path: str) -> str {
+    let name = base_name(path)
+    if path.len() <= name.len() + 1u64 { return "" }
+    path[0u64..(path.len() - name.len() - 1u64)].clone()
+}
+
+test "the types that are hidden are kept by number" {
+    let s = App.new(true)
+    s.hidden_types = "8,0"
+    assert s.type_hidden("Wired") && s.type_hidden("External Capture") && !s.type_hidden("Wireless")
+    assert s.types_with("Wired") == "8" && s.types_with("Wireless") == "8,0,5"
+    assert bytes_text(1400u64) == "1.4 kB" && bytes_text(999u64) == "999 bytes" && bytes_text(368000000u64) == "368 MB"
+    assert folder_text("/a/b/c.pcap") == "/a/b"
+}
+
+test "welcome page sorts interfaces with live traffic first stably" {
+    let s = App.new(true)
+    s.take_interfaces([
+        vamptap.desk.Interface { name: "en0", title: "Wi-Fi", kind: "Wireless" }
+        vamptap.desk.Interface { name: "en1", title: "Ethernet", kind: "Wired" }
+        vamptap.desk.Interface { name: "lo0", title: "Loopback", kind: "Loopback Devices" }
+        vamptap.desk.Interface { name: "utun0", title: "Tunnel", kind: "Tunnel Interfaces" }
+    ], "")
+    assert s.listed() == [0u64, 1u64, 2u64, 3u64]
+    // Traffic on lo0 and utun0 moves them ahead of idle interfaces in original order.
+    s.take_traffic([0u32, 0u32, 5u32, 2u32])
+    assert s.listed() == [2u64, 3u64, 0u64, 1u64]
+    // Activity stays latched even after quiet ticks, and new activity preserves order among active.
+    s.take_traffic([0u32, 0u32, 0u32, 0u32])
+    assert s.listed() == [2u64, 3u64, 0u64, 1u64]
+    s.take_traffic([1u32, 0u32, 0u32, 0u32])
+    assert s.listed() == [0u64, 2u64, 3u64, 1u64]
+}
+
+test "welcome page honors side_by_side and collapses learn row when hidden" {
+    let s = App.new(true)
+    s.sized(1200.0, 760.0)
+    assert s.setting("gui.welcome_page.side_by_side", "FALSE") && !s.side_by_side
+    assert !welcome_uses_side_by_side(s, 1000.0)
+    assert s.setting("gui.welcome_page.side_by_side", "TRUE") && s.side_by_side
+    assert welcome_uses_side_by_side(s, 1000.0)
+    assert !welcome_uses_side_by_side(s, 600.0)
+    // Learn row visibility collapses cleanly when both learn and tips are off (or tips hidden by width).
+    assert s.learn && welcome_shows_foot(s)
+    assert s.setting("gui.welcome_page.sidebar.learn_visible", "FALSE") && !s.learn
+    assert welcome_shows_foot(s)
+    assert s.setting("gui.welcome_page.sidebar.tips_visible", "FALSE") && !welcome_shows_foot(s)
+    s.sized(800.0, 760.0)
+    assert s.setting("gui.welcome_page.sidebar.tips_visible", "TRUE") && !welcome_shows_foot(s)
+    assert s.setting("gui.welcome_page.sidebar.learn_visible", "TRUE") && welcome_shows_foot(s)
+}

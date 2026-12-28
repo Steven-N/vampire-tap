@@ -1,0 +1,603 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Reports and actions: what the windows beside the main one get from the library
+// ============================================================================
+//
+// A report is what `tshark -z NAME` prints, as tables, graphs, ladders, forms and text. Most of them listen to a "tap" of
+// the library: a function of C, or one of ours, is called for each packet and counts in the machine's memory. When the
+// packets have been through, its numbers are copied out, once, into a `Body`. An action writes, reads or changes something:
+// save, export, comments.
+//
+// HOW TO WRITE A REPORT. Reports that are alike are a group, and a group is one file in this folder. All groups have their
+// file already, and are wired in: YOU FILL IN YOUR FILE AND TOUCH NO OTHER, this one neither. The file says at its top which
+// names it answers to and which C it comes from. Its functions, all of them `needs { rt.World } fails { rt.Thrown }`:
+//
+//     fn NAME_start(mut c, mut r: Report, args: str) -> str    `args` is what stands behind the first comma; the whole
+//                                                      name is `r.name`. Makes what is counted in, puts it into
+//                                                      `r.data`, then calls [[listen]].
+//                                                      Gives back "", or what is wrong with the arguments.
+//     fn NAME_body(mut c, mut r: Report) -> Vec<Body>  Copies the numbers. `part` is the place in the Vec.
+//     fn NAME_do(mut c, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done
+//                                                      A menu entry on rows, named by their keys, or a button.
+//     fn NAME_stop(mut c, mut r: Report)               Frees `r.data`. It listens no more by then. Not called when `r.data`
+//                                                      is 0.
+//
+// Read talkers.blood first (tables with a C function that counts), then expert.blood (one that is ours), tables.blood (rows
+// that can be changed) and forms.blood. How to find the C that a report comes from: `ui/cli/tap-*.c` for what tshark counts
+// and prints, and `ui/qt/*_dialog.cpp` for the columns that the window shows.
+//
+//   - Copy, and do not keep addresses: another file may be open the next time.
+//   - When a report is drawn again, `r.heed` says. `listen` sets it to `Packets`. A report that asks the library about the
+//     open file sets it to `File`, one that has to do with no file leaves it.
+//   - A function of ours that C calls has a name with `cb_` in front, and is written as a method of `rt.Cx`, on one line, as
+//     `cb_drawn` below. Its number is `ws.f.` and the name. It gets nothing but the machine, so it can only count in there.
+//   - A helper is a free function, never a method of `rt.Cx`: a method takes the place of the C function of that name.
+//   - Keys must stay the same when the report is drawn again: the place in an array that only grows is good.
+//   - [[Filler]] puts a table together. Column titles are Wireshark's, column ids are ours and stay.
+//   - "Apply as Filter" and its relatives reach a group as the verb "filter", `value` being the direction ("A->B", "stream"
+//     or ""), and the text it gives back goes to the window under the verb the table sent: `Text { verb: "apply.andnot" }`.
+//   - `vamptap --desk FILE watch NAME` prints a report, so it can be compared with tshark: see probe.blood and tests/desk.sh.
+//
+// HOW TO WRITE AN ACTION. A window that watches nothing, or whose button has to do with more than its report, asks
+// `Ask.Do { win, verb, keys, value }` with a verb of two words: `export.packets`, `comments.set`. The first word is the name
+// of a group, in [[act]] below, and the whole question goes to
+//
+//     fn NAME_act(mut c, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str)
+//
+// in that group's file. It has everything the desk has, and tells the window itself:
+//
+//   - `value` for a form is one line for each item, `id: value`; [[pairs_in]] takes it apart.
+//   - Done: `tell(mut c, out, .Text { win, verb, text })` with the verb that was asked, `text` being the file written, or "".
+//   - It did not work: `.Trouble { win, title, text }`. The library's own messages, and its progress, reach the window by
+//     themselves (src/over/window.blood), so what `cf_save_records` has complained about is not to be told again.
+//   - Give up when `vamptap.over.is_halted(mut c)` says so; the library's long loops do that already.
+//   - The report of the same window: `report_of(s, win)` is its place in `s.reports`. Set its `drawn` to false to draw it anew.
+//   - Afterwards, if packets look different now: [[list_anew]]. If they have to be dissected again: [[look_again]]. After
+//     settings were changed: [[settle]]. If another file is open: [[begin_reading]].
+//   - A question from the main window has `win` 0. Two words work there too.
+//
+// WHERE EACH SCREEN GETS ITS CONTENT, when it is not a file of the same name:
+//
+//     traffic          conv,TYPE and endpoints,TYPE       talkers.blood
+//     expert           expert                             expert.blood
+//     hierarchy        io,phs                             hierarchy.blood
+//     follow           follow,TYPE,FORM,STREAM            follow.blood; `Parts.streams` has the name for a packet
+//     counters         NAME,tree                          stats.blood; everything else in counters.blood
+//     preferences      settings  settings,MODULE          forms.blood
+//     user_tables      uats  uat,NAME                     tables.blood
+//     colouring        colours  tags                      tables.blood
+//     filters          filters,display|capture|macros     tables.blood
+//     packet_window    `Ask.Packet { win, frame }` with the window's own number: the same `Parts` as the main window's
+//     tls_launcher     launch.start                       launch.blood
+//     shortcuts, theme_designer                           nothing: all theirs is on the window's side
+
+pub enum Group {
+    Conversations, Endpoints, Tree, Hierarchy, Expert, Follow, Settings, Table
+    Counters, Objects, FileSet, Addresses, Credentials, Voip, RtpStreams, StreamAnalysis, Player, Sctp, SctpGraphs, Multicast
+    Lbm, Lte, RlcGraph, ImsiDis, Bluetooth, Wlan, Supported, Enabled, DecodeAs, Profiles, Interfaces, IoGraph, Plots, TcpGraphs
+    Flow, Summaries, Firewall, About, LuaWindows, LuaDebugger, Expression, Open, Export, HexDump, ExportPdus, Comments, Capture
+    Extcap, ShowBytes
+}
+
+/// When a report is drawn again by itself.
+pub enum Heed {
+    /// Never: it has to do with no packets.
+    Nothing
+    /// When another file was read, or packets were filtered, marked or changed.
+    File
+    /// Then too, and all packets have to go by once when it starts.
+    Packets
+}
+
+pub struct Report {
+    win: u32
+    /// The name as it was asked for, and the filter that goes with it.
+    name: str
+    group: Group
+    filter: str
+    /// What the tap counts in: the first argument of its functions.
+    data: u32 = 0
+    /// Whether `data` is known to the library as a listener, and other listeners of the same report.
+    listens: bool = false
+    others: Vec<u32> = []
+    heed: Heed = .Nothing
+    /// Whatever else the group needs from the machine.
+    more: u32 = 0
+    /// Its switches: names instead of addresses and the like. Each group says which.
+    flags: u32 = 0
+    /// False when it is to be drawn at the next chance.
+    drawn: bool = false
+    rev: u64 = 0
+    /// The rows of a table that can be changed, and the key of the next new one.
+    rows: Vec<Row> = []
+    next_key: u64 = 0
+}
+
+/// What came of a menu entry.
+pub enum Done {
+    Nothing
+    /// The answer, for `Told.Text`.
+    Text { text: str }
+    /// It could not be done, and why.
+    Wrong { text: str }
+    /// It looks different now.
+    Draw
+    /// It counts something else now: all packets have to go through again.
+    Again
+    /// Settings were put into the library. `effect` is what has to follow, `said` what was wrong with them.
+    Settle { effect: u32, said: str }
+}
+
+/// What the groups say that nobody has written yet.
+pub const UNWRITTEN: str = "This report is not written yet."
+fn say_unwritten(mut c: rt.Cx, out: Post, win: u32) needs { rt.Os } { tell(mut c, out, .Trouble { win, title: "", text: "This is not written yet." }) }
+
+fn start_group(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    match r.group {
+        .Conversations | .Endpoints => talkers_start(mut c, mut r, args)?
+        .Tree => tree_start(mut c, mut r, args)?
+        .Hierarchy => hierarchy_start(mut c, mut r, args)?
+        .Expert => expert_start(mut c, mut r, args)?
+        .Follow => follow_start(mut c, mut r, args)?
+        .Settings => settings_start(mut c, mut r, args)?
+        .Table => table_start(mut c, mut r, args)?
+        .Counters => counters_start(mut c, mut r, args)?
+        .Objects => objects_start(mut c, mut r, args)?
+        .FileSet => file_set_start(mut c, mut r, args)?
+        .Addresses => addresses_start(mut c, mut r, args)?
+        .Credentials => credentials_start(mut c, mut r, args)?
+        .Voip => voip_start(mut c, mut r, args)?
+        .RtpStreams => rtp_streams_start(mut c, mut r, args)?
+        .StreamAnalysis => stream_analysis_start(mut c, mut r, args)?
+        .Player => player_start(mut c, mut r, args)?
+        .Sctp => sctp_start(mut c, mut r, args)?
+        .SctpGraphs => sctp_graphs_start(mut c, mut r, args)?
+        .Multicast => multicast_start(mut c, mut r, args)?
+        .Lbm => lbm_start(mut c, mut r, args)?
+        .Lte => lte_start(mut c, mut r, args)?
+        .RlcGraph => rlc_graph_start(mut c, mut r, args)?
+        .ImsiDis => imsi_dis_start(mut c, mut r, args)?
+        .Bluetooth => bluetooth_start(mut c, mut r, args)?
+        .Wlan => wlan_start(mut c, mut r, args)?
+        .Supported => supported_start(mut c, mut r, args)?
+        .Enabled => enabled_start(mut c, mut r, args)?
+        .DecodeAs => decode_as_start(mut c, mut r, args)?
+        .Profiles => profiles_start(mut c, mut r, args)?
+        .Interfaces => interfaces_start(mut c, mut r, args)?
+        .IoGraph => io_graph_start(mut c, mut r, args)?
+        .Plots => plots_start(mut c, mut r, args)?
+        .TcpGraphs => tcp_graphs_start(mut c, mut r, args)?
+        .Flow => flow_start(mut c, mut r, args)?
+        .Summaries => summaries_start(mut c, mut r, args)?
+        .Firewall => firewall_start(mut c, mut r, args)?
+        .About => about_start(mut c, mut r, args)?
+        .LuaWindows => lua_windows_start(mut c, mut r, args)?
+        .LuaDebugger => lua_debugger_start(mut c, mut r, args)?
+        .Expression => expression_start(mut c, mut r, args)?
+        .Open => open_start(mut c, mut r, args)?
+        .Export => export_start(mut c, mut r, args)?
+        .HexDump => hex_dump_start(mut c, mut r, args)?
+        .ExportPdus => export_pdus_start(mut c, mut r, args)?
+        .Comments => comments_start(mut c, mut r, args)?
+        .Capture => capture_start(mut c, mut r, args)?
+        .Extcap => extcap_start(mut c, mut r, args)?
+        .ShowBytes => show_bytes_start(mut c, mut r, args)?
+    }
+}
+
+fn body_of(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    match r.group {
+        .Conversations | .Endpoints => talkers_body(mut c, mut r)?
+        .Tree => tree_body(mut c, mut r)?
+        .Hierarchy => hierarchy_body(mut c, mut r)?
+        .Expert => expert_body(mut c, mut r)?
+        .Follow => follow_body(mut c, mut r)?
+        .Settings => settings_body(mut c, mut r)?
+        .Table => table_body(mut c, mut r)?
+        .Counters => counters_body(mut c, mut r)?
+        .Objects => objects_body(mut c, mut r)?
+        .FileSet => file_set_body(mut c, mut r)?
+        .Addresses => addresses_body(mut c, mut r)?
+        .Credentials => credentials_body(mut c, mut r)?
+        .Voip => voip_body(mut c, mut r)?
+        .RtpStreams => rtp_streams_body(mut c, mut r)?
+        .StreamAnalysis => stream_analysis_body(mut c, mut r)?
+        .Player => player_body(mut c, mut r)?
+        .Sctp => sctp_body(mut c, mut r)?
+        .SctpGraphs => sctp_graphs_body(mut c, mut r)?
+        .Multicast => multicast_body(mut c, mut r)?
+        .Lbm => lbm_body(mut c, mut r)?
+        .Lte => lte_body(mut c, mut r)?
+        .RlcGraph => rlc_graph_body(mut c, mut r)?
+        .ImsiDis => imsi_dis_body(mut c, mut r)?
+        .Bluetooth => bluetooth_body(mut c, mut r)?
+        .Wlan => wlan_body(mut c, mut r)?
+        .Supported => supported_body(mut c, mut r)?
+        .Enabled => enabled_body(mut c, mut r)?
+        .DecodeAs => decode_as_body(mut c, mut r)?
+        .Profiles => profiles_body(mut c, mut r)?
+        .Interfaces => interfaces_body(mut c, mut r)?
+        .IoGraph => io_graph_body(mut c, mut r)?
+        .Plots => plots_body(mut c, mut r)?
+        .TcpGraphs => tcp_graphs_body(mut c, mut r)?
+        .Flow => flow_body(mut c, mut r)?
+        .Summaries => summaries_body(mut c, mut r)?
+        .Firewall => firewall_body(mut c, mut r)?
+        .About => about_body(mut c, mut r)?
+        .LuaWindows => lua_windows_body(mut c, mut r)?
+        .LuaDebugger => lua_debugger_body(mut c, mut r)?
+        .Expression => expression_body(mut c, mut r)?
+        .Open => open_body(mut c, mut r)?
+        .Export => export_body(mut c, mut r)?
+        .HexDump => hex_dump_body(mut c, mut r)?
+        .ExportPdus => export_pdus_body(mut c, mut r)?
+        .Comments => comments_body(mut c, mut r)?
+        .Capture => capture_body(mut c, mut r)?
+        .Extcap => extcap_body(mut c, mut r)?
+        .ShowBytes => show_bytes_body(mut c, mut r)?
+    }
+}
+
+fn do_group(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    match r.group {
+        .Conversations | .Endpoints => talkers_do(mut c, mut r, verb, keys, value)?
+        .Expert => expert_do(mut c, mut r, verb, keys, value)?
+        .Settings => settings_do(mut c, mut r, verb, keys, value)?
+        .Table => table_do(mut c, mut r, verb, keys, value)?
+        .Hierarchy => hierarchy_do(mut c, mut r, verb, keys)?
+        .Tree | .Follow => .Nothing
+        .Counters => counters_do(mut c, mut r, verb, keys, value)?
+        .Objects => objects_do(mut c, mut r, verb, keys, value)?
+        .FileSet => file_set_do(mut c, mut r, verb, keys, value)?
+        .Addresses => addresses_do(mut c, mut r, verb, keys, value)?
+        .Credentials => credentials_do(mut c, mut r, verb, keys, value)?
+        .Voip => voip_do(mut c, mut r, verb, keys, value)?
+        .RtpStreams => rtp_streams_do(mut c, mut r, verb, keys, value)?
+        .StreamAnalysis => stream_analysis_do(mut c, mut r, verb, keys, value)?
+        .Player => player_do(mut c, mut r, verb, keys, value)?
+        .Sctp => sctp_do(mut c, mut r, verb, keys, value)?
+        .SctpGraphs => sctp_graphs_do(mut c, mut r, verb, keys, value)?
+        .Multicast => multicast_do(mut c, mut r, verb, keys, value)?
+        .Lbm => lbm_do(mut c, mut r, verb, keys, value)?
+        .Lte => lte_do(mut c, mut r, verb, keys, value)?
+        .RlcGraph => rlc_graph_do(mut c, mut r, verb, keys, value)?
+        .ImsiDis => imsi_dis_do(mut c, mut r, verb, keys, value)?
+        .Bluetooth => bluetooth_do(mut c, mut r, verb, keys, value)?
+        .Wlan => wlan_do(mut c, mut r, verb, keys, value)?
+        .Supported => supported_do(mut c, mut r, verb, keys, value)?
+        .Enabled => enabled_do(mut c, mut r, verb, keys, value)?
+        .DecodeAs => decode_as_do(mut c, mut r, verb, keys, value)?
+        .Profiles => profiles_do(mut c, mut r, verb, keys, value)?
+        .Interfaces => interfaces_do(mut c, mut r, verb, keys, value)?
+        .IoGraph => io_graph_do(mut c, mut r, verb, keys, value)?
+        .Plots => plots_do(mut c, mut r, verb, keys, value)?
+        .TcpGraphs => tcp_graphs_do(mut c, mut r, verb, keys, value)?
+        .Flow => flow_do(mut c, mut r, verb, keys, value)?
+        .Summaries => summaries_do(mut c, mut r, verb, keys, value)?
+        .Firewall => firewall_do(mut c, mut r, verb, keys, value)?
+        .About => about_do(mut c, mut r, verb, keys, value)?
+        .LuaWindows => lua_windows_do(mut c, mut r, verb, keys, value)?
+        .LuaDebugger => lua_debugger_do(mut c, mut r, verb, keys, value)?
+        .Expression => expression_do(mut c, mut r, verb, keys, value)?
+        .Open => open_do(mut c, mut r, verb, keys, value)?
+        .Export => export_do(mut c, mut r, verb, keys, value)?
+        .HexDump => hex_dump_do(mut c, mut r, verb, keys, value)?
+        .ExportPdus => export_pdus_do(mut c, mut r, verb, keys, value)?
+        .Comments => comments_do(mut c, mut r, verb, keys, value)?
+        .Capture => capture_do(mut c, mut r, verb, keys, value)?
+        .Extcap => extcap_do(mut c, mut r, verb, keys, value)?
+        .ShowBytes => show_bytes_do(mut c, mut r, verb, keys, value)?
+    }
+}
+
+fn stop_group(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    match r.group {
+        .Conversations | .Endpoints => talkers_stop(mut c, mut r)?
+        .Tree => tree_stop(mut c, mut r)?
+        .Hierarchy | .Settings | .Table => {}
+        .Expert => expert_stop(mut c, mut r)?
+        .Follow => follow_stop(mut c, mut r)?
+        .Counters => counters_stop(mut c, mut r)?
+        .Objects => objects_stop(mut c, mut r)?
+        .FileSet => file_set_stop(mut c, mut r)?
+        .Addresses => addresses_stop(mut c, mut r)?
+        .Credentials => credentials_stop(mut c, mut r)?
+        .Voip => voip_stop(mut c, mut r)?
+        .RtpStreams => rtp_streams_stop(mut c, mut r)?
+        .StreamAnalysis => stream_analysis_stop(mut c, mut r)?
+        .Player => player_stop(mut c, mut r)?
+        .Sctp => sctp_stop(mut c, mut r)?
+        .SctpGraphs => sctp_graphs_stop(mut c, mut r)?
+        .Multicast => multicast_stop(mut c, mut r)?
+        .Lbm => lbm_stop(mut c, mut r)?
+        .Lte => lte_stop(mut c, mut r)?
+        .RlcGraph => rlc_graph_stop(mut c, mut r)?
+        .ImsiDis => imsi_dis_stop(mut c, mut r)?
+        .Bluetooth => bluetooth_stop(mut c, mut r)?
+        .Wlan => wlan_stop(mut c, mut r)?
+        .Supported => supported_stop(mut c, mut r)?
+        .Enabled => enabled_stop(mut c, mut r)?
+        .DecodeAs => decode_as_stop(mut c, mut r)?
+        .Profiles => profiles_stop(mut c, mut r)?
+        .Interfaces => interfaces_stop(mut c, mut r)?
+        .IoGraph => io_graph_stop(mut c, mut r)?
+        .Plots => plots_stop(mut c, mut r)?
+        .TcpGraphs => tcp_graphs_stop(mut c, mut r)?
+        .Flow => flow_stop(mut c, mut r)?
+        .Summaries => summaries_stop(mut c, mut r)?
+        .Firewall => firewall_stop(mut c, mut r)?
+        .About => about_stop(mut c, mut r)?
+        .LuaWindows => lua_windows_stop(mut c, mut r)?
+        .LuaDebugger => lua_debugger_stop(mut c, mut r)?
+        .Expression => expression_stop(mut c, mut r)?
+        .Open => open_stop(mut c, mut r)?
+        .Export => export_stop(mut c, mut r)?
+        .HexDump => hex_dump_stop(mut c, mut r)?
+        .ExportPdus => export_pdus_stop(mut c, mut r)?
+        .Comments => comments_stop(mut c, mut r)?
+        .Capture => capture_stop(mut c, mut r)?
+        .Extcap => extcap_stop(mut c, mut r)?
+        .ShowBytes => show_bytes_stop(mut c, mut r)?
+    }
+    r.data = 0
+}
+
+/// Actions, by the first word of the verb. Says whether there is such a word.
+fn act(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) -> bool needs { rt.World } fails { rt.Thrown } {
+    let dot = std.bytes.find_byte(std.bytes.of_str(verb), 0, verb.len(), '.')
+    if dot == verb.len() { return false }
+    match verb[0..dot] {
+        "objects" => objects_act(mut c, mut s, out, win, verb, keys, value)?
+        "player" => player_act(mut c, mut s, out, win, verb, keys, value)?
+        "decode-as" => decode_as_act(mut c, mut s, out, win, verb, keys, value)?
+        "profiles" => profiles_act(mut c, mut s, out, win, verb, keys, value)?
+        "interfaces" => interfaces_act(mut c, mut s, out, win, verb, keys, value)?
+        "toolbar" => toolbar_act(mut c, mut s, out, win, verb, keys, value)?
+        "properties" => summaries_act(mut c, mut s, out, win, verb, keys, value)?
+        "lua" => lua_windows_act(mut c, mut s, out, win, verb, keys, value)?
+        "debugger" => lua_debugger_act(mut c, mut s, out, win, verb, keys, value)?
+        "themes" => themes_act(mut c, mut s, out, win, verb, keys, value)?
+        "open" => open_act(mut c, mut s, out, win, verb, keys, value)?
+        "export" => export_act(mut c, mut s, out, win, verb, keys, value)?
+        "hex-dump" => hex_dump_act(mut c, mut s, out, win, verb, keys, value)?
+        "export-pdus" => export_pdus_act(mut c, mut s, out, win, verb, keys, value)?
+        "comments" | "secrets" => comments_act(mut c, mut s, out, win, verb, keys, value)?
+        "time-shift" => time_shift_act(mut c, mut s, out, win, verb, keys, value)?
+        "capture" => capture_act(mut c, mut s, out, win, verb, keys, value)?
+        "extcap" => extcap_act(mut c, mut s, out, win, verb, keys, value)?
+        "launch" => launch_act(mut c, mut s, out, win, verb, keys, value)?
+        _ => { return false }
+    }
+    true
+}
+
+/// Which group a name of `-z` belongs to, and what stands behind its first comma.
+priv fn group_of(name: str) -> Option<(Group, str)> {
+    let (first, rest) = cut_at_comma(name)
+    let second = cut_at_comma(rest).0
+    let g: Group = match first {
+        "conv" => .Conversations
+        "endpoints" => .Endpoints
+        "expert" => .Expert
+        "follow" => .Follow
+        "settings" => .Settings
+        "uats" | "uat" | "colours" | "tags" | "filters" => .Table
+        "objects" => .Objects
+        "file-set" => .FileSet
+        "hosts" | "addresses" | "manuf" => .Addresses
+        "credentials" => .Credentials
+        "voip" => .Voip
+        "iax2" => .StreamAnalysis
+        "multicast" => .Multicast
+        "lbm" => .Lbm
+        "imsi" | "dis" => .ImsiDis
+        "bluetooth" => .Bluetooth
+        "wlan" => .Wlan
+        "supported" | "dissector-tables" => .Supported
+        "enabled" => .Enabled
+        "decode-as" => .DecodeAs
+        "profiles" => .Profiles
+        "interfaces" => .Interfaces
+        "plot" | "distribution" => .Plots
+        "flow" => .Flow
+        "properties" | "mtp3" | "hash-tables" | "bpf" => .Summaries
+        "firewall" => .Firewall
+        "about" => .About
+        "expression" => .Expression
+        "open" | "save" => .Open
+        "export" => .Export
+        "hex-dump" => .HexDump
+        "export-pdus" | "strip-headers" => .ExportPdus
+        "comments" | "secrets" => .Comments
+        "capture" => .Capture
+        "extcap" => .Extcap
+        "bytes" => .ShowBytes
+        "" => { return .None }
+        // One word, several groups; and what is left is a table that the library knows by its whole name.
+        _ => match "$first,$second" {
+            "io,phs" => .Hierarchy
+            "io,stat" | "io,graph" => .IoGraph
+            "rtp,streams" => .RtpStreams
+            "rtp,analysis" => .StreamAnalysis
+            "rtp,player" => .Player
+            "sctp,stat" | "sctp,assocs" | "sctp,assoc" => .Sctp
+            "sctp,graph" => .SctpGraphs
+            "tcp,graph" => .TcpGraphs
+            "tcp,dedup" => .Multicast
+            "mac-3gpp,stat" | "rlc-3gpp,stat" => .Lte
+            "rlc-3gpp,graph" => .RlcGraph
+            "gsm_map,summary" => .Summaries
+            "lua,console" | "lua,window" | "lua,dialog" => .LuaWindows
+            "lua,debug" => .LuaDebugger
+            _ => if second == "tree" { .Tree } else { .Counters }
+        }
+    }
+    .Some((g, rest))
+}
+
+// ---------------------------------------------------------------------------
+// What the groups use
+// ---------------------------------------------------------------------------
+
+/// Starts to listen to a tap, with `r.data` and the filter of the report. `packet` and `reset` are the functions for one
+/// packet and for the start of a new run. Gives back what is wrong: most often the filter.
+pub fn listen(mut c: rt.Cx, mut r: Report, tap: u32, flags: u32, reset: u32, packet: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let e = listen_with(mut c, r.data, tap, r.filter, flags, reset, packet)?
+    r.heed = .Packets
+    r.listens = e.is_empty()
+    e
+}
+/// Listens to one more tap, or with one more filter. `data` must be another one each time; the group frees it when it stops.
+pub fn listen_too(mut c: rt.Cx, mut r: Report, data: u32, tap: u32, filter: str, flags: u32, reset: u32, packet: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let e = listen_with(mut c, data, tap, filter, flags, reset, packet)?
+    r.heed = .Packets
+    if e.is_empty() { r.others.push(data) }
+    e
+}
+priv fn listen_with(mut c: rt.Cx, data: u32, tap: u32, filter: str, flags: u32, reset: u32, packet: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let f = if filter.trim().is_empty() { 0u32 } else { give_text(mut c, filter) }
+    let e = c.register_tap_listener(tap, data, f, flags, reset, packet, ws.f.cb_drawn, 0)?
+    c.free(f)
+    if e == 0 { return "" }
+    let text = gstring(c, e)
+    let _ = c.g_string_free(e, 1)?
+    text
+}
+/// Listens no more. A group whose switch counts something else calls this, and then [[listen]] again.
+pub fn listen_no_more(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    if r.listens { c.remove_tap_listener(r.data)? }
+    for p in r.others { c.remove_tap_listener(p)? }
+    r.listens = false
+    r.others = []
+}
+
+/// The library calls it when a report has new numbers. They are copied when the library has returned.
+pub fn rt.Cx.cb_drawn(mut c: rt.Cx, data: u32) needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(vamptap.over.DRAWN, c.g_slist_prepend(c.u32(vamptap.over.DRAWN), data)?)
+}
+
+/// Puts a table together row by row: [[Filler.row]], then one call for each column, from the left.
+pub struct Filler { sheet: vamptap.data.Sheet, at: u64 = 0 }
+
+pub fn Filler.new(move columns: Vec<vamptap.data.Column>) -> Filler {
+    let cells: Vec<vamptap.data.Cells> = []
+    for _ in columns { cells.push(vamptap.data.Cells { ends: [], text: [], num: [] }) }
+    Filler { sheet: vamptap.data.Sheet { columns: move columns, cells: move cells, keys: [], depth: [], ink: [], frame: [], note: "" } }
+}
+pub fn Filler.row(mut f: Filler, key: u64, frame: u32) { f.sheet.keys.push(key); f.sheet.frame.push(frame); f.at = 0 }
+/// A row of a tree, and how deep it is.
+pub fn Filler.leaf(mut f: Filler, key: u64, frame: u32, depth: u8) { f.row(key, frame); f.sheet.depth.push(depth) }
+/// A number that the window prints itself, by the unit of the column.
+pub fn Filler.num(mut f: Filler, n: f64) { f.sheet.cells[f.at].num.push(n); f.at = f.at + 1 }
+pub fn Filler.text(mut f: Filler, s: str) {
+    f.sheet.cells[f.at].text.push_bytes(std.bytes.of_str(s))
+    let n = f.sheet.cells[f.at].text.len().to_u32()
+    f.sheet.cells[f.at].ends.push(n)
+    f.at = f.at + 1
+}
+/// There is no number, or no text, in this cell.
+pub fn Filler.none(mut f: Filler) { f.num(std.f64.NAN) }
+/// A text, and the number it is sorted by.
+pub fn Filler.both(mut f: Filler, s: str, n: f64) { f.sheet.cells[f.at].num.push(n); f.text(s) }
+
+pub fn col(id: str, title: str, unit: vamptap.data.Unit) -> vamptap.data.Column { vamptap.data.Column { id: id.clone(), title: title.clone(), unit: unit.clone() } }
+
+/// Where the report of a window is in `s.reports`.
+pub fn report_of(s: Lib, win: u32) -> Option<u64> { for i in 0..s.reports.len() { if s.reports[i].win == win { return .Some(i) } }; .None }
+
+// ---------------------------------------------------------------------------
+// From the question to the answer
+// ---------------------------------------------------------------------------
+
+fn watch(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, name: str, filter: str) needs { rt.World } fails { rt.Thrown } {
+    unwatch(mut c, mut s, win)?
+    let wrong = match group_of(name) {
+        .None => "There is no report “$name”."
+        .Some(g) => {
+            let r = Report { win, name: name.clone(), group: g.0, filter: filter.clone() }
+            let e = start_group(mut c, mut r, g.1)?
+            if e.is_empty() { if r.heed is .Packets { s.retap = true }; s.reports.push(move r) } else { end_report(mut c, mut r)? }
+            e
+        }
+    }
+    if !wrong.is_empty() { tell(mut c, out, .Trouble { win, title: "The report cannot be made.", text: wrong }) }
+}
+priv fn end_report(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } {
+    listen_no_more(mut c, mut r)?
+    if r.data != 0 { stop_group(mut c, mut r)? }
+}
+
+fn unwatch(mut c: rt.Cx, mut s: Lib, win: u32) needs { rt.World } fails { rt.Thrown } {
+    if report_of(s, win) is .Some(i) {
+        let r = s.reports[i].clone()
+        try { let _ = s.reports.remove(i)? } catch { std.NotFound { .. } => {} }
+        end_report(mut c, mut r)?
+    }
+}
+
+/// `apply.andnot`, `find.is` and the like want the filter of a row.
+priv fn is_for_filter(verb: str) -> bool { verb.starts_with("apply.") || verb.starts_with("prepare.") || verb.starts_with("find.") || verb.starts_with("colorize.") }
+
+fn do_report(mut c: rt.Cx, mut s: Lib, out: Post, win: u32, verb: str, keys: Vec<u64>, value: str) needs { rt.World } fails { rt.Thrown } {
+    let i = match report_of(s, win) { .Some(i) => i, .None => { return } }
+    let r = s.reports[i].clone()
+    let d = do_group(mut c, mut r, if is_for_filter(verb) { "filter" } else { verb }, keys, value)?
+    let is_table = r.group is .Table
+    match d {
+        .Draw | .Settle { .. } => { r.drawn = false }
+        .Again => { s.retap = true }
+        _ => {}
+    }
+    s.reports[i] = r
+    match d {
+        .Text { text } => { tell(mut c, out, .Text { win, verb: verb.clone(), text }) }
+        .Wrong { text } => { tell(mut c, out, .Trouble { win, title: "", text }) }
+        .Settle { effect, said } => {
+            tell(mut c, out, .Text { win, verb: if said.is_empty() { "applied" } else { "fault" }, text: said })
+            settle(mut c, mut s, out, effect)?
+            // Which colours the lines have, and what is offered in the filter field.
+            if is_table { tell_filters(mut c, out)?; if effect == 0 { list_anew(mut c, mut s, out)? } }
+        }
+        _ => {}
+    }
+}
+
+/// Sends all packets through the taps once more. Reports that were asked for together share one run.
+fn run_taps(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    s.retap = false
+    if count_of(c) > 0 {
+        let how = c.cf_retap_packets(CF)?
+        if how != ws.at_of.CF_READ_OK { tell(mut c, out, .Trouble { win: 0, title: "", text: "The reports are not complete." }) }
+    }
+    packets_went_by(mut c, mut s)?
+}
+/// All packets have gone through the taps, or the file is another one now: the reports are drawn again.
+fn packets_went_by(mut c: rt.Cx, mut s: Lib) needs { rt.World } fails { rt.Thrown } {
+    if s.reports.is_empty() { return }
+    c.draw_tap_listeners(true)?
+    for i in 0..s.reports.len() { if !(s.reports[i].heed is .Nothing) { s.reports[i].drawn = false } }
+}
+
+/// Tells the reports that have new numbers.
+fn tell_reports(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } fails { rt.Thrown } {
+    let list = c.u32(vamptap.over.DRAWN)
+    if list != 0 {
+        for p in list_at(c, list) { for i in 0..s.reports.len() { if s.reports[i].data == p || s.reports[i].others.contains(p) { s.reports[i].drawn = false } } }
+        c.g_slist_free(list)?
+        c.set_u32(vamptap.over.DRAWN, 0)
+    }
+    // Numbers of a run that has not been are nobody's.
+    for i in 0..s.reports.len() {
+        if s.reports[i].drawn || (s.retap && s.reports[i].heed is .Packets) { continue }
+        let r = s.reports[i].clone()
+        r.drawn = true
+        r.rev = r.rev + 1
+        let bodies = body_of(mut c, mut r)?
+        for k in 0..bodies.len() { tell(mut c, out, .Body { win: r.win, rev: r.rev, part: k.to_u16(), body: bodies[k].clone() }) }
+        s.reports[i] = r
+    }
+}

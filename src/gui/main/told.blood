@@ -1,0 +1,197 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What the library's side says to the main window.
+
+namespace vamptap
+
+/// Changes a setting, here and in the library.
+pub fn App.set(mut s: App, name: str, value: str) { if s.desk { s.asks.push(.Set { name: name.clone(), value: value.clone() }) } }
+
+pub fn App.told(mut s: App, d: [u8], move t: vamptap.desk.Told) needs { std.tasks.Tasks } {
+    match move t {
+        .Ready { .. } => {
+            s.desk = true
+            // What was typed before the library was there.
+            if s.typed().len() > 0u64 && s.find.verdict.is == .Busy { s.asks.push(.Check { win: 0u32, text: s.typed(), capture: false }) }
+        }
+        .Columns { of } => { s.take_columns(of) }
+        .File { name, count, shown: _, dropped } => {
+            let had = s.open && name == s.path
+            if name != s.path && !s.waits { s.other_file(name) }
+            // Our own reader may not have known it.
+            if name == s.path { s.waits = false; s.open = name.len() > 0u64 }
+            if s.open && !had { s.pane = PANE_LIST; s.want_focus = .Some(PANE_LIST) }
+            s.total = count.to_u64()
+            s.dropped = dropped.to_u64()
+        }
+        .Shown { picks, filter } => { if s.open { s.take_shown(d, move picks, move filter) } }
+        .Lines { lines, .. } => { s.asked = (0u64, 0u64); s.asked_pins = false; s.keep_lines(move lines); if s.new_column is .Some(at) { s.new_column = .None; for k in 0u64..s.cols.len() { if s.cols[k].cell == at { s.want_fit.push(k) } } } }
+        .Packet { frame, parts, .. } => { if s.looks_at_one() && s.pick_at(s.row) is .Some(i) && i + 1u64 == frame.to_u64() { s.take_parts(move parts) } }
+        .Go { frame, field } => {
+            if aim_in(frame, field) is .Some(a) {
+                let same = s.looks_at_one() && s.pick_at(s.row) == .Some(frame.to_u64() - 1u64) && s.facts.len() > 0u64
+                s.aim = .Some(a)
+                if !s.go_frame(d, frame, "") { s.aim = .None; s.want_frame = .Some(frame) } else if same { s.aim_now() }
+            } else {
+                if field.len() > 0u64 { s.aim = .Some(Aim { frame, name: field.clone(), line: 0xFFFFFFFFu64, at: 0u64, len: 0u64 }) }
+                if !s.go_frame(d, frame, field) { s.aim = .None; s.want_frame = .Some(frame) }
+            }
+        }
+        .Progress { share, what } => { if s.busy is .None { s.busy_ns = s.now_ns }; s.busy = .Some((share, what)) }
+        .Idle => {
+            s.busy = .None
+            // The library did not take the filter.
+            s.sent = .None
+        }
+        .Trouble { title, text, .. } => {
+            s.trouble = if title.len() == 0u64 { text } else if text.len() == 0u64 { title } else { "$title $text" }
+            s.gave_up()
+        }
+        .Settings { of } => {
+            let layout = false
+            let times = false
+            let (upper, lower) = (0u64, 0u64)
+            for x in of {
+                let _ = s.setting(x.name, x.value)
+                match x.name {
+                    "gui.layout_type" => { layout = true }
+                    "gui.geometry_main_upper_pane" => { upper = number(x.value) ?? 0u64 }
+                    "gui.geometry_main_lower_pane" => { lower = number(x.value) ?? 0u64 }
+                    "gui.time_format" | "gui.time_precision" | "gui.seconds_format" => { times = true }
+                    _ => {}
+                }
+            }
+            // The library writes the times in another way now, in the packets it has told us already as well.
+            if times { s.forget_lines() }
+            s.take_split(upper, lower)
+            // The diagram counts as shown from the start, but no place is given to it.
+            if layout && !(s.layout.holds[0u64] == HOLD_DIAGRAM || s.layout.holds[1u64] == HOLD_DIAGRAM || s.layout.holds[2u64] == HOLD_DIAGRAM) { s.view.diagram = false }
+            s.settle()
+            if s.info.live && s.view.auto_scroll { s.scroll_to_bottom() }
+        }
+        .Recent { of } => { s.recent = move of }
+        .Filters { last, saved, buttons } => { s.books.filters(false, last, saved); s.buttons = move buttons }
+        .CaptureFilters { last, saved } => { s.books.filters(true, last, saved) }
+        .Names { of, macros } => { s.books.names(move of, move macros) }
+        .Verdict { of, .. } => { if !s.open { s.sieve.judged(s.books.capture, move of); s.sieve_wants(); return }; s.find.judged(s.books.display, move of); s.wants_of_field(d) }
+        .Values { field, values, .. } => { s.find.valued(s.books.display, field, move values); s.wants_of_field(d) }
+        .Profiles { names, current } => { s.profiles = move names; s.profile = current }
+        .Interfaces { of, note } => { s.take_interfaces(move of, move note) }
+        .Toolbars { of } => { s.take_toolbars(move of) }
+        .Traffic { counts } => { s.take_traffic(counts) }
+        .Facts { of } => {
+            let started = !s.info.live && of.live
+            let ended = s.info.live && !of.live
+            s.info = move of
+            if started && s.view.auto_scroll && s.picks.len() > 0u64 { s.scroll_to_bottom() }
+            if ended { s.timed = 0u64; s.ask_times() }
+        }
+        .Times { first, last, all, shown } => {
+            s.times_out = false
+            if s.cap is .None { s.totals = move all; s.hits = move shown; s.span = (nanos(first), nanos(last)) }
+        }
+        _ => {}
+    }
+}
+
+/// Something could not be done. The line at the bottom no longer says that it is under way, and a file that was asked for but
+/// is not there leaves no name.
+pub fn App.gave_up(mut s: App) {
+    s.word = ""
+    if s.waits && !s.open { s.waits = false; s.path = ""; s.name = "" }
+}
+
+/// The library has another file than the window: one it captured, merged or was given on the command line.
+priv fn App.other_file(mut s: App, name: str) {
+    // Live capture emits `.Facts { live: true }` before its temporary file opens; preserve `live` across the initial reset.
+    let starting_live = !s.open && s.info.live && name.len() > 0u64
+    s.reset()
+    if starting_live { s.info.live = true }
+    s.path = name.clone()
+    s.name = base_name(name)
+    s.open = name.len() > 0u64
+}
+
+/// The library's packets take the place of ours. While it is still reading, or works on another filter, ours stay.
+priv fn App.take_shown(mut s: App, d: [u8], move picks: Vec<u32>, move filter: str) {
+    if s.cap is .Some(c) && !s.lib && s.total < c.count { return }
+    let first = !s.lib
+    let known = !first && filter == s.lib_used
+    s.lib = true
+    s.lib_used = filter.clone()
+    if s.sent is .Some(text) && text == filter { s.sent = .None }
+    // A filter of our own that the library does not know, or has not used yet, keeps its packets.
+    if s.used != filter && (s.own_live || !(s.sent is .None) || (first && s.used.len() > 0u64)) { if first { s.own_live = s.sent is .None; s.read_packet(d) }; return }
+    let longer = known && filter == s.used && s.order is .None && s.picks.len() > 0u64 && picks.len() >= s.picks.len() && picks[0u64] == s.picks[0u64] && picks[s.picks.len() - 1u64] == s.picks[s.picks.len() - 1u64]
+    // The same packets once more: something in them was changed, such as a colour, a comment or a name.
+    let again = longer && picks.len() == s.picks.len()
+    if (!longer || again) && !first { s.forget_lines() }
+    if !longer && filter != s.typed() && s.pane != PANE_FILTER { s.find.set(s.books.display, filter) }
+    s.find.applied = filter.clone()
+    let same_filter = s.used == filter
+    s.used = filter
+    s.own_live = false
+    if same_filter && picks.len() == s.picks.len() && first && s.cap is .Some(_) {
+        s.picks = move picks
+        s.read_packet(d)
+        return
+    }
+    s.show_picks(d, move picks, !longer)
+    if again { s.read_packet(d) }
+    s.ask_times()
+    if s.info.live && s.view.auto_scroll && s.picks.len() > 0u64 && (!again || !longer) { s.scroll_to_bottom() }
+}
+
+
+/// Puts other packets into the list. The packet that was selected stays selected, or the next one that is shown.
+pub fn App.show_picks(mut s: App, d: [u8], move picks: Vec<u32>, look: bool) {
+    let keep = s.pick_at(s.row)
+    s.picks = move picks
+    s.over = .None
+    if keep is .Some(k) {
+        let at: Option<u64> = .None
+        let next: Option<u64> = .None
+        for j in 0u64..s.picks.len() {
+            let x = s.picks[j].to_u64()
+            if x == k { at = .Some(j); break }
+            if x > k && next is .None { next = .Some(j) }
+        }
+        s.row = at ?? (next ?? sat_sub(s.picks.len(), 1u64))
+    } else { s.row = 0u64 }
+    // The same rows with more behind them: what was selected stays.
+    if look || s.picked.count() == 0u64 {
+        s.picked = if s.picks.len() > 0u64 { Picked.one(s.row) } else { Picked.none() }
+        s.anchor = s.row
+    }
+    s.color_strip()
+    if !look { return }
+    s.top = 0.0
+    s.read_packet(d)
+    s.center_row()
+}
+
+/// Goes to a packet by its number, and to a field in it if there is one of that name.
+pub fn App.go_frame(mut s: App, d: [u8], frame: u32, field: str) -> bool {
+    for k in 0u64..s.picks.len() {
+        if s.picks[k] + 1u32 != frame { continue }
+        s.go_row(d, k)
+        s.center_row()
+        if s.info.live && s.most() > 0.0 && !s.at_bottom() { s.view.auto_scroll = false }
+        if field.len() > 0u64 { for j in 0u64..s.tree.nodes.len() { if !s.tree.nodes[j].hidden && s.tree.field(j) == field { s.pick_line(j); break } } }
+        return true
+    }
+    false
+}
+
+
+priv fn nanos(secs: f64) -> u64 { if secs > 0.0 { (secs * 1000000000.0).to_u64() } else { 0u64 } }
+
+/// The time line of a file that only the library can read. While packets come in it is asked again now and then: when there
+/// are a tenth more of them, and the last answer has come.
+priv fn App.ask_times(mut s: App) {
+    if !s.lib || !(s.cap is .None) || s.times_out || (s.timed > 0u64 && s.total < s.timed + s.timed / 10u64 + 1u64) || s.total == 0u64 { return }
+    s.times_out = true
+    s.timed = s.total
+    s.asks.push(.Times { count: BUCKETS.to_u32() })
+}

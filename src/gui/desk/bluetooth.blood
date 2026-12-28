@@ -1,0 +1,371 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap.desk
+
+// ============================================================================
+// Bluetooth
+// ============================================================================
+//
+//     bluetooth,attributes                     what ATT servers offer, a tree
+//     bluetooth,devices                        all devices
+//     bluetooth,device,ADDRESS,FACE,ADAPTER,OWN    one device: `OWN` is 1 for the adapter of this computer, which is known
+//                                              by the numbers of its interface and adapter; every other by its address
+//     bluetooth,hci                            commands, events, errors and reasons, a tree
+//
+// The first part is the table. The second has what the window can be limited to, one row for each: `kind` 0 is an interface,
+// 1 an ATT device or an HCI adapter. The choices are asked for with
+//
+//     set.face, set.device     `value`: the place in that list, counted from 1; 0 is all
+//     set.switch               `value` 1: attributes are listed once; or a row for each step in which a device got known
+//
+// The counting is in bluetooth_count.blood. Screen: src/gui/screen/bluetooth.blood. Ledger: D-WLAN-01 to 41.
+
+/// On the tape: the packet, the name and number of its interface, the numbers of the note, three texts, and what a device
+/// tap says, which is the last 12 bytes of its struct or a text.
+priv const BT_SIZE: u32 = 80
+priv const BT_FACE: u32 = 4
+priv const BT_FACE_NUMBER: u32 = 8
+priv const BT_N: u32 = 12
+priv const BT_TEXTS: u32 = 48
+priv const BT_SAID: u32 = 60
+priv const BT_OWN_FLAG: u32 = 72
+priv const BT_HAS_FACE: u32 = 73
+
+fn bluetooth_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    let (what, _) = cut_at_comma(args)
+    let (name, packet): (str, u32) = match what {
+        "attributes" => ("btatt.handles", ws.f.cb_bluetooth_attribute)
+        "devices" | "device" => ("bluetooth.device", ws.f.cb_bluetooth_device)
+        "hci" => ("bluetooth.hci_summary", ws.f.cb_bluetooth_hci)
+        _ => { return "There is no such report: $args" }
+    }
+    r.data = tape_new(mut c, BT_SIZE)?
+    let tap = give_text(mut c, name)
+    let e = listen(mut c, mut r, tap, 0, ws.f.cb_tape_reset, packet)?
+    c.free(tap)
+    e
+}
+
+fn bluetooth_stop(mut c: rt.Cx, mut r: Report) needs { rt.World } fails { rt.Thrown } { tape_free(mut c, r.data)? }
+
+/// A new record with the packet and its interface; 0 for what is no packet.
+@overflow(wrap)
+priv fn bt_note(mut c: rt.Cx, tape: u32, pinfo: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let rec = c.u32(pinfo + ws.at_of.packet_info_rec)
+    if c.u32(rec + ws.at_of.wtap_rec_rec_type) != 0 { return 0 }
+    let there = c.u32(rec + ws.at_of.wtap_rec_presence_flags)
+    let face = 0u32
+    let number = c.u32(rec + ws.at_of.wtap_rec_rec_header_packet_header_interface_id)
+    if there & 4 != 0 {
+        let name = c.epan_get_interface_name(c.u32(pinfo + ws.at_of.packet_info_epan), number, if there & 8 != 0 { c.u32(rec + ws.at_of.wtap_rec_section_number) } else { 0 })?
+        face = tape_keep(mut c, tape, name)?
+    }
+    let p = tape_add(mut c, tape)?
+    c.set_u32(p, c.u32(pinfo + ws.at_of.packet_info_num))
+    c.set_u32(p + BT_FACE, face)
+    c.set_u32(p + BT_FACE_NUMBER, number)
+    c.set_u8(p + BT_HAS_FACE, if there & 4 != 0 { 1u8 } else { 0u8 })
+    p
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_bluetooth_attribute(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    // Only what was sent or received has the address of a device.
+    let way = c.i32(pinfo + ws.at_of.packet_info_p2p_dir)
+    let device = 0u32
+    if way == 0 || way == 1 {
+        let text = c.address_to_str(c.u32(pinfo + ws.at_of.packet_info_pool), pinfo + ws.at_of.packet_info_src)?
+        device = tape_keep(mut c, tape, text)?
+    }
+    let uuid = tape_keep(mut c, tape, c.u32(data + ws.at_of._tap_handles_t_numeric_uuid_str))?
+    let name = tape_keep(mut c, tape, c.u32(data + ws.at_of._tap_handles_t_uuid_str))?
+    let p = bt_note(mut c, tape, pinfo)?
+    if p == 0 { return 0 }
+    c.set_u32(p + BT_N, c.u32(data + ws.at_of._tap_handles_t_handle))
+    c.set_u32(p + BT_N + 4, c.u32(data + ws.at_of._tap_handles_t_attribute_type))
+    c.set_u32(p + BT_N + 8, c.u16(data + ws.at_of._tap_handles_t_service_handle).to_u32())
+    c.set_u32(p + BT_N + 12, c.u16(data + ws.at_of._tap_handles_t_char_decl_handle).to_u32())
+    c.set_u32(p + BT_N + 16, c.u16(data + ws.at_of._tap_handles_t_uuid + ws.at_of._uuid_t_bt_uuid).to_u32())
+    c.set_u32(p + BT_TEXTS, uuid)
+    c.set_u32(p + BT_TEXTS + 4, name)
+    c.set_u32(p + BT_TEXTS + 8, device)
+    1
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_bluetooth_device(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let kind = c.u32(data + ws.at_of.bluetooth_device_tap_t_type)
+    let maker = 0u32
+    let known = c.u8(data + ws.at_of.bluetooth_device_tap_t_has_bd_addr) != 0
+    if known {
+        let name = c.get_ether_name(data + ws.at_of.bluetooth_device_tap_t_bd_addr)?
+        maker = tape_keep(mut c, tape, name)?
+    }
+    let said = if kind == BT_NAME { tape_keep(mut c, tape, c.u32(data + ws.at_of.bluetooth_device_tap_t_data))? } else { 0u32 }
+    let p = bt_note(mut c, tape, pinfo)?
+    if p == 0 { return 0 }
+    c.set_u32(p + BT_N, kind)
+    c.set_u32(p + BT_N + 4, c.u32(data + ws.at_of.bluetooth_device_tap_t_interface_id))
+    c.set_u32(p + BT_N + 8, c.u32(data + ws.at_of.bluetooth_device_tap_t_adapter_id))
+    // The address goes where no number is: after a byte that says there is one.
+    c.set_u8(p + BT_N + 12, if known { 1u8 } else { 0u8 })
+    for i in 0u32..6 { c.set_u8(p + BT_N + 13 + i, c.u8(data + ws.at_of.bluetooth_device_tap_t_bd_addr + i)) }
+    c.set_u32(p + BT_TEXTS + 4, maker)
+    if kind == BT_NAME { c.set_u32(p + BT_SAID, said) } else { for i in 0u32..3 { c.set_u32(p + BT_SAID + i * 4, c.u32(data + ws.at_of.bluetooth_device_tap_t_data + i * 4)) } }
+    c.set_u8(p + BT_OWN_FLAG, c.u8(data + ws.at_of.bluetooth_device_tap_t_is_local))
+    1
+}
+
+@overflow(wrap)
+pub fn rt.Cx.cb_bluetooth_hci(mut c: rt.Cx, tape: u32, pinfo: u32, edt: u32, data: u32, flags: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    let name = tape_keep(mut c, tape, c.u32(data + ws.at_of._bluetooth_hci_summary_tap_t_name))?
+    let p = bt_note(mut c, tape, pinfo)?
+    if p == 0 { return 0 }
+    c.set_u32(p + BT_N, c.u32(data + ws.at_of._bluetooth_hci_summary_tap_t_type))
+    c.set_u32(p + BT_N + 4, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_ogf).to_u32())
+    c.set_u32(p + BT_N + 8, c.u16(data + ws.at_of._bluetooth_hci_summary_tap_t_ocf).to_u32())
+    c.set_u32(p + BT_N + 12, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_event).to_u32())
+    c.set_u32(p + BT_N + 16, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_subevent).to_u32())
+    c.set_u32(p + BT_N + 20, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_status).to_u32())
+    c.set_u32(p + BT_N + 24, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_reason).to_u32())
+    c.set_u32(p + BT_N + 28, c.u8(data + ws.at_of._bluetooth_hci_summary_tap_t_hardware_error).to_u32())
+    c.set_u32(p + BT_N + 32, c.u32(data + ws.at_of._bluetooth_hci_summary_tap_t_adapter_id))
+    c.set_u32(p + BT_TEXTS, name)
+    1
+}
+
+// ----------------------------------------------------------------------------
+// From the tape
+// ----------------------------------------------------------------------------
+
+/// The names of the library's values, looked up once each.
+priv struct BtNames { known: std.Map<str, str> }
+
+@overflow(wrap)
+priv fn BtNames.of(mut b: BtNames, mut c: rt.Cx, table: str, long: bool, value: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let key = "$table $value"
+    if b.known.lookup(key) is .Some(t) { return t }
+    let name = give_text(mut c, table)
+    let not = give_text(mut c, "")
+    let p = if long {
+        let list = c.get_external_value_string_ext(name)?
+        if list == 0 { not } else { c.val_to_str_ext_const(value, list, not)? }
+    } else {
+        let list = c.get_external_value_string(name)?
+        if list == 0 { not } else { c.val_to_str_const(value, list, not)? }
+    }
+    let text: str = if p == not { "Unknown ${bt_hex(value, if long { 4 } else { 2 })}" } else { text_at(c, p) }
+    c.free(name)
+    c.free(not)
+    let _ = b.known.insert(key, text.clone())
+    text
+}
+
+@overflow(wrap)
+priv fn bt_address(c: rt.Cx, p: u32) -> str {
+    let o = std.bytes.Bytes.with_capacity(17)
+    for i in 0u32..6 {
+        if i > 0 { o.push_byte(':') }
+        let b = c.u8(p + i)
+        o.push_byte(b"0123456789abcdef"[b >> 4])
+        o.push_byte(b"0123456789abcdef"[b & 15])
+    }
+    o.into_str_lossy()
+}
+
+/// What a tap of devices said, in words, from the third text of a note on. BT_SAYS has the lines they belong to.
+@overflow(wrap)
+priv fn bt_said(mut c: rt.Cx, mut names: BtNames, kind: u32, p: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let n = c.u32(p)
+    let low = c.u8(p).to_u32()
+    match kind {
+        BT_NAME => [text_at(c, n)]
+        BT_LOCAL_VERSION => [
+            names.of(mut c, "bthci_evt_lmp_version", false, c.u8(p + 4).to_u32())?, "${c.u16(p + 6)}", names.of(mut c, "bluetooth_company_id_vals_ext", true, c.u16(p + 8).to_u32())?
+            names.of(mut c, "bthci_evt_hci_version", false, low)?, "${c.u16(p + 2)}"
+        ]
+        BT_REMOTE_VERSION => [names.of(mut c, "bthci_evt_lmp_version", false, low)?, "${c.u16(p + 2)}", names.of(mut c, "bluetooth_company_id_vals_ext", true, c.u16(p + 4).to_u32())?]
+        6 => [names.of(mut c, "bthci_cmd_scan_enable_values", false, low)?]
+        // The voice setting and the class of device are written without `0x`, as in Wireshark.
+        7 => { let t = bt_hex(c.u16(p).to_u32(), 4); [t[2..t.len()].clone()] }
+        8 => [names.of(mut c, "bthci_cmd_authentication_enable_values", false, low)?]
+        9 => [names.of(mut c, "bthci_cmd_encrypt_mode_vals", false, low)?]
+        10 => { let t = bt_hex(n, 6); [t[2..t.len()].clone()] }
+        11 => [if low != 0 { "enabled" } else { "disabled" }]
+        12 => { let slots = c.u16(p).to_u32(); ["${bt_milliseconds(slots)} ms ($slots slots)"] }
+        13 => [names.of(mut c, "bthci_cmd_inq_modes", false, low)?]
+        // The size of a voice packet is one byte, with an unused one behind it.
+        14 => ["${c.u16(p)}", "${c.u16(p + 4)}", "${c.u8(p + 2)}", "${c.u16(p + 6)}"]
+        15 => ["${c.u16(p)}", "${c.u16(p + 4)}", "${c.u16(p + 2)}", "${c.u16(p + 6)}"]
+        _ => []
+    }
+}
+
+/// A slot is 0.625 ms.
+priv fn bt_milliseconds(slots: u32) -> str {
+    let whole = "${slots * 5 / 8}"
+    match slots * 5 % 8 { 0 => whole, 1 => "$whole.125", 2 => "$whole.25", 3 => "$whole.375", 4 => "$whole.5", 5 => "$whole.625", 6 => "$whole.75", _ => "$whole.875" }
+}
+
+/// The notes that the choices let through, and what there is to choose from.
+priv struct BtTape { notes: Vec<BtNote>, faces: Vec<str>, devices: Vec<str> }
+
+@overflow(wrap)
+priv fn bt_tape(mut c: rt.Cx, r: Report, what: str) -> BtTape needs { rt.World } fails { rt.Thrown } {
+    let t = BtTape { notes: [], faces: [], devices: [] }
+    let names = BtNames { known: std.Map.new() }
+    let faces: std.Map<str, u32> = std.Map.new()
+    let devices: std.Map<str, u32> = std.Map.new()
+    let (face, device) = (r.more & 0xFFFF, r.more >> 16)
+    let (rows, count) = tape_rows(c, r.data)
+    for i in 0..count {
+        let p = rows + i * BT_SIZE
+        let at = 0u32
+        if c.u8(p + BT_HAS_FACE) != 0 {
+            let name = "${c.u32(p + BT_FACE_NUMBER)}: ${text_at(c, c.u32(p + BT_FACE))}"
+            at = bt_place(mut t.faces, mut faces, name)
+        }
+        let n: [u32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for k in 0u32..9 { n[k.to_u64()] = c.u32(p + BT_N + k * 4) }
+        let who = 0u32
+        if what == "hci" { who = bt_place(mut t.devices, mut devices, "Adapter ${n[8]}") }
+        if what == "attributes" && c.u32(p + BT_TEXTS + 8) != 0 { who = bt_place(mut t.devices, mut devices, text_at(c, c.u32(p + BT_TEXTS + 8))) }
+        // What has no interface, or no device, is not left out by a choice of one.
+        if face != 0 && at != 0 && at != face { continue }
+        if device != 0 && who != 0 && who != device { continue }
+        let texts: Vec<str> = []
+        if what == "devices" || what == "device" {
+            let known = c.u8(p + BT_N + 12) != 0
+            texts.push(if known { bt_address(c, p + BT_N + 13) } else { "" })
+            // The library knows the maker as the first part of a name such as `Apple_12:34:56`.
+            let name = if known { text_at(c, c.u32(p + BT_TEXTS + 4)) } else { "" }
+            texts.push(bt_maker(name))
+            for x in bt_said(mut c, mut names, n[0], p + BT_SAID)? { texts.push(x.clone()) }
+        } else {
+            texts.push(text_at(c, c.u32(p + BT_TEXTS)))
+            texts.push(text_at(c, c.u32(p + BT_TEXTS + 4)))
+        }
+        t.notes.push(BtNote { frame: c.u32(p), n, texts, own: c.u8(p + BT_OWN_FLAG) != 0 })
+    }
+    t
+}
+priv fn bt_maker(name: str) -> str {
+    for k in 0u64..name.len() { if name.byte(k) == '_' { return name[0..k].clone() } }
+    ""
+}
+priv fn bt_number(words: [str], k: u64) -> u32 { if k < words.len() { try { std.num.parse_u32(words[k])? } catch { _ => 0u32 } } else { 0u32 } }
+
+/// The place of a text in a list, counted from 1. It is added if it is new.
+priv fn bt_place(mut list: Vec<str>, mut places: std.Map<str, u32>, text: str) -> u32 {
+    if places.lookup(text) is .Some(k) { return k }
+    list.push(text.clone())
+    let k = list.len().to_u32()
+    let _ = places.insert(text.clone(), k)
+    k
+}
+
+fn bluetooth_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let (_, args) = cut_at_comma(r.name)
+    let (what, rest) = cut_at_comma(args)
+    let t = bt_tape(mut c, r, what)?
+    let sheet = match what {
+        "attributes" => bt_attribute_sheet(bt_attributes(t.notes, r.flags != 0))
+        "devices" => bt_device_sheet(bt_devices(t.notes, r.flags != 0))
+        "device" => {
+            let words: Vec<str> = rest.split(",")
+            bt_one_sheet(bt_one(t.notes, if words.is_empty() { "" } else { words[0] }, bt_number(words, 3) != 0, bt_number(words, 1), bt_number(words, 2)))
+        }
+        _ => bt_summary_sheet(bt_summary(t.notes))
+    }
+    let choices = Filler.new([col("kind", "", .Count), col("words", "", .Text)])
+    for (kind, list) in [(0u32, t.faces), (1u32, t.devices)] {
+        for k in 0..list.len() {
+            choices.row(kind.to_u64() << 32 | (k + 1), 0)
+            choices.num(kind.to_f64())
+            choices.text(list[k])
+        }
+    }
+    [.Sheet { of: sheet }, .Sheet { of: choices.sheet }]
+}
+
+fn bluetooth_do(mut c: rt.Cx, mut r: Report, verb: str, _keys: Vec<u64>, value: str) -> Done needs { rt.World } fails { rt.Thrown } {
+    let n = try { std.num.parse_u32(value)? } catch { _ => 0u32 }
+    match verb {
+        "set.face" => { r.more = (r.more & 0xFFFF0000) | (n & 0xFFFF) }
+        "set.device" => { r.more = (r.more & 0xFFFF) | ((n & 0xFFFF) << 16) }
+        "set.switch" => { r.flags = n }
+        _ => { return .Nothing }
+    }
+    .Draw
+}
+
+// ----------------------------------------------------------------------------
+// The tables
+// ----------------------------------------------------------------------------
+
+fn bt_attribute_sheet(t: BtAttributes) -> vamptap.data.Sheet {
+    let f = Filler.new([col("handle", "Handle", .Text), col("uuid", "UUID", .Text), col("name", "UUID Name", .Text)])
+    for i in t.tops { bt_attribute_rows(mut f, t, i, 0u8) }
+    f.sheet
+}
+priv fn bt_attribute_rows(mut f: Filler, t: BtAttributes, i: u64, depth: u8) {
+    let a = t.all[i]
+    f.leaf(i + 1, a.frame, depth)
+    f.both(bt_hex(a.handle, 4), a.handle.to_f64())
+    f.text(a.uuid)
+    f.text(a.name)
+    for k in a.under { bt_attribute_rows(mut f, t, k, if depth < 200 { depth + 1 } else { depth }) }
+}
+
+fn bt_device_sheet(list: [BtDevice]) -> vamptap.data.Sheet {
+    let f = Filler.new([
+        col("address", "BD_ADDR", .Text), col("oui", "OUI", .Text), col("name", "Name", .Text), col("lmp", "LMP Version", .Text), col("lmp_sub", "LMP Subversion", .Text), col("maker", "Manufacturer", .Text)
+        col("hci", "HCI Version", .Text), col("hci_rev", "HCI Revision", .Text), col("own", "Is Local Adapter", .Text), col("face", "Interface", .Real { digits: 0 }), col("adapter", "Adapter", .Real { digits: 0 })
+    ])
+    // What a click has to know, and is there to be shown.
+    f.sheet.columns[9].shown = false
+    f.sheet.columns[10].shown = false
+    for i in 0..list.len() {
+        let d = list[i]
+        f.row(i + 1, d.frame)
+        for x in d.says { f.text(x) }
+        f.text(if d.own { "true" } else { "" })
+        f.num(d.face.to_f64())
+        f.num(d.adapter.to_f64())
+    }
+    f.sheet
+}
+
+fn bt_one_sheet(d: BtOne) -> vamptap.data.Sheet {
+    let f = Filler.new([col("what", "", .Text), col("value", "Value", .Text), col("changes", "Changes", .Count)])
+    for k in 0..BT_LINES.len() {
+        let x = d.facts[k]
+        f.row(k + 1, x.frame)
+        f.text(BT_LINES[k])
+        f.text(x.value)
+        if x.changes > 0 { f.num(x.changes.to_f64()) } else { f.none() }
+    }
+    f.sheet.note = "${d.changes}"
+    f.sheet
+}
+
+fn bt_summary_sheet(t: BtSummary) -> vamptap.data.Sheet {
+    let f = Filler.new([
+        col("name", "Name", .Text), col("ogf", "OGF", .Text), col("ocf", "OCF", .Text), col("opcode", "Opcode", .Text), col("event", "Event", .Text), col("subevent", "Subevent", .Text), col("status", "Status", .Text)
+        col("reason", "Reason", .Text), col("hardware", "Hardware Error", .Text), col("count", "Occurrence", .Count)
+    ])
+    for i in 0..BT_BRANCHES.len() { bt_summary_rows(mut f, t, i, 0u8) }
+    f.sheet
+}
+priv fn bt_summary_rows(mut f: Filler, t: BtSummary, i: u64, depth: u8) {
+    let x = t.all[i]
+    f.leaf(i + 1, x.frame, depth)
+    f.text(x.name)
+    for k in 0u64..8 {
+        let n = x.n[k]
+        if n < 0 { f.text("") } else if n >= BT_PENDING { if k == BT_STATUS { f.text("${n - BT_PENDING}") } else { f.text(bt_hex(n.to_u32(), 4)) } } else { f.text(bt_hex(n.to_u32(), if k == BT_OCF || k == BT_OPCODE { 4 } else { 2 })) }
+    }
+    if x.count >= 0 { f.num(x.count.to_f64()) } else { f.none() }
+    for k in x.under { bt_summary_rows(mut f, t, k, depth + 1) }
+}

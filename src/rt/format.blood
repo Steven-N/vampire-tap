@@ -1,0 +1,752 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// printf: text from a format and slots of arguments
+// ============================================================================
+//
+// Everything goes straight to where the text belongs. Past the end of its room the text is only
+// counted. A `long` has 32 bits here, `ll` and `j` 64.
+
+/// Whether LC_NUMERIC groups digits by commas, as en_US does.
+/// What stands between groups of digits: up to 3 bytes, and in the fourth 2 if groups after the first
+/// have two digits (India). 0: numbers are not grouped.
+priv const COMMAS: u32 = 0x1024u32
+/// What stands before the fraction, in up to 4 bytes; 0 is a point.
+priv const DECIMAL: u32 = 0x102cu32
+/// The same for this thread: `uselocale` can ask for C's rules.
+@inline priv fn commas_now(c: Cx) -> u32 { if c.i32(THREAD_LOCALE) == -1i32 { c.u32(COMMAS) } else { 0u32 } }
+@inline priv fn decimal_now(c: Cx) -> u32 { if c.i32(THREAD_LOCALE) == -1i32 { c.u32(DECIMAL) } else { 0u32 } }
+/// How many bytes such a word has.
+@inline priv fn mark_len(v: u32) -> i64 { if v & 0xffff00u32 == 0u32 { 1i64 } else if v & 0xff0000u32 == 0u32 { 2i64 } else { 3i64 } }
+@overflow(wrap) priv fn put_mark(mut c: Cx, mut o: Out, v: u32) {
+    for i in 0u32..mark_len(v).to_u32() { put(mut c, mut o, ((v >> (i * 8u32)) & 255u32).to_u8()) }
+}
+@inline priv fn put_point(mut c: Cx, mut o: Out, v: u32) { if v == 0u32 { put(mut c, mut o, '.') } else { put_mark(mut c, mut o, v) } }
+/// How many marks `n` digits get.
+@inline @overflow(wrap) priv fn marks_in(n: u32, marks: u32) -> u32 { if n <= 3u32 { 0u32 } else if marks >> 24u32 == 2u32 { (n - 2u32) / 2u32 } else { (n - 1u32) / 3u32 } }
+
+/// Where the text goes: the next byte, and the first one that is no longer its room.
+@derive(Copy) priv struct Out { at: u64, end: u64 }
+
+@inline @overflow(wrap) priv fn put(mut c: Cx, mut o: Out, ch: u8) {
+    if o.at < o.end { c.m[o.at] = ch }
+    o.at = o.at + 1u64
+}
+@inline @overflow(wrap) priv fn pad(mut c: Cx, mut o: Out, ch: u8, n: i64) {
+    if n <= 0i64 { return }
+    let k = n.to_u64()
+    if o.at < o.end { fill(mut c, o.at.to_u32(), ch, std.num.min(k, o.end - o.at).to_u32()) }
+    o.at = o.at + k
+}
+@inline @overflow(wrap) priv fn put_from(mut c: Cx, mut o: Out, from: u32, n: u32) {
+    if o.at < o.end { copy(mut c, o.at.to_u32(), from, std.num.min(n.to_u64(), o.end - o.at).to_u32()) }
+    o.at = o.at + n.to_u64()
+}
+@overflow(wrap) priv fn put_text(mut c: Cx, mut o: Out, s: [u8]) { for ch in s { put(mut c, mut o, ch) } }
+
+/// "00" to "ff" (lower and upper), each as two bytes packed into a little-endian u16.
+priv const HEX_LO: [u16; 256] = hex_pairs(false)
+priv const HEX_HI: [u16; 256] = hex_pairs(true)
+priv const PCT_MASK: u64 = 0x2525252525252525u64
+
+priv fn hex_pairs(upper: bool) -> [u16; 256] {
+    let t: [u16; 256] = [0u16; 256]
+    let base = if upper { 55u64 } else { 87u64 }
+    for i in 0u64..256u64 {
+        let hi = i >> 4u64
+        let lo = i & 15u64
+        let c0 = if hi < 10u64 { 48u64 + hi } else { base + hi }
+        let c1 = if lo < 10u64 { 48u64 + lo } else { base + lo }
+        t[i] = (c0 | (c1 << 8u64)).to_u16()
+    }
+    t
+}
+
+/// Writes `n` decimal digits of `v` (with leading zeros if `n > digits(v)`) into `m` at `from`.
+@inline @overflow(wrap) priv fn put_dec_in(mut m: [u8], from: u64, v: u64, n: u32) {
+    let at = from + n.to_u64()
+    if v <= 0xffffffffu64 {
+        let x = v.to_u32()
+        while at >= from + 2u64 {
+            let q = x / 100u32
+            at = at - 2u64
+            std.bytes.store_u16_le_slice(mut m, at, PAIRS[(x - q * 100u32).to_u64()])
+            x = q
+        }
+        if at > from { m[from] = 48u8 + (x % 10u32).to_u8() }
+        return
+    }
+    let x = v
+    while at >= from + 2u64 {
+        let q = x / 100u64
+        at = at - 2u64
+        std.bytes.store_u16_le_slice(mut m, at, PAIRS[x - q * 100u64])
+        x = q
+    }
+    if at > from { m[from] = 48u8 + (x % 10u64).to_u8() }
+}
+
+@cold @overflow(wrap) priv fn put_dec_trunc(mut c: Cx, mut o: Out, v: u64, n: u32) {
+    if o.at < o.end {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        put_dec_in(mut m, DIGITS.to_u64(), v, n)
+        let k = std.num.min(n.to_u64(), o.end - o.at).to_u32()
+        copy(mut c, o.at.to_u32(), DIGITS, k)
+    }
+    o.at = o.at + n.to_u64()
+}
+
+/// Writes `n` decimal digits of `v` (zero-padded on the left if needed).
+@inline @overflow(wrap) priv fn put_dec_padded(mut c: Cx, mut o: Out, v: u64, n: u32) {
+    if n == 0u32 { return }
+    if o.at + n.to_u64() <= o.end {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        put_dec_in(mut m, o.at, v, n)
+        o.at = o.at + n.to_u64()
+    } else {
+        put_dec_trunc(mut c, mut o, v, n)
+    }
+}
+
+/// A plain number, the commonest thing of all.
+@inline @overflow(wrap) priv fn put_decimal(mut c: Cx, mut o: Out, v: u64) {
+    put_dec_padded(mut c, mut o, v, count_digits(v))
+}
+
+@inline priv fn hex_digit(v: u64, upper: bool) -> u8 {
+    let d = (v & 15u64).to_u8()
+    if d < 10u8 { 48u8 + d } else if upper { 55u8 + d } else { 87u8 + d }
+}
+
+/// Writes `n` hexadecimal digits of `v` (with leading zeros if needed) into `m` at `from`.
+@inline @overflow(wrap) priv fn put_hex_in(mut m: [u8], from: u64, v: u64, n: u32, upper: bool) {
+    let at = from + n.to_u64()
+    let x = v
+    while at >= from + 2u64 {
+        at = at - 2u64
+        let b = x & 255u64
+        let pair = if upper { HEX_HI[b] } else { HEX_LO[b] }
+        std.bytes.store_u16_le_slice(mut m, at, pair)
+        x = x >> 8u64
+    }
+    if at > from { m[from] = hex_digit(x, upper) }
+}
+
+@cold @overflow(wrap) priv fn put_hex_trunc(mut c: Cx, mut o: Out, v: u64, n: u32, upper: bool) {
+    if o.at < o.end {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        put_hex_in(mut m, DIGITS.to_u64(), v, n, upper)
+        let k = std.num.min(n.to_u64(), o.end - o.at).to_u32()
+        copy(mut c, o.at.to_u32(), DIGITS, k)
+    }
+    o.at = o.at + n.to_u64()
+}
+
+@inline @overflow(wrap) priv fn put_hex(mut c: Cx, mut o: Out, v: u64, n: u32, upper: bool) {
+    if n == 0u32 { return }
+    if o.at + n.to_u64() <= o.end {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        put_hex_in(mut m, o.at, v, n, upper)
+        o.at = o.at + n.to_u64()
+    } else {
+        put_hex_trunc(mut c, mut o, v, n, upper)
+    }
+}
+
+/// The digits of `v` in base 8 or 16, at least `n`.
+@inline @overflow(wrap) priv fn put_powers(mut c: Cx, mut o: Out, v: u64, n: u32, shift: u64, upper: bool) {
+    if shift == 4u64 && n <= 16u32 { put_hex(mut c, mut o, v, n, upper); return }
+    let k = n
+    while k > 0u32 {
+        k = k - 1u32
+        let s = k.to_u64() * shift
+        let d = if s >= 64u64 { 0u64 } else { v >> s }
+        put(mut c, mut o, if shift == 3u64 { 48u8 + (d & 7u64).to_u8() } else { hex_digit(d, upper) })
+    }
+}
+
+/// Address of the next '%' or NUL byte at or after `p`.
+@inline @overflow(wrap) priv fn next_fmt(c: Cx, p: u32) -> u32 {
+    let m = c.all()
+    let at = p
+    while at - p < 64u32 {
+        let v = m.load_u64_le(at.to_u64())
+        let x = v ^ PCT_MASK
+        let hit = (((v - ONES) & ~v) | ((x - ONES) & ~x)) & HIGHS
+        if hit != 0u64 { return at + (hit.trailing_zeros() >> 3u64).to_u32() }
+        at = at + 8u32
+    }
+    std.bytes.find_byte2(m, at.to_u64(), MEMORY, 0u8, '%').to_u32()
+}
+
+/// What stands between the `%` and the letter.
+@derive(Copy) priv struct Spec {
+    left: bool = false
+    zero: bool = false
+    alt: bool = false
+    group: bool = false
+    /// ' ', '+' or 0.
+    sign: u8 = 0u8
+    width: i64 = 0i64
+    /// Negative if there is none.
+    prec: i64 = -1i64
+    /// How many bytes the argument has: 1, 2, 4 or 8.
+    size: u8 = 4u8
+}
+
+/// Writes text of up to `room` bytes to `to`, and a zero if there is room at all. Returns the
+/// length the text has, or -1.
+@overflow(wrap) priv fn format(mut c: Cx, to: u32, room: u32, fmt: u32, args: u32) -> i32 {
+    let start = to.to_u64()
+    let end = start
+    if room != 0u32 {
+        // Never past the end of the memory, and never in its first bytes.
+        let last = std.num.min(start + room.to_u64(), c.m.len())
+        if to >= RT_LO && last > start { end = last - 1u64 } else { c.fault = true }
+    }
+    let o = Out { at: start, end }
+    let n = format_all(mut c, mut o, fmt, args)
+    if room != 0u32 { c.set_u8(std.num.min(o.at, end).to_u32(), 0u8) }
+    n
+}
+
+@overflow(wrap) priv fn format_all(mut c: Cx, mut o: Out, fmt: u32, args: u32) -> i32 {
+    let start = o.at
+    let f = fmt
+    let va = args
+    let bad = false
+    while true {
+        let ch = c.u8(f)
+        if ch != '%' {
+            if ch == 0u8 {
+                if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
+                return if bad { -1i32 } else { (o.at - start).to_i32() }
+            }
+            let stop = next_fmt(c, f)
+            let run = stop - f
+            if run == 1u32 { put(mut c, mut o, ch) } else { put_from(mut c, mut o, f, run) }
+            f = stop
+            ch = c.u8(f)
+            if ch == 0u8 {
+                if o.at - start >= 0x7fffffffu64 { c.set_errno(EOVERFLOW); return -1i32 }
+                return if bad { -1i32 } else { (o.at - start).to_i32() }
+            }
+        }
+        let c1 = c.u8(f + 1u32)
+        // Fast paths for the hottest format specifiers (zero Spec parser overhead).
+        if c1 == 's' {
+            f = f + 2u32
+            let p = c.u32(va)
+            va = va + 8u32
+            if p == 0u32 { put_text(mut c, mut o, "(null)") } else { put_from(mut c, mut o, p, text_len(c, p)) }
+            continue
+        }
+        if c1 == 'd' {
+            f = f + 2u32
+            let v = c.i32(va).to_i64()
+            va = va + 8u32
+            if v < 0i64 { put(mut c, mut o, '-'); v = 0i64 - v }
+            put_decimal(mut c, mut o, v.to_u64())
+            continue
+        }
+        if c1 == 'u' {
+            f = f + 2u32
+            put_decimal(mut c, mut o, c.u32(va).to_u64())
+            va = va + 8u32
+            continue
+        }
+        if c1 == 'x' || c1 == 'X' {
+            f = f + 2u32
+            let v = c.u32(va).to_u64()
+            va = va + 8u32
+            let digits = ((67u64 - (v | 1u64).leading_zeros()) >> 2u64).to_u32()
+            put_hex(mut c, mut o, v, digits, c1 == 'X')
+            continue
+        }
+        if c1 == '%' {
+            f = f + 2u32
+            put(mut c, mut o, '%')
+            continue
+        }
+        if c1 == 'c' {
+            f = f + 2u32
+            put(mut c, mut o, c.u32(va).to_u8())
+            va = va + 8u32
+            continue
+        }
+        if c1 == 'l' {
+            let c2 = c.u8(f + 2u32)
+            if c2 == 'l' {
+                let c3 = c.u8(f + 3u32)
+                if c3 == 'x' || c3 == 'X' {
+                    f = f + 4u32
+                    let v = c.u64(va)
+                    va = va + 8u32
+                    let digits = ((67u64 - (v | 1u64).leading_zeros()) >> 2u64).to_u32()
+                    put_hex(mut c, mut o, v, digits, c3 == 'X')
+                    continue
+                }
+                if c3 == 'u' {
+                    f = f + 4u32
+                    put_decimal(mut c, mut o, c.u64(va))
+                    va = va + 8u32
+                    continue
+                }
+                if c3 == 'd' {
+                    f = f + 4u32
+                    let v = c.i64(va)
+                    va = va + 8u32
+                    if v < 0i64 { put(mut c, mut o, '-'); put_decimal(mut c, mut o, 0u64 - v.to_u64()) }
+                    else { put_decimal(mut c, mut o, v.to_u64()) }
+                    continue
+                }
+            } else if c2 == 'x' || c2 == 'X' {
+                f = f + 3u32
+                let v = c.u32(va).to_u64()
+                va = va + 8u32
+                let digits = ((67u64 - (v | 1u64).leading_zeros()) >> 2u64).to_u32()
+                put_hex(mut c, mut o, v, digits, c2 == 'X')
+                continue
+            } else if c2 == 'u' {
+                f = f + 3u32
+                put_decimal(mut c, mut o, c.u32(va).to_u64())
+                va = va + 8u32
+                continue
+            } else if c2 == 'd' {
+                f = f + 3u32
+                let v = c.i32(va).to_i64()
+                va = va + 8u32
+                if v < 0i64 { put(mut c, mut o, '-'); v = 0i64 - v }
+                put_decimal(mut c, mut o, v.to_u64())
+                continue
+            }
+        } else if c1 == '0' {
+            let c2 = c.u8(f + 2u32)
+            if c2 >= '1' && c2 <= '9' {
+                let w = (c2 - 48u8).to_u32()
+                let c3 = c.u8(f + 3u32)
+                if c3 == 'x' || c3 == 'X' {
+                    f = f + 4u32
+                    let v = c.u32(va).to_u64()
+                    va = va + 8u32
+                    let digits = ((67u64 - (v | 1u64).leading_zeros()) >> 2u64).to_u32()
+                    put_hex(mut c, mut o, v, std.num.max(digits, w), c3 == 'X')
+                    continue
+                }
+                if c3 == 'd' {
+                    f = f + 4u32
+                    let v = c.i32(va).to_i64()
+                    va = va + 8u32
+                    if v < 0i64 {
+                        put(mut c, mut o, '-')
+                        let u = (0i64 - v).to_u64()
+                        put_dec_padded(mut c, mut o, u, std.num.max(count_digits(u), w - 1u32))
+                    } else {
+                        let u = v.to_u64()
+                        put_dec_padded(mut c, mut o, u, std.num.max(count_digits(u), w))
+                    }
+                    continue
+                }
+                if c3 == 'u' {
+                    f = f + 4u32
+                    let u = c.u32(va).to_u64()
+                    va = va + 8u32
+                    put_dec_padded(mut c, mut o, u, std.num.max(count_digits(u), w))
+                    continue
+                }
+            }
+        } else if c1 >= '1' && c1 <= '9' {
+            let c2 = c.u8(f + 2u32)
+            if c2 == 'd' {
+                f = f + 3u32
+                let w = (c1 - 48u8).to_u32()
+                let v = c.i32(va).to_i64()
+                va = va + 8u32
+                let neg = v < 0i64
+                let u = if neg { (0i64 - v).to_u64() } else { v.to_u64() }
+                let digits = count_digits(u)
+                let total = digits + (if neg { 1u32 } else { 0u32 })
+                if w > total { pad(mut c, mut o, ' ', (w - total).to_i64()) }
+                if neg { put(mut c, mut o, '-') }
+                put_dec_padded(mut c, mut o, u, digits)
+                continue
+            }
+            if c2 == 'u' {
+                f = f + 3u32
+                let w = (c1 - 48u8).to_u32()
+                let u = c.u32(va).to_u64()
+                va = va + 8u32
+                let digits = count_digits(u)
+                if w > digits { pad(mut c, mut o, ' ', (w - digits).to_i64()) }
+                put_dec_padded(mut c, mut o, u, digits)
+                continue
+            }
+        }
+
+        ch = c1
+        f = f + 2u32
+
+        let s = Spec {}
+        let hash = 0u8
+        while true {
+            // Flags, width, precision and size may come in any order and more than once.
+            if ch == '0' { s.zero = true }
+            else if ch == '-' { s.left = true }
+            else if ch >= '1' && ch <= '9' {
+                let n = 0u64
+                while is_digit(ch) { n = n * 10u64 + (ch - 48u8).to_u64(); ch = c.u8(f); f = f + 1u32; if n > 0xffffffffu64 { n = 0xffffffffu64 } }
+                if ch != '$' { s.width = n.to_i64(); continue }
+                va = args + (n.to_u32() - 1u32) * 8u32
+            } else if ch == '.' {
+                ch = c.u8(f)
+                f = f + 1u32
+                if ch == '*' {
+                    let (v, g, w) = star(c, f, args, va)
+                    s.prec = v
+                    f = g
+                    va = w
+                } else {
+                    s.prec = 0i64
+                    while is_digit(ch) { s.prec = std.num.min(s.prec * 10i64 + (ch - 48u8).to_i64(), 0xffffffffi64); ch = c.u8(f); f = f + 1u32 }
+                    continue
+                }
+            } else if ch == 'l' { if hash == 'l' { s.size = 8u8; hash = 0u8 } else if s.size != 8u8 { s.size = 4u8; hash = 'l' } }
+            else if ch == 'h' { if hash == 'h' { s.size = 1u8 } else { s.size = 2u8; hash = 'h' } }
+            else if ch == '#' { s.alt = true }
+            else if ch == '+' { s.sign = '+' }
+            else if ch == ' ' { if s.sign == 0u8 { s.sign = ' ' } }
+            else if ch == '\'' { s.group = true }
+            else if ch == '*' {
+                let (v, g, w) = star(c, f, args, va)
+                f = g
+                va = w
+                s.width = v
+                if v < 0i64 { s.width = 0i64 - v; s.left = true }
+            }
+            else if ch == 'j' || ch == 'q' { s.size = 8u8 }
+            else if ch == 'z' || ch == 't' { if s.size != 8u8 { s.size = 4u8 } }
+            else if ch == 'L' || ch == ',' || ch == ';' || ch == ':' || ch == '_' {}
+            else { break }
+            ch = c.u8(f)
+            f = f + 1u32
+        }
+
+        if ch == 'x' || ch == 'X' || ch == 'u' || ch == 'd' || ch == 'i' || ch == 'o' || ch == 'p' || ch == 'D' || ch == 'U' || ch == 'O' {
+            put_whole(mut c, mut o, s, ch, va)
+            va = va + 8u32
+        } else if ch == 's' || ch == 'S' {
+            let p = c.u32(va)
+            va = va + 8u32
+            if p != 0u32 && (ch == 'S' || hash == 'l') { if !put_wide(mut c, mut o, s, p) { bad = true } }
+            else {
+                let n = if p == 0u32 { 6i64 } else if s.prec >= 0i64 { c.strnlen(p, s.prec.to_u32()).to_i64() } else { text_len(c, p).to_i64() }
+                if p == 0u32 && s.prec >= 0i64 && s.prec < 6i64 { n = s.prec }
+                if !s.left { pad(mut c, mut o, if s.zero { '0' } else { ' ' }, s.width - n) }
+                if p == 0u32 { put_text(mut c, mut o, "(null)"[0u64..n.to_u64()]) } else { put_from(mut c, mut o, p, n.to_u32()) }
+                if s.left { pad(mut c, mut o, ' ', s.width - n) }
+            }
+        } else if ch == 'e' || ch == 'E' || ch == 'f' || ch == 'F' || ch == 'g' || ch == 'G' || ch == 'a' || ch == 'A' {
+            let bits = c.u64(va)
+            va = va + 8u32
+            if ch == 'a' || ch == 'A' { put_hex_real(mut c, mut o, s, ch, bits) } else { put_real(mut c, mut o, s, ch, bits) }
+        } else if ch == 'n' {
+            let p = c.u32(va)
+            va = va + 8u32
+            let n = o.at - start
+            if p != 0u32 { match s.size { 1u8 => c.set_u8(p, n.to_u8()), 2u8 => c.set_u16(p, n.to_u16()), 4u8 => c.set_u32(p, n.to_u32()), _ => c.set_u64(p, n) } }
+        } else if ch == 0u8 {
+            f = f - 1u32
+        } else {
+            // %c, and any other letter stands for itself.
+            let one: [u8; 4] = [ch, 0u8, 0u8, 0u8]
+            let n = 1u64
+            if ch == 'c' || ch == 'C' {
+                let v = c.u32(va)
+                va = va + 8u32
+                if ch == 'C' || hash == 'l' {
+                    let (bytes, k) = utf8(v)
+                    if k == 0u64 { bad = true; c.set_errno(EILSEQ); return -1i32 }
+                    one = bytes
+                    n = k
+                } else { one[0] = v.to_u8() }
+            }
+            if !s.left { pad(mut c, mut o, if s.zero { '0' } else { ' ' }, s.width - n.to_i64()) }
+            put_text(mut c, mut o, one[0u64..n])
+            if s.left { pad(mut c, mut o, ' ', s.width - n.to_i64()) }
+        }
+    }
+    0i32
+}
+
+/// The number for a `*`: the next argument, or the one that `*2$` names. Also where the format
+/// goes on and which argument is next.
+@overflow(wrap) priv fn star(c: Cx, fmt: u32, args: u32, va: u32) -> (i64, u32, u32) {
+    let n = 0u32
+    let g = fmt
+    while is_digit(c.u8(g)) { n = n * 10u32 + (c.u8(g) - 48u8).to_u32(); g = g + 1u32 }
+    if c.u8(g) == '$' && g != fmt { return (c.i32(args + (n - 1u32) * 8u32).to_i64(), g + 1u32, va) }
+    (c.i32(va).to_i64(), fmt, va + 8u32)
+}
+
+/// %d, %u, %x, %o, %p with everything that can stand before them.
+@overflow(wrap) priv fn put_whole(mut c: Cx, mut o: Out, spec: Spec, letter: u8, va: u32) {
+    let s = spec
+    let ch = letter
+    if ch == 'D' || ch == 'U' || ch == 'O' { if s.size < 4u8 { s.size = 4u8 }; ch = ch | 32u8 }
+    let v = c.u64(va)
+    let minus = false
+    if ch == 'd' || ch == 'i' {
+        let x = match s.size { 8u8 => v.to_i64(), 4u8 => v.to_i32().to_i64(), 2u8 => v.to_i16().to_i64(), _ => v.to_i8().to_i64() }
+        minus = x < 0i64
+        v = if minus { 0u64 - x.to_u64() } else { x.to_u64() }
+    } else {
+        s.sign = 0u8
+        if ch == 'p' { v = v & 0xffffffffu64 }
+        else { v = match s.size { 8u8 => v, 4u8 => v & 0xffffffffu64, 2u8 => v & 0xffffu64, _ => v & 255u64 } }
+    }
+    let hex = ch == 'x' || ch == 'X' || ch == 'p'
+    let digits = if v == 0u64 && s.prec == 0i64 && !(ch == 'o' && s.alt) { 0u32 }
+        else if hex { ((67u64 - (v | 1u64).leading_zeros()) >> 2u64).to_u32() }
+        else if ch == 'o' {
+            let n = ((66u64 - (v | 1u64).leading_zeros()) / 3u64).to_u32()
+            if s.alt && v != 0u64 { n + 1u32 } else { n }
+        }
+        else { count_digits(v) }
+    let commas = 0u32
+    let marks = if s.group && ch != 'x' && ch != 'X' && digits > 3u32 { commas_now(c) } else { 0u32 }
+    if marks != 0u32 { commas = marks_in(digits, marks) * mark_len(marks).to_u32() }
+    // macOS counts the commas as digits when it fills up to a precision.
+    let size = (digits + commas).to_i64()
+    let all = std.num.max(size, s.prec)
+    let sign = if minus { '-' } else { s.sign }
+    if sign != 0u8 { all = all + 1i64 }
+    let prefix = ch == 'p' || (hex && s.alt && v != 0u64)
+    if prefix { all = all + 2i64 }
+    let zeros = s.zero && s.prec < 0i64
+    if !s.left && !zeros { pad(mut c, mut o, ' ', s.width - all) }
+    if sign != 0u8 { put(mut c, mut o, sign) }
+    if prefix { put(mut c, mut o, '0'); put(mut c, mut o, if ch == 'X' { 'X' } else { 'x' }) }
+    if !s.left && zeros { pad(mut c, mut o, '0', s.width - all) }
+    pad(mut c, mut o, '0', s.prec - size)
+    if digits != 0u32 {
+        if commas == 0u32 {
+            if hex { put_powers(mut c, mut o, v, digits, 4u64, ch == 'X') }
+            else if ch == 'o' { put_powers(mut c, mut o, v, digits, 3u64, false) }
+            else { put_dec_padded(mut c, mut o, v, digits) }
+        } else {
+            if hex || ch == 'o' {
+                let q = Out { at: DIGITS.to_u64(), end: DIGITS.to_u64() + 64u64 }
+                put_powers(mut c, mut q, v, digits, if hex { 4u64 } else { 3u64 }, false)
+            } else { put_digits(mut c, DIGITS, v, digits) }
+            put_grouped(mut c, mut o, Digits { at: DIGITS, n: digits.to_i32(), point: digits.to_i32() }, marks)
+        }
+    }
+    if s.left { pad(mut c, mut o, ' ', s.width - all) }
+}
+
+/// The digits before the point, with a mark after every three from the right.
+@overflow(wrap) priv fn put_grouped(mut c: Cx, mut o: Out, d: Digits, marks: u32) {
+    let two = marks >> 24u32 == 2u32
+    let i = 0i32
+    while i < d.point {
+        let left = d.point - i
+        if i != 0i32 && (if two { left >= 3i32 && left % 2i32 == 1i32 } else { left % 3i32 == 0i32 }) { put_mark(mut c, mut o, marks) }
+        put(mut c, mut o, if i < d.n { c.u8(d.at + i.to_u32()) } else { '0' })
+        i = i + 1i32
+    }
+}
+
+/// `n` digits from digit `from` on, zeros where there are no more.
+@overflow(wrap) priv fn put_some(mut c: Cx, mut o: Out, d: Digits, from: i32, n: i64) {
+    if n <= 0i64 { return }
+    let have = std.num.clamp((d.n - from).to_i64(), 0i64, n)
+    put_from(mut c, mut o, d.at + from.to_u32(), have.to_u32())
+    pad(mut c, mut o, '0', n - have)
+}
+
+/// `inf` and `nan`: never filled with zeros, and `nan` has no sign.
+@cold @overflow(wrap) priv fn put_no_number(mut c: Cx, mut o: Out, s: Spec, upper: bool, bits: u64) {
+    let nan = (bits & 0xfffffffffffffu64) != 0u64
+    let sign = if nan { 0u8 } else if (bits >> 63u64) != 0u64 { '-' } else { s.sign }
+    let all = if sign != 0u8 { 4i64 } else { 3i64 }
+    if !s.left { pad(mut c, mut o, ' ', s.width - all) }
+    if sign != 0u8 { put(mut c, mut o, sign) }
+    put_text(mut c, mut o, if nan { if upper { "NAN" } else { "nan" } } else if upper { "INF" } else { "inf" })
+    if s.left { pad(mut c, mut o, ' ', s.width - all) }
+}
+
+@overflow(wrap) priv fn put_real(mut c: Cx, mut o: Out, s: Spec, ch: u8, bits: u64) {
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { put_no_number(mut c, mut o, s, ch < 'a', bits); return }
+    let sign = if (bits >> 63u64) != 0u64 { '-' } else { s.sign }
+    let kind = ch | 32u8
+    let prec = if s.prec < 0i64 { 6i64 } else { s.prec }
+    // More digits than any double has are zeros.
+    let ask = std.num.min(prec, 1200i64).to_i32()
+    let power = kind == 'e'
+    let d = if kind == 'f' { real_digits(mut c, bits, false, ask) }
+        else if power { real_digits(mut c, bits, true, ask + 1i32) }
+        else { real_digits(mut c, bits, true, std.num.max(ask, 1i32)) }
+    if kind == 'f' && prec > 1200i64 && d.n == 0i32 { d.point = 0i32 }
+    if kind == 'g' {
+        prec = std.num.max(prec, 1i64)
+        if d.point > -4i32 && d.point.to_i64() <= prec {
+            prec = std.num.max((if s.alt { prec } else { d.n.to_i64() }) - d.point.to_i64(), 0i64)
+        } else {
+            power = true
+            prec = if s.alt { prec - 1i64 } else { d.n.to_i64() - 1i64 }
+        }
+    }
+    let x = d.point - 1i32
+    let point = prec > 0i64 || s.alt
+    let marks = if s.group && !power && d.point > 3i32 { commas_now(c) } else { 0u32 }
+    let commas = if marks != 0u32 { marks_in(d.point.to_u32(), marks) * mark_len(marks).to_u32() } else { 0u32 }
+    let decimal = decimal_now(c)
+    let all = prec + (if point { mark_len(decimal) } else { 0i64 }) + (if sign != 0u8 { 1i64 } else { 0i64 })
+        + (if power { if x.abs() >= 100i32 { 6i64 } else { 5i64 } } else { std.num.max(d.point, 1i32).to_i64() + commas.to_i64() })
+    if !s.left && !s.zero { pad(mut c, mut o, ' ', s.width - all) }
+    if sign != 0u8 { put(mut c, mut o, sign) }
+    if !s.left && s.zero { pad(mut c, mut o, '0', s.width - all) }
+    if power {
+        put(mut c, mut o, c.u8(d.at))
+        if point { put_point(mut c, mut o, decimal) }
+        put_some(mut c, mut o, d, 1i32, prec)
+        put(mut c, mut o, if ch < 'a' { 'E' } else { 'e' })
+        put(mut c, mut o, if x < 0i32 { '-' } else { '+' })
+        let e = x.abs().to_u64()
+        if e < 10u64 { put(mut c, mut o, '0') }
+        put_decimal(mut c, mut o, e)
+    } else if d.point <= 0i32 {
+        put(mut c, mut o, '0')
+        if point { put_point(mut c, mut o, decimal) }
+        let zeros = std.num.min(0i64 - d.point.to_i64(), prec)
+        pad(mut c, mut o, '0', zeros)
+        put_some(mut c, mut o, d, 0i32, prec - zeros)
+    } else {
+        if commas == 0u32 { put_some(mut c, mut o, d, 0i32, d.point.to_i64()) } else { put_grouped(mut c, mut o, d, marks) }
+        if point { put_point(mut c, mut o, decimal) }
+        put_some(mut c, mut o, d, d.point, prec)
+    }
+    if s.left { pad(mut c, mut o, ' ', s.width - all) }
+}
+
+/// %a: 0x1.8p+3.
+@overflow(wrap) priv fn put_hex_real(mut c: Cx, mut o: Out, s: Spec, ch: u8, bits: u64) {
+    let raw = (bits >> 52u64) & 0x7ffu64
+    if raw == 0x7ffu64 { put_no_number(mut c, mut o, s, ch < 'a', bits); return }
+    let upper = ch < 'a'
+    let sign = if (bits >> 63u64) != 0u64 { '-' } else { s.sign }
+    let m = bits & 0xfffffffffffffu64
+    let x = 0i32
+    // The digit before the point, then 13 behind it.
+    let v = m
+    if raw != 0u64 { v = m | 0x10000000000000u64; x = raw.to_i32() - 1023i32 }
+    else if m != 0u64 {
+        let up = m.leading_zeros() - 11u64
+        v = m << up
+        x = -1022i32 - up.to_i32()
+    }
+    let prec = s.prec
+    if prec < 0i64 { prec = if (v & 0xfffffffffffffu64) == 0u64 { 0i64 } else { 13i64 - (v.trailing_zeros() >> 2u64).to_i64() } }
+    if prec < 13i64 {
+        // Rounded as macOS does it: a half looks at the last bit of the next digit only.
+        let drop = (13i64 - prec).to_u64() * 4u64
+        let next = (v >> (drop - 4u64)) & 15u64
+        let after = if drop >= 8u64 { (v >> (drop - 8u64)) & 1u64 } else { 0u64 }
+        let up = next > 8u64 || (next == 8u64 && after != 0u64)
+        v = v >> drop
+        if up { v = v + 1u64 }
+        v = v << drop
+    }
+    let point = prec > 0i64 || s.alt
+    let e = x.abs().to_u64()
+    let decimal = decimal_now(c)
+    let all = 5i64 + prec + (if point { mark_len(decimal) } else { 0i64 }) + (if sign != 0u8 { 1i64 } else { 0i64 }) + count_digits(e).to_i64()
+    if !s.left && !s.zero { pad(mut c, mut o, ' ', s.width - all) }
+    if sign != 0u8 { put(mut c, mut o, sign) }
+    put(mut c, mut o, '0')
+    put(mut c, mut o, if upper { 'X' } else { 'x' })
+    if !s.left && s.zero { pad(mut c, mut o, '0', s.width - all) }
+    put(mut c, mut o, hex_digit(v >> 52u64, upper))
+    if point { put_point(mut c, mut o, decimal) }
+    let k = std.num.min(prec, 13i64)
+    put_powers(mut c, mut o, (v & 0xfffffffffffffu64) >> ((13i64 - k).to_u64() * 4u64), k.to_u32(), 4u64, upper)
+    pad(mut c, mut o, '0', prec - k)
+    put(mut c, mut o, if upper { 'P' } else { 'p' })
+    put(mut c, mut o, if x < 0i32 { '-' } else { '+' })
+    put_decimal(mut c, mut o, e)
+    if s.left { pad(mut c, mut o, ' ', s.width - all) }
+}
+
+@inline priv fn low_bits(v: u32, s: u32) -> u8 { 0x80u8 | ((v >> s) & 63u32).to_u8() }
+
+/// The bytes of a character in UTF-8; none if there is no such character.
+@overflow(wrap) priv fn utf8(v: u32) -> ([u8; 4], u64) {
+    let b: [u8; 4] = [0u8; 4]
+
+    if v < 0x80u32 { b[0] = v.to_u8(); return (b, 1u64) }
+    if v < 0x800u32 { b[0] = 0xc0u8 | (v >> 6u32).to_u8(); b[1] = low_bits(v, 0u32); return (b, 2u64) }
+    if v < 0x10000u32 {
+        if v >= 0xd800u32 && v < 0xe000u32 { return (b, 0u64) }
+        b[0] = 0xe0u8 | (v >> 12u32).to_u8(); b[1] = low_bits(v, 6u32); b[2] = low_bits(v, 0u32)
+        return (b, 3u64)
+    }
+    if v > 0x10ffffu32 { return (b, 0u64) }
+    b[0] = 0xf0u8 | (v >> 18u32).to_u8(); b[1] = low_bits(v, 12u32); b[2] = low_bits(v, 6u32); b[3] = low_bits(v, 0u32)
+    (b, 4u64)
+}
+
+/// %ls: characters of 4 bytes each, as UTF-8. The precision counts bytes and cuts no character.
+@overflow(wrap) priv fn put_wide(mut c: Cx, mut o: Out, s: Spec, p: u32) -> bool {
+    let bytes = 0i64
+    let q = p
+    while (s.prec < 0i64 || bytes < s.prec) && c.u32(q) != 0u32 {
+        let (_, n) = utf8(c.u32(q))
+        if n == 0u64 { c.set_errno(EILSEQ); return false }
+        if s.prec >= 0i64 && bytes + n.to_i64() > s.prec { break }
+        bytes = bytes + n.to_i64()
+        q = q + 4u32
+    }
+    if !s.left { pad(mut c, mut o, if s.zero { '0' } else { ' ' }, s.width - bytes) }
+    let r = p
+    while r < q {
+        let (b, n) = utf8(c.u32(r))
+        put_text(mut c, mut o, b[0u64..n])
+        r = r + 4u32
+    }
+    if s.left { pad(mut c, mut o, ' ', s.width - bytes) }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The C functions
+// ---------------------------------------------------------------------------
+
+pub fn Cx.vsnprintf(mut c: Cx, to: u32, room: u32, fmt: u32, va: u32) -> i32 { format(mut c, to, room, fmt, va) }
+pub fn Cx.snprintf(mut c: Cx, to: u32, room: u32, fmt: u32, va: u32) -> i32 { format(mut c, to, room, fmt, va) }
+pub fn Cx.vsprintf(mut c: Cx, to: u32, fmt: u32, va: u32) -> i32 { format(mut c, to, 0xffffffffu32, fmt, va) }
+pub fn Cx.sprintf(mut c: Cx, to: u32, fmt: u32, va: u32) -> i32 { format(mut c, to, 0xffffffffu32, fmt, va) }
+pub fn Cx.snprintf_l(mut c: Cx, to: u32, room: u32, loc: u32, fmt: u32, va: u32) -> i32 {
+    let old = c.i32(THREAD_LOCALE)
+    c.set_i32(THREAD_LOCALE, if loc == 0u32 { 1i32 } else { loc.to_i32() })
+    let r = format(mut c, to, room, fmt, va)
+    c.set_i32(THREAD_LOCALE, old)
+    r
+}
+
+/// Makes memory for the text and puts its address at `out`.
+@overflow(wrap)
+pub fn Cx.vasprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 {
+    let p = c.malloc(128u32)
+    let n = format(mut c, p, 128u32, fmt, va)
+    if n >= 128i32 {
+        p = c.realloc(p, n.to_u32() + 1u32)
+        if p != 0u32 { format(mut c, p, n.to_u32() + 1u32, fmt, va) } else { n = -1i32 }
+    }
+    if n < 0i32 { c.free(p); p = 0u32 }
+    c.set_u32(out, p)
+    n
+}
+pub fn Cx.asprintf(mut c: Cx, out: u32, fmt: u32, va: u32) -> i32 { c.vasprintf(out, fmt, va) }

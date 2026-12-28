@@ -1,0 +1,148 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// netdb.h: names of computers and services. The system's own resolver answers
+// ============================================================================
+
+/// Text in the machine with its zero, as the system wants it. Nothing for NULL.
+@overflow(wrap) priv fn text_with_end(c: Cx, p: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if p != 0 { v.push_bytes(text(c, p)); v.push(0) }
+    v
+}
+
+/// Each `struct addrinfo` (32 bytes) is one piece of memory with its address and its name.
+@overflow(wrap) pub fn Cx.getaddrinfo(mut c: Cx, node: u32, service: u32, hints: u32, to: u32) -> i32 needs { Os } {
+    let wish = if hints == 0 { (0i32, 0i32, 0i32, 0i32) } else { (c.i32(hints), c.i32(hints + 4), c.i32(hints + 8), c.i32(hints + 12)) }
+    let all: Vec<Found> = []
+    let e = Os.find_host(text_with_end(c, node), text_with_end(c, service), wish, mut all)
+    if e != 0 { return e }
+    let before = to
+    for a in all {
+        let (n, m) = (a.address.len().to_u32(), if a.name.len() == 0 { 0u32 } else { a.name.len().to_u32() + 1 })
+        let room = std.num.max((n + 3) & 0xfffffffc, 28u32)
+        let p = c.calloc(1, 32 + room + m)
+        if p == 0 { c.freeaddrinfo(c.u32(to)); return 6 }
+        c.set_i32(p + 4, a.family)
+        c.set_i32(p + 8, a.kind)
+        c.set_i32(p + 12, a.proto)
+        c.set_u32(p + 16, n)
+        if m != 0 { c.set_u32(p + 20, p + 32 + room); put_bytes(mut c, p + 32 + room, a.name) }
+        c.set_u32(p + 24, p + 32)
+        put_bytes(mut c, p + 32, a.address)
+        c.set_u32(before, p)
+        before = p + 28
+    }
+    0
+}
+@overflow(wrap) pub fn Cx.freeaddrinfo(mut c: Cx, p: u32) {
+    let at = p
+    while at != 0 { let next = c.u32(at + 28); c.free(at); at = next }
+}
+@overflow(wrap) pub fn Cx.getnameinfo(mut c: Cx, a: u32, len: u32, host: u32, n: u32, service: u32, m: u32, flags: i32) -> i32 needs { Os } {
+    let h: Vec<u8> = []
+    let s: Vec<u8> = []
+    // A name that nobody wants to have is not looked for.
+    let e = Os.name_host(address_at(mut c, a, len), if host == 0 || n == 0 { (flags | 2) & ~4 } else { flags }, mut h, mut s)
+    if e != 0 { return e }
+    for (to, room, v) in [(host, n, h), (service, m, s)] {
+        if to == 0 || room == 0 { continue }
+        if v.len() >= room.to_u64() { return 14 }
+        put_bytes(mut c, to, v)
+        c.set_u8(to + v.len().to_u32(), 0)
+    }
+    0
+}
+priv const LOOKUP_ERRORS: [str; 14] = ["Address family for nodename not supported", "Temporary failure in name resolution", "Invalid value for ai_flags", "Non-recoverable failure in name resolution", "ai_family not supported", "Memory allocation failure", "No address associated with nodename", "nodename nor servname provided, or not known", "servname not supported for ai_socktype", "ai_socktype not supported", "System error", "Bad hints", "ai_protocol not supported", "argument buffer overflow"]
+pub fn Cx.gai_strerror(mut c: Cx, code: i32) -> u32 {
+    put_bytes(mut c, INET_TEXT + 64, std.bytes.of_str(if code < 1 || code > 14 { "Unknown error\0" } else { "${LOOKUP_ERRORS[code.to_u64() - 1]}\0" }))
+    INET_TEXT + 64
+}
+
+// ---------------------------------------------------------------------------
+// The older functions
+// ---------------------------------------------------------------------------
+
+/// Where the last `struct hostent` is: one piece of memory, that the next answer takes the place of.
+priv const HOST: u32 = 0x5e90
+
+/// A new `struct hostent` in one piece: 20 bytes, no other names, the list of addresses, the addresses
+/// themselves, the name.
+@overflow(wrap) priv fn new_host(mut c: Cx, name: [u8], family: i32, all: Vec<Vec<u8>>) -> u32 {
+    let (count, size) = (all.len().to_u32(), if family == AF_INET { 4u32 } else { 16u32 })
+    let p = c.calloc(1, 28 + count * (4 + size) + name.len().to_u32() + 1)
+    if p == 0 { return 0 }
+    let at = p + 28 + count * 4
+    c.set_u32(p + 4, p + 20)
+    c.set_i32(p + 8, family)
+    c.set_u32(p + 12, size)
+    c.set_u32(p + 16, p + 24)
+    for i in 0u32..count { c.set_u32(p + 24 + i * 4, at); put_bytes(mut c, at, all[i.to_u64()]); at = at + size }
+    c.set_u32(p, at)
+    put_bytes(mut c, at, name)
+    p
+}
+@overflow(wrap) priv fn keep_host(mut c: Cx, p: u32) -> u32 { c.free(c.u32(HOST)); c.set_u32(HOST, p); p }
+/// The address itself, out of a socket's address.
+priv fn bare_address(a: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if a.len() >= 28 && a[1] == 30 { v.push_bytes(a[8..24]) } else if a.len() >= 8 { v.push_bytes(a[4..8]) }
+    v
+}
+
+pub fn Cx.gethostbyname(mut c: Cx, name: u32) -> u32 needs { Os } { c.gethostbyname2(name, AF_INET) }
+pub fn Cx.gethostbyname2(mut c: Cx, name: u32, family: i32) -> u32 needs { Os } {
+    let all: Vec<Found> = []
+    let node = text_with_end(c, name)
+    let e = if node.len() < 2 || (family != AF_INET && family != AF_INET6) { 8i32 } else { Os.find_host(node, [], (2, family, 1, 0), mut all) }
+    if e != 0 { c.set_i32(var_h_errno, if e == 2 { 2 } else if e == 8 || e == 7 { 1 } else { 3 }); return 0 }
+    let list: Vec<Vec<u8>> = []
+    for a in all { list.push(bare_address(a.address)) }
+    let full: Vec<u8> = []
+    full.push_bytes(if all[0].name.len() == 0 { node[0..node.len() - 1] } else { all[0].name[0..all[0].name.len()] })
+    let p = new_host(mut c, full, family, list)
+    keep_host(mut c, p)
+}
+@overflow(wrap) pub fn Cx.gethostbyaddr(mut c: Cx, a: u32, len: u32, family: i32) -> u32 needs { Os } {
+    let size: u32 = if family == AF_INET { 4 } else { 16 }
+    if (family != AF_INET && family != AF_INET6) || !readable(mut c, a, size) { c.set_i32(var_h_errno, 1); return 0 }
+    let bare: Vec<u8> = []
+    bare.push_bytes(c.m[a.to_u64()..a.to_u64() + size.to_u64()])
+    let whole: Vec<u8> = if family == AF_INET { [16u8, 2, 0, 0] } else { [28u8, 30, 0, 0, 0, 0, 0, 0] }
+    whole.push_bytes(bare)
+    while whole.len() < whole[0].to_u64() { whole.push(0) }
+    let name: Vec<u8> = []
+    let none: Vec<u8> = []
+    let e = Os.name_host(whole, 4, mut name, mut none)
+    if e != 0 { c.set_i32(var_h_errno, if e == 2 { 2 } else { 1 }); return 0 }
+    let p = new_host(mut c, name, family, [bare])
+    keep_host(mut c, p)
+}
+priv const HOST_ERRORS: [str; 5] = ["Resolver Error 0 (no error)", "Unknown host", "Host name lookup failure", "Unknown server error", "No address associated with name"]
+pub fn Cx.hstrerror(mut c: Cx, e: i32) -> u32 {
+    put_bytes(mut c, INET_TEXT + 64, std.bytes.of_str(if e < 0 { "Resolver internal error\0" } else if e > 4 { "Unknown resolver error\0" } else { "${HOST_ERRORS[e.to_u64()]}\0" }))
+    INET_TEXT + 64
+}
+pub fn Cx.getnetbyname(mut c: Cx, name: u32) -> u32 { 0 }
+
+/// A `struct protoent` with its name, for the filters that libpcap reads.
+priv const PROTO: u32 = 0x5920
+@overflow(wrap) pub fn Cx.getprotobyname(mut c: Cx, name: u32) -> u32 {
+    let want = str_at(c, name)
+    let all = [("ip", 0i32), ("icmp", 1), ("igmp", 2), ("ggp", 3), ("ipencap", 4), ("st2", 5), ("tcp", 6), ("egp", 8), ("igp", 9), ("udp", 17), ("ipv6", 41), ("rsvp", 46), ("gre", 47), ("esp", 50), ("ah", 51), ("ipv6-icmp", 58), ("ospf", 89), ("pim", 103), ("vrrp", 112), ("sctp", 132)]
+    for (n, v) in all {
+        if std.text.eq_ignore_ascii_case(n, want) {
+            put_bytes(mut c, PROTO + 16, std.bytes.of_str("$n\0"))
+            c.set_u32(PROTO + 12, 0)
+            c.set_u32(PROTO, PROTO + 16)
+            c.set_u32(PROTO + 4, PROTO + 12)
+            c.set_i32(PROTO + 8, v)
+            return PROTO
+        }
+    }
+    0
+}
+

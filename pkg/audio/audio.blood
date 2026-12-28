@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Cross-platform single-stream 16-bit PCM audio output (`namespace audio`).
+///
+/// Operations are capability-gated through `Host`:
+/// - `Host.Live` delegates to the native `AudioSys` backend (macOS CoreAudio,
+///   Linux PipeWire/PulseAudio/ALSA via runtime `dlopen`, Windows WASAPI).
+/// - `Host.Null` is a silent no-op host (0 outputs, `open` fails, `done` = 0).
+/// - `Host.Memory` is a deterministic stateful in-memory SPSC test double paired
+///   with `MemoryAudioCtrl` for headless unit tests.
+///
+/// Typical playback lifecycle:
+///   let devs = audio.outputs()              // names, default first; empty if unavailable
+///   if audio.open("", 8000u32, 2u32) {      // open default output (16-bit signed PCM)
+///       let taken = audio.put(samples, 0u64)
+///       let _ = audio.run(true)             // start; run(false) pauses
+///       let played_frames = audio.done()    // frames consumed by the output
+///       audio.close()
+///   }
+namespace audio
+
+/// Minimum accepted sample rate in Hz.
+pub const MIN_RATE: u32 = 1000u32
+
+/// Maximum accepted sample rate in Hz.
+pub const MAX_RATE: u32 = 384000u32
+
+/// Minimum accepted channel count (mono).
+pub const MIN_CHANNELS: u32 = 1u32
+
+/// Maximum accepted channel count (stereo).
+pub const MAX_CHANNELS: u32 = 2u32
+
+/// Default SPSC ring buffer capacity in `i16` samples (`1 << 17`, ~8.19 s of stereo at 8 kHz).
+pub const RING_SAMPLES: u64 = 131072u64
+
+/// Returns whether `(rate, channels)` is a supported PCM stream format.
+pub fn valid_format(rate: u32, channels: u32) -> bool {
+    rate >= MIN_RATE && rate <= MAX_RATE && channels >= MIN_CHANNELS && channels <= MAX_CHANNELS
+}
+
+/// Low-level C ABI backing `Host.Live` (see `audio_abi.h`).
+pub shareable extern service AudioSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn outputs(mut to: [u8]) -> u64 = "blood_audio_outputs"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn open(name: [u8], rate: u32, channels: u32) -> i32 = "blood_audio_open"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn put(from: [i16]) -> u64 = "blood_audio_put"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn run(on: u32) -> i32 = "blood_audio_run"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn done() -> u64 = "blood_audio_done"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn close() = "blood_audio_close"
+}
+
+/// Capability-gated host service for single-stream PCM audio output.
+pub shareable service Host {
+    /// Lists available output device names (default output first). Empty when playback is unavailable.
+    fn outputs() -> Vec<str>
+    /// Closes any open stream and opens `name` (empty string for default) at `rate` Hz and `channels` (1 or 2).
+    fn open(name: str, rate: u32, channels: u32) -> bool
+    /// Pushes as many whole-frame samples into the output ring as currently fit. Returns accepted `i16` count.
+    fn put(samples: [i16]) -> u64
+    /// Starts or resumes playback (`true`), or pauses (`false`). Returns `false` if no stream is open or the host failed.
+    fn run(on: bool) -> bool
+    /// Returns the number of PCM frames consumed by the output since `open`, or `0` when closed.
+    fn done() -> u64
+    /// Stops playback and closes the active stream. Safe to call when already closed.
+    fn close()
+}
+
+/// Lists available audio output device names (default first). Empty if this system cannot play audio.
+pub fn outputs() -> Vec<str> needs { Host } {
+    Host.outputs()
+}
+
+/// Opens the named output (or the default output when `name` is empty) for 16-bit signed PCM.
+pub fn open(name: str, rate: u32, channels: u32) -> bool needs { Host } {
+    Host.open(name, rate, channels)
+}
+
+/// Pushes samples beginning at `from` into the output ring, returning how many `i16` samples were taken.
+pub fn put(samples: [i16], from: u64 = 0u64) -> u64 needs { Host } {
+    if from >= samples.len() { return 0u64 }
+    Host.put(samples[from..samples.len()])
+}
+
+/// Starts or resumes playback (`true`), or pauses (`false`).
+pub fn run(on: bool) -> bool needs { Host } {
+    Host.run(on)
+}
+
+/// Returns how many PCM frames have been consumed by the output since `open`.
+pub fn done() -> u64 needs { Host } {
+    Host.done()
+}
+
+/// Stops playback and closes the active audio stream.
+pub fn close() needs { Host } {
+    Host.close()
+}
+
+/// Live OS audio provider backed by `AudioSys`.
+/// Each op guards directly with `std.os.target() is .Wasm` so `@target`-gated FFI calls prune on wasm32.
+pub layer Host.Live: Host needs { AudioSys } {
+    fn outputs() -> Vec<str> {
+        if std.os.target() is .Wasm { return [] }
+        let room: Vec<u8> = Vec.zeroed_u8(8192u64)
+        let n: u64 = AudioSys.outputs(mut room[..])
+        if n > room.len() { n = room.len() }
+        let all: Vec<str> = []
+        for line in std.text.from_utf8_lossy(room[0u64..n]).split("\n") {
+            if line != "" { all.push(line.clone()) }
+        }
+        all
+    }
+
+    fn open(name: str, rate: u32, channels: u32) -> bool {
+        if std.os.target() is .Wasm { return false }
+        AudioSys.open(std.bytes.of_str(name), rate, channels) == 0i32
+    }
+
+    fn put(samples: [i16]) -> u64 {
+        if samples.is_empty() { return 0u64 }
+        if std.os.target() is .Wasm { return 0u64 }
+        AudioSys.put(samples)
+    }
+
+    fn run(on: bool) -> bool {
+        if std.os.target() is .Wasm { return false }
+        AudioSys.run(if on { 1u32 } else { 0u32 }) == 0i32
+    }
+
+    fn done() -> u64 {
+        if std.os.target() is .Wasm { return 0u64 }
+        AudioSys.done()
+    }
+
+    fn close() {
+        if std.os.target() is .Wasm { return }
+        AudioSys.close()
+    }
+}
+
+/// Silent no-op `Host` layer: 0 outputs, `open`/`run` fail, `put`/`done` return 0.
+pub layer Host.Null: Host {
+    fn outputs() -> Vec<str> { [] }
+    fn open(_name: str, _rate: u32, _channels: u32) -> bool { false }
+    fn put(_samples: [i16]) -> u64 { 0u64 }
+    fn run(_on: bool) -> bool { false }
+    fn done() -> u64 { 0u64 }
+    fn close() {}
+}
+
+priv struct MemoryAudioState {
+    priv devices: Vec<str>
+    priv ring_capacity: u64
+    priv open: bool
+    priv running: bool
+    priv device: str
+    priv rate: u32
+    priv channels: u32
+    priv buffered: Vec<i16>
+    priv played: Vec<i16>
+    priv put_samples: u64
+    priv taken_samples: u64
+    priv open_count: u64
+    priv close_count: u64
+    priv run_history: Vec<bool>
+}
+
+priv fn default_memory_state() -> MemoryAudioState {
+    MemoryAudioState {
+        devices: ["Default"]
+        ring_capacity: RING_SAMPLES
+        open: false
+        running: false
+        device: ""
+        rate: 0u32
+        channels: 0u32
+        buffered: []
+        played: []
+        put_samples: 0u64
+        taken_samples: 0u64
+        open_count: 0u64
+        close_count: 0u64
+        run_history: []
+    }
+}
+
+priv fn clear_stream(mut st: MemoryAudioState) {
+    st.open = false
+    st.running = false
+    st.device = ""
+    st.rate = 0u32
+    st.channels = 0u32
+    st.buffered = []
+    st.put_samples = 0u64
+    st.taken_samples = 0u64
+}
+
+/// Control and inspection handle paired with `Host.Memory`.
+pub shareable service MemoryAudioCtrl {
+    /// Configures the list of output device names returned by `outputs()` (first is default; empty disables `open`).
+    fn set_devices(devices: Vec<str>)
+    /// Configures the ring buffer capacity in `i16` samples (default `RING_SAMPLES`).
+    fn set_ring_capacity(samples: u64)
+    /// Simulates the speaker thread consuming up to `frames` PCM frames when open and running.
+    /// Returns the number of frames actually drained.
+    fn drain(frames: u64) -> u64
+    /// Returns whether a stream is currently open.
+    fn is_open() -> bool
+    /// Returns whether the open stream is currently running (not paused).
+    fn is_running() -> bool
+    /// Returns the resolved device name of the currently open stream, or `""` when closed.
+    fn active_device() -> str
+    /// Returns the sample rate of the currently open stream, or `0` when closed.
+    fn active_rate() -> u32
+    /// Returns the channel count of the currently open stream, or `0` when closed.
+    fn active_channels() -> u32
+    /// Returns the number of `i16` samples currently queued in the ring buffer.
+    fn buffered_samples() -> u64
+    /// Returns all `i16` samples drained since the most recent `open` (preserved across `close` until next `open`/`reset`).
+    fn played_samples() -> Vec<i16>
+    /// Returns how many times `open` succeeded in this scope.
+    fn open_count() -> u64
+    /// Returns how many times an open stream was closed in this scope.
+    fn close_count() -> u64
+    /// Returns the history of valid `run(on)` transitions recorded in this scope.
+    fn run_history() -> Vec<bool>
+    /// Resets all configuration, stream state, buffers, and counters back to defaults.
+    fn reset()
+}
+
+/// Deterministic stateful in-memory `Host` test double.
+/// Each `provide { audio.Host.Memory }` scope creates fresh isolated state.
+pub layer Host.Memory: Host, MemoryAudioCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryAudioState>> =
+        std.sync.Shared.new_mutex<MemoryAudioState>(default_memory_state())
+
+    fn set_devices(devices: Vec<str>) {
+        std.sync.Shared.with_mutex<MemoryAudioState, ()>(state, |mut st: MemoryAudioState| {
+            st.devices = devices.clone()
+        })
+    }
+
+    fn set_ring_capacity(samples: u64) {
+        std.sync.Shared.with_mutex<MemoryAudioState, ()>(state, |mut st: MemoryAudioState| {
+            st.ring_capacity = samples
+        })
+    }
+
+    fn drain(frames: u64) -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            if !st.open || !st.running || st.channels == 0u32 || frames == 0u64 {
+                return 0u64
+            }
+            let chans: u64 = st.channels.to_u64()
+            let avail_frames: u64 = st.buffered.len() / chans
+            let take_frames: u64 = if frames < avail_frames { frames } else { avail_frames }
+            let take_samples: u64 = take_frames * chans
+            if take_samples > 0u64 {
+                for i in 0u64..take_samples {
+                    st.played.push(st.buffered[i])
+                }
+                st.buffered.drop_front(take_samples)
+                st.taken_samples += take_samples
+            }
+            take_frames
+        })
+    }
+
+    fn is_open() -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioState, bool>(state, |mut st: MemoryAudioState| -> bool {
+            st.open
+        })
+    }
+
+    fn is_running() -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioState, bool>(state, |mut st: MemoryAudioState| -> bool {
+            st.running
+        })
+    }
+
+    fn active_device() -> str {
+        std.sync.Shared.with_mutex<MemoryAudioState, str>(state, |mut st: MemoryAudioState| -> str {
+            st.device.clone()
+        })
+    }
+
+    fn active_rate() -> u32 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u32>(state, |mut st: MemoryAudioState| -> u32 {
+            st.rate
+        })
+    }
+
+    fn active_channels() -> u32 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u32>(state, |mut st: MemoryAudioState| -> u32 {
+            st.channels
+        })
+    }
+
+    fn buffered_samples() -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            st.buffered.len()
+        })
+    }
+
+    fn played_samples() -> Vec<i16> {
+        std.sync.Shared.with_mutex<MemoryAudioState, Vec<i16>>(state, |mut st: MemoryAudioState| -> Vec<i16> {
+            st.played.clone()
+        })
+    }
+
+    fn open_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            st.open_count
+        })
+    }
+
+    fn close_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            st.close_count
+        })
+    }
+
+    fn run_history() -> Vec<bool> {
+        std.sync.Shared.with_mutex<MemoryAudioState, Vec<bool>>(state, |mut st: MemoryAudioState| -> Vec<bool> {
+            st.run_history.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryAudioState, ()>(state, |mut st: MemoryAudioState| {
+            st = default_memory_state()
+        })
+    }
+
+    fn outputs() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryAudioState, Vec<str>>(state, |mut st: MemoryAudioState| -> Vec<str> {
+            st.devices.clone()
+        })
+    }
+
+    fn open(name: str, rate: u32, channels: u32) -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioState, bool>(state, |mut st: MemoryAudioState| -> bool {
+            if st.open {
+                st.close_count += 1u64
+            }
+            clear_stream(mut st)
+            st.played = []
+            if !valid_format(rate, channels) || st.devices.is_empty() {
+                return false
+            }
+            let chosen: str = if name.is_empty() {
+                st.devices[0u64].clone()
+            } else {
+                let matched: Option<str> = for d in st.devices {
+                    if d == name { break .Some(d.clone()) }
+                } else {
+                    .None
+                }
+                match move matched {
+                    .Some(d) => d
+                    .None => { return false }
+                }
+            }
+            st.open = true
+            st.running = false
+            st.device = move chosen
+            st.rate = rate
+            st.channels = channels
+            st.open_count += 1u64
+            true
+        })
+    }
+
+    fn put(samples: [i16]) -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            if !st.open || st.channels == 0u32 || samples.is_empty() {
+                return 0u64
+            }
+            let used: u64 = st.buffered.len()
+            let room: u64 = if st.ring_capacity > used { st.ring_capacity - used } else { 0u64 }
+            let take: u64 = if samples.len() < room { samples.len() } else { room }
+            let chans: u64 = st.channels.to_u64()
+            take -= take % chans
+            for i in 0u64..take {
+                st.buffered.push(samples[i])
+            }
+            st.put_samples += take
+            take
+        })
+    }
+
+    fn run(on: bool) -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioState, bool>(state, |mut st: MemoryAudioState| -> bool {
+            if !st.open {
+                return false
+            }
+            st.running = on
+            st.run_history.push(on)
+            true
+        })
+    }
+
+    fn done() -> u64 {
+        std.sync.Shared.with_mutex<MemoryAudioState, u64>(state, |mut st: MemoryAudioState| -> u64 {
+            if !st.open || st.channels == 0u32 {
+                return 0u64
+            }
+            st.taken_samples / st.channels.to_u64()
+        })
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<MemoryAudioState, ()>(state, |mut st: MemoryAudioState| {
+            if st.open {
+                st.close_count += 1u64
+            }
+            clear_stream(mut st)
+        })
+    }
+}

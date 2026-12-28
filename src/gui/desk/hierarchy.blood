@@ -1,0 +1,96 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Columns as in Wireshark's ui/qt/protocol_hierarchy_dialog.cpp.
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+// ============================================================================
+// Which protocols are in the file: `io,phs`
+// ============================================================================
+//
+// This is what Wireshark's window shows (ui/proto_hier_stats.c). tshark counts in another way: its bytes are those of
+// whole packets. The library reads the packets shown itself, so there is no tap. Keys are places in the table.
+//
+//     filter            answers with the filter of the first key
+//     disable           no longer looks for the protocols of these keys
+//     disable-unused    nor for all that are not in the table
+//     enable-unused     takes both back: what was saved counts again
+//
+// None of it is saved, as in Wireshark. The window for protocols saves.
+
+fn hierarchy_start(mut c: rt.Cx, mut r: Report, args: str) -> str needs { rt.World } fails { rt.Thrown } {
+    if args.len() > 4 || !r.filter.is_empty() { return "The protocol hierarchy counts the packets shown: set the filter of the window." }
+    r.heed = .File
+    ""
+}
+
+@overflow(wrap)
+fn hierarchy_body(mut c: rt.Cx, mut r: Report) -> Vec<vamptap.data.Body> needs { rt.World } fails { rt.Thrown } {
+    let f = Filler.new([
+        col("protocol", "Protocol", .Text), col("percent_packets", "Percent Packets", .Share), col("packets", "Packets", .Count)
+        col("percent_bytes", "Percent Bytes", .Share), col("bytes", "Bytes", .Bytes), col("rate", "Bits/s", .BitsPerSecond)
+        col("end_packets", "End Packets", .Count), col("end_bytes", "End Bytes", .Bytes), col("end_rate", "End Bits/s", .BitsPerSecond), col("pdus", "PDUs", .Count)
+        vamptap.data.Column { id: "filter", title: "Filter", shown: false }
+    ])
+    r.rows = []
+    let ps = if c.u32(CF + ws.at_of.capture_file_displayed_count) == 0 { 0u32 } else { c.ph_stats_new(CF)? }
+    if ps != 0 {
+        let whole = (c.u32(ps + ws.at_of.ph_stats_t_tot_packets).to_f64(), c.u32(ps + ws.at_of.ph_stats_t_tot_bytes).to_f64(), c.f64(ps + ws.at_of.ph_stats_t_last_time) - c.f64(ps + ws.at_of.ph_stats_t_first_time))
+        protocols(c, mut f, mut r.rows, c.u32(c.u32(ps + ws.at_of.ph_stats_t_stats_tree) + ws.at_of.GNode_children), 0, whole)
+        c.ph_stats_free(ps)?
+    }
+    f.sheet.note = text_at(c, c.u32(CF + ws.at_of.capture_file_dfilter))
+    [.Sheet { of: f.sheet }]
+}
+
+@overflow(wrap)
+priv fn protocols(c: rt.Cx, mut f: Filler, mut rows: Vec<Row>, first: u32, depth: u8, whole: (f64, f64, f64)) {
+    let node = first
+    while node != 0 {
+        let p = c.u32(node + ws.at_of.GNode_data)
+        let hf = c.u32(p + ws.at_of.ph_stats_node_t_hfinfo)
+        let packets = c.u32(p + ws.at_of.ph_stats_node_t_num_pkts_total).to_f64()
+        let bytes = c.u32(p + ws.at_of.ph_stats_node_t_num_bytes_total).to_f64()
+        let last = c.u32(p + ws.at_of.ph_stats_node_t_num_bytes_last).to_f64()
+        f.leaf(f.sheet.keys.len(), 0, depth)
+        f.text(text_at(c, c.u32(hf + ws.at_of.header_field_info_name)))
+        f.num(if whole.0 > 0.0 { packets * 100.0 / whole.0 } else { 0.0 })
+        f.num(packets)
+        f.num(if whole.1 > 0.0 { bytes * 100.0 / whole.1 } else { 0.0 })
+        f.num(bytes)
+        f.num(if whole.2 > 0.0 { bytes * 8.0 / whole.2 } else { std.f64.NAN })
+        f.num(c.u32(p + ws.at_of.ph_stats_node_t_num_pkts_last).to_f64())
+        f.num(last)
+        f.num(if whole.2 > 0.0 { last * 8.0 / whole.2 } else { std.f64.NAN })
+        f.num(c.u32(p + ws.at_of.ph_stats_node_t_num_pdus_total).to_f64())
+        let name = text_at(c, c.u32(hf + ws.at_of.header_field_info_abbrev))
+        rows.push(Row { key: rows.len(), cells: [name.clone()] })
+        f.text(name)
+        protocols(c, mut f, mut rows, c.u32(node + ws.at_of.GNode_children), depth + 1, whole)
+        node = c.u32(node + ws.at_of.GNode_next)
+    }
+}
+
+fn hierarchy_do(mut c: rt.Cx, mut r: Report, verb: str, keys: Vec<u64>) -> Done needs { rt.World } fails { rt.Thrown } {
+    match verb {
+        "filter" => { return if keys.is_empty() || keys[0] >= r.rows.len() { .Nothing } else { .Text { text: r.rows[keys[0]].cells[0].clone() } } }
+        "disable" => { for k in keys { if k < r.rows.len() { let _ = switch(mut c, r.rows[k].cells[0], false)? } } }
+        "disable-unused" => {
+            c.proto_disable_all()?
+            for row in r.rows { let _ = switch(mut c, row.cells[0], true)? }
+        }
+        "enable-unused" => {
+            c.proto_reenable_all()?
+            c.read_enabled_and_disabled_lists(c.application_configuration_environment_prefix()?)?
+        }
+        _ => { return .Nothing }
+    }
+    .Settle { effect: EFFECT_PACKETS, said: "" }
+}
+priv fn switch(mut c: rt.Cx, name: str, on: bool) -> bool needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, name)
+    defer c.free(p)
+    if on { c.proto_enable_proto_by_name(p)? } else { c.proto_disable_proto_by_name(p)? }
+}

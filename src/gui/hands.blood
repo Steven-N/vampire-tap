@@ -1,0 +1,686 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// What only the loop can do: the clipboard, the keyboard, files, sound, pictures
+// ============================================================================
+
+pub struct Hands {
+    /// No screen: nothing is asked of the user, and nothing leaves the program.
+    dry: bool
+    /// The size the main window opens with.
+    w: f32
+    h: f32
+    /// Pictures get twice the size.
+    twice: bool
+    /// Who gets the keyboard after the next frame.
+    focus: Vec<(u32, ui.Id)>
+    /// Windows that go to the front: hidden for one turn, then shown.
+    raise: Vec<u32>
+    /// Pictures that windows gave us, by window and name.
+    images: Vec<(u32, str, ui.ImageId)>
+    /// The window that plays sound.
+    speaker: Option<u32>
+    /// What was copied last, the page asked for last, and the answer to the next question for a file. Only without a screen.
+    copied: str
+    copied_as: str = ""
+    page: str = ""
+    choice: str
+    /// Where the main window was last time, the windows that were moved to their place, and whether a place is still to be written.
+    spot: Option<Whereabouts>
+    put: Vec<u32>
+    restless: bool
+    /// Questions the library has not finished.
+    busy: bool
+}
+
+pub fn Hands.new(dry: bool) -> Hands { Hands { dry, w: 1320.0, h: 860.0, twice: false, focus: [], raise: [], images: [], speaker: .None, copied: "", choice: "", spot: .None, put: [], restless: false, busy: true } }
+
+pub fn Hands.heard(mut h: Hands, t: vamptap.desk.Told) { if t is .Idle { h.busy = false } }
+
+pub fn Hands.hides(h: Hands, id: u32) -> bool { for x in h.raise { if x == id { return true } }; false }
+
+/// The windows hidden in this turn are shown in the next one.
+pub fn Hands.unhide(mut h: Hands, mut r: ui.app.Runner<u32, Event>) { if h.raise.len() > 0u64 { h.raise = []; r.wake_now() } }
+
+pub fn Hands.give_focus(mut h: Hands, mut r: ui.app.Runner<u32, Event>, mut f: Front) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let later: Vec<(u32, ui.Id)> = []
+    for x in move std.mem.replace(mut h.focus, []) {
+        let (win, id) = move x
+        if r.find_slot(win) is .Some(_) { put_in(mut r, mut f, win, .Focus { id }) } else if !(f.wins.at(win) is .None) { later.push((win, id)) }
+    }
+    h.focus = move later
+}
+
+/// Looks where the windows are. True while a new place is not written yet.
+pub fn Hands.look_where(h: Hands, r: ui.app.Runner<u32, Event>, mut f: Front, end: bool) -> bool needs { vamptap.native.Screen } {
+    let items: Vec<(u32, str, str, f32, f32)> = [(0u32, "", f.app.title(), f.app.w, f.app.h)]
+    for w in f.wins.list { items.push((w.id, vamptap.windows.place_of(w.kind, w.about), w.title.clone(), w.w, w.h)) }
+    let now: Vec<(str, Whereabouts)> = []
+    for (id, name, title, w, wide) in items {
+        let s = Whereabouts { w, h: wide }
+        if !h.dry && std.os.target() is .MacOs {
+            let host = r.window_handle(id)
+            let .Some(p) = vamptap.native.window_place(host, if title.len() > 0u64 { title } else { "Vampire Tap" }) else { continue }
+            s = Whereabouts { x: .Some(p.x), y: .Some(p.y), full: p.full, ..s }
+        }
+        now.push((name.clone(), s))
+    }
+    let waits = f.keep_places(now, end)
+    for a in move std.mem.replace(mut f.app.asks, []) { f.asks.push(move a) }
+    waits
+}
+
+/// The program ends: what was changed is written at once.
+pub fn Hands.last_look(h: Hands, r: ui.app.Runner<u32, Event>, mut f: Front, mut desk: vamptap.desk.Desk) needs { vamptap.native.Screen, vamptap.desk.DeskSys } {
+    let _ = h.look_where(r, mut f, true)
+    for a in move std.mem.replace(mut f.asks, []) { if a is .Set { desk.ask(move a) } }
+}
+
+/// Moves new windows to where they were.
+pub fn Hands.put_back(mut h: Hands, r: ui.app.Runner<u32, Event>, f: Front) needs { vamptap.native.Screen } {
+    if r.is_open(0u32) && !h.has_put(0u32) {
+        h.put.push(0u32)
+        if h.spot is .Some(s) { move_to(r.window_handle(0u32), f.app.title(), s.x, s.y) }
+    }
+    for w in f.wins.list {
+        if h.has_put(w.id) || !r.is_open(w.id) { continue }
+        h.put.push(w.id)
+        let host = r.window_handle(w.id)
+        if host == 0u64 {
+            let same: u64 = 0u64
+            for o in f.wins.list { if o.title == w.title { same += 1u64 } }
+            if same > 1u64 { continue }
+        }
+        for p in f.wins.places { if p.name == vamptap.windows.place_of(w.kind, w.about) { move_to(host, w.title, p.x, p.y) } }
+    }
+}
+
+priv fn Hands.has_put(h: Hands, id: u32) -> bool { for x in h.put { if x == id { return true } }; false }
+
+priv fn move_to(host: u64, title: str, x: Option<i32>, y: Option<i32>) needs { vamptap.native.Screen } {
+    let .Some(p) = vamptap.native.window_place(host, title) else { return }
+    if x is .Some(a) && y is .Some(b) { let _ = vamptap.native.move_window(host, title, vamptap.native.Place { x: a, y: b, ..p }) }
+}
+
+/// Does what is in `jobs`, and asks what is in `asks`.
+pub fn carry_out(mut r: ui.app.Runner<u32, Event>, mut f: Front, mut desk: vamptap.desk.Desk, mut h: Hands) needs { vamptap.desk.DeskSys, ui.WindowHost, ui.desktop.Host, audio.Host, vamptap.native.Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    for _ in 0u64..8u64 {
+        for j in move std.mem.replace(mut f.jobs, []) { do_chore(mut r, mut f, mut desk, mut h, move j) }
+        for a in move std.mem.replace(mut f.asks, []) { h.busy = true; desk.ask(move a) }
+        if f.jobs.len() == 0u64 && f.asks.len() == 0u64 { break }
+    }
+}
+
+priv fn do_chore(mut r: ui.app.Runner<u32, Event>, mut f: Front, mut desk: vamptap.desk.Desk, mut h: Hands, move j: Chore) needs { vamptap.desk.DeskSys, ui.WindowHost, ui.desktop.Host, audio.Host, vamptap.native.Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    match move j {
+        .Stop => { desk.stop() }
+        .Copy { text } => {
+            if h.dry { h.copied = text; h.copied_as = ""; return }
+            if r.find_slot(0u32) is .Some(k) {
+                let leased = r.take_slot(k)
+                if move leased is .Some(lw) { defer r.restore_slot(k, move lw); let _ = lw.sh.clipboard_write(text) }
+            }
+        }
+        .CopyAs { kind, data, text } => {
+            if h.dry { h.copied = text; h.copied_as = "$kind\n${std.text.from_utf8_lossy(data[..])}"; return }
+            if !vamptap.native.copy_as(kind, data[..], text) { f.alert("That could not be put on the clipboard.", "") }
+        }
+        .CopyPicture { win: _, bytes } => {
+            if h.dry { h.copied = ""; h.copied_as = "public.png\n${bytes.len()}"; return }
+            if !copy_picture_png(bytes[..]) { f.alert("The picture could not be put on the clipboard.", "") }
+        }
+        .Paste { win, verb } => {
+            let text = if h.dry { h.copied.clone() } else { "" }
+            if !h.dry && r.find_slot(0u32) is .Some(k) {
+                let leased = r.take_slot(k)
+                if move leased is .Some(lw) { defer r.restore_slot(k, move lw); text = lw.sh.clipboard_read() ?? "" }
+            }
+            f.say_to(win, verb, text)
+            f.settle()
+            r.invalidate(win)
+        }
+        .Focus { win, id } => { h.focus.push((win, id)) }
+        .Choose { win, verb, save, name, folder } => {
+            let path = choose(mut f, h, save, name, folder)
+            if path.len() == 0u64 && win == 0u32 { return }
+            f.say_to(win, verb, path)
+            f.settle()
+            r.invalidate(win)
+        }
+        .Write { win, verb, name, bytes } => {
+            let path = choose(mut f, h, true, name, false)
+            if path.len() > 0u64 { h.write(mut r, mut f, win, verb, path, bytes) }
+        }
+        .Picture { win, verb, name, of, w, h: high } => {
+            let path = choose(mut f, h, true, name, false)
+            if path.len() == 0u64 { return }
+            if of is .Theme { theme, dark, high: strong, rules, shown } {
+                let png = if path.lower().ends_with(".png") { path.clone() } else { "$path.png" }
+                if theme_shot(theme, dark, strong, rules, shown, w, high, png) { f.say_to(win, verb, png); f.settle(); r.invalidate(win) } else { f.alert("The picture could not be made.", png) }
+                return
+            }
+            let look = f.app.look.clone()
+            let img = match move of { .Theme { .. } => Option<image.Image>.None, .Graph { s } => { let g = move s; g.image(look, w, high) }, .Ladder { s, d } => { let g = move s; g.image(d, look, w, high) }, .Table { t, s } => t.image(s, look, w, high) }
+            let form = vamptap.graph.form_of(path) ?? .Png
+            if move img is .Some(i) {
+                let bytes = try { vamptap.graph.encoded(i, form)? } catch { _ => { f.alert("The picture could not be made.", path); return } }
+                h.write(mut r, mut f, win, verb, path, bytes)
+            } else { f.alert("The picture could not be made.", path) }
+        }
+        .Pixels { win, verb, rgba, w, h: high } => {
+            let id = 0u32
+            let old = h.take_image(win, verb)
+            let _ = r.with_window(win, |mut sh: ui.Window| -> () {
+                if old is .Some(x) { sh.release_image(x) }
+            })
+            if w > 0u32 && high > 0u32 && rgba.len() == w.to_u64() * high.to_u64() * 4u64 && r.find_slot(win) is .Some(k) {
+                let leased = r.take_slot(k)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(k, move lw)
+                    let x = lw.sh.upload_image(rgba.view_of(), w.to_u64(), high.to_u64())
+                    id = x.raw
+                    h.images.push((win, verb.clone(), x))
+                }
+            }
+            f.tell_one(win, .Pixels { verb, image: id })
+            f.settle()
+            r.invalidate(win)
+        }
+        .Diagram { save } => {
+            let path = if save { choose(mut f, h, true, "Diagram.png", false) } else { "" }
+            if save && path.len() == 0u64 { return }
+            let good = false
+            if move f.app.diagram_image() is .Some(i) {
+                let bytes = try { vamptap.graph.encoded(i, vamptap.graph.form_of(path) ?? .Png)? } catch { _ => [] }
+                if bytes.len() > 0u64 && save { h.write(mut r, mut f, 0u32, "diagram.saved", path, bytes); return }
+                if bytes.len() > 0u64 && h.dry { h.copied = ""; h.copied_as = "public.png\n${i.w} × ${i.h}" }
+                good = bytes.len() > 0u64 && (h.dry || copy_picture_png(bytes[..]))
+            }
+            if !good { f.alert("The picture could not be made.", path) }
+        }
+        .Gone { win } => {
+            let keep: Vec<(u32, str, ui.ImageId)> = []
+            for x in move std.mem.replace(mut h.images, []) {
+                let (of, name, id) = move x
+                if of != win { keep.push((of, name, id)); continue }
+                let _ = r.with_window(win, |mut sh: ui.Window| -> () { sh.release_image(id) })
+            }
+            h.images = move keep
+            if h.speaker == .Some(win) { h.speaker = .None; audio.close() }
+            r.invalidate_all()
+        }
+        .Page { url } => {
+            if h.dry {
+                h.page = if url == "chmodbpf:" { chmodbpf_pkg() ?? "https://wiki.wireshark.org/CaptureSetup/CapturePrivileges" } else { url }
+            } else if !open_page(url) {
+                f.app.say("The page could not be opened: $url")
+            }
+        }
+        .Reveal { path } => { if !h.dry && !reveal_path(path) { f.app.say("The file could not be shown: $path") } }
+        .Raise { win } => { if !h.hides(win) { h.raise.push(win) } }
+        .Fit { cols } => {
+            f.app.want_fit = move cols
+            if r.find_slot(0u32) is .Some(k) {
+                let leased = r.take_slot(k)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(k, move lw)
+                    let font = face(12.5 * f.app.look.zoom, ui.FACE_REGULAR)
+                    f.app.fit_columns(bytes_in(f.book), |text: str| -> f32 { lw.session.scene.draft.measure_text(text, font) })
+                }
+            }
+            r.invalidate(0u32)
+        }
+        .Sound { win, play } => { h.play(mut f, win, move play) }
+    }
+}
+
+priv fn Hands.take_image(mut h: Hands, win: u32, verb: str) -> Option<ui.ImageId> {
+    for k in 0u64..h.images.len() { if h.images[k].0 == win && h.images[k].1 == verb { let id = h.images[k].2; let _ = try std.Vec.remove(mut h.images, k); return .Some(id) } }
+    .None
+}
+
+priv fn copy_picture_png(bytes: [u8]) -> bool needs { ui.desktop.Host } {
+    if bytes.len() == 0u64 { return false }
+    try { ui.desktop.clipboard_write_png(bytes)?; true } catch { _ => false }
+}
+
+priv fn is_safe_local_path(path: str) -> bool {
+    if path.len() == 0u64 { return false }
+    let bs = std.bytes.of_str(path)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+    }
+    if path.starts_with("/") || path.starts_with("./") || path.starts_with("../") { return true }
+    if path.len() >= 3u64 && std.text.is_ascii_alpha(bs[0u64]) && bs[1u64] == ':' && (bs[2u64] == '\\' || bs[2u64] == '/') { return true }
+    // Reject URI schemes such as javascript: or data: when only a local path is expected.
+    for i in 0u64..bs.len() {
+        if bs[i] == '/' || bs[i] == '\\' { return true }
+        if bs[i] == ':' { return false }
+    }
+    true
+}
+
+priv fn open_web_url(url: str) -> bool needs { ui.desktop.Host, std.sys.Process } {
+    match try ui.desktop.open_url(url) {
+        .Ok(_) => true
+        .Err(.Unsupported) => if std.os.linux() { open_local(url) } else { false }
+        .Err(_) => false
+    }
+}
+
+priv fn open_page(url: str) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Process } {
+    if url == "chmodbpf:" {
+        if chmodbpf_pkg() is .Some(pkg) { return open_local(pkg) }
+        return open_web_url("https://wiki.wireshark.org/CaptureSetup/CapturePrivileges")
+    }
+    let low = url.lower()
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") {
+        return open_web_url(url)
+    }
+    let path = if low.starts_with("file://") { url[7u64..url.len()].clone() } else { url.clone() }
+    if !is_safe_local_path(path) { return false }
+    if open_local(path) { return true }
+    if std.os.linux() && path.lower().ends_with(".pdf") { return print_pdf_linux(path) }
+    false
+}
+
+priv fn open_local(path: str) -> bool needs { std.sys.Process } {
+    if path.len() == 0u64 || std.bytes.find_byte_opt(std.bytes.of_str(path), 0u8) is .Some(_) { return false }
+    let arg = if path.starts_with("-") { "./$path" } else { path.clone() }
+    let cmd = match std.os.target() {
+        .MacOs => { let c = std.sys.command("/usr/bin/open"); c.args.push(arg); c }
+        .Windows => { let c = std.sys.command("cmd.exe"); c.args.push("/d"); c.args.push("/s"); c.args.push("/c"); c.args.push("start"); c.args.push(""); c.args.push(arg); c }
+        _ => { let c = std.sys.command("xdg-open"); c.args.push(arg); c }
+    }
+    try { std.sys.Process.run_status(cmd)?.status == .Code { code: 0u8 } } catch { _ => false }
+}
+
+priv fn print_pdf_linux(path: str) -> bool needs { std.sys.Process } {
+    if path.len() == 0u64 || std.bytes.find_byte_opt(std.bytes.of_str(path), 0u8) is .Some(_) { return false }
+    let arg = if path.starts_with("-") { "./$path" } else { path.clone() }
+    let cmd = std.sys.command("lpr")
+    cmd.args.push(arg)
+    try { std.sys.Process.run_status(cmd)?.status == .Code { code: 0u8 } } catch { _ => false }
+}
+
+priv fn reveal_target_dir(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0u64 { return "" }
+    let is_dir = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { _ => false }
+    if is_dir { return path.clone() }
+    vamptap.files.above(path)
+}
+
+priv fn reveal_path(path: str) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Process } {
+    match try ui.desktop.reveal_file(path) {
+        .Ok(_) => true
+        .Err(.Unsupported) => {
+            if !std.os.linux() { return false }
+            let dir = reveal_target_dir(path)
+            dir.len() > 0u64 && open_local(dir)
+        }
+        .Err(_) => false
+    }
+}
+
+/// Asks the user for a file or a folder. Empty: they did not want to.
+priv fn choose(mut f: Front, h: Hands, save: bool, name: str, folder: bool) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs } {
+    if h.dry { return h.choice.clone() }
+    let dir = name[0u64..(name.len() - base_name(name).len())]
+    let from: Option<str> = if dir.len() > 1u64 { .Some(dir.clone()) } else { .None }
+    if save {
+        let opts = ui.desktop.SaveFileOptions { directory: from, default_name: if base_name(name).len() > 0u64 { .Some(base_name(name)) } else { .None } }
+        return match try ui.desktop.save_file(opts) {
+            .Ok(got) => if got is .Some(p) { p.clone() } else { "" }
+            .Err(.Unsupported) => choose_in_window(mut f, true, name, false)
+            .Err(e) => { f.alert("The window for choosing a file did not open.", "$e"); "" }
+        }
+    }
+    let opts = ui.desktop.OpenFileOptions { directory: from, can_choose_files: !folder, can_choose_directories: folder }
+    match try ui.desktop.open_files(opts) {
+        .Ok(found) => if found is .Some(list) && list.len() > 0u64 { list[0u64].clone() } else { "" }
+        .Err(.Unsupported) => choose_in_window(mut f, false, name, folder)
+        .Err(e) => { f.alert("The window for choosing a file did not open.", "$e"); "" }
+    }
+}
+
+priv enum ChooserEv {
+    Files { act: vamptap.files.Act }
+    Foot { id: str }
+    Shut
+    Wake
+}
+
+priv struct ChooserModal {
+    c: vamptap.files.Chooser
+    title: str
+    look: Look
+    w: f32 = 860.0
+    h: f32 = 540.0
+    picked: str = ""
+    done: bool = false
+    focus: Option<ui.Id> = .None
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 { return false }
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { _ => false }
+}
+
+priv fn strip_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    path[0u64..end].clone()
+}
+
+priv fn name_ending(name: str) -> str {
+    let i = name.len()
+    while i > 1u64 {
+        i -= 1u64
+        if name.byte(i) == '.' { return if i + 1u64 < name.len() { name[(i + 1u64)..name.len()].clone() } else { "" } }
+    }
+    ""
+}
+
+priv fn chooser_start(name: str, folder: bool, open_path: str, home_env: str) -> (str, str, str) needs { std.sys.Fs } {
+    let home = if home_env.len() > 0u64 { strip_slash(home_env) } else { "/" }
+    let base = base_name(name)
+    let dir_part = if name.len() > base.len() { name[0u64..(name.len() - base.len())].clone() } else { "" }
+    let start_dir = ""
+    let default_name = ""
+    if name.starts_with("/") {
+        if folder && is_dir_path(name) {
+            start_dir = strip_slash(name)
+        } else if dir_part.len() > 1u64 {
+            start_dir = strip_slash(dir_part)
+            default_name = base
+        } else {
+            start_dir = "/"
+            default_name = base
+        }
+    } else {
+        start_dir = if open_path.starts_with("/") { vamptap.files.above(open_path) } else { home.clone() }
+        default_name = base
+    }
+    if !is_dir_path(start_dir) {
+        start_dir = if is_dir_path(home) { home.clone() } else { "/" }
+    }
+    (start_dir, default_name.clone(), name_ending(default_name))
+}
+
+priv fn ChooserModal.apply_wants(mut m: ChooserModal, move wants: Vec<vamptap.files.Want>) needs { std.sys.Fs } {
+    for w in move wants {
+        match move w {
+            .List { dir } => {
+                let got = vamptap.files.look_in(dir)
+                m.c.listed(dir, move got)
+            }
+            .Look { path } => {
+                try {
+                    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                    let facts: Vec<(str, str)> = [("Size", vamptap.files.size(s.len)), ("Folder", vamptap.files.above(path))]
+                    m.c.looked(path, move facts, "")
+                } catch {
+                    std.sys.IoError { kind, .. } => { m.c.looked(path, [], file_trouble(kind)) }
+                }
+            }
+            .Check { text } => { m.c.judged(text, "") }
+            .Focus { id } => { m.focus = .Some(vamptap.files.id_of(ui.key("window").child("all").child("body").child("files"), "files", id)) }
+            .Done { paths, .. } => {
+                if paths.len() > 0u64 { m.picked = paths[0u64].clone() }
+                m.done = true
+            }
+            .Cancel => { m.picked = ""; m.done = true }
+        }
+    }
+}
+
+priv fn ChooserModal.draw(m: ChooserModal, mut v: ui.View<ChooserEv>) {
+    let here = vamptap.windows.Here { title: m.title.clone(), look: m.look.clone(), w: m.w, h: m.h }
+    let l = m.look
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Shut)
+    vamptap.window.page(mut v, here, m.c.foot(), |id, _at| -> ChooserEv { .Foot { id: id.clone() } }, |mut v: ui.View<ChooserEv>| -> () {
+        v.scope("files", |move act: vamptap.files.Act| -> ChooserEv { .Files { act } }, |mut v: ui.View<vamptap.files.Act>| -> () { vamptap.files.draw(mut v, "files", m.c, l) })
+    }, |mut v: ui.View<ChooserEv>| -> () {
+        v.scope("files-over", |move act: vamptap.files.Act| -> ChooserEv { .Files { act } }, |mut v: ui.View<vamptap.files.Act>| -> () { vamptap.files.draw_over(mut v, "files", m.c, l) })
+    })
+}
+
+priv fn ChooserModal.hear(mut m: ChooserModal, move msg: ChooserEv) needs { std.sys.Fs } {
+    match move msg {
+        .Files { act } => {
+            let wants = m.c.hear(move act)
+            m.apply_wants(move wants)
+        }
+        .Foot { id } => {
+            let wants = m.c.hear(.Foot { id })
+            m.apply_wants(move wants)
+        }
+        .Shut => { m.picked = ""; m.done = true }
+        .Wake => {}
+    }
+}
+
+priv fn chooser_focus(mut r: ui.app.Runner<u32, ChooserEv>, mut m: ChooserModal) needs { std.sys.Fs } {
+    let .Some(id) = std.mem.replace(mut m.focus, Option<ui.Id>.None) else { return }
+    let .Some(slot) = r.find_slot(0u32) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(slot, move lw)
+        let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut lw.session.scene, .Focus { id }, 0u64, ui.engine.InputMeta { button: .Left, mods: ui.Mods {}, time_ns: std.perf.now_ns() })
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { m.draw(mut lw.session.scene.draft); pump = drv.after_draw(mut lw.session.scene) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut lw.session.scene)
+                    m.hear(move msg)
+                    ui.dispatch_commit(mut lw.session.scene, move sink)
+                    pump = .Draw
+                }
+            }
+        }
+    }
+}
+
+/// In-window file/folder chooser fallback used when `ui.desktop` file dialogs are `Unsupported` (e.g. Linux Phase 0).
+priv fn choose_in_window(mut f: Front, save: bool, name: str, folder: bool) -> str needs { ui.WindowHost, std.sys.Fs } {
+    let (start_dir, default_name, ending) = chooser_start(name, folder, f.app.path, f.app.titles.home)
+    let home = if f.app.titles.home.len() > 0u64 { strip_slash(f.app.titles.home) } else { "/" }
+    let job = if save { vamptap.files.Job.Save } else if folder { vamptap.files.Job.Folder } else { vamptap.files.Job.Open }
+    let title = if save { "Save File" } else if folder { "Choose Folder" } else { "Choose File" }
+    let c = vamptap.files.Chooser.new(job, start_dir, home)
+    if save && default_name.len() > 0u64 {
+        c.name.set(default_name)
+        c.name.select_all()
+        c.ending = ending
+    }
+    let m = ChooserModal { c: move c, title: title.clone(), look: f.app.look.clone() }
+    m.c.sized(m.w, fmax(m.h - vamptap.window.TITLE_H - vamptap.window.FOOT_H, 120.0))
+    let first = m.c.start()
+    m.apply_wants(move first)
+
+    let r = ui.app.Runner.open<u32, ChooserEv>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let theme: ui.tokens.Theme = if m.look.dark { .Dark } else { .Light }
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+    while !r.should_exit() && !m.done {
+        clean = false
+        r.sh.clear()
+        r.sh.window_with(0u32, m.title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(m.w, m.h), min: .Some(ui.app.Size.new(640.0, 420.0)), close: .Ask }
+            theme, capacity: 512u64
+        })
+        r.sh.on_close(.Shut)
+        if m.focus is .Some(_) { r.sh.every("focus", std.time.millis(1), .Wake) }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(0u32) {
+                clean = true
+                f.alert("The window for choosing a file did not open.", "")
+                return ""
+            }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return "" }
+                    let quit = r.maybe_queue_quit()
+                    if !(quit is .Done) { pump = move quit; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        let size = lw.session.scene.draft.vp()
+                        m.w = size.w
+                        m.h = size.h
+                        m.c.sized(size.w, fmax(size.h - vamptap.window.TITLE_H - vamptap.window.FOOT_H, 120.0))
+                        m.draw(mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    m.hear(move msg)
+                    pump = r.end_on_any(slot, move sink)
+                    r.invalidate_all()
+                }
+                .ShellChange { .. } => { pump = .Done }
+            }
+        }
+        clean = true
+        chooser_focus(mut r, mut m)
+    }
+    m.picked
+}
+
+priv fn Hands.write(h: Hands, mut r: ui.app.Runner<u32, Event>, mut f: Front, win: u32, verb: str, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = h
+    let good = try { std.sys.Fs.write(path, bytes.to_vec())?; true } catch { _ => false }
+    if good { f.say_to(win, verb, path) } else { f.alert("The file could not be written.", path) }
+    f.settle()
+    r.invalidate(win)
+}
+
+/// Sound goes to the one output there is. The answers are texts, because samples only ever go this way.
+priv fn Hands.play(mut h: Hands, mut f: Front, win: u32, move play: vamptap.windows.Play) needs { audio.Host, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match move play {
+        .Outputs => { let all = ""; for x in audio.outputs() { all = "$all$x\n" }; f.say_to(win, "sound.outputs", all) }
+        .Open { name, rate, channels } => {
+            let on = !h.dry && audio.open(name, rate, channels)
+            h.speaker = if on { .Some(win) } else { .None }
+            f.say_to(win, "sound.open", if on { "1" } else { "" })
+        }
+        .Put { samples } => { let n = audio.put(samples.view_of(), 0u64); f.heard = audio.done(); f.say_to(win, "sound.put", "$n") }
+        .Run { on } => { let _ = audio.run(on); f.heard = audio.done() }
+        .Close => { audio.close(); h.speaker = .None }
+    }
+    f.settle()
+}
+
+test "Hands.play drives audio.Host.Memory and tracks speaker state" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, audio.Host.Memory } {
+        audio.MemoryAudioCtrl.set_devices(["Built-in Speakers", "Headphones"])
+        let f = Front.new(true)
+        f.open_window(.Player, "")
+        let win = f.wins.list[0u64].id
+        let h = Hands.new(false)
+
+        h.play(mut f, win, .Outputs)
+        assert f.wins.list[0u64].screen is .Player { s } && s.outputs == ["Built-in Speakers", "Headphones"]
+
+        h.play(mut f, win, .Open { name: "Headphones", rate: 8000u32, channels: 2u32 })
+        assert h.speaker == .Some(win)
+        assert audio.MemoryAudioCtrl.is_open()
+        assert audio.MemoryAudioCtrl.active_device() == "Headphones"
+
+        h.play(mut f, win, .Put { samples: [100i16, -100i16, 200i16, -200i16, 300i16] })
+        assert audio.MemoryAudioCtrl.buffered_samples() == 4u64
+        assert f.heard == 0u64
+
+        h.play(mut f, win, .Run { on: true })
+        assert audio.MemoryAudioCtrl.is_running()
+        assert audio.MemoryAudioCtrl.drain(2u64) == 2u64
+        h.play(mut f, win, .Run { on: false })
+        assert !audio.MemoryAudioCtrl.is_running()
+        assert f.heard == 2u64
+
+        h.play(mut f, win, .Close)
+        assert h.speaker is .None
+        assert !audio.MemoryAudioCtrl.is_open()
+
+        let dry = Hands.new(true)
+        dry.play(mut f, win, .Open { name: "", rate: 8000u32, channels: 2u32 })
+        assert dry.speaker is .None
+        assert !audio.MemoryAudioCtrl.is_open()
+        f.finish()
+    } }
+}
+
+test "copy_picture_png writes PNG via ui.desktop.Host.Memory" {
+    provide { ui.desktop.Host.Memory } {
+        let png: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        assert copy_picture_png(png)
+        assert ui.desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 1u64
+        assert !copy_picture_png([])
+
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        assert !copy_picture_png(png)
+    }
+}
+
+test "open_web_url and reveal_path validate and route through ui.desktop.Host.Memory" {
+    provide { std.sys.Host } { provide { ui.desktop.Host.Memory } {
+        assert open_web_url("https://www.wireshark.org")
+        assert open_web_url("http://example.com/docs")
+        assert open_web_url("mailto:support@example.com")
+        assert !open_web_url("javascript:alert(1)")
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 3u64
+
+        assert reveal_path("/tmp/capture.pcapng")
+        assert !reveal_path("relative/capture.pcapng")
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["/tmp/capture.pcapng"]
+
+        assert is_safe_local_path("/tmp/out.pdf")
+        assert is_safe_local_path("C:\\out.pdf")
+        assert !is_safe_local_path("javascript:alert(1)")
+        assert !is_safe_local_path("")
+
+        assert reveal_target_dir("/tmp/not-a-real-file-12345.pcapng") == "/tmp"
+        assert reveal_target_dir("/tmp") == "/tmp"
+    } }
+}
+
+test "chooser_start and ChooserModal resolve defaults and handle wants" {
+    provide { std.sys.Host } {
+        let (dir, def_name, ext) = chooser_start("Diagram.png", false, "/tmp/trace.pcapng", "/tmp")
+        assert dir == "/tmp" && def_name == "Diagram.png" && ext == "png"
+
+        let (dir2, def_name2, ext2) = chooser_start("/tmp", true, "", "/")
+        assert dir2 == "/tmp" && def_name2 == "" && ext2 == ""
+
+        let c = vamptap.files.Chooser.new(.Save, "/tmp", "/tmp")
+        c.name.set("out.png")
+        let m = ChooserModal { c: move c, title: "Save File", look: look_of(true) }
+        m.apply_wants([.Done { paths: ["/tmp/out.png"], filter: "" }])
+        assert m.done && m.picked == "/tmp/out.png"
+
+        let c2 = vamptap.files.Chooser.new(.Open, "/tmp", "/tmp")
+        let m2 = ChooserModal { c: move c2, title: "Choose File", look: look_of(true) }
+        m2.apply_wants([.Cancel])
+        assert m2.done && m2.picked == ""
+    }
+}

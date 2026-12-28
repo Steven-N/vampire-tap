@@ -1,0 +1,302 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Unit tests for Linux AF_PACKET struct layouts, BPF sock_fprog translation,
+// /proc/self/status CapEff parsing, DLT_EN10MB / DLT_LINUX_SLL encoding, and
+// cross-platform macOS/Linux target guards.
+
+test "linux sockaddr_ll encode and decode layouts" {
+    // Raw host layout: sll_family=AF_PACKET (17 LE), sll_protocol=ETH_P_ALL (0x0003 BE), ifindex=7 (LE).
+    let host = rt.encode_sockaddr_ll_host(rt.LINUX_ETH_P_ALL, 7i32)
+    assert host.len() == rt.LINUX_SOCKADDR_LL_LEN
+    assert host[0] == 17u8 && host[1] == 0u8
+    assert host[2] == 0x00u8 && host[3] == 0x03u8
+    assert host[4] == 7u8 && host[5] == 0u8 && host[6] == 0u8 && host[7] == 0u8
+    for i in 8u64..20u64 { assert host[i] == 0u8 }
+
+    // Bind envelope layout for rt.Os.bind: byte 0 = len (20), byte 1 = AF_PACKET (17), bytes 2..20 identical.
+    let bind_lo = rt.encode_sockaddr_ll_for_bind(rt.LINUX_ETH_P_ALL, 1i32)
+    assert bind_lo[0] == 20u8 && bind_lo[1] == 17u8
+    assert bind_lo[2] == 0x00u8 && bind_lo[3] == 0x03u8
+    assert bind_lo[4] == 1u8 && bind_lo[5] == 0u8 && bind_lo[6] == 0u8 && bind_lo[7] == 0u8
+
+    // "any" pseudo-device binds with ifindex = 0.
+    let bind_any = rt.encode_sockaddr_ll_for_bind(rt.LINUX_ETH_P_ALL, 0i32)
+    assert bind_any[4] == 0u8 && bind_any[5] == 0u8 && bind_any[6] == 0u8 && bind_any[7] == 0u8
+
+    // Decode full 20-byte Ethernet sockaddr_ll.
+    let raw20: [u8; 20] = [
+        17u8, 0u8,
+        0x08u8, 0x00u8,                  // ETH_P_IP (0x0800 BE)
+        2u8, 0u8, 0u8, 0u8,              // ifindex = 2
+        1u8, 0u8,                        // ARPHRD_ETHER = 1 (LE)
+        0u8,                             // PACKET_HOST
+        6u8,                             // halen = 6
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0u8, 0u8
+    ]
+    let d20 = rt.decode_sockaddr_ll(raw20[0..20])
+    assert d20 is .Some(_)
+    let s20 = d20 ?? rt.LinuxSockAddrLL {}
+    assert s20.family == 17u16 && s20.protocol == 0x0800u16 && s20.ifindex == 2i32
+    assert s20.hatype == rt.LINUX_ARPHRD_ETHER && s20.pkttype == rt.LINUX_PACKET_HOST && s20.halen == 6u8
+    assert s20.addr[0] == 0xaau8 && s20.addr[5] == 0xffu8 && s20.addr[6] == 0u8 && s20.addr[7] == 0u8
+
+    // Linux kernels may return 18-byte msg_namelen (12 + 6-byte MAC) or 12-byte (no MAC).
+    let d18 = rt.decode_sockaddr_ll(raw20[0..18])
+    assert d18 is .Some(_)
+    let s18 = d18 ?? rt.LinuxSockAddrLL {}
+    assert s18.addr[5] == 0xffu8 && s18.addr[6] == 0u8
+
+    let d12 = rt.decode_sockaddr_ll(raw20[0..12])
+    assert d12 is .Some(_)
+    // Too short must fail cleanly.
+    assert rt.decode_sockaddr_ll(raw20[0..11]) is .None
+}
+
+test "linux packet_mreq, sock_fprog, ifreq, and tpacket_stats layouts" {
+    // struct packet_mreq (16 bytes): mr_ifindex (i32 LE), mr_type (u16 LE), mr_alen=0, mr_address=[0;8].
+    let mreq = rt.encode_packet_mreq(42i32, rt.LINUX_PACKET_MR_PROMISC)
+    assert mreq.len() == rt.LINUX_PACKET_MREQ_LEN
+    assert mreq[0..16].load_i32_le(0u64) == 42i32
+    assert mreq[0..16].load_u16_le(4u64) == 1u16
+    assert mreq[0..16].load_u16_le(6u64) == 0u16
+    for i in 8u64..16u64 { assert mreq[i] == 0u8 }
+
+    // 64-bit struct sock_fprog (16 bytes): u16 len, 6 bytes zero padding, u64 filter_ptr.
+    let fprog = rt.encode_sock_fprog(12u16, 0x1122334455667788u64)
+    assert fprog.len() == rt.LINUX_SOCK_FPROG_LEN
+    assert fprog[0..16].load_u16_le(0u64) == 12u16
+    for i in 2u64..8u64 { assert fprog[i] == 0u8 }
+    assert fprog[0..16].load_u64_le(8u64) == 0x1122334455667788u64
+
+    // 40-byte struct ifreq name validation.
+    let lo = rt.encode_ifreq_name(b"lo")
+    assert lo is .Some(_)
+    let lo_b = lo ?? [0u8; 40]
+    assert lo_b[0] == 'l' && lo_b[1] == 'o' && lo_b[2] == 0u8 && lo_b[39] == 0u8
+    assert rt.encode_ifreq_name(b"eth123456789012") is .Some(_)     // 15 bytes (IFNAMSIZ - 1)
+    assert rt.encode_ifreq_name(b"eth1234567890123") is .None       // 16 bytes (no NUL room)
+    assert rt.encode_ifreq_name(b"") is .None
+    assert rt.encode_ifreq_name(b"lo\0x") is .None
+
+    // struct tpacket_stats (8 bytes LE).
+    let stats_raw: [u8; 8] = [0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+    assert rt.decode_tpacket_stats(stats_raw[0..8]) == .Some((5u32, 2u32))
+    assert rt.decode_tpacket_stats(stats_raw[0..7]) is .None
+}
+
+test "linux sock_fprog translation from libpcap bpf_program in Cx memory" {
+    let c = new_machine()
+    // 4 classic BPF instructions (8 bytes each): LDH [12], JEQ #0x0800 jt=0 jf=1, RET #262144, RET #0.
+    let insns = c.malloc(32u32)
+    // insn 0: code=0x0028, jt=0, jf=0, k=12
+    c.set_u16(insns + 0u32, 0x0028u16)
+    c.set_u8(insns + 2u32, 0u8)
+    c.set_u8(insns + 3u32, 0u8)
+    c.set_u32(insns + 4u32, 12u32)
+    // insn 1: code=0x0015, jt=0, jf=1, k=0x0800
+    c.set_u16(insns + 8u32, 0x0015u16)
+    c.set_u8(insns + 10u32, 0u8)
+    c.set_u8(insns + 11u32, 1u8)
+    c.set_u32(insns + 12u32, 0x0800u32)
+    // insn 2: code=0x0006, jt=0, jf=0, k=262144
+    c.set_u16(insns + 16u32, 0x0006u16)
+    c.set_u8(insns + 18u32, 0u8)
+    c.set_u8(insns + 19u32, 0u8)
+    c.set_u32(insns + 20u32, 262144u32)
+    // insn 3: code=0x0006, jt=0, jf=0, k=0
+    c.set_u16(insns + 24u32, 0x0006u16)
+    c.set_u8(insns + 26u32, 0u8)
+    c.set_u8(insns + 27u32, 0u8)
+    c.set_u32(insns + 28u32, 0u32)
+
+    let translated = rt.translate_bpf_program_insns(c, 4u32, insns)
+    assert translated is .Some(_)
+    let out = translated ?? []
+    assert out.len() == 32u64
+    assert out[0..32].load_u16_le(0u64) == 0x0028u16 && out[0..32].load_u32_le(4u64) == 12u32
+    assert out[0..32].load_u16_le(8u64) == 0x0015u16 && out[10] == 0u8 && out[11] == 1u8 && out[0..32].load_u32_le(12u64) == 0x0800u32
+    assert out[0..32].load_u16_le(16u64) == 0x0006u16 && out[0..32].load_u32_le(20u64) == 262144u32
+    assert out[0..32].load_u16_le(24u64) == 0x0006u16 && out[0..32].load_u32_le(28u64) == 0u32
+
+    // Invalid counts and pointers must be rejected without faulting.
+    assert rt.translate_bpf_program_insns(c, 0u32, insns) is .None
+    assert rt.translate_bpf_program_insns(c, rt.LINUX_BPF_MAXINSNS + 1u32, insns) is .None
+    assert rt.translate_bpf_program_insns(c, 1u32, 0u32) is .None
+    assert rt.translate_bpf_program_insns(c, 1u32, 0xfffffff0u32) is .None
+    assert !c.fault
+}
+
+test "linux /proc/self/status CapEff parser and capability bits" {
+    let status_caps = b"Name:\tvamptap-dumpcap\nState:\tR (running)\nCapInh:\t0000000000003000\nCapPrm:\t0000000000003000\nCapEff:\t0000000000003000\nCapBnd:\t000001ffffffffff\n"
+    let eff = rt.parse_proc_status_cap_eff(status_caps)
+    assert eff == .Some(0x3000u64)
+    assert rt.cap_eff_has_net_raw(0x3000u64) && rt.cap_eff_has_net_admin(0x3000u64)
+
+    // Only CAP_NET_RAW (bit 13 = 0x2000).
+    let raw_only = rt.parse_proc_status_cap_eff(b"CapEff:\t0000000000002000\n")
+    assert raw_only == .Some(0x2000u64)
+    assert rt.cap_eff_has_net_raw(0x2000u64) && !rt.cap_eff_has_net_admin(0x2000u64)
+
+    // Only CAP_NET_ADMIN (bit 12 = 0x1000).
+    let admin_only = rt.parse_proc_status_cap_eff(b"CapEff:\t0000000000001000\n")
+    assert admin_only == .Some(0x1000u64)
+    assert !rt.cap_eff_has_net_raw(0x1000u64) && rt.cap_eff_has_net_admin(0x1000u64)
+
+    // Unprivileged process (zero capabilities) and root (full mask, uppercase hex, no trailing newline).
+    assert rt.parse_proc_status_cap_eff(b"CapEff:\t0000000000000000\n") == .Some(0u64)
+    assert !rt.cap_eff_has_net_raw(0u64) && !rt.cap_eff_has_net_admin(0u64)
+    assert rt.parse_proc_status_cap_eff(b"CapEff:  000001FFFFFFFFFF") == .Some(0x000001ffffffffffu64)
+    assert rt.cap_eff_has_net_raw(0x000001ffffffffffu64) && rt.cap_eff_has_net_admin(0x000001ffffffffffu64)
+
+    // Missing or malformed entries return None.
+    assert rt.parse_proc_status_cap_eff(b"Name:\tvamptap\nThreads:\t1\n") is .None
+    assert rt.parse_proc_status_cap_eff(b"CapEff:\tnot-hex\n") is .None
+    assert rt.parse_proc_status_cap_eff(b"CapEff:\t00000000000000001\n") is .None
+    assert rt.parse_proc_status_cap_eff(b"CapEff:\t\n") is .None
+}
+
+test "linux ARPHRD to DLT mapping and DLT_LINUX_SLL header encoding" {
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_ETHER) == (rt.LINUX_DLT_EN10MB, false)
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_LOOPBACK) == (rt.LINUX_DLT_EN10MB, false)
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_RAWIP) == (rt.LINUX_DLT_RAW, false)
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_NONE) == (rt.LINUX_DLT_RAW, false)
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_IEEE80211) == (rt.LINUX_DLT_IEEE802_11, false)
+    assert rt.map_arphrd_to_dlt(rt.LINUX_ARPHRD_IEEE80211_RADIOTAP) == (rt.LINUX_DLT_IEEE802_11_RADIO, false)
+    assert rt.map_arphrd_to_dlt(0x1234u16) == (rt.LINUX_DLT_LINUX_SLL, true)
+
+    // Incoming Ethernet IPv4 frame -> 16-byte big-endian DLT_LINUX_SLL header.
+    let eth_sll = rt.LinuxSockAddrLL {
+        family: 17u16, protocol: 0x0800u16, ifindex: 2i32, hatype: rt.LINUX_ARPHRD_ETHER,
+        pkttype: rt.LINUX_PACKET_HOST, halen: 6u8, addr: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x99u8, 0x88u8]
+    }
+    let h1 = rt.encode_linux_sll_header(eth_sll)
+    assert h1 == [
+        0x00u8, 0x00u8,                                     // pkttype = PACKET_HOST (0)
+        0x00u8, 0x01u8,                                     // hatype = ARPHRD_ETHER (1)
+        0x00u8, 0x06u8,                                     // halen = 6
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x00u8, 0x00u8,  // 6-byte MAC + 2 zero pad bytes
+        0x08u8, 0x00u8                                      // protocol = ETH_P_IP (0x0800)
+    ]
+
+    // Outgoing loopback IPv6 frame -> ARPHRD_LOOPBACK = 772 (0x0304 BE), pkttype = 4, ETH_P_IPV6 = 0x86dd.
+    let lo_sll = rt.LinuxSockAddrLL {
+        family: 17u16, protocol: 0x86ddu16, ifindex: 1i32, hatype: rt.LINUX_ARPHRD_LOOPBACK,
+        pkttype: rt.LINUX_PACKET_OUTGOING, halen: 6u8, addr: [0u8; 8]
+    }
+    let h2 = rt.encode_linux_sll_header(lo_sll)
+    assert h2[0] == 0x00u8 && h2[1] == 0x04u8
+    assert h2[2] == 0x03u8 && h2[3] == 0x04u8
+    assert h2[4] == 0x00u8 && h2[5] == 0x06u8
+    assert h2[14] == 0x86u8 && h2[15] == 0xddu8
+}
+
+test "linux capture PAL target guards and host option validation" {
+    provide { std.sys.Host, rt.System } {
+        let buf = [0u8; 64]
+        let from: Vec<u8> = []
+        let pkts: u32 = 0u32
+        let drops: u32 = 0u32
+
+        if !std.os.linux() {
+            // On macOS / non-Linux, all Linux AF_PACKET syscalls must refuse safely with -ENOSYS.
+            assert rt.linux_probe_packet_capture() == 0i32 - rt.ENOSYS
+            assert rt.linux_read_cap_eff() is .None
+            assert rt.linux_open_packet_socket(false) == 0i32 - rt.ENOSYS
+            assert rt.linux_open_packet_socket(true) == 0i32 - rt.ENOSYS
+            assert rt.linux_if_index(-1i32, b"lo") == 0i32 - rt.ENOSYS
+            assert rt.linux_if_hwaddr_type(-1i32, b"lo") == 0i32 - rt.ENOSYS
+            assert rt.linux_if_flags(-1i32, b"lo") == 0i32 - rt.ENOSYS
+            assert rt.linux_bind_packet(-1i32, rt.LINUX_ETH_P_ALL, 1i32) == 0i32 - rt.ENOSYS
+            assert rt.linux_set_promisc(-1i32, 1i32, true) == 0i32 - rt.ENOSYS
+            assert rt.linux_set_rcvbuf(-1i32, 65536i32) == 0i32 - rt.ENOSYS
+            assert rt.linux_attach_bpf(-1i32, [0u8; 8]) == 0i32 - rt.ENOSYS
+            assert rt.linux_detach_bpf(-1i32) == 0i32 - rt.ENOSYS
+            assert rt.linux_packet_stats(-1i32, mut pkts, mut drops) == 0i32 - rt.ENOSYS
+            assert rt.linux_recv_packet(-1i32, mut buf[0..64], 0i32, mut from) == 0i64 - rt.ENOSYS.to_i64()
+        } else {
+            // On Linux, /proc/self/status CapEff must parse and loopback ioctl queries must succeed.
+            assert rt.linux_read_cap_eff() is .Some(_)
+            let probe = rt.linux_probe_packet_capture()
+            assert probe == 0i32 || probe == 0i32 - rt.EPERM || probe == 0i32 - rt.EACCES
+            let fd = rt.Os.socket(2i32, 2i32, 0i32)
+            assert fd >= 0i32
+            assert rt.linux_if_index(fd, b"lo") > 0i32
+            assert rt.linux_if_hwaddr_type(fd, b"lo") == rt.LINUX_ARPHRD_LOOPBACK.to_i32()
+            let flags = rt.linux_if_flags(fd, b"lo")
+            assert flags >= 0i32 && (flags & rt.LINUX_IFF_LOOPBACK.to_i32()) != 0i32
+            let _ = rt.Os.close(fd)
+        }
+
+        // Timestamp fallback works on every OS.
+        let (sec, usec) = rt.linux_socket_timestamp(-1i32, false)
+        assert sec > 1700000000i64 && usec >= 0i32 && usec < 1000000i32
+        let (nsec_s, nsec) = rt.linux_socket_timestamp(-1i32, true)
+        assert nsec_s > 1700000000i64 && nsec >= 0i32 && nsec < 1000000000i32
+
+        // HostOs.set_option_bytes and HostOs.recv_packet validate arguments cleanly on all targets.
+        assert rt.Os.set_option_bytes(-1i32, 1i32, 1i32, b"", 0u64, b"") == 0i32 - rt.EINVAL
+        assert rt.Os.set_option_bytes(-1i32, 1i32, 1i32, [0u8; 8], 4u64, [0u8; 8]) == 0i32 - rt.EINVAL
+        assert rt.Os.set_option_bytes(-1i32, 1i32, 1i32, [0u8; 4], 0u64, b"") == 0i32 - rt.EBADF
+        assert rt.Os.recv_packet(-1i32, mut buf[0..64], 0i32, mut from) == 0i64 - rt.EBADF.to_i64()
+    }
+}
+
+test "linux libpcap dispatch helpers and error paths" {
+    provide { std.sys.Host, rt.System, Functions } {
+        let c = new_machine()
+        let p = c.calloc(1u32, 576u32)
+        let pl = p + 512u32
+        c.set_u32(p + 32u32, pl)
+        c.set_i32(p + 8u32, -1i32)
+        c.set_i32(p + 64u32, rt.LINUX_DLT_EN10MB)
+
+        // k = 1: can_set_rfmon -> 0.
+        assert c.linux_pcap_dispatch(1u32, [p.to_u64()])?.to_i32() == 0i32
+
+        // k = 2: can_be_bound rejects null, empty, and >=16-byte names, accepts valid names.
+        let lo = put(mut c, "lo")
+        let empty = put(mut c, "")
+        let too_long = put(mut c, "iface_name_16chr")
+        assert c.linux_pcap_dispatch(2u32, [0u64])?.to_i32() == 0i32
+        assert c.linux_pcap_dispatch(2u32, [empty.to_u64()])?.to_i32() == 0i32
+        assert c.linux_pcap_dispatch(2u32, [too_long.to_u64()])?.to_i32() == 0i32
+        assert c.linux_pcap_dispatch(2u32, [lo.to_u64()])?.to_i32() == 1i32
+
+        // k = 3: get_if_flags sets CONNECTED / DISCONNECTED / NOT_APPLICABLE.
+        let flags_at = c.malloc(4u32)
+        let errbuf = c.calloc(1u32, 256u32)
+        c.set_u32(flags_at, 6u32)  // PCAP_IF_UP | PCAP_IF_RUNNING
+        assert c.linux_pcap_dispatch(3u32, [lo.to_u64(), flags_at.to_u64(), errbuf.to_u64()])?.to_i32() == 0i32
+        assert (c.u32(flags_at) & 48u32) == 16u32  // CONNECTED
+        c.set_u32(flags_at, 1u32 | 2u32 | 4u32)  // LOOPBACK
+        assert c.linux_pcap_dispatch(3u32, [lo.to_u64(), flags_at.to_u64(), errbuf.to_u64()])?.to_i32() == 0i32
+        assert (c.u32(flags_at) & 48u32) == 48u32  // NOT_APPLICABLE
+
+        // k = 7: setdirection updates private direction slot.
+        assert c.linux_pcap_dispatch(7u32, [p.to_u64(), 1u64])?.to_i32() == 0i32
+        assert c.u32(pl + 16u32) == 1u32
+
+        // k = 8: set_datalink accepts current DLT and rejects unsupported DLTs.
+        assert c.linux_pcap_dispatch(8u32, [p.to_u64(), rt.LINUX_DLT_EN10MB.to_u64()])?.to_i32() == 0i32
+        assert c.linux_pcap_dispatch(8u32, [p.to_u64(), rt.LINUX_DLT_RAW.to_u64()])?.to_i32() == -1i32
+
+        // k = 5: inject refuses cooked / "any" handles cleanly.
+        c.set_i32(pl + 4u32, 1i32)
+        assert c.linux_pcap_dispatch(5u32, [p.to_u64(), lo.to_u64(), 2u64])?.to_i32() == -1i32
+
+        // k = 6: setfilter rejects null bpf_program.
+        assert c.linux_pcap_dispatch(6u32, [p.to_u64(), 0u64])?.to_i32() == -1i32
+
+        // k = 0: activate rejects missing device and rfmon request.
+        assert c.linux_pcap_dispatch(0u32, [p.to_u64()])?.to_i32() == -5i32
+        c.set_u32(p + 84u32, lo)
+        c.set_i32(p + 100u32, 1i32)
+        assert c.linux_pcap_dispatch(0u32, [p.to_u64()])?.to_i32() == -6i32
+
+        assert !c.fault
+    }
+}
+

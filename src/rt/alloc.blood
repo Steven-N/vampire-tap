@@ -1,0 +1,655 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// malloc and its friends. Everything they know is in the memory itself
+// ============================================================================
+//
+// Two parts:
+//   - up to 1024 bytes: slabs of 64 KB cut into slots of one size (a multiple of 16). A slab starts
+//     with a header; a bit in SLAB_BITS says which 64 KB pages are slabs, so `free` can tell.
+//   - more: blocks with a tag in front, side by side up to the end of the memory, joined with their
+//     neighbours when freed. The free ones hang in lists by size ("TLSF": two bitmaps find a list).
+//
+// A block's address is what malloc gives, a multiple of 16. In front of it:
+//   -8  the size of the block before, if that one is free
+//   -4  the distance to the next block, a multiple of 16; bit 0: free, bit 1: the block before is free
+// A free block holds the next and previous free blocks of its list in its first 8 bytes.
+// The last block of all has distance 0. The slabs are such blocks too, of exactly 64 KB.
+
+priv const HEAP_READY: u32 = 0x1400u32
+priv const FL_MAP: u32 = 0x1404u32
+/// For each of 25 powers of two, which of its 16 lists have blocks.
+priv const SL_MAPS: u32 = 0x1408u32
+priv const BINS: u32 = 0x1480u32
+/// For each of 65 slot sizes, the first slab with free slots.
+priv const SLABS: u32 = 0x1b00u32
+priv const SLAB_BITS: u32 = 0x2000u32
+
+priv const SLAB: u32 = 65536u32
+priv const SLAB_HEAD: u32 = 48u32
+priv const SMALL_MAX: u32 = 1024u32
+/// The heap may not grow past this address.
+priv const HEAP_MAX: u64 = 0xfff00000u64
+
+// A slab's header.
+priv const S_FREE: u32 = 0u32
+priv const S_USED: u32 = 4u32
+priv const S_BUMP: u32 = 8u32
+priv const S_SIZE: u32 = 12u32
+priv const S_NEXT: u32 = 16u32
+priv const S_PREV: u32 = 20u32
+priv const S_LISTED: u32 = 24u32
+
+
+// ---------------------------------------------------------------------------
+// The lists of free blocks
+// ---------------------------------------------------------------------------
+
+/// The list for blocks of this size.
+@inline @overflow(wrap) priv fn bin_of(size: u32) -> u32 {
+    if size < 256u32 { return size >> 4u32 }
+    let t = 31u32 - size.leading_zeros()
+    (t - 7u32) * 16u32 + ((size >> (t - 4u32)) & 15u32)
+}
+
+@inline @overflow(wrap) priv fn list_block(mut c: Cx, p: u32, size: u32) {
+    let m = c.m.slice_mut(0u64, MEMORY)
+    let bin = bin_of(size)
+    let at = BINS + bin * 4u32
+    let head = m.load_u32_le(at.to_u64())
+    std.bytes.store_u32_le_slice(mut m, p.to_u64(), head)
+    std.bytes.store_u32_le_slice(mut m, (p + 4u32).to_u64(), 0u32)
+    if head != 0u32 { std.bytes.store_u32_le_slice(mut m, (head + 4u32).to_u64(), p) }
+    std.bytes.store_u32_le_slice(mut m, at.to_u64(), p)
+    let fl = bin >> 4u32
+    let sl = SL_MAPS + fl * 4u32
+    std.bytes.store_u32_le_slice(mut m, sl.to_u64(), m.load_u32_le(sl.to_u64()) | (1u32 << (bin & 15u32)))
+    std.bytes.store_u32_le_slice(mut m, FL_MAP.to_u64(), m.load_u32_le(FL_MAP.to_u64()) | (1u32 << fl))
+}
+
+@inline @overflow(wrap) priv fn unlist_block(mut c: Cx, p: u32, size: u32) {
+    let m = c.m.slice_mut(0u64, MEMORY)
+    let next = m.load_u32_le(p.to_u64())
+    let prev = m.load_u32_le((p + 4u32).to_u64())
+    if next != 0u32 { std.bytes.store_u32_le_slice(mut m, (next + 4u32).to_u64(), prev) }
+    if prev != 0u32 { std.bytes.store_u32_le_slice(mut m, prev.to_u64(), next); return }
+    let bin = bin_of(size)
+    std.bytes.store_u32_le_slice(mut m, (BINS + bin * 4u32).to_u64(), next)
+    if next != 0u32 { return }
+    let fl = bin >> 4u32
+    let sl = SL_MAPS + fl * 4u32
+    let left = m.load_u32_le(sl.to_u64()) & ~(1u32 << (bin & 15u32))
+    std.bytes.store_u32_le_slice(mut m, sl.to_u64(), left)
+    if left == 0u32 { std.bytes.store_u32_le_slice(mut m, FL_MAP.to_u64(), m.load_u32_le(FL_MAP.to_u64()) & ~(1u32 << fl)) }
+}
+
+/// Marks `size` bytes at `p` as one free block, joined with the free blocks around it.
+@overflow(wrap) priv fn release_block(mut c: Cx, block: u32, block_size: u32, prev_free: bool) {
+    let p = block
+    let size = block_size
+    let after = c.u32(p + size - 4u32)
+    if (after & 1u32) != 0u32 {
+        let n = after & ~15u32
+        unlist_block(mut c, p + size, n)
+        size = size + n
+    }
+    if prev_free {
+        let n = c.u32(p - 8u32)
+        p = p - n
+        unlist_block(mut c, p, n)
+        size = size + n
+    }
+    c.set_u32(p - 4u32, size | 1u32)
+    let next = p + size
+    c.set_u32(next - 8u32, size)
+    c.set_u32(next - 4u32, c.u32(next - 4u32) | 2u32)
+    list_block(mut c, p, size)
+}
+
+/// A free block with room for `size` bytes, or 0.
+@overflow(wrap) priv fn find_block(c: Cx, size: u32) -> u32 {
+    // The first block of its own list may do.
+    let own = c.u32(BINS + bin_of(size) * 4u32)
+    if own != 0u32 && (c.u32(own - 4u32) & ~15u32) >= size { return own }
+    // Every block of the lists above it does.
+    let up = if size < 256u32 { size } else { size + ((1u32 << (27u32 - size.leading_zeros())) - 1u32) }
+    if up < size { return 0u32 }
+    let bin = bin_of(up)
+    let fl = bin >> 4u32
+    let lists = c.u32(SL_MAPS + fl * 4u32) & (0xffffu32 << (bin & 15u32))
+    if lists == 0u32 {
+        let more = if fl >= 31u32 { 0u32 } else { c.u32(FL_MAP) & (0xffffffffu32 << (fl + 1u32)) }
+        if more == 0u32 { return 0u32 }
+        fl = more.trailing_zeros()
+        lists = c.u32(SL_MAPS + fl * 4u32)
+        if lists == 0u32 { return 0u32 }
+    }
+    c.u32(BINS + (fl * 16u32 + lists.trailing_zeros()) * 4u32)
+}
+
+/// Makes the memory longer, so that its last block is free and has at least `size` bytes.
+@cold @overflow(wrap) priv fn grow_heap(mut c: Cx, size: u32) -> u32 {
+    let end = c.brk
+    let p = end.to_u32()
+    let last = c.u32(p - 4u32)
+    let have = if (last & 2u32) != 0u32 { c.u32(p - 8u32) } else { 0u32 }
+    if have >= size { return p - have }
+    let need = (size - have).to_u64()
+    let step = std.num.max(1048576u64, end >> 5u64)
+    let more = (std.num.max(need, step) + 65535u64) & ~65535u64
+    if end + more > HEAP_MAX { more = (need + 65535u64) & ~65535u64 }
+    if end + more > HEAP_MAX { return 0u32 }
+    c.brk = end + more
+    c.set_u32((end + more).to_u32() - 4u32, 0u32)
+    release_block(mut c, p, more.to_u32(), (last & 2u32) != 0u32)
+    let now = c.u32((end + more).to_u32() - 8u32)
+    (end + more).to_u32() - now
+}
+
+/// Cuts a used block after `size` bytes and frees the rest.
+@cold @overflow(wrap) priv fn trim_block(mut c: Cx, p: u32, size: u32) {
+    let tag = c.u32(p - 4u32)
+    let had = tag & ~15u32
+    if had < size + 16u32 { return }
+    c.set_u32(p - 4u32, size | (tag & 2u32))
+    release_block(mut c, p + size, had - size, false)
+}
+
+/// Takes a free block out of its list and marks it used.
+@inline @overflow(wrap) priv fn take_block(mut c: Cx, p: u32) -> u32 {
+    let tag = c.u32(p - 4u32)
+    let size = tag & ~15u32
+    unlist_block(mut c, p, size)
+    let m = c.m.slice_mut(0u64, MEMORY)
+    std.bytes.store_u32_le_slice(mut m, (p - 4u32).to_u64(), tag & ~1u32)
+    let next = (p + size - 4u32).to_u64()
+    std.bytes.store_u32_le_slice(mut m, next, m.load_u32_le(next) & ~2u32)
+    size
+}
+
+@cold @overflow(wrap) priv fn alloc_block(mut c: Cx, n: u32) -> u32 {
+    if n > 0xffe00000u32 { return no_memory(mut c) }
+    let size = (n + 8u32 + 15u32) & ~15u32
+    let p = find_block(c, size)
+    if p == 0u32 {
+        p = grow_heap(mut c, size)
+        if p == 0u32 { return no_memory(mut c) }
+    }
+    let had = take_block(mut c, p)
+    if had >= size + 16u32 { trim_block(mut c, p, size) }
+    p
+}
+
+/// A block whose address is a multiple of `align`, a power of two above 16.
+@cold @overflow(wrap) priv fn alloc_aligned(mut c: Cx, align: u32, n: u32) -> u32 {
+    if n > 0xffe00000u32 || align > 0x40000000u32 || n + align > 0xffe00000u32 { return no_memory(mut c) }
+    let size = (n + 8u32 + 15u32) & ~15u32
+    let p = find_block(c, size + align)
+    if p == 0u32 {
+        p = grow_heap(mut c, size + align)
+        if p == 0u32 { return no_memory(mut c) }
+    }
+    take_block(mut c, p)
+    let at = (p + align - 1u32) & ~(align - 1u32)
+    if at != p {
+        let tag = c.u32(p - 4u32)
+        let gap = at - p
+        c.set_u32(at - 4u32, (tag & ~15u32) - gap)
+        release_block(mut c, p, gap, (tag & 2u32) != 0u32)
+    }
+    trim_block(mut c, at, size)
+    at
+}
+
+@cold priv fn no_memory(mut c: Cx) -> u32 {
+    c.set_errno(ENOMEM)
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Slabs
+// ---------------------------------------------------------------------------
+
+/// The first slab of its size has no freed slot: cut a new one off its end, or take another slab.
+@cold @overflow(wrap) priv fn alloc_small_slow(mut c: Cx, class: u32) -> u32 {
+    let list = SLABS + class * 4u32
+    let size = class * 16u32
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        let slab = m.load_u32_le(list.to_u64())
+        while slab != 0u32 {
+            let p = m.load_u32_le((slab + S_FREE).to_u64())
+            if p != 0u32 {
+                std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
+                return p
+            }
+            let at = m.load_u32_le((slab + S_BUMP).to_u64())
+            if at + size <= slab + (SLAB - 8u32) {
+                std.bytes.store_u32_le_slice(mut m, (slab + S_BUMP).to_u64(), at + size)
+                std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
+                return at
+            }
+            // Full: it comes back to the list when something in it is freed.
+            let next = m.load_u32_le((slab + S_NEXT).to_u64())
+            std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 0u32)
+            std.bytes.store_u32_le_slice(mut m, list.to_u64(), next)
+            if next != 0u32 { std.bytes.store_u32_le_slice(mut m, (next + S_PREV).to_u64(), 0u32) }
+            slab = next
+        }
+    }
+    let slab = alloc_aligned(mut c, SLAB, SLAB - 8u32)
+    if slab == 0u32 { return 0u32 }
+    let m = c.m.slice_mut(0u64, MEMORY)
+    let bit = (SLAB_BITS + (slab >> 19u32)).to_u64()
+    m[bit] = m[bit] | (1u8 << ((slab >> 16u32) & 7u32).to_u8())
+    std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), 1u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_BUMP).to_u64(), slab + SLAB_HEAD + size)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_SIZE).to_u64(), size)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), 0u32)
+    std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
+    std.bytes.store_u32_le_slice(mut m, list.to_u64(), slab)
+    slab + SLAB_HEAD
+}
+
+@inline @overflow(wrap) priv fn is_small_in(m: [u8], p: u32) -> bool {
+    ((m[(SLAB_BITS + (p >> 19u32)).to_u64()] >> ((p >> 16u32) & 7u32).to_u8()) & 1u8) != 0u8
+}
+@inline @overflow(wrap) priv fn is_small(c: Cx, p: u32) -> bool { is_small_in(c.all(), p) }
+
+/// A slab that was full has a free slot again, or one that had few is empty.
+@cold @overflow(wrap) priv fn free_small_slow(mut c: Cx, slab: u32, used: u32) {
+    let drop = false
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        let list = SLABS + (m.load_u32_le((slab + S_SIZE).to_u64()) >> 4u32) * 4u32
+        let head = m.load_u32_le(list.to_u64())
+        if m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32 {
+            // Behind the first one, which goes on being used up.
+            let after = if head == 0u32 { 0u32 } else { m.load_u32_le((head + S_NEXT).to_u64()) }
+            std.bytes.store_u32_le_slice(mut m, (slab + S_LISTED).to_u64(), 1u32)
+            std.bytes.store_u32_le_slice(mut m, (slab + S_PREV).to_u64(), head)
+            std.bytes.store_u32_le_slice(mut m, (slab + S_NEXT).to_u64(), after)
+            if after != 0u32 { std.bytes.store_u32_le_slice(mut m, (after + S_PREV).to_u64(), slab) }
+            if head == 0u32 { std.bytes.store_u32_le_slice(mut m, list.to_u64(), slab) }
+            else { std.bytes.store_u32_le_slice(mut m, (head + S_NEXT).to_u64(), slab) }
+            return
+        }
+        drop = used == 0u32 && slab != head
+    }
+    if drop { drop_slab(mut c, slab) }
+}
+
+/// Gives an empty slab back to the blocks.
+@cold @overflow(wrap) priv fn drop_slab(mut c: Cx, slab: u32) {
+    let tag = 0u32
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        let next = m.load_u32_le((slab + S_NEXT).to_u64())
+        let prev = m.load_u32_le((slab + S_PREV).to_u64())
+        if next != 0u32 { std.bytes.store_u32_le_slice(mut m, (next + S_PREV).to_u64(), prev) }
+        if prev != 0u32 { std.bytes.store_u32_le_slice(mut m, (prev + S_NEXT).to_u64(), next) }
+        else { std.bytes.store_u32_le_slice(mut m, (SLABS + (m.load_u32_le((slab + S_SIZE).to_u64()) >> 4u32) * 4u32).to_u64(), next) }
+        let bit = (SLAB_BITS + (slab >> 19u32)).to_u64()
+        m[bit] = m[bit] & ~(1u8 << ((slab >> 16u32) & 7u32).to_u8())
+        tag = m.load_u32_le((slab - 4u32).to_u64())
+    }
+    release_block(mut c, slab, tag & ~15u32, (tag & 2u32) != 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// The C functions
+// ---------------------------------------------------------------------------
+
+@inline @overflow(wrap)
+pub fn Cx.malloc(mut c: Cx, n: u32) -> u32 {
+    if n > SMALL_MAX { return alloc_block(mut c, n) }
+    let class = if n == 0u32 { 1u32 } else { (n + 15u32) >> 4u32 }
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        let slab = m.load_u32_le((SLABS + class * 4u32).to_u64())
+        if slab != 0u32 {
+            let p = m.load_u32_le((slab + S_FREE).to_u64())
+            if p != 0u32 {
+                std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
+                return p
+            }
+        }
+    }
+    alloc_small_slow(mut c, class)
+}
+
+@inline @overflow(wrap)
+pub fn Cx.free(mut c: Cx, p: u32) {
+    if p < DATA_LO { return }
+    let small = false
+    let slab = 0u32
+    let used = 0u32
+    let slow = false
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        small = is_small_in(m, p)
+        if small {
+            slab = p & ~(SLAB - 1u32)
+            used = m.load_u32_le((slab + S_USED).to_u64()) - 1u32
+            std.bytes.store_u32_le_slice(mut m, p.to_u64(), m.load_u32_le((slab + S_FREE).to_u64()))
+            std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), p)
+            std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), used)
+            slow = used == 0u32 || m.load_u32_le((slab + S_LISTED).to_u64()) == 0u32
+        }
+    }
+    if !small { free_block(mut c, p); return }
+    if slow { free_small_slow(mut c, slab, used) }
+}
+
+@cold @overflow(wrap) priv fn free_block(mut c: Cx, p: u32) {
+    let tag = c.u32(p - 4u32)
+    // Not something malloc gave, or freed before.
+    if (tag & 13u32) != 0u32 || tag < 16u32 || (p & 15u32) != 0u32 { c.fault = true; return }
+    release_block(mut c, p, tag & ~15u32, (tag & 2u32) != 0u32)
+}
+
+@cold @overflow(wrap) priv fn calloc_slow(mut c: Cx, n: u64) -> u32 {
+    if n > 0xffe00000u64 { return no_memory(mut c) }
+    let k = n.to_u32()
+    let p = c.malloc(k)
+    if p != 0u32 {
+        if k > 128u32 { fill_long(mut c, p, 0u8, k) } else { fill(mut c, p, 0u8, k) }
+    }
+    p
+}
+
+@inline @overflow(wrap)
+pub fn Cx.calloc(mut c: Cx, count: u32, size: u32) -> u32 {
+    let n = count.to_u64() * size.to_u64()
+    if n > SMALL_MAX.to_u64() { return calloc_slow(mut c, n) }
+    let k = n.to_u32()
+    let class = if k == 0u32 { 1u32 } else { (k + 15u32) >> 4u32 }
+    let got = 0u32
+    {
+        let m = c.m.slice_mut(0u64, MEMORY)
+        let slab = m.load_u32_le((SLABS + class * 4u32).to_u64())
+        if slab != 0u32 {
+            let p = m.load_u32_le((slab + S_FREE).to_u64())
+            if p != 0u32 {
+                std.bytes.store_u32_le_slice(mut m, (slab + S_FREE).to_u64(), m.load_u32_le(p.to_u64()))
+                std.bytes.store_u32_le_slice(mut m, (slab + S_USED).to_u64(), m.load_u32_le((slab + S_USED).to_u64()) + 1u32)
+                if k == 0u32 { return p }
+                if k <= 128u32 { fill_in(mut m, p, 0u8, k); return p }
+                got = p
+            }
+        }
+    }
+    if got != 0u32 { fill_long(mut c, got, 0u8, k); return got }
+    calloc_slow(mut c, n)
+}
+
+/// How many bytes fit in what malloc gave.
+@inline @overflow(wrap)
+pub fn Cx.malloc_usable_size(mut c: Cx, p: u32) -> u32 {
+    if p < DATA_LO { return 0u32 }
+    let m = c.all()
+    if is_small_in(m, p) { return m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
+    (m.load_u32_le((p - 4u32).to_u64()) & ~15u32) - 8u32
+}
+
+@inline(never) @overflow(wrap) priv fn realloc_move(mut c: Cx, p: u32, had: u32, n: u32) -> u32 {
+    let q = c.malloc(n)
+    if q == 0u32 { return 0u32 }
+    copy(mut c, q, p, std.num.min(had, n))
+    c.free(p)
+    q
+}
+
+@cold @overflow(wrap) priv fn realloc_large(mut c: Cx, p: u32, n: u32) -> u32 {
+    let had = if p < DATA_LO { 0u32 } else { (c.u32(p - 4u32) & ~15u32) - 8u32 }
+    if n > SMALL_MAX {
+        if n <= had {
+            trim_block(mut c, p, (n + 23u32) & ~15u32)
+            return p
+        }
+        if n > 0xffe00000u32 { return no_memory(mut c) }
+        // Room after it?
+        let size = (n + 23u32) & ~15u32
+        let next = p + had + 8u32
+        let tag = c.u32(next - 4u32)
+        let room = if (tag & 1u32) != 0u32 { tag & ~15u32 } else { 0u32 }
+        let end = next + room
+        if had + 8u32 + room < size && c.u32(end - 4u32) < 16u32 && end.to_u64() == c.brk {
+            // It is the last one: make the memory longer.
+            if grow_heap(mut c, size - (had + 8u32)) != 0u32 { room = c.u32(next - 4u32) & ~15u32 }
+        }
+        if room != 0u32 && had + 8u32 + room >= size {
+            take_block(mut c, next)
+            c.set_u32(p - 4u32, c.u32(p - 4u32) + room)
+            trim_block(mut c, p, size)
+            return p
+        }
+    }
+    realloc_move(mut c, p, had, n)
+}
+
+@inline @overflow(wrap)
+pub fn Cx.realloc(mut c: Cx, p: u32, n: u32) -> u32 {
+    if p == 0u32 { return c.malloc(n) }
+    if n == 0u32 { c.free(p); return c.malloc(0u32) }
+    let small = false
+    let had = 0u32
+    {
+        let m = c.all()
+        small = p >= DATA_LO && is_small_in(m, p)
+        if small { had = m.load_u32_le(((p & ~(SLAB - 1u32)) + S_SIZE).to_u64()) }
+    }
+    if small {
+        if n <= had && (n > (had >> 1u32) || had <= 32u32) { return p }
+        return realloc_move(mut c, p, had, n)
+    }
+    realloc_large(mut c, p, n)
+}
+
+pub fn Cx.reallocf(mut c: Cx, p: u32, n: u32) -> u32 {
+    let q = c.realloc(p, n)
+    if q == 0u32 && n != 0u32 { c.free(p) }
+    q
+}
+
+@overflow(wrap)
+pub fn Cx.aligned_alloc(mut c: Cx, align: u32, n: u32) -> u32 {
+    if align == 0u32 || (align & (align - 1u32)) != 0u32 { c.set_errno(EINVAL); return 0u32 }
+    if align <= 16u32 { return c.malloc(n) }
+    alloc_aligned(mut c, align, n)
+}
+pub fn Cx.memalign(mut c: Cx, align: u32, n: u32) -> u32 { c.aligned_alloc(align, n) }
+pub fn Cx.valloc(mut c: Cx, n: u32) -> u32 { c.aligned_alloc(4096u32, n) }
+
+@overflow(wrap)
+pub fn Cx.posix_memalign(mut c: Cx, out: u32, align: u32, n: u32) -> i32 {
+    if align < 4u32 || (align & (align - 1u32)) != 0u32 { return EINVAL }
+    let old = c.errno()
+    let p = c.aligned_alloc(align, n)
+    c.set_errno(old)
+    if p == 0u32 { return ENOMEM }
+    c.set_u32(out, p)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Making a machine
+// ---------------------------------------------------------------------------
+
+/// Maximum byte length of a static-data image that fits below `HEAP_MAX` with its initial 64 KiB heap
+/// without overflowing 32-bit addresses in `start_machine`.
+pub const IMAGE_MAX_SIZE: u64 = HEAP_MAX - 65536u64 - 8u64 - DATA_LO.to_u64()
+
+/// The file with the static data of the C sources, open.
+@derive(Copy) pub struct Image { fd: i32, size: u64 }
+
+/// Byte length of the opened image file.
+pub fn Image.len(image: Image) -> u64 { image.size }
+
+/// Closes an opened image file without building a machine from it (e.g. when a snapshot was used instead).
+pub fn Image.close(image: Image) needs { Os } {
+    if image.fd >= 0i32 { let _ = Os.close(image.fd) }
+}
+
+/// Opens an image file and validates basic integrity: regular file, non-empty, fits inside the 4 GiB VM
+/// space (leaving room for the initial heap below `HEAP_MAX`), and its first and last bytes are readable.
+/// Compatible with both raw `image.bin` files and small test images. Returns `None` if invalid or unreadable.
+pub fn Image.open(path: str) -> Option<Image> needs { Os } {
+    Image.open_checked(path, 1u64, 1u64)
+}
+
+/// Like [[Image.open]], additionally requiring `size >= min_size` and `size % align == 0` (when `align > 1`).
+pub fn Image.open_checked(path: str, min_size: u64, align: u64) -> Option<Image> needs { Os } {
+    if path.len() == 0u64 { return .None }
+    let fd = Os.open(std.bytes.of_str(path), 0, 0)
+    if fd < 0 { return .None }
+    let st = no_info()
+    if Os.stat_open(fd, mut st) != 0 || (st.mode.to_u32() & S_IFMT) != S_IFREG || st.size <= 0 {
+        let _ = Os.close(fd)
+        return .None
+    }
+    let size = st.size.to_u64()
+    if size < min_size || size > IMAGE_MAX_SIZE || (align > 1u64 && size % align != 0u64) {
+        let _ = Os.close(fd)
+        return .None
+    }
+    // Probe first and last bytes via pread (without advancing the fd offset) to reject unreadable or truncated files early.
+    let probe = [0u8; 1]
+    if Os.read_at(fd, mut probe[0..1], 0i64) != 1i64 || (size > 1u64 && Os.read_at(fd, mut probe[0..1], (size - 1u64).to_i64()) != 1i64) {
+        let _ = Os.close(fd)
+        return .None
+    }
+    .Some(Image { fd, size })
+}
+
+/// A machine with nothing in it but the static data of the C sources. The file is laid over its memory if the system can do
+/// that, so that starting costs only the pages that are looked at. It is closed.
+pub fn Cx.machine_of(image: Image) -> Cx needs { Os } {
+    let c = empty_machine()
+    let lo = DATA_LO.to_u64()
+    if !Os.lay_over(image.fd, mut c.m[lo..lo + image.size]) { read_image(mut c, image) }
+    let _ = Os.close(image.fd)
+    start_machine(mut c, image.size)
+    c
+}
+
+/// The same with a copy of the file, as where the memory of a machine does not begin with a page (glibc's malloc).
+pub fn Cx.machine_with_copy(image: Image) -> Cx needs { Os } {
+    let c = empty_machine()
+    read_image(mut c, image)
+    let _ = Os.close(image.fd)
+    start_machine(mut c, image.size)
+    c
+}
+priv fn read_image(mut c: Cx, image: Image) needs { Os } {
+    let lo = DATA_LO.to_u64()
+    let at = 0u64
+    while at < image.size {
+        let n = Os.read_at(image.fd, mut c.m[lo + at..lo + image.size], at.to_i64())
+        if n <= 0 { let _ = Os.write(2, b"The library's data (image.bin) cannot be read.\n"); Os.leave(2); return }
+        at += n.to_u64()
+    }
+}
+
+/// The same from data that is in memory already.
+pub fn Cx.new_machine(data: [u8]) -> Cx {
+    let c = empty_machine()
+    c.m.copy_from_slice(DATA_LO.to_u64(), data, 0u64, data.len())
+    start_machine(mut c, data.len())
+    c
+}
+
+/// The heap begins behind `size` bytes of static data.
+@overflow(wrap) priv fn start_machine(mut c: Cx, size: u64) {
+    let heap = (DATA_LO.to_u64() + size + 8u64 + 15u64) & ~15u64
+    c.brk = (heap + 65536u64 + 65535u64) & ~65535u64
+    let p = heap.to_u32()
+    let end = c.brk.to_u32()
+    c.set_u32(HEAP_READY, p)
+    c.set_u32(end - 4u32, 0u32)
+    release_block(mut c, p, end - p, false)
+    start_libc(mut c)
+}
+
+/// A machine that goes on from the memory of another one (`c.m`).
+pub fn Cx.from_image(image: [u8]) -> Cx {
+    let c = empty_machine()
+    c.m.copy_from_slice(0u64, image, 0u64, image.len())
+    c.brk = image.len()
+    wake_libc_state(mut c)
+    c
+}
+
+priv fn empty_machine() -> Cx {
+    Cx {
+        m: Vec.zeroed_u8(MEMORY), brk: 0u64, sp: STACK_LO, fault: false,
+        exc_group: 0u32, exc_code: 0u32, exc_msg: 0u32, exc_data: 0u32, cleanups: [], restored: false
+    }
+}
+
+/// Where the heap starts: the end of the static data.
+pub fn Cx.heap_start(c: Cx) -> u32 { c.u32(HEAP_READY) }
+
+/// Gives the free end of the heap back, so that an image of `c.m` is no longer than it has to be.
+@overflow(wrap)
+pub fn Cx.trim_heap(mut c: Cx) {
+    for class in 1u32..=(SMALL_MAX >> 4u32) {
+        let slab = c.u32(SLABS + class * 4u32)
+        if slab != 0u32 && c.u32(slab + S_USED) == 0u32 { drop_slab(mut c, slab) }
+    }
+    let end = c.brk.to_u32()
+    if (c.u32(end - 4u32) & 2u32) == 0u32 { return }
+    let size = c.u32(end - 8u32)
+    let p = end - size
+    let keep = std.num.max(16u32, (65536u32 - (p & 65535u32)) & 65535u32)
+    if size < keep + 65536u32 { return }
+    let tag = c.u32(p - 4u32)
+    unlist_block(mut c, p, size)
+    fill(mut c, p + keep, 0u8, size - keep)
+    c.brk = (p + keep).to_u64()
+    c.set_u32(p + keep - 4u32, 0u32)
+    release_block(mut c, p, keep, (tag & 2u32) != 0u32)
+}
+
+/// Walks the whole heap and looks whether every tag and list is right. For tests.
+@overflow(wrap)
+pub fn Cx.heap_is_sound(c: Cx) -> bool {
+    let end = c.brk.to_u32()
+    let p = c.heap_start()
+    let was_free = false
+    let was = 0u32
+    let free_blocks = 0u64
+    while p < end {
+        let tag = c.u32(p - 4u32)
+        let free = (tag & 1u32) != 0u32
+        if ((tag & 2u32) != 0u32) != was_free { return false }
+        if was_free && (free || c.u32(p - 8u32) != was) { return false }
+        was_free = free
+        was = tag & ~15u32
+        if was == 0u32 { return false }
+        if free { free_blocks = free_blocks + 1u64 }
+        p = p + was
+    }
+    if p != end || (c.u32(p - 4u32) & ~2u32) != 0u32 { return false }
+    for bin in 0u32..400u32 {
+        let q = c.u32(BINS + bin * 4u32)
+        let listed = (c.u32(SL_MAPS + (bin >> 4u32) * 4u32) >> (bin & 15u32)) & 1u32
+        if (q != 0u32) != (listed != 0u32) { return false }
+        let prev = 0u32
+        while q != 0u32 {
+            let tag = c.u32(q - 4u32)
+            if (tag & 1u32) == 0u32 || bin_of(tag & ~15u32) != bin || c.u32(q + 4u32) != prev || free_blocks == 0u64 { return false }
+            free_blocks = free_blocks - 1u64
+            prev = q
+            q = c.u32(q)
+        }
+    }
+    free_blocks == 0u64
+}

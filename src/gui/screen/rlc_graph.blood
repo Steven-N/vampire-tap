@@ -1,0 +1,339 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Sequence numbers of a 3GPP RLC channel. Ledger: D-TEL-46 to 63. Made of: Graph.
+// The desk makes the lines (src/gui/desk/rlc_graph.blood). What it does is that of Wireshark's ui/qt/lte_rlc_graph_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//
+// `about` is empty for the channel of the selected packet, or RAT,UEID,ID,TYPE,DIRECTION,MODE, which only a row of the RLC
+// statistics gives. Keys, mouse and wheel are those of src/gui/block/graph.blood; the direction is switched here.
+
+namespace vamptap.screen.rlc_graph
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = false
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "LteRlcGraphDialog"
+
+pub struct State {
+    graph: vamptap.graph.State
+    menu: vamptap.menu.State
+    board: Board
+    /// All channels of the capture: name, data and status PDUs, what the desk calls it.
+    channels: vamptap.data.Sheet
+    /// The PDUs of this one, by their packets.
+    packets: vamptap.data.Sheet
+    /// The one that is drawn: its row in `channels`, its name, its direction.
+    at: Option<u64>
+    name: str
+    title: str
+    down: bool
+    /// The packet it was opened for, and how many channels that has.
+    frame: u32
+    mine: u32
+    drawn: bool
+    trouble: str
+}
+
+@derive(Copy, Eq) pub enum Board { Channels, Save, Point }
+
+pub enum Act {
+    Graph { act: vamptap.graph.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Turn
+}
+
+/// The numbers of the menu entries.
+const M_TURN: u32 = 1u32
+const M_SAVE: u32 = 10u32
+const M_GRAPH: u32 = 100u32
+const M_CHANNEL: u32 = 1000u32
+const FORMS: [(str, str); 4] = [("PDF…", "pdf"), ("PNG…", "png"), ("BMP…", "bmp"), ("JPEG…", "jpg")]
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let g = vamptap.graph.State.new(.Rlc)
+    g.legend = true
+    vamptap.windows.Opened {
+        state: State {
+            graph: move g, menu: vamptap.menu.State.new(), board: .Channels, channels: vamptap.data.Sheet.new([]), packets: vamptap.data.Sheet.new([]), at: .None, name: "", title: "", down: false
+            frame: 0u32, mine: 0u32, drawn: false, trouble: ""
+        }
+        title: "3GPP RLC Graph", about: here.file.clone(), w: 1000.0, h: 620.0
+        report: if !about.is_empty() { "rlc-3gpp,graph,$about" } else if here.frame != 0u32 { "rlc-3gpp,graph,frame:${here.frame}" } else { "rlc-3gpp,graph" }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// How it looks
+// ----------------------------------------------------------------------------
+
+/// Where the graph takes its keys.
+fn plot() -> ui.Id { vamptap.graph.focus_id(vamptap.window.inside().child("top").child("graph"), "graph") }
+
+fn any(s: State) -> bool { for p in s.graph.panes { for c in p.curves { if c.line.x.len() > 0u64 { return true } } }; false }
+
+/// Why there is nothing to see, if so: a sentence, and what can be done.
+fn nothing(s: State, here: vamptap.windows.Here) -> (str, str) {
+    if here.file.is_empty() || here.count == 0u32 { return (vamptap.window.none(here, "packets", false), "") }
+    if !s.drawn { return ("Reading the channel …", "") }
+    if s.channels.len() == 0u64 { return (vamptap.window.none(here, "RLC PDUs with sequence numbers", false), "") }
+    if s.name.is_empty() { return ("The selected packet has no RLC PDU with a sequence number.", "Choose a channel above to see it.") }
+    if !any(s) { return ("No packets found for ${s.name}.", "“Switch Direction” shows the other way.") }
+    ("", "")
+}
+
+/// What the packet at the pointer is, as Wireshark says it.
+fn packet_at(s: State, frame: u32) -> str {
+    let keys = s.packets.keys
+    let (lo, hi) = (0u64, keys.len())
+    while lo < hi { let m = (lo + hi) / 2u64; if keys[m] < frame.to_u64() { lo = m + 1u64 } else { hi = m } }
+    if lo >= keys.len() || keys[lo] != frame.to_u64() { return s.graph.hint() }
+    "Click to select packet ${vamptap.commas(frame.to_u64())} (${vamptap.graph.trimmed(s.packets.num(lo, 1u64), 6)} s, seq ${s.packets.num(lo, 2u64).to_u64()}, len ${s.packets.num(lo, 3u64).to_u64()})"
+}
+
+fn foot(s: State, here: vamptap.windows.Here) -> vamptap.window.Foot {
+    let facts: Vec<str> = []
+    let some = s.drawn && any(s) && !here.file.is_empty()
+    if some {
+        let word = if s.graph.grab is .Box { .. } { s.graph.hint() } else if s.graph.found() is .Some(f) && f.frame != 0u32 { packet_at(s, f.frame) } else { "" }
+        if !word.is_empty() { facts.push(word) }
+        else {
+            if s.at is .Some(k) && k < s.channels.len() {
+                facts.push(vamptap.pane.counted(s.channels.num(k, 1u64).to_u64(), "data PDU", "data PDUs"))
+                facts.push(vamptap.pane.counted(s.channels.num(k, 2u64).to_u64(), "status PDU", "status PDUs"))
+            }
+            // Wireshark has no graph at all for such a packet.
+            facts.push(if s.mine > 1u32 { "packet ${vamptap.commas(s.frame.to_u64())} has ${s.mine} channels, this is the first" } else if s.graph.zooms { "Drag to zoom in" } else { "Point at the graph for its packets" })
+        }
+    }
+    vamptap.window.Foot { facts: move facts, trouble: s.trouble.clone(), actions: [vamptap.window.press("reset", "Reset", some), vamptap.window.menu("save", "Save As", some)] }
+}
+
+fn high(here: vamptap.windows.Here) -> f32 { vamptap.window.room(here, 1u32).h }
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = !s.name.is_empty() && !here.file.is_empty()
+    if !s.menu.is_open() && some { v.key(.Char { ch: 'd' }, ui.Mods {}, .Turn) }
+    vamptap.window.page(mut v, here, foot(s, here), |id, at| -> Act { .Foot { id: id.clone(), at } }, |mut v: ui.View<Act>| -> () {
+        vamptap.window.filter_line(mut v, "line", l, here.w, "Channel", |mut v: ui.View<Act>, w: f32| -> () {
+            let words = if s.name.is_empty() { "None" } else { vamptap.menu.fit(mut v, s.name, vamptap.face(12.5, ui.FACE_MEDIUM), w * 0.6) }
+            vamptap.window.action(mut v, vamptap.window.menu("channel", words, s.channels.len() > 0u64), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            vamptap.window.action(mut v, vamptap.window.press("turn", "Switch Direction", some), l, |id, at| -> Act { .Foot { id: id.clone(), at } })
+        })
+        v.col("top", ui.Box { w: .Fill, h: .Fixed(high(here)) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: here.w, h: 1.0 }, fill: l.line })
+            let (why, more) = nothing(s, here)
+            if !why.is_empty() { vamptap.window.empty(mut v, "none", l, why, more) }
+            else { v.scope("graph", |move act: vamptap.graph.Act| -> Act { .Graph { act } }, |mut v: ui.View<vamptap.graph.Act>| -> () { vamptap.graph.draw(mut v, "graph", s.graph, l, here.w, high(here)) }) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", entries(s), s.menu, l) })
+    })
+}
+
+fn entries(s: State) -> Vec<vamptap.menu.Entry> {
+    let o: Vec<vamptap.menu.Entry> = []
+    match s.board {
+        .Channels => {
+            for k in 0u64..s.channels.len() {
+                o.push(vamptap.menu.Entry { words: s.channels.words(k, 0u64), key: vamptap.commas(s.channels.num(k, 1u64).to_u64()), what: M_CHANNEL + k.to_u32(), mark: .Dot, on: s.at == .Some(k) })
+            }
+        }
+        .Save => { for k in 0u64..FORMS.len() { o.push(vamptap.menu.entry(FORMS[k].0, M_SAVE + k.to_u32())) } }
+        .Point => {
+            for e in move s.graph.menu(M_GRAPH) { o.push(move e) }
+            o.push(vamptap.menu.line())
+            o.push(vamptap.menu.Entry { words: "Switch Direction", key: "D", what: M_TURN })
+        }
+    }
+    o
+}
+
+// ----------------------------------------------------------------------------
+// What is done with it
+// ----------------------------------------------------------------------------
+
+fn tell(here: vamptap.windows.Here, verb: str, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: [], value: value.clone() } } }
+
+fn wants(mut s: State) -> Vec<vamptap.windows.Effect> {
+    let out: Vec<vamptap.windows.Effect> = []
+    for w in move s.graph.wanted() {
+        match move w {
+            .Go { frame, .. } | .Double { frame, .. } => { if frame != 0u32 { out.push(.Go { frame, field: "" }) } }
+            .Menu { x, y, .. } => { s.board = .Point; s.menu.open_at(x, y) }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn turn(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    if s.name.is_empty() { return [] }
+    s.graph.run(.Reset)
+    [tell(here, "turn", "")]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    match move act {
+        .Graph { act } => { s.graph.hear(move act); wants(mut s) }
+        .Turn => turn(mut s, here)
+        .Foot { id, at } => match id {
+            "channel" => { s.board = .Channels; s.menu.open_under(at); [] }
+            "save" => { s.board = .Save; s.menu.open_under(at); [] }
+            "turn" => { let out = turn(mut s, here); out.push(.Focus { id: plot() }); out }
+            "reset" => { s.graph.run(.Reset); [] }
+            _ => []
+        }
+        .Menu { act } => {
+            let .Some(what) = s.menu.hear(entries(s), act) else { return [] }
+            if what >= M_CHANNEL {
+                let k = (what - M_CHANNEL).to_u64()
+                if k >= s.channels.len() { return [] }
+                s.graph.run(.Reset)
+                return [tell(here, "channel", s.channels.words(k, 3u64)), .Focus { id: plot() }]
+            }
+            if what >= M_GRAPH { return if s.graph.chosen(what, M_GRAPH) is .Some(d) { s.graph.run(d); wants(mut s) } else { [] } }
+            if what == M_TURN { return turn(mut s, here) }
+            let form = FORMS[(what - M_SAVE).to_u64()].1
+            let name = "rlc-graph.$form"
+            if form == "pdf" { return [.Save { verb: "saved", name, bytes: s.graph.pdf(s.title, here.w, high(here)) }] }
+            [.Picture { verb: "saved", name, of: .Graph { s: s.graph.clone() }, w: here.w, h: high(here) }]
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { part, body, .. } => match move body {
+            .Graph { of } => { s.graph.put(0u64, move of); s.trouble = "" }
+            .Form { of } => {
+                let first = !s.drawn
+                s.drawn = true
+                s.title = vamptap.desk.fact_of(of, "title")
+                s.name = vamptap.desk.fact_of(of, "name")
+                s.down = vamptap.desk.fact_of(of, "down") == "1"
+                let at = vamptap.desk.fact_of(of, "at")
+                s.at = if at.is_empty() { .None } else { .Some(std.num.parse_u64(at) ?? 0u64) }
+                s.frame = std.num.parse_u32(vamptap.desk.fact_of(of, "frame")) ?? 0u32
+                s.mine = std.num.parse_u32(vamptap.desk.fact_of(of, "mine")) ?? 0u32
+                let title: vamptap.windows.Effect = .Title { title: if s.name.is_empty() { "3GPP RLC Graph" } else { s.title.clone() }, about: here.file.clone() }
+                return if first { [move title, .Focus { id: plot() }] } else { [move title] }
+            }
+            .Sheet { of } => { if part == 2u16 { s.channels = move of } else { s.packets = move of } }
+            _ => {}
+        }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() || text.is_empty() { "$title$text" } else { "$title $text" } }
+        _ => {}
+    }
+    []
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+/// A bearer with 400 numbers, a few of them lost; `named`: whether the packet had one.
+fn made_up(mut b: vamptap.windows.Bench, named: bool, mine: u32 = 1u32) {
+    let g = vamptap.desk.RlcBearer { nr: false, ueid: 1u32, kind: 5u32, id: 3u32, mode: 4u32, down: true }
+    let seen: Vec<vamptap.desk.RlcSeen> = []
+    let table = vamptap.data.Sheet.new([vamptap.data.Column { id: id.clone(), title: id.clone() } for id in ["num", "time", "seq", "len"]])
+    for k in 0u32..400u32 {
+        let lost = k % 90u32 == 40u32
+        let time = 2.0 + k.to_f64() * 0.01 + if k > 250u32 { 0.8 } else { 0.0 }
+        seen.push(vamptap.desk.RlcSeen { of: if lost { vamptap.desk.RlcBearer { id: 4u32, ..g } } else { g }, is: .Data, frame: 10u32 + k, time, n: k, len: 100u32, bits: 10u32 })
+        if !lost { table.add((10u32 + k).to_u64()); table.push_num(0u64, (10u32 + k).to_f64()); table.push_num(1u64, time); table.push_num(2u64, k.to_f64()); table.push_num(3u64, 100.0) }
+        if k % 45u32 == 44u32 {
+            let up = vamptap.desk.RlcBearer { down: false, ..g }
+            seen.push(vamptap.desk.RlcSeen { of: up, is: .Status, frame: 1000u32 + k, time: time + 0.004, n: k + 1u32, bits: 10u32 })
+            if k % 90u32 == 44u32 { seen.push(vamptap.desk.RlcSeen { of: up, is: .Nack, frame: 1000u32 + k, time: time + 0.004, n: k - 4u32 }); seen.push(vamptap.desk.RlcSeen { of: g, is: .Again, frame: 2000u32 + k, time: time + 0.03, n: k - 4u32, len: 50u32, bits: 10u32 }) }
+        }
+    }
+    let facts: Vec<vamptap.data.Item> = []
+    for (id, value) in [("title", "LTE RLC Graph (UE=1 chan=DRB3 DL - AM)"), ("at", if named { "0" } else { "" }), ("name", if named { "LTE UE 1 DRB-3 down, AM" } else { "" }), ("down", "1"), ("frame", "77"), ("mine", "$mine")] { facts.push(vamptap.desk.fact_item(id, value)) }
+    let list = vamptap.data.Sheet.new([vamptap.data.Column { id: "name", title: "" }, vamptap.data.Column { id: "data", title: "", unit: .Count }, vamptap.data.Column { id: "status", title: "", unit: .Count }, vamptap.data.Column { id: "value", title: "" }])
+    let k = 0u64
+    let some: [(str, f64, f64, str); 2] = [("LTE UE 1 DRB-3 down, AM", 400.0, 8.0, "0,1,3,5,1,4"), ("LTE UE 1 SRB-1 up, AM", 12.0, 0.0, "0,1,1,4,0,4")]
+    for (name, n, m, value) in some {
+        k += 1u64
+        list.add(k)
+        list.push_text(0u64, name)
+        list.push_num(1u64, n)
+        list.push_num(2u64, m)
+        list.push_text(3u64, value)
+    }
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Graph { of: vamptap.desk.rlc_lines(seen[0u64..if named { seen.len() } else { 0u64 }], g) } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 1u16, body: .Form { of: vamptap.data.Form { title: "", items: move facts, ok: "" } } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 2u16, body: .Sheet { of: move list } })
+    b.told(.Body { win: b.id, rev: 1u64, part: 3u16, body: .Sheet { of: move table } })
+}
+fn ready() -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true), file: "drive.pcapng", count: 3000u32, shown: 3000u32, frame: 77u32 }, .RlcGraph, "")
+    made_up(mut b, true)
+    b
+}
+fn last(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } && ask is .Do { verb, value, .. } { out = "$verb $value" } }
+    out
+}
+
+test "the channel of the selected packet, its packets, and the other direction" {
+    let b = ready()
+    assert b.asked("rlc-3gpp,graph,frame:77")
+    assert b.shows("LTE RLC Graph (UE=1 chan=DRB3 DL - AM)") && b.shows("LTE UE 1 DRB-3 down, AM") && b.shows("400 data PDUs") && b.shows("8 status PDUs") && b.shows("NACKs")
+    b.click(500.0, 330.0)
+    assert b.went_to() is .Some(frame) && frame > 100u32 && frame < 400u32
+    assert b.shows("Click to select packet") && b.shows("len 100")
+    b.press(.Char { ch: 'd' })
+    assert last(b) == "turn "
+    assert vamptap.windows.Bench.open(.RlcGraph, "0,1,3,5,1,4").asked("rlc-3gpp,graph,0,1,3,5,1,4")
+}
+
+test "keys, and what Wireshark's menu has" {
+    let b = ready()
+    b.click(500.0, 330.0)
+    let whole = for w in b.wins.list { if w.screen is .RlcGraph { s } { break s.graph.free } } else { true }
+    assert !whole
+    b.press(.Char { ch: '+' })
+    let near = for w in b.wins.list { if w.screen is .RlcGraph { s } { break s.graph.free } } else { false }
+    assert near
+    b.press(.Char { ch: 'r' })
+    b.press(.PageUp)
+    b.press(.Char { ch: 'z' })
+    assert b.act("reset")
+    for w in b.wins.list { if w.screen is .RlcGraph { s } { assert !s.graph.free && s.graph.zooms } }
+    let words = ""
+    for w in b.wins.list { if w.screen is .RlcGraph { s } { for e in vamptap.screen.rlc_graph.entries(State { board: .Point, ..s.clone() }) { words = "$words|${e.words}" } } }
+    for one in ["Zoom In", "Zoom Out", "Zoom In X Axis", "Zoom Out X Axis", "Zoom In Y Axis", "Zoom Out Y Axis", "Reset Graph", "Go To Packet Under Cursor", "Crosshairs", "Switch Direction"] { assert words.contains(one) }
+    assert !words.contains("Time Origin")
+}
+
+test "another channel, several channels in one packet, and none" {
+    let b = ready()
+    assert b.hit(vamptap.window.inside().child("line").child("act-channel"))
+    assert b.shows("LTE UE 1 SRB-1 up, AM")
+    b.press(.Down)
+    b.press(.Down)
+    b.press(.Enter)
+    assert last(b) == "channel 0,1,1,4,0,4" || last(b) == "channel 0,1,3,5,1,4"
+    made_up(mut b, true, 3u32)
+    b.press(.Escape)
+    assert b.shows("packet 77 has 3 channels, this is the first")
+    made_up(mut b, false, 0u32)
+    assert b.shows("The selected packet has no RLC PDU with a sequence number.") && b.shows("Choose a channel above")
+}
+
+test "it is saved as a page and as a picture" {
+    let b = ready()
+    assert b.act("save")
+    b.press(.Down)
+    b.press(.Enter)
+    let name = ""
+    for e in b.did { if e is .Save { name: n, bytes, .. } { name = n.clone(); assert bytes.len() > 1000u64 } }
+    assert name == "rlc-graph.pdf"
+}

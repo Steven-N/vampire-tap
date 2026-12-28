@@ -1,0 +1,233 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Questions, asked in a sheet inside the window they concern. Nothing else in the window can be used until there is an answer.
+//
+//     s.ask = .Some(vamptap.window.Question { title: "Delete this rule?", text: "…", answers: [cancel(), danger("delete", "Delete")] })
+//     vamptap.window.ask(mut v, "ask", q, here.look)       in the part of `page` that lies over the window, in a scope
+//     if q.hear(act) is .Some(given) { … }                 `given.id` is the answer; then drop the question
+//
+//   A question can have a field (`label`), and a tick (`tick`: “Do not ask again”). With `needs`, a blank field cannot be agreed to.
+//   Return gives the main answer (or “cancel” when there is none) and Escape the one named "cancel". Space presses the button that has the keyboard.
+//   When the question has a field, give it the keyboard: `Effect.Focus { id: vamptap.window.ask_field(vamptap.window.above(), "ask") }`,
+//   when `ask` is called straight in `over`. In a scope there, the id of the scope is the parent.
+//
+//     vamptap.window.sheet(mut v, "rename", "Rename", 440.0, here.look, |mut v| …)       the same sheet with something of your own in it
+//     vamptap.window.unsaved(…)                                                          “Do you want to save the captured packets before quitting?”
+//
+// Words of `unsaved` and `loses_comments` are from Wireshark: ui/qt/wireshark_main_window.cpp, ui/qt/capture_file_dialog.cpp
+//   Copyright 1998 Gerald Combs
+
+namespace vamptap.window
+
+@derive(Copy, Eq, Show)
+pub enum Weight {
+    Plain
+    /// What Return does.
+    Main
+    /// Something is lost for good.
+    Danger
+}
+
+pub struct Answer {
+    id: str
+    words: str
+    weight: Weight = .Plain
+    enabled: bool = true
+    /// Stands at the left, away from the others.
+    apart: bool = false
+}
+
+pub fn answer(id: str, words: str) -> Answer { Answer { id: id.clone(), words: words.clone() } }
+pub fn agree(id: str, words: str) -> Answer { Answer { id: id.clone(), words: words.clone(), weight: .Main } }
+/// Leaves everything as it is. Escape gives it too.
+pub fn cancel() -> Answer { Answer { id: "cancel", words: "Cancel" } }
+pub fn danger(id: str, words: str) -> Answer { Answer { id: id.clone(), words: words.clone(), weight: .Danger } }
+
+pub struct Question {
+    title: str
+    text: str = ""
+    /// Above a field; empty when there is none.
+    label: str = ""
+    hint: str = ""
+    value: ui.TextField = ui.TextField {}
+    /// The field must not be blank.
+    needs: bool = false
+    /// Mask typed characters with dots (for passwords/PINs).
+    secret: bool = false
+    /// What is wrong with the field. The main answer waits until this is empty.
+    fault: str = ""
+    /// Words of a box to tick; empty when there is none.
+    tick: str = ""
+    ticked: bool = false
+    /// From left to right. The last is the main one.
+    answers: Vec<Answer>
+}
+
+pub enum Asked {
+    Give { id: str }
+    Type { change: ui.FieldChange }
+    Tick
+    Return
+    Escape
+}
+
+/// The answer, with what stood in the field and whether the box was ticked.
+@derive(Eq, Show)
+pub struct Given { id: str, text: str, ticked: bool }
+
+/// Whether an answer can be given now.
+pub fn Question.can(q: Question, a: Answer) -> bool {
+    if !a.enabled { return false }
+    if !(a.weight is .Main) || q.label.len() == 0u64 { return true }
+    q.fault.len() == 0u64 && (!q.needs || q.value.value.trim().len() > 0u64)
+}
+
+priv const ASK_DOT: str = "•"
+priv fn ask_letters(t: str, to: u64) -> u64 { let n: u64 = 0u64; for i in 0u64..t.len() { if i < to && t.is_char_boundary(i) { n += 1u64 } }; n }
+priv fn ask_place_of(t: str, letter: u64) -> u64 { let n: u64 = 0u64; for i in 0u64..t.len() { if t.is_char_boundary(i) { if n == letter { return i }; n += 1u64 } }; t.len() }
+
+priv fn Question.shown_field(q: Question) -> ui.TextField {
+    if !q.secret { return q.value.clone() }
+    let m = q.value.clone()
+    m.value = ""
+    for _ in 0u64..ask_letters(q.value.value, q.value.value.len()) { m.value.push(ASK_DOT) }
+    m.selection = ui.FieldSelection { anchor: ask_letters(q.value.value, q.value.selection.anchor) * ASK_DOT.len(), caret: ask_letters(q.value.value, q.value.selection.caret) * ASK_DOT.len() }
+    m
+}
+
+pub fn Question.hear(mut q: Question, move act: Asked) -> Option<Given> {
+    let id = match move act {
+        .Give { id } => id
+        .Type { change } => {
+            if q.secret {
+                let c = change.clone()
+                c.selection = ui.FieldSelection { anchor: ask_place_of(q.value.value, change.selection.anchor / ASK_DOT.len()), caret: ask_place_of(q.value.value, change.selection.caret / ASK_DOT.len()) }
+                let _ = q.value.apply_change(c)
+            } else {
+                let _ = q.value.apply_change(change)
+            }
+            q.fault = ""
+            return .None
+        }
+        .Tick => { q.ticked = !q.ticked; return .None }
+        .Return => { let main = "cancel"; for a in q.answers { if a.weight is .Main { main = a.id.clone() } }; main }
+        .Escape => "cancel"
+    }
+    for a in q.answers { if a.id == id && q.can(a) { return .Some(Given { id, text: q.value.value.clone(), ticked: q.ticked }) } }
+    .None
+}
+
+/// The id of the field in a question that is drawn under `parent` with `key`.
+pub fn ask_field(parent: ui.Id, key: str) -> ui.Id { parent.child(key).child("middle").child("panel").child("inside").child("value") }
+
+// ============================================================================
+// Drawing
+// ============================================================================
+
+/// A sheet with anything in it. `Escape` is for `body` to bind.
+pub fn sheet<Msg>(mut v: ui.View<Msg>, key: str, title: str, w: f32, l: vamptap.Look, body: |mut ui.View<Msg>| -> ()) {
+    let room = v.vp()
+    let wide = if w > room.w - 40.0 { vamptap.fmax(room.w - 40.0, 200.0) } else { w }
+    // A little above the middle: there the eye looks first.
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if l.dark { 0.42 } else { 0.20 })), fade_enter: true }) }) { mut v =>
+        v.spacer("above", .Fixed(1.0), .Fixed(vamptap.fclamp((room.h - TITLE_H) * 0.14 + TITLE_H, 20.0, 170.0)))
+        v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(wide), h: .Hug, style: v.style(ui.Style { pad: ui.Insets.all(20.0), ..vamptap.menu.float_style(l, 11.0) }) }) { mut v =>
+                v.col("inside", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    if title.len() > 0u64 { v.text("title", title, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(13.5, ui.FACE_SEMIBOLD) })); v.describe_heading() }
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn ask(mut v: ui.View<Asked>, key: str, q: Question, l: vamptap.Look) {
+    let plain = ui.Mods {}
+    sheet(mut v, key, q.title, 440.0, l) { mut v =>
+        v.key(.Escape, plain, .Escape)
+        v.key(.Enter, plain, .Return)
+        if q.text.len() > 0u64 { v.text("text", q.text, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.5, ui.FACE_REGULAR) })) }
+        if q.label.len() > 0u64 {
+            if q.label != q.title { v.text("label", q.label, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+            field(mut v, "value", if q.hint.len() > 0u64 { q.hint } else { q.label }, q.shown_field(), 0.0, l, |move change| .Type { change }, q.fault.len() > 0u64)
+            v.on_key(.Enter, plain, .Return)
+            v.on_key(.Escape, plain, .Escape)
+            if q.fault.len() > 0u64 { v.text("fault", q.fault, v.style(ui.Style { color: .Some(l.bad), font: vamptap.face(12.0, ui.FACE_REGULAR) })); v.describe_live_polite() }
+        }
+        if q.tick.len() > 0u64 { tick(mut v, "tick", q.tick, q.ticked, l, .Tick) }
+        v.row("answers", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            for a in q.answers { if a.apart { button(mut v, a, q.can(a), l) } }
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            for a in q.answers { if !a.apart { button(mut v, a, q.can(a), l) } }
+        }
+    }
+}
+
+priv fn button(mut v: ui.View<Asked>, a: Answer, on: bool, l: vamptap.Look) {
+    let main = a.weight is .Main
+    let (bg, over, ink, edge) = if main { (l.text, ui.Color.mix_srgb(l.text, l.page, 0.14), l.page, l.text) } else { (ui.Color.clear(), l.line, if a.weight is .Danger { l.bad } else { l.text }, ui.Color.with_alpha(l.text, if l.dark { 0.12 } else { 0.18 })) }
+    v.row("give-${a.id}", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, justify: .Center, min_w: 76.0, style: v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(if on { over } else { bg }), border_w: 1.0, border: .Some(edge), pressed_border: .Some(l.accent), radius: 6.0, pad: ui.Insets.xy(14.0, 0.0), opacity: if on { 1.0 } else { 0.4 }
+    }) }) { mut v =>
+        if on { v.on_click(.Give { id: a.id.clone() }) }
+        v.text("words", a.words, v.style(ui.Style { color: .Some(ink), font: vamptap.face(12.5, ui.FACE_MEDIUM) }))
+    }
+    v.describe(if on { 0u8 } else { ui.DISABLED }, a.words)
+}
+
+/// A box to tick, with its words.
+pub fn tick<Msg>(mut v: ui.View<Msg>, key: str, words: str, on: bool, l: vamptap.Look, move msg: Msg, enabled: bool = true) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(22.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 5.0, opacity: if enabled { 1.0 } else { 0.45 } }) }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        vamptap.parts.tick_box(mut v, "box", on, enabled, l)
+        v.text("words", words, v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.5, ui.FACE_REGULAR) }))
+    }
+    v.describe(if on { ui.CHECKED } else { 0u8 }, words)
+}
+
+// ============================================================================
+// Questions that every window asks in the same words
+// ============================================================================
+
+/// Why the file is about to be closed.
+@derive(Copy, Eq, Show)
+pub enum Before { Quit, Close, Open, Import, Capture, Restart, Reload, ExportPdus, StripHeaders }
+
+priv fn Before.words(b: Before) -> str {
+    match b {
+        .Quit => " before quitting"
+        .Close => " before closing the file"
+        .Open => " before opening another file"
+        .Import => " before importing a capture"
+        .Capture => " before starting a new capture"
+        .Restart => " before restarting the capture"
+        .Reload => " before reloading the file"
+        .ExportPdus => " before exporting PDUs"
+        .StripHeaders => " before stripping headers"
+    }
+}
+
+/// Packets or changes would be lost. Answers: "save", "discard", "cancel". `name` is the file, `scratch`: it has no name of the user's yet.
+pub fn unsaved(name: str, scratch: bool, live: bool, why: Before) -> Question {
+    let end = why.words()
+    let packets = "Your captured packets will be lost if you don’t save them."
+    let changes = "Your changes will be lost if you don’t save them."
+    let (title, text) = if live && why != .Restart { ("Do you want to stop the capture and save the captured packets$end?", packets) }
+        else if scratch && why == .Reload { ("Do you want to save the changes you’ve made$end?", changes) }
+        else if scratch { ("Do you want to save the captured packets$end?", packets) }
+        else { ("Do you want to save the changes you’ve made to the capture file “$name”$end?", changes) }
+    let save = if !live { "Save" } else if why == .Restart { "Save before Continue" } else { "Stop and Save" }
+    let drop = if live && why == .Quit { "Stop and Quit without Saving" } else if live && why != .Restart { "Stop and Continue without Saving" } else if why == .Quit { "Quit without Saving" } else { "Continue without Saving" }
+    Question { title, text, answers: [Answer { apart: true, ..danger("discard", drop) }, cancel(), agree("save", save)] }
+}
+
+/// The chosen format cannot hold comments. Answers: "discard", "other" (only when some format can hold them), "cancel".
+pub fn loses_comments(other: bool) -> Question {
+    let text = if other { "The file format you chose doesn’t support comments. Do you want to save the capture in a format that supports comments or discard the comments and save in the format you chose?" }
+        else { "No file format in which it can be saved supports comments. Do you want to discard the comments and save in the format you chose?" }
+    let answers: Vec<Answer> = [Answer { apart: true, ..danger("discard", "Discard comments and save") }, cancel()]
+    if other { answers.push(agree("other", "Save in another format")) }
+    Question { title: "This capture file contains comments.", text, answers }
+}

@@ -1,0 +1,364 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt
+
+// ============================================================================
+// Numbers out of text: strtol, strtod and the like
+// ============================================================================
+
+/// A whole number found in a text.
+@derive(Copy) priv struct Whole {
+    /// Without its sign; the largest u64 if it was too big.
+    v: u64
+    neg: bool
+    /// More than 64 bits.
+    over: bool
+    /// After its last digit; 0 if there was none.
+    end: u32
+}
+
+/// 256-entry ASCII digit lookup: '0'-'9' -> 0..9, 'A'-'Z'/'a'-'z' -> 10..35, others -> 255.
+priv const DIGIT_OF: [u8; 256] = digit_table()
+priv fn digit_table() -> [u8; 256] {
+    let t: [u8; 256] = [255u8; 256]
+    for i in 0u64..10u64 { t[48u64 + i] = i.to_u8() }
+    for i in 0u64..26u64 {
+        t[65u64 + i] = (10u64 + i).to_u8()
+        t[97u64 + i] = (10u64 + i).to_u8()
+    }
+    t
+}
+
+@inline priv fn digit_of(ch: u8) -> u32 { DIGIT_OF[ch.to_u64()].to_u32() }
+
+@overflow(wrap) priv fn read_whole(mut c: Cx, s: u32, in_base: i32) -> Whole {
+    let w = Whole { v: 0u64, neg: false, over: false, end: 0u32 }
+    {
+        let m = c.all()
+        let p = s
+        while true {
+            let ch = m[p.to_u64()]
+            if ch == 32u8 || (ch - 9u8) < 5u8 { p = p + 1u32; continue }
+            if ch == 0xa0u8 && m.load_u32_le(CTYPE_IS_C.to_u64()) == 0u32 { p = p + 1u32; continue }
+            break
+        }
+        let first = m[p.to_u64()]
+        if first == '-' { w.neg = true; p = p + 1u32; first = m[p.to_u64()] }
+        else if first == '+' { p = p + 1u32; first = m[p.to_u64()] }
+        let base = in_base.to_u32()
+        if base == 0u32 {
+            if first == '0' {
+                if (m[(p + 1u32).to_u64()] | 32u8) == 'x' && digit_of(m[(p + 2u32).to_u64()]) < 16u32 {
+                    p = p + 2u32
+                    base = 16u32
+                    first = m[p.to_u64()]
+                } else {
+                    base = 8u32
+                }
+            } else {
+                base = 10u32
+            }
+        } else if base == 16u32 && first == '0' && (m[(p + 1u32).to_u64()] | 32u8) == 'x' && digit_of(m[(p + 2u32).to_u64()]) < 16u32 {
+            p = p + 2u32
+            first = m[p.to_u64()]
+        }
+        if base == 10u32 {
+            let d = (first - 48u8).to_u32()
+            if d < 10u32 {
+                let v = d.to_u64()
+                p = p + 1u32
+                while true {
+                    let dd = (m[p.to_u64()] - 48u8).to_u32()
+                    if dd >= 10u32 { break }
+                    if v < 1844674407370955161u64 {
+                        v = v * 10u64 + dd.to_u64()
+                    } else if !w.over {
+                        if v > 1844674407370955161u64 || dd > 5u32 {
+                            w.over = true
+                            v = 0xffffffffffffffffu64
+                        } else {
+                            v = v * 10u64 + dd.to_u64()
+                        }
+                    }
+                    p = p + 1u32
+                }
+                w.v = v
+                w.end = p
+                return w
+            }
+        } else if base == 16u32 {
+            let d = digit_of(first)
+            if d < 16u32 {
+                let v = d.to_u64()
+                p = p + 1u32
+                while true {
+                    let dd = digit_of(m[p.to_u64()])
+                    if dd >= 16u32 { break }
+                    if (v >> 60u64) == 0u64 {
+                        v = (v << 4u64) | dd.to_u64()
+                    } else {
+                        w.over = true
+                        v = 0xffffffffffffffffu64
+                    }
+                    p = p + 1u32
+                }
+                w.v = v
+                w.end = p
+                return w
+            }
+        } else if base >= 2u32 && base <= 36u32 {
+            let b64 = base.to_u64()
+            let v = 0u64
+            while true {
+                let d = digit_of(m[p.to_u64()])
+                if d >= base { break }
+                if v < 0x0400000000000000u64 {
+                    v = v * b64 + d.to_u64()
+                } else if !w.over {
+                    let hi = (v >> 32u64) * b64
+                    let lo = (v & 0xffffffffu64) * b64 + d.to_u64()
+                    let top = hi + (lo >> 32u64)
+                    if (top >> 32u64) != 0u64 { w.over = true; v = 0xffffffffffffffffu64 } else { v = (top << 32u64) | (lo & 0xffffffffu64) }
+                }
+                p = p + 1u32
+                w.end = p
+            }
+            if w.end != 0u32 { w.v = v; return w }
+        }
+    }
+    c.set_errno(EINVAL)
+    w
+}
+
+@inline priv fn put_end(mut c: Cx, end: u32, s: u32, w: Whole) {
+    if end != 0u32 { c.set_u32(end, if w.end != 0u32 { w.end } else { s }) }
+}
+
+/// A signed number that must fit below `max` (or be no less than -max-1).
+@inline @overflow(wrap) priv fn signed(mut c: Cx, w: Whole, max: u64) -> i64 {
+    if w.neg {
+        if w.over || w.v > max + 1u64 { c.set_errno(ERANGE); return (0u64 - max - 1u64).to_i64() }
+        return (0u64 - w.v).to_i64()
+    }
+    if w.over || w.v > max { c.set_errno(ERANGE); return max.to_i64() }
+    w.v.to_i64()
+}
+@inline @overflow(wrap) priv fn unsigned(mut c: Cx, w: Whole, max: u64) -> u64 {
+    if w.over || w.v > max { c.set_errno(ERANGE); return max }
+    if w.neg { 0u64 - w.v } else { w.v }
+}
+
+/// `long` has 32 bits here, so what does not fit in them is out of range.
+pub fn Cx.strtol(mut c: Cx, s: u32, end: u32, base: i32) -> i32 {
+    let w = read_whole(mut c, s, base)
+    put_end(mut c, end, s, w)
+    signed(mut c, w, 0x7fffffffu64).to_i32()
+}
+pub fn Cx.strtoul(mut c: Cx, s: u32, end: u32, base: i32) -> u32 {
+    let w = read_whole(mut c, s, base)
+    put_end(mut c, end, s, w)
+    unsigned(mut c, w, 0xffffffffu64).to_u32()
+}
+pub fn Cx.strtoll(mut c: Cx, s: u32, end: u32, base: i32) -> i64 {
+    let w = read_whole(mut c, s, base)
+    put_end(mut c, end, s, w)
+    signed(mut c, w, 0x7fffffffffffffffu64)
+}
+pub fn Cx.strtoull(mut c: Cx, s: u32, end: u32, base: i32) -> u64 {
+    let w = read_whole(mut c, s, base)
+    put_end(mut c, end, s, w)
+    unsigned(mut c, w, 0xffffffffffffffffu64)
+}
+pub fn Cx.strtoq(mut c: Cx, s: u32, end: u32, base: i32) -> i64 { c.strtoll(s, end, base) }
+pub fn Cx.strtouq(mut c: Cx, s: u32, end: u32, base: i32) -> u64 { c.strtoull(s, end, base) }
+pub fn Cx.strtoimax(mut c: Cx, s: u32, end: u32, base: i32) -> i64 { c.strtoll(s, end, base) }
+pub fn Cx.strtoumax(mut c: Cx, s: u32, end: u32, base: i32) -> u64 { c.strtoull(s, end, base) }
+pub fn Cx.strtoll_l(mut c: Cx, s: u32, end: u32, base: i32, loc: u32) -> i64 { c.strtoll(s, end, base) }
+pub fn Cx.strtoull_l(mut c: Cx, s: u32, end: u32, base: i32, loc: u32) -> u64 { c.strtoull(s, end, base) }
+
+/// macOS reads a 64-bit number and drops its upper half.
+pub fn Cx.atoi(mut c: Cx, s: u32) -> i32 { c.strtoll(s, 0u32, 10i32).to_i32() }
+pub fn Cx.atol(mut c: Cx, s: u32) -> i32 { c.strtol(s, 0u32, 10i32) }
+pub fn Cx.atoll(mut c: Cx, s: u32) -> i64 { c.strtoll(s, 0u32, 10i32) }
+
+// ---------------------------------------------------------------------------
+// Floating point
+// ---------------------------------------------------------------------------
+
+@inline priv fn is_digit(ch: u8) -> bool { ch >= '0' && ch <= '9' }
+
+/// Whether the text at `p` starts with these small letters, in any case.
+@overflow(wrap) priv fn has_word(c: Cx, p: u32, word: [u8]) -> bool {
+    for i in 0u64..word.len() { if (c.u8(p + i.to_u32()) | 32u8) != word[i] { return false } }
+    true
+}
+
+/// A number found in a text: its value, where it ends (0: there is none), and whether it was out of range.
+@derive(Copy) priv struct Real { v: f64, end: u32, range: bool }
+
+/// What stands before a fraction. Arabic has a mark of two bytes, which is only written, never read.
+@inline priv fn point_byte(c: Cx) -> u8 { let v = decimal_now(c); if v == 0u32 { '.' } else if v > 127u32 { 255u8 } else { v.to_u8() } }
+@overflow(wrap) priv fn read_real(mut c: Cx, s: u32) -> Real {
+    let none = Real { v: 0.0, end: 0u32, range: false }
+    let p = s
+    while is(c, c.u8(p).to_i32(), SPACE) != 0i32 { p = p + 1u32 }
+    let from = p
+    let first = c.u8(p)
+    let neg = first == '-'
+    if neg || first == '+' { p = p + 1u32 }
+    let ch = c.u8(p)
+    let point = point_byte(c)
+    if !is_digit(ch) && ch != point {
+        if has_word(c, p, "inf") {
+            let v = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+            return Real { v, end: if has_word(c, p, "infinity") { p + 8u32 } else { p + 3u32 }, range: false }
+        }
+        if !has_word(c, p, "nan") { return none }
+        return read_nan(mut c, p + 3u32, neg)
+    }
+    if ch == '0' && (c.u8(p + 1u32) | 32u8) == 'x' {
+        let first_digit = if c.u8(p + 2u32) == point { c.u8(p + 3u32) } else { c.u8(p + 2u32) }
+        if digit_of(first_digit) < 16u32 { return read_hex_real(c, p + 2u32, neg, point) }
+        return Real { v: if neg { -0.0 } else { 0.0 }, end: p + 1u32, range: false }
+    }
+    let digits = false
+    let not_zero = false
+    while is_digit(c.u8(p)) { digits = true; if c.u8(p) != '0' { not_zero = true }; p = p + 1u32 }
+    if c.u8(p) == point {
+        p = p + 1u32
+        while is_digit(c.u8(p)) { digits = true; if c.u8(p) != '0' { not_zero = true }; p = p + 1u32 }
+    }
+    if !digits { return none }
+    if (c.u8(p) | 32u8) == 'e' {
+        let q = p + 1u32
+        if c.u8(q) == '-' || c.u8(q) == '+' { q = q + 1u32 }
+        if is_digit(c.u8(q)) {
+            while is_digit(c.u8(q)) { q = q + 1u32 }
+            p = q
+        }
+    }
+    let v = if point == '.' { std.num.parse_f64_bytes(c.m[from.to_u64()..p.to_u64()]) ?? 0.0 } else {
+        let copied: Vec<u8> = []
+        for i in from..p { let b = c.u8(i); copied.push(if b == point { '.' } else { b }) }
+        std.num.parse_f64_bytes(copied) ?? 0.0
+    }
+    let e = (std.f64.to_bits(v) >> 52u64) & 0x7ffu64
+    Real { v, end: p, range: not_zero && (e == 0u64 || e == 0x7ffu64) }
+}
+
+/// What may follow `nan`: a number in parentheses, which goes into its low bits.
+@cold @overflow(wrap) priv fn read_nan(mut c: Cx, p: u32, neg: bool) -> Real {
+    let bits = 0x7ff8000000000000u64 | (if neg { 0x8000000000000000u64 } else { 0u64 })
+    let end = p
+    if c.u8(p) == '(' {
+        let q = p + 1u32
+        while digit_of(c.u8(q)) < 36u32 || c.u8(q) == '_' { q = q + 1u32 }
+        if c.u8(q) == ')' {
+            end = q + 1u32
+            let old = c.errno()
+            let w = read_whole(mut c, p + 1u32, 0i32)
+            c.set_errno(old)
+            if w.end == q { bits = bits | (w.v & 0x7ffffffffffffu64) }
+        }
+    }
+    Real { v: std.f64.from_bits(bits), end, range: false }
+}
+
+/// A hexadecimal number, after its `0x`.
+@overflow(wrap) priv fn read_hex_real(c: Cx, at: u32, neg: bool, point: u8) -> Real {
+    let p = at
+    let v = 0u64
+    // The value is v * 2^e, and a bit more if `rest`.
+    let e = 0i64
+    let rest = false
+    let dot = false
+    while true {
+        let ch = c.u8(p)
+        if ch == point && !dot { dot = true; p = p + 1u32; continue }
+        let d = digit_of(ch)
+        if d >= 16u32 { break }
+        if (v >> 60u64) == 0u64 {
+            v = (v << 4u64) | d.to_u64()
+            if dot { e = e - 4i64 }
+        } else {
+            if d != 0u32 { rest = true }
+            if !dot { e = e + 4i64 }
+        }
+        p = p + 1u32
+    }
+    if (c.u8(p) | 32u8) == 'p' {
+        let q = p + 1u32
+        let minus = c.u8(q) == '-'
+        if minus || c.u8(q) == '+' { q = q + 1u32 }
+        if is_digit(c.u8(q)) {
+            let n = 0i64
+            while is_digit(c.u8(q)) { if n < 100000i64 { n = n * 10i64 + (c.u8(q) - 48u8).to_i64() }; q = q + 1u32 }
+            e = e + (if minus { 0i64 - n } else { n })
+            p = q
+        }
+    }
+    let sign = if neg { 0x8000000000000000u64 } else { 0u64 }
+    if v == 0u64 { return Real { v: std.f64.from_bits(sign), end: p, range: false } }
+    let (bits, range) = pack_f64(v, e, rest)
+    Real { v: std.f64.from_bits(sign | bits), end: p, range }
+}
+
+/// The f64 nearest to `m * 2^x` (a bit more if `rest`), and whether it does not fit.
+@overflow(wrap) priv fn pack_f64(m: u64, x: i64, rest: bool) -> (u64, bool) {
+    let z = m.leading_zeros().to_i64()
+    let v = m << z.to_u64()
+    let e = x - z + 63i64
+    if e > 1023i64 { return (0x7ff0000000000000u64, true) }
+    // How many low bits of the 64 must go.
+    let drop = if e >= -1022i64 { 11i64 } else { 11i64 + (-1022i64 - e) }
+    if drop > 64i64 { return (0u64, true) }
+    let kept = if drop == 64i64 { 0u64 } else { v >> drop.to_u64() }
+    let lost = if drop == 64i64 { v } else { v << (64i64 - drop).to_u64() }
+    let half = 0x8000000000000000u64
+    let up = lost > half || (lost == half && (rest || (kept & 1u64) != 0u64))
+    if up { kept = kept + 1u64 }
+    let inexact = lost != 0u64 || rest
+    let bits = if e >= -1022i64 { kept + ((e + 1022i64).to_u64() << 52u64) } else { kept }
+    (bits, bits == 0x7ff0000000000000u64 || (e < -1022i64 && inexact))
+}
+
+pub fn Cx.strtod(mut c: Cx, s: u32, end: u32) -> f64 {
+    let r = read_real(mut c, s)
+    if end != 0u32 { c.set_u32(end, if r.end != 0u32 { r.end } else { s }) }
+    if r.range { c.set_errno(ERANGE) }
+    r.v
+}
+pub fn Cx.strtod_l(mut c: Cx, s: u32, end: u32, loc: u32) -> f64 {
+    let old = c.i32(THREAD_LOCALE)
+    c.set_i32(THREAD_LOCALE, if loc == 0u32 { 1i32 } else { loc.to_i32() })
+    let v = c.strtod(s, end)
+    c.set_i32(THREAD_LOCALE, old)
+    v
+}
+pub fn Cx.atof(mut c: Cx, s: u32) -> f64 { c.strtod(s, 0u32) }
+
+@cold priv fn has_x(c: Cx, s: u32, end: u32) -> bool {
+    for p in s..end { if (c.u8(p) | 32u8) == 'x' { return true } }
+    false
+}
+@overflow(wrap)
+pub fn Cx.strtof(mut c: Cx, s: u32, end: u32) -> f32 {
+    let r = read_real(mut c, s)
+    if end != 0u32 { c.set_u32(end, if r.end != 0u32 { r.end } else { s }) }
+    let bits = std.f64.to_bits(r.v)
+    let v = std.f64.to_f32(r.v)
+    if r.v != r.v {
+        v = std.f32.from_bits(0x7fc00000u32 | ((bits >> 32u64).to_u32() & 0x80000000u32) | (bits.to_u32() & 0x3fffffu32))
+    } else if (bits & 0x1fffffffu64) == 0x10000000u64 || std.f64.abs(r.v) < 1.2e-38 {
+        // Halfway between two floats, or tiny: rounding twice would go wrong, so the text is read once more.
+        let from = s
+        while is(c, c.u8(from).to_i32(), SPACE) != 0i32 { from = from + 1u32 }
+        if r.end > from { v = std.num.parse_f32_bytes(c.m[from.to_u64()..r.end.to_u64()]) ?? v }
+    }
+    let e = (std.f32.to_bits(v) >> 23u32) & 255u32
+    // A tiny number in base 16 is only out of range if it lost something.
+    let exact = r.end != 0u32 && has_x(c, s, r.end) && std.f32.to_f64(v) == r.v
+    if r.range || (r.v != 0.0 && e == 0u32 && !exact) || (e == 255u32 && std.f64.is_finite(r.v)) { c.set_errno(ERANGE) }
+    v
+}

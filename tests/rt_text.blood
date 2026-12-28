@@ -1,0 +1,562 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Text and numbers. What is expected is what macOS answered to the same questions.
+
+test "kinds of characters" { provide { rt.NoOs } { let c = new_machine(); expect_lines(answers_ctype(mut c), EXPECTED_CTYPE) } }
+test "printf" { provide { rt.NoOs } { let c = new_machine(); expect_lines(answers_printf(mut c), EXPECTED_PRINTF); assert !c.fault && c.heap_is_sound() } }
+test "scanf" { let c = new_machine(); expect_lines(answers_scanf(mut c), EXPECTED_SCANF); assert !c.fault }
+test "numbers from text" { let c = new_machine(); expect_lines(answers_number(mut c), EXPECTED_NUMBER); assert !c.fault }
+test "string.h" { let c = new_machine(); expect_lines(answers_strings(mut c), EXPECTED_STRINGS); assert !c.fault }
+
+fn fmt_str(mut c: rt.Cx, f: str, a: [u64]) -> (i32, str) {
+    let at = put(mut c, f)
+    let b = c.malloc(2048u32)
+    let list = va(mut c, a)
+    let r = c.vsnprintf(b, 2048u32, at, list)
+    let out = if r < 0i32 { "" } else { get(c, b) }
+    c.free(at); c.free(b); c.free(list)
+    (r, out)
+}
+
+test "w1a format: fast specifiers, literal runs, truncation, and fallback parity" {
+    provide { rt.NoOs } {
+        let c = new_machine()
+        let hi_word = put(mut c, "hello").to_u64()
+        let raw_hi = put_raw(mut c, [0x80, 0xfe, 'A', 'B']).to_u64()
+
+        // Plain & 64-bit hex / decimal / char / %% / %s (including upper-32 garbage for 32-bit specs)
+        let (r, s) = fmt_str(mut c, "%%|%c|%s|%s|%x|%X|%lx|%lX", ['Z', hi_word, 0u64, 0xdead0000000000ffu64, 0xdead00001234abcdu64, 0xffffffff00000000u64, 0x111111110000cafeu64])
+        assert s == "%|Z|hello|(null)|ff|1234ABCD|0|CAFE" && r == s.len().to_i32()
+
+        let (r, s) = fmt_str(mut c, "%llx|%llX|%llx|%lld|%lld|%llu|%ld|%lu", [0u64, 0xffffffffffffffffu64, 0x0123456789abcdefu64, 0x8000000000000000u64, 0x7fffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffff80000000u64, 0x12340000ffffffffu64])
+        assert s == "0|FFFFFFFFFFFFFFFF|123456789abcdef|-9223372036854775808|9223372036854775807|18446744073709551615|-2147483648|4294967295" && r == s.len().to_i32()
+
+        // Zero-padded hex (%02x, %04x, %06x, %08x, %02X..%09x) including overflow past width and upper-32 garbage
+        let (r, s) = fmt_str(mut c, "%02x:%02x:%02x|%04x|%06x|%08x|%02X|%04X|%06X|%08X|%09x", [0u64, 5u64, 0x123u64, 0xabcu64, 0xff00000000001234u64, 0u64, 0x0au64, 0xdeadbeefu64, 0x12345u64, 0x00abcdefu64, 0xffffffffu64])
+        assert s == "00:05:123|0abc|001234|00000000|0A|DEADBEEF|012345|00ABCDEF|0ffffffff" && r == s.len().to_i32()
+
+        // Zero-padded decimal (%0Nd, %0Nu) and space-padded (%Nd, %Nu) including negatives and INT32_MIN
+        let (r, s) = fmt_str(mut c, "%04d-%02d-%02d.%09d|%05d|%02d|%01d|%05d|%04u|%02u", [2026u64, 4u64, 9u64, 1234u64, int(-42), int(-42), int(-5), int(-2147483648), 7u64, 12345u64])
+        assert s == "2026-04-09.000001234|-0042|-42|-5|-2147483648|0007|12345" && r == s.len().to_i32()
+
+        let (r, s) = fmt_str(mut c, "[%5d|%5d|%2d|%1d|%5u|%2u|%9d]", [42u64, int(-42), int(-42), 0u64, 7u64, 999u64, int(-2147483648)])
+        assert s == "[   42|  -42|-42|0|    7|999|-2147483648]" && r == s.len().to_i32()
+
+        // Fallback cases adjacent to fast prefixes (must route to full Spec parser identically)
+        let (_, s2) = fmt_str(mut c, "%010x|%02llx|%05.3d|%#04x|%+05d|%-5d|%.3s", [0x1au64, 0x123456789au64, 7u64, 0xau64, 9u64, 3u64, 0u64])
+        assert s2 == "000000001a|123456789a|  007|0x0a|+0009|3    |(nu"
+        let (_, s3) = fmt_str(mut c, "%2$$d-%1$$u", [11u64, int(-22)])
+        assert s3 == "-22-11"
+        let (_, s4) = fmt_str(mut c, "abc%0", [])
+        assert s4 == "abc"
+        let (_, s5) = fmt_str(mut c, "abc%ll", [])
+        assert s5 == "abc"
+
+        // Long literal runs (> 64 bytes SWAR + find_byte2) with high bytes and % at many offsets
+        let prefix = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let (_, slong) = fmt_str(mut c, "${prefix}:%04x:${prefix}:%d:${prefix}", [0x42u64, int(-7)])
+        assert slong == "${prefix}:0042:${prefix}:-7:${prefix}"
+        let (rraw, _) = fmt_str(mut c, "pre-%s-post", [raw_hi])
+        assert rraw == 13i32
+        let fraw = put(mut c, "pre-%s-post")
+        let braw = c.malloc(64u32)
+        let vraw = va(mut c, [raw_hi])
+        assert c.vsnprintf(braw, 64u32, fraw, vraw) == 13i32
+        assert shown_text(mut c, braw) == "pre-<80><fe>AB-post"
+        c.free(fraw); c.free(braw); c.free(vraw)
+
+        // Truncation at every room size 0..=24 for fast specifiers
+        let tfmt = put(mut c, "ab:%08x:%04d:%5u:%%")
+        let tva = va(mut c, [0x1a2bu64, int(-9), 7u64])
+        let full = "ab:00001a2b:-009:    7:%"
+        let tbuf = c.malloc(64u32)
+        for room in 0u32..=(full.len().to_u32() + 2u32) {
+            let _ = c.memset(tbuf, 'Q', 64u32)
+            let got_n = c.vsnprintf(tbuf, room, tfmt, tva)
+            assert got_n == full.len().to_i32()
+            if room == 0u32 {
+                assert c.u8(tbuf) == 'Q'
+            } else {
+                let keep = std.num.min(room - 1u32, full.len().to_u32()).to_u64()
+                assert get(c, tbuf) == full[0u64..keep]
+                assert c.u8(tbuf + keep.to_u32()) == 0u8
+            }
+        }
+        c.free(tfmt); c.free(tva); c.free(tbuf)
+
+        // vfprintf flush-in-place and >buffer fallback using open_memstream + setvbuf(1024)
+        let meta = c.calloc(1u32, 16u32)
+        let ms = c.open_memstream(meta, meta + 4u32)
+        assert ms != 0u32
+        assert c.setvbuf(ms, 0u32, 0i32, 1024u32) == 0i32
+        // Write 900 bytes (fits in 1024 B buffer), then 300 bytes (wraps buffer -> flush & format in place!),
+        // then 1500 bytes (> 1024 B buffer -> malloc fallback!)
+        let chunk30 = "0123456789abcdefghij0123456789"
+        let fchunk = put(mut c, "%s")
+        let s30 = put(mut c, chunk30).to_u64()
+        let v30 = va(mut c, [s30])
+        let want_all = ""
+        for _ in 0u32..30u32 {
+            assert c.vfprintf(ms, fchunk, v30) == 30i32
+            want_all.push(chunk30)
+        }
+        let s300_str = ""
+        for _ in 0u32..10u32 { s300_str.push(chunk30) }
+        let s300 = put(mut c, s300_str).to_u64()
+        let v300 = va(mut c, [s300])
+        assert c.vfprintf(ms, fchunk, v300) == 300i32
+        want_all.push(s300_str)
+        let s1500_str = ""
+        for _ in 0u32..50u32 { s1500_str.push(chunk30) }
+        let s1500 = put(mut c, s1500_str).to_u64()
+        let v1500 = va(mut c, [s1500])
+        assert c.vfprintf(ms, fchunk, v1500) == 1500i32
+        want_all.push(s1500_str)
+        assert c.fclose(ms) == 0i32
+        assert c.u32(meta + 4u32) == want_all.len().to_u32()
+        assert get(c, c.u32(meta)) == want_all
+        c.free(c.u32(meta)); c.free(meta); c.free(fchunk); c.free(v30); c.free(v300); c.free(v1500)
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+test "w1a number: strtol/strtoul/strtoll/strtoull boundaries, errno, endptr, whitespace" {
+    provide { rt.NoOs } {
+        let c = new_machine()
+        let end = c.malloc(8u32)
+
+        // Base 10 exact u64::MAX, u64::MAX + 1, multi-digit overflow
+        let p_max = put(mut c, "18446744073709551615z")
+        c.set_errno(0i32)
+        assert c.strtoull(p_max, end, 10i32) == 0xffffffffffffffffu64 && c.errno() == 0i32 && c.u32(end) - p_max == 20u32
+        let p_over1 = put(mut c, "18446744073709551616z")
+        c.set_errno(0i32)
+        assert c.strtoull(p_over1, end, 10i32) == 0xffffffffffffffffu64 && c.errno() == rt.ERANGE && c.u32(end) - p_over1 == 20u32
+        let p_over2 = put(mut c, "184467440737095516150000z")
+        c.set_errno(0i32)
+        assert c.strtoull(p_over2, end, 10i32) == 0xffffffffffffffffu64 && c.errno() == rt.ERANGE && c.u32(end) - p_over2 == 24u32
+
+        // Signed 64-bit exact INT64_MIN / INT64_MAX / overflow
+        let p_i64min = put(mut c, "-9223372036854775808")
+        c.set_errno(0i32)
+        assert c.strtoll(p_i64min, end, 10i32) == (-9223372036854775807i64 - 1i64) && c.errno() == 0i32 && c.u32(end) - p_i64min == 20u32
+        let p_i64under = put(mut c, "-9223372036854775809")
+        c.set_errno(0i32)
+        assert c.strtoll(p_i64under, end, 10i32) == (-9223372036854775807i64 - 1i64) && c.errno() == rt.ERANGE && c.u32(end) - p_i64under == 20u32
+        let p_i64max = put(mut c, "9223372036854775807")
+        c.set_errno(0i32)
+        assert c.strtoll(p_i64max, end, 10i32) == 9223372036854775807i64 && c.errno() == 0i32
+        let p_i64over = put(mut c, "9223372036854775808")
+        c.set_errno(0i32)
+        assert c.strtoll(p_i64over, end, 10i32) == 9223372036854775807i64 && c.errno() == rt.ERANGE
+
+        // 32-bit strtol / strtoul boundaries
+        let p_lmax = put(mut c, "2147483647")
+        let p_lover = put(mut c, "2147483648")
+        let p_lmin = put(mut c, "-2147483648")
+        let p_lunder = put(mut c, "-2147483649")
+        c.set_errno(0i32); assert c.strtol(p_lmax, end, 10i32) == 0x7fffffffi32 && c.errno() == 0i32
+        c.set_errno(0i32); assert c.strtol(p_lover, end, 10i32) == 0x7fffffffi32 && c.errno() == rt.ERANGE
+        c.set_errno(0i32); assert c.strtol(p_lmin, end, 10i32) == (-2147483647i32 - 1i32) && c.errno() == 0i32
+        c.set_errno(0i32); assert c.strtol(p_lunder, end, 10i32) == (-2147483647i32 - 1i32) && c.errno() == rt.ERANGE
+        let p_umax = put(mut c, "4294967295")
+        let p_uover = put(mut c, "4294967296")
+        let p_neg1 = put(mut c, "-1")
+        c.set_errno(0i32); assert c.strtoul(p_umax, end, 10i32) == 0xffffffffu32 && c.errno() == 0i32
+        c.set_errno(0i32); assert c.strtoul(p_uover, end, 10i32) == 0xffffffffu32 && c.errno() == rt.ERANGE
+        c.set_errno(0i32); assert c.strtoul(p_neg1, end, 10i32) == 0xffffffffu32 && c.errno() == 0i32
+
+        // Base 16 exact boundary, overflow, 0x/0X prefix, bare "0x"
+        let p_hmax = put(mut c, "0xFFFFFFFFFFFFFFFFg")
+        c.set_errno(0i32)
+        assert c.strtoull(p_hmax, end, 0i32) == 0xffffffffffffffffu64 && c.errno() == 0i32 && c.u32(end) - p_hmax == 18u32
+        let p_hover = put(mut c, "0x10000000000000000g")
+        c.set_errno(0i32)
+        assert c.strtoull(p_hover, end, 16i32) == 0xffffffffffffffffu64 && c.errno() == rt.ERANGE && c.u32(end) - p_hover == 19u32
+        let p_0x = put(mut c, "0xZZ")
+        c.set_errno(0i32)
+        assert c.strtoull(p_0x, end, 16i32) == 0u64 && c.errno() == 0i32 && c.u32(end) - p_0x == 1u32
+
+        // Whitespace (all ASCII \t\n\v\f\r space + NBSP 0xa0 in C vs UTF-8 locale)
+        let p_ws = put_raw(mut c, [' ', 9, 10, 11, 12, 13, '+', '4', '2', 'k'])
+        c.set_errno(0i32)
+        assert c.strtol(p_ws, end, 0i32) == 42i32 && c.errno() == 0i32 && c.u32(end) - p_ws == 9u32
+
+        let p_nbsp = put_raw(mut c, [0xa0, '7', '7'])
+        let loc_c = put(mut c, "C")
+        let loc_us = put(mut c, "en_US.UTF-8")
+        let _ = c.setlocale(0i32, loc_c)
+        c.set_errno(0i32)
+        assert c.strtol(p_nbsp, end, 10i32) == 0i32 && c.errno() == rt.EINVAL && c.u32(end) == p_nbsp
+        let _ = c.setlocale(0i32, loc_us)
+        c.set_errno(0i32)
+        assert c.strtol(p_nbsp, end, 10i32) == 77i32 && c.errno() == 0i32 && c.u32(end) - p_nbsp == 3u32
+
+        // Invalid bases & no digits
+        let p_ok = put(mut c, "10")
+        for bad_base in [-1i32, 1, 37] {
+            c.set_errno(0i32)
+            assert c.strtoll(p_ok, end, bad_base) == 0i64 && c.errno() == rt.EINVAL && c.u32(end) == p_ok
+        }
+        let p_sign = put(mut c, "  -")
+        c.set_errno(0i32)
+        assert c.strtol(p_sign, end, 10i32) == 0i32 && c.errno() == rt.EINVAL && c.u32(end) == p_sign
+
+        c.free(end)
+        assert !c.fault && c.heap_is_sound()
+    }
+}
+
+/// A hash over the answers for -1 to 255, in the locale C and in one with UTF-8.
+@overflow(wrap) pub fn answers_ctype(mut c: rt.Cx) -> str needs { rt.Os } {
+    let out = ""
+    for name in ["C", "en_US.UTF-8"] {
+        let p = put(mut c, name)
+        let _ = c.setlocale(0, p)
+        for f in 0u32..14 {
+            let h: u32 = 2166136261
+            for j in -1i32..256 {
+                let x = match f {
+                    0 => c.isalpha(j), 1 => c.isdigit(j), 2 => c.isalnum(j), 3 => c.isspace(j), 4 => c.isblank(j), 5 => c.isupper(j), 6 => c.islower(j)
+                    7 => c.isprint(j), 8 => c.isgraph(j), 9 => c.ispunct(j), 10 => c.iscntrl(j), 11 => c.isxdigit(j), 12 => c.tolower(j), _ => c.toupper(j)
+                }
+                if f < 12 { x = one(x != 0) }
+                h = (h ^ x.to_u32()) * 16777619
+            }
+            out.push("${hex_digits(h.to_u64(), 8)} ")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// One format and what comes of it.
+fn formatted(mut c: rt.Cx, mut out: str, f: str, a: [u64]) {
+    let at = put(mut c, f)
+    let b = c.malloc(2000)
+    let list = va(mut c, a)
+    let r = c.vsnprintf(b, 2000, at, list)
+    out.push("${shown_text(mut c, at)}: $r [${if r < 0 { "" } else { shown_text(mut c, b) }}]\n")
+    for p in [at, b, list] { c.free(p) }
+}
+fn int(v: i64) -> u64 { v.to_u64() }
+fn real(v: f64) -> u64 { std.f64.to_bits(v) }
+@overflow(wrap) fn wide(mut c: rt.Cx, s: [u32]) -> u64 {
+    let p = c.calloc(s.len().to_u32() + 1, 4)
+    for i in 0u64..s.len() { c.set_u32(p + i.to_u32() * 4, s[i]) }
+    p.to_u64()
+}
+@overflow(wrap) pub fn answers_printf(mut c: rt.Cx) -> str needs { rt.Os } {
+    let out = ""
+    let us = put(mut c, "en_US.UTF-8")
+    let _ = c.setlocale(0, us)
+    let text = put(mut c, "text").to_u64()
+    let abc = put(mut c, "abc").to_u64()
+    let two = put(mut c, "two").to_u64()
+    let s = put(mut c, "s").to_u64()
+    let raw = put_raw(mut c, [255, 233, 'o', 'k']).to_u64()
+    let inf = 1.0 / 0.0
+    let nan = c.nan(us)
+    formatted(mut c, mut out, "%d %i %u %x %X %o %c%%", [int(-5), 7, 4000000000, 255, 255, 8, 'A'])
+    formatted(mut c, mut out, "[%5d|%-5d|%05d|%+d|% d|%.3d|%8.3d|%-8.3d|%.0d]", [42, 42, 42, 42, 42, 42, 42, 42, 0])
+    formatted(mut c, mut out, "%#x %#X %#o %#x %#o", [255, 255, 8, 0, 0])
+    formatted(mut c, mut out, "%lld %llu %llx %hhd %hd %hhu", [0x8000000000000000, 0xffffffffffffffff, 0x123456789abcdef, 300, 70000, 511])
+    formatted(mut c, mut out, "%zu %jd %td %qd", [12345, int(-5), 77, int(-9)])
+    formatted(mut c, mut out, "[%s|%10s|%-10s|%.2s|%10.2s|%s]", [text, text, text, text, text, 0])
+    formatted(mut c, mut out, "%2$$s %1$$d %2$$.1s", [7, two])
+    formatted(mut c, mut out, "%1$$*2$$d|%1$$-*2$$d|%1$$.*2$$d", [42, 6])
+    formatted(mut c, mut out, "[%*d|%-*d|%*d|%.*s|%.*d]", [6, 1, 6, 2, int(-6), 3, 2, abc, int(-1), 5])
+    formatted(mut c, mut out, "%f %.2f %.0f %e %.3E %g %g %g %G", [real(3.14159), real(2.5), real(2.5), real(12345.678), real(0.00012345), real(100000.0), real(1000000.0), real(0.0001), real(1e-10)])
+    formatted(mut c, mut out, "%a %A %.2a %a", [real(1.0), real(0.1), real(3.14159), 0])
+    formatted(mut c, mut out, "%f %F %e %g %5.1f|%-8.1f|%08.1f|%+.1f|% .1f", [real(inf), real(-inf), real(nan), real(-0.0), real(2.25), real(2.25), real(-2.25), real(2.25), real(2.25)])
+    formatted(mut c, mut out, "%#.0f %#g %g %.10g %.17g %'.2f %'d", [real(3.0), real(1.0), real(1.0), real(0.1), real(0.1), real(1234567.891), 1234567])
+    formatted(mut c, mut out, "%.20f %.30g", [real(0.1), real(1.0 / 3.0)])
+    formatted(mut c, mut out, "%5%|%-5%|%y", [1])
+    formatted(mut c, mut out, "%p %p", [0x1234, 0])
+    let w = [wide(mut c, [97, 0xe9, 0x20ac]), wide(mut c, [119, 105, 100, 101]), wide(mut c, [97, 98]), wide(mut c, [97, 0xe9, 0xe9]), wide(mut c, [0x20ac, 0x20ac])]
+    formatted(mut c, mut out, "%lc%C|%ls|%S|%-5ls|%.3ls|%5.2ls", [0xe9, 0x20ac, w[0], w[1], w[2], w[3], w[4]])
+    // How much there was so far.
+    let n = c.malloc(32)
+    let b = c.malloc(100)
+    let f = put(mut c, "abc%nde%hhnf%hng%llnh")
+    let _ = c.memset(n, 255, 32)
+    let list = va(mut c, [n.to_u64(), n.to_u64() + 8, n.to_u64() + 16, n.to_u64() + 24])
+    let _ = c.snprintf(b, 99, f, list)
+    out.push("${c.i32(n)} ${c.i8(n + 8)} ${c.i16(n + 16)} ${c.i64(n + 24)}\n")
+    // Too little room.
+    let f = put(mut c, "abcdef")
+    let r = c.snprintf(b, 4, f, 0)
+    out.push("$r ${get(c, b)}\n")
+    c.set_u8(b, 'x')
+    let f = put(mut c, "abc")
+    out.push("${c.snprintf(b, 0, f, 0)} ${shown(c, b, 1)}\n")
+    formatted(mut c, mut out, "%hs|%lf|%Lf", [s, real(1.5), real(2.5)])
+    formatted(mut c, mut out, "%-+5d|%+-5d|%0-5d|%-05d|% +d", [1, 1, 1, 1, 1])
+    formatted(mut c, mut out, "%.*f|%*.*f", [2, real(1.005), 8, 3, real(1.0005)])
+    formatted(mut c, mut out, "%c%c", [0, 'x'])
+    formatted(mut c, mut out, "%.0e %.0g %#.3g", [real(15.0), real(15.0), real(1.0)])
+    formatted(mut c, mut out, "%s", [raw])
+    out
+}
+
+/// `sscanf` with as many places to write to as are asked for, 64 bytes each from `at`.
+@overflow(wrap) fn scanned(mut c: rt.Cx, s: str, f: str, at: u32, places: u64) -> i32 {
+    let list: Vec<u64> = []
+    for i in 0u64..places { list.push(at.to_u64() + i * 64) }
+    let list = va(mut c, list)
+    let from = put(mut c, s)
+    let how = put(mut c, f)
+    c.sscanf(from, how, list)
+}
+@overflow(wrap) pub fn answers_scanf(mut c: rt.Cx) -> str {
+    let out = ""
+    let p = c.calloc(1, 512)
+    let (q, r) = (p + 64, p + 128)
+    out.push("${scanned(mut c, "12 -7 rest", "%d %d %s", p, 3)} ${c.i32(p)} ${c.i32(q)} ${get(c, r)}\n")
+    out.push("${scanned(mut c, "0x1f 017 9", "%i %i %i", p, 3)} ${c.i32(p)} ${c.i32(q)} ${c.i32(r)}\n")
+    out.push("${scanned(mut c, "ff:0A", "%x:%x", p, 2)} ${c.i32(p)} ${c.i32(q)}\n")
+    out.push("${scanned(mut c, "3.5e2 nan 1e400", "%lf %f", p, 2)} ${c.f64(p).to_i64()} ${one(c.f32(q) != c.f32(q))}\n")
+    out.push("${scanned(mut c, "abc123", "%[a-c]%n%3d", p, 3)} ${get(c, p)} ${c.i32(q)} ${c.i32(r)}\n")
+    out.push("${scanned(mut c, "a,b", "%[^,],%c", p, 2)} ${get(c, p)} ${shown(c, q, 1)}\n")
+    out.push("${scanned(mut c, "", "%d", p, 1)} \n${scanned(mut c, "x", "%d", p, 1)} \n")
+    out.push("${scanned(mut c, "12345", "%2d%*1d%hd", p, 2)} ${c.i32(p)} ${c.i16(q)}\n")
+    out.push("${scanned(mut c, "99999999999 5", "%lld%n", p, 2)} ${c.i64(p)} ${c.i32(q)}\n")
+    out.push("${scanned(mut c, "  %  7", "%% %d", p, 1)} ${c.i32(p)}\n")
+    out.push("${scanned(mut c, "[]x]", "%[]x[]%s", p, 2)} ${get(c, p)}\n")
+    out.push("${scanned(mut c, "10:20", "%2$$d:%1$$d", p, 2)} ${c.i32(p)} ${c.i32(q)}\n")
+    out.push("${scanned(mut c, "abc", "%2c", p, 1)} ${shown(c, p, 2)}\n")
+    out.push("${scanned(mut c, "a-b-", "%[a-]", p, 1)} ${get(c, p)}\n")
+    out
+}
+
+@overflow(wrap) pub fn answers_number(mut c: rt.Cx) -> str {
+    let out = ""
+    let end = c.malloc(8)
+    let i: u32 = 0
+    for s in ["42", "  -42x", "0x1F", "0x", "077", "+9", "", "-", "99999999999", "-99999999999", "18446744073709551616", "z9", "0b11", "1_0"] {
+        let p = put(mut c, s)
+        let j: u32 = 0
+        for base in [0i32, 10, 16, 8, 2, 36, 1] {
+            j = j + 1
+            if (i * 3 + j - 1) % 2 != 0 { continue }
+            c.set_errno(0)
+            let x = c.strtoll(p, end, base)
+            let e1 = c.errno()
+            let used = c.u32(end) - p
+            c.set_errno(0)
+            let y = c.strtoull(p, end, base)
+            let e2 = c.errno()
+            out.push("$x $used e$e1 $y e$e2 ${c.strtoimax(p, 0, base).to_i32()}\n")
+        }
+        i = i + 1
+    }
+    for s in ["1.5", "  -2.5e3x", "1e", "1e+", "0x1.8p1", "0x", "inf", "-Infinity", "nan", "NAN(12)x", ".5", "5.", ".", "1e400", "1e-400", "2.2250738585072011e-308", "123456789012345678901234567890", "0.1", "179769313486231580793728971405301e277", "4.9406564584124654e-324", "1,5"] {
+        let p = put(mut c, s)
+        c.set_errno(0)
+        let d = c.strtod(p, end)
+        let e = c.errno()
+        let f = c.strtof(p, 0)
+        out.push("${hex_digits(if d != d { 0x7ff8000000000000 } else { std.f64.to_bits(d) }, 16)} ${c.u32(end) - p} e$e ${hex_digits(if f != f { 0x7fc00000 } else { std.f32.to_bits(f).to_u64() }, 8)}\n")
+    }
+    let (a, b, d) = (put(mut c, "12x"), put(mut c, " -3"), put(mut c, "1.25"))
+    out.push("${c.atoi(a)} ${c.atoi(b)} ${c.atof(d)}\n")
+    out
+}
+
+@overflow(wrap) pub fn answers_strings(mut c: rt.Cx) -> str {
+    let out = ""
+    let b = c.calloc(1, 200)
+    let q = c.calloc(1, 100)
+    let (hello, world, ab, four) = (put(mut c, "hello"), put(mut c, "world"), put(mut c, "ab"), put(mut c, "four"))
+    out.push("${c.strlcpy(b, hello, 3)} ${get(c, b)}\n")
+    out.push("${c.strlcat(b, world, 6)} ${get(c, b)}\n")
+    out.push("${c.strlcat(b, world, 3)}\n")
+    let _ = c.memset(b, '#', 9)
+    let _ = c.strncpy(b, ab, 5)
+    out.push("${shown(c, b, 9)}\n")
+    out.push("${c.stpcpy(b, four) - b}\n${c.stpncpy(b, ab, 5) - b}\n")
+    let list = put(mut c, "a,,b;c")
+    let marks = put(mut c, ",;")
+    c.set_u32(q, list)
+    while true { let z = c.strsep(q, marks); if z == 0 { break }; out.push("[${get(c, z)}]") }
+    out.push("\n")
+    let words = put(mut c, "  one two  ")
+    let space = put(mut c, " ")
+    let z = c.strtok_r(words, space, q)
+    while z != 0 { out.push("[${get(c, z)}]"); z = c.strtok_r(0, space, q) }
+    out.push("\n")
+    let (s1, s2, s3) = (put(mut c, "aabbc"), put(mut c, "cb"), put(mut c, "lo"))
+    out.push("${c.strspn(s1, ab)} ${c.strcspn(s1, s2)} ${c.strpbrk(hello, s3) - hello}\n")
+    let h = put(mut c, "the cat sat")
+    let (at, big, sat, mid) = (put(mut c, "at"), put(mut c, "SAT"), put(mut c, "sat"), put(mut c, "at s"))
+    out.push("${c.strstr(h, at) - h} ${c.strrchr(h, 't') - h} ${c.strcasestr(h, big) - h} ${one(c.strnstr(h, sat, 10) == 0)} ${c.strnstr(h, sat, 11) - h} ${c.memmem(h, 11, mid, 4) - h}\n")
+    let (x1, x2, x3, x4, x5, x6) = (put(mut c, "HeLLo"), put(mut c, "hEllo"), put(mut c, "a"), put(mut c, "B"), put(mut c, "ABx"), put(mut c, "aby"))
+    let (y1, y2, y3, y4, y5, y6) = (put_raw(mut c, [97, 98, 0, 120]), put_raw(mut c, [97, 98, 0, 121]), put_raw(mut c, [97, 0, 98]), put_raw(mut c, [97, 0, 99]), put_raw(mut c, [255]), put_raw(mut c, []))
+    out.push("${c.strcasecmp(x1, x2)} ${one(c.strcasecmp(x3, x4) < 0)} ${c.strncasecmp(x5, x6, 2)} ${c.strncmp(y1, y2, 4)}\n")
+    out.push("${one(c.memcmp(y3, y4, 3) < 0)} ${one(c.strcmp(y5, x3) > 0)} ${c.strcmp(y6, y6)}\n")
+    out.push("${c.ffs(0)} ${c.ffs(8)} ${c.ffsll(1i64 << 40)} ${c.strnlen(h, 2)}\n")
+    let abc = put(mut c, "abcdef")
+    let _ = c.memcpy(b, abc, 7)
+    out.push("${c.memccpy(q, b, 'c', 7) - q}\n")
+    let _ = c.memmove(b + 1, b, 5)
+    out.push("${get(c, b)}\n")
+    for code in [2i32, 0, 999] { let p = c.strerror(code); out.push("${get(c, p)}|") }
+    let p = c.strsignal(2)
+    out.push("${get(c, p)}\n")
+    let r = c.strerror_r(13, b, 8)
+    out.push("$r ${get(c, b)}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What macOS answered: written by a C program that asked it.
+// ---------------------------------------------------------------------------
+
+const EXPECTED_CTYPE: [str; 2] = [
+    "d1f5b52b 5ea2af01 5adb2b0d b45c5961 aa6fe465 b7cad4a5 efe819a5 445dbfec 4fdee2d1 dc8bdca7 67c8cbac 0bc72a55 2f14420e fbc7630e ",
+    "76e61524 5ea2af01 ffcb8b06 a6db5be0 aa6fe465 59edd555 5979332a f604be8b f404e3ef b4f56a82 2fb30097 0bc72a55 6129ba8e a27488b8 ",
+]
+
+const EXPECTED_PRINTF: [str; 26] = [
+    "%d %i %u %x %X %o %c%%: 27 [-5 7 4000000000 ff FF 10 A%]",
+    "[%5d|%-5d|%05d|%+d|% d|%.3d|%8.3d|%-8.3d|%.0d]: 50 [[   42|42   |00042|+42| 42|042|     042|042     |]]",
+    "%#x %#X %#o %#x %#o: 17 [0xff 0XFF 010 0 0]",
+    "%lld %llu %llx %hhd %hd %hhu: 69 [-9223372036854775808 18446744073709551615 123456789abcdef 44 4464 255]",
+    "%zu %jd %td %qd: 14 [12345 -5 77 -9]",
+    "[%s|%10s|%-10s|%.2s|%10.2s|%s]: 49 [[text|      text|text      |te|        te|(null)]]",
+    "%2<24>s %1<24>d %2<24>.1s: 7 [two 7 t]",
+    "%1<24>*2<24>d|%1<24>-*2<24>d|%1<24>.*2<24>d: 20 [    42|42    |000042]",
+    "[%*d|%-*d|%*d|%.*s|%.*d]: 27 [[     1|2     |3     |ab|5]]",
+    "%f %.2f %.0f %e %.3E %g %g %g %G: 64 [3.141590 2.50 2 1.234568e+04 1.234E-04 100000 1e+06 0.0001 1E-10]",
+    "%a %A %.2a %a: 44 [0x1p+0 0X1.999999999999AP-4 0x1.92p+1 0x0p+0]",
+    "%f %F %e %g %5.1f|%-8.1f|%08.1f|%+.1f|% .1f: 49 [inf -INF nan -0   2.2|2.2     |-00002.2|+2.2| 2.2]",
+    "%#.0f %#g %g %.10g %.17g %'.2f %'d: 59 [3. 1.00000 1 0.1 0.10000000000000001 1,234,567.89 1,234,567]",
+    "%.20f %.30g: 55 [0.10000000000000000555 0.333333333333333314829616256247]",
+    "%5%|%-5%|%y: 13 [    %|%    |y]",
+    "%p %p: 10 [0x1234 0x0]",
+    "%lc%C|%ls|%S|%-5ls|%.3ls|%5.2ls: 33 [<c3><a9><e2><82><ac>|a<c3><a9><e2><82><ac>|wide|ab   |a<c3><a9>|     ]",
+    "3 5 6 7",
+    "6 abc",
+    "3 x",
+    "%hs|%lf|%Lf: 19 [s|1.500000|2.500000]",
+    "%-+5d|%+-5d|%0-5d|%-05d|% +d: 26 [+1   |+1   |1    |1    |+1]",
+    "%.*f|%*.*f: 13 [1.00|   1.000]",
+    "%c%c: 2 []",
+    "%.0e %.0g %#.3g: 16 [2e+01 2e+01 1.00]",
+    "%s: 4 [<ff><e9>ok]",
+]
+
+const EXPECTED_SCANF: [str; 15] = [
+    "3 12 -7 rest",
+    "3 31 15 9",
+    "2 255 10",
+    "2 350 1",
+    "2 abc 3 123",
+    "2 a b",
+    "-1 ",
+    "0 ",
+    "2 12 45",
+    "1 99999999999 11",
+    "1 7",
+    "1 []x]",
+    "2 20 10",
+    "1 ab",
+    "1 a-",
+]
+
+const EXPECTED_NUMBER: [str; 71] = [
+    "42 2 e0 42 e0 42",
+    "66 2 e0 66 e0 66",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "-42 5 e0 18446744073709551574 e0 -42",
+    "-34 5 e0 18446744073709551582 e0 -34",
+    "-5289 6 e0 18446744073709546327 e0 -5289",
+    "31 4 e0 31 e0 31",
+    "31 4 e0 31 e0 31",
+    "0 1 e0 0 e0 0",
+    "0 0 e22 0 e22 0",
+    "0 1 e0 0 e0 0",
+    "0 1 e0 0 e0 0",
+    "33 2 e0 33 e0 33",
+    "63 3 e0 63 e0 63",
+    "119 3 e0 119 e0 119",
+    "0 1 e0 0 e0 0",
+    "0 0 e22 0 e22 0",
+    "9 2 e0 9 e0 9",
+    "0 0 e22 0 e22 0",
+    "9 2 e0 9 e0 9",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "99999999999 11 e0 99999999999 e0 1215752191",
+    "10555311626649 11 e0 10555311626649 e0 -1717986919",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "-99999999999 12 e0 18446743973709551617 e0 -1215752191",
+    "0 0 e22 0 e22 0",
+    "-33845580988011549 12 e0 18412898492721540067 e0 -1744950301",
+    "9223372036854775807 20 e34 18446744073709551615 e34 -1",
+    "9223372036854775807 20 e34 18446744073709551615 e34 -1",
+    "1 1 e0 1 e0 1",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "0 0 e22 0 e22 0",
+    "1269 2 e0 1269 e0 1269",
+    "0 1 e0 0 e0 0",
+    "2833 4 e0 2833 e0 2833",
+    "0 1 e0 0 e0 0",
+    "0 0 e22 0 e22 0",
+    "1 1 e0 1 e0 1",
+    "1 1 e0 1 e0 1",
+    "1 1 e0 1 e0 1",
+    "3ff8000000000000 3 e0 3fc00000",
+    "c0a3880000000000 8 e0 c51c4000",
+    "3ff0000000000000 1 e0 3f800000",
+    "3ff0000000000000 1 e0 3f800000",
+    "4008000000000000 7 e0 40400000",
+    "0000000000000000 1 e0 00000000",
+    "7ff0000000000000 3 e0 7f800000",
+    "fff0000000000000 9 e0 ff800000",
+    "7ff8000000000000 3 e0 7fc00000",
+    "7ff8000000000000 7 e0 7fc00000",
+    "3fe0000000000000 2 e0 3f000000",
+    "4014000000000000 2 e0 40a00000",
+    "0000000000000000 0 e0 00000000",
+    "7ff0000000000000 5 e34 7f800000",
+    "0000000000000000 6 e34 00000000",
+    "000fffffffffffff 23 e34 00000000",
+    "45f8ee90ff6c373e 30 e0 6fc77488",
+    "3fb999999999999a 3 e0 3dcccccd",
+    "7ff0000000000000 37 e34 7f800000",
+    "0000000000000001 23 e34 00000000",
+    "3ff0000000000000 1 e0 3f800000",
+    "12 -3 1.25",
+]
+
+const EXPECTED_STRINGS: [str; 17] = [
+    "5 he",
+    "7 hewor",
+    "8",
+    "ab<00><00><00>####",
+    "4",
+    "2",
+    "[a][][b][c]",
+    "[one][two]",
+    "4 2 2",
+    "5 10 8 1 8 5",
+    "0 1 0 0",
+    "1 1 0",
+    "0 4 41 2",
+    "3",
+    "aabcde",
+    "No such file or directory|Undefined error: 0|Unknown error: 999|Interrupt: 2",
+    "34 Permiss",
+]

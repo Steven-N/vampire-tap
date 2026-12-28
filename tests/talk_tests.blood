@@ -1,0 +1,595 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The two-sided text: what it prints, its rows, selecting, copying and finding. No test needs a screen.
+
+namespace vamptap.talk.tests
+
+// ============================================================================
+// Data to try it with
+// ============================================================================
+
+/// A stream from what `tshark -z follow,PROTO,yaml,N` printed.
+pub fn read_yaml(text: str, note: str) -> vamptap.data.Talk {
+    let d = vamptap.data.Talk { bytes: [], turns: [], sides: [], note: note.clone() }
+    let host: str = ""
+    let t = vamptap.data.Turn { at: 0u64, len: 0u64, side: 0u8, frame: 0u32, time: 0.0 }
+    let open = false
+    for line in text.lines() {
+        let l: str = line.trim().clone()
+        if l.starts_with("host: ") { host = l[6u64..l.len()].clone() }
+        else if l.starts_with("port: ") { d.sides.push(if host.contains(":") { "[$host]:${l[6u64..l.len()]}" } else { "$host:${l[6u64..l.len()]}" }) }
+        else if l.starts_with("- packet: ") {
+            if open { d.turns.push(t) }
+            open = true
+            t = vamptap.data.Turn { at: d.bytes.len(), len: 0u64, side: 0u8, frame: (std.num.parse_u64(l[10u64..l.len()]) ?? 0u64).to_u32(), time: 0.0 }
+        }
+        else if l.starts_with("peer: ") { t.side = (std.num.parse_u64(l[6u64..l.len()]) ?? 0u64).to_u8() }
+        else if l.starts_with("timestamp: ") { t.time = std.num.parse_f64(l[11u64..l.len()]) ?? 0.0 }
+        else if open && line.starts_with("      ") {
+            let b = std.enc.base64_decode_vec(std.bytes.of_str(l), .Standard) ?? []
+            t.len += b.len()
+            for x in b { d.bytes.push(x) }
+        }
+    }
+    if open { d.turns.push(t) }
+    d
+}
+
+/// What two sides said, a packet each half second. The side is the first letter of each text: `<` for the server.
+priv fn talk(said: [str]) -> vamptap.data.Talk {
+    let d = vamptap.data.Talk { bytes: [], turns: [], sides: ["10.0.0.1:1000", "10.0.0.2:80"], note: "tcp.stream eq 0" }
+    for k in 0u64..said.len() {
+        let x = said[k]
+        let at = d.bytes.len()
+        for c in std.bytes.of_str(x)[1u64..x.len()] { d.bytes.push(c) }
+        d.turns.push(vamptap.data.Turn { at, len: x.len() - 1u64, side: if x.byte(0u64) == '<' { 1u8 } else { 0u8 }, frame: (k + 1u64).to_u32() * 10u32, time: 100.0 + k.to_f64() * 0.5 })
+    }
+    d
+}
+
+/// Bytes without packets, as Show Packet Bytes and the text windows have them.
+priv fn plain(text: str) -> vamptap.data.Talk { let o = std.bytes.Bytes.new(); o.push_str(text); vamptap.data.Talk { bytes: o.into_vec(), turns: [], sides: [], note: "" } }
+
+/// A window that is `cols` characters wide and `rows` high.
+priv fn open(kind: vamptap.talk.Kind, d: vamptap.data.Talk, cols: u64, rows: u64) -> vamptap.talk.State {
+    let s = vamptap.talk.State.new(kind)
+    s.load(d)
+    s.sized(d, 44.5 + cols.to_f64().to_f32() * 7.42, rows.to_f64().to_f32() * 18.0 + 10.0)
+    settle(mut s, d)
+    s
+}
+
+/// Lets it finish what it does piece by piece.
+priv fn settle(mut s: vamptap.talk.State, d: vamptap.data.Talk) { for _ in 0u64..100000u64 { if !s.busy() { return }; s.hear(d, .Tick) } }
+
+/// The rows on the screen, as they are read.
+priv fn seen(s: vamptap.talk.State, d: vamptap.data.Talk) -> str {
+    let o = std.bytes.Bytes.new()
+    let cells: Vec<vamptap.talk.Cell> = Vec.new()
+    s.each_row(d) { r, _ =>
+        s.book.cells(d, r, mut cells)
+        for c in cells { o.push_scalar(c.ch) }
+        o.push_str("|")
+    }
+    o.into_str_lossy()
+}
+
+/// The point in the middle of a row, before character `col`.
+priv fn x_of(col: u64) -> f32 { 26.0 + col.to_f64().to_f32() * 7.42 }
+priv fn y_of(row: u64) -> f32 { 19.0 + row.to_f64().to_f32() * 18.0 }
+
+priv fn drag(mut s: vamptap.talk.State, d: vamptap.data.Talk, col: u64, row: u64, to_col: u64, to_row: u64, clicks: u32 = 1u32) {
+    // The letter that is double clicked is the one behind the place.
+    s.hear(d, .Down { x: x_of(col) + 2.0, y: y_of(row), clicks, shift: false })
+    if (col, row) != (to_col, to_row) { s.hear(d, .Drag { x: x_of(to_col) + 2.0, y: y_of(to_row) }) }
+    s.hear(d, .Up)
+}
+
+priv fn copied(mut s: vamptap.talk.State, d: vamptap.data.Talk) -> str {
+    let _ = s.take_wants()
+    s.hear(d, .Copy)
+    settle(mut s, d)
+    let w = s.take_wants()
+    w.copy.unwrap_or("(nothing)")
+}
+
+priv fn press(mut s: vamptap.talk.State, d: vamptap.data.Talk, key: ui.KeyIn, n: u64, mods: ui.Mods) { for _ in 0u64..n { s.hear(d, .Key { key, mods }) } }
+
+// ============================================================================
+// Files
+// ============================================================================
+
+test "every form of a saved stream is what tshark prints" {
+    provide { std.sys.Host } {
+        let all: Vec<(vamptap.talk.Form, str)> = [(.Ascii, "ascii"), (.CArray, "carray"), (.Ebcdic, "ebcdic"), (.Hex, "hex"), (.Raw, "raw"), (.Utf8, "utf-8"), (.Yaml, "yaml")]
+        for name in ["http4", "http6", "git"] {
+            let d = read_yaml(std.sys.Fs.read_text("tests/data/talk/$name.yaml")?, "tcp.stream eq 0")
+            assert d.turns.len() > 1u64 && d.sides.len() == 2u64
+            for (form, file) in all {
+                let o = std.bytes.Bytes.new()
+                let s = vamptap.talk.Save.new(form, "tcp")
+                while s.more(d, mut o) {}
+                assert std.bytes.eq(o.view_of(), std.sys.Fs.read("tests/data/talk/$name.$file")?)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Rows
+// ============================================================================
+
+test "a new side starts after an empty row, and the same side runs on" {
+    let d = talk([">GET / HTTP/1.1\r\nHost: a\r\n", ">\r\n", "<HTTP/1.1 200 OK\r\n", "<\r\nbody", ">QUIT and more"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    assert seen(s, d) == "GET / HTTP/1.1|Host: a|||HTTP/1.1 200 OK||body||QUIT and more|"
+    let f = s.facts()
+    assert f.packets[0u64] == 3u32 && f.packets[1u64] == 2u32 && f.turns == 2u32
+    assert f.bytes[0u64] == 40u64 && f.bytes[1u64] == 23u64
+}
+
+test "one side alone runs on where the other one spoke" {
+    let d = talk([">abc", "<01234", ">def\n", "<56789", ">g"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    s.hear(d, .Side { who: .Client })
+    settle(mut s, d)
+    assert seen(s, d) == "abcdef|g|"
+    // The packets are still known.
+    s.hear(d, .Over { x: x_of(4u64) + 2.0, y: y_of(0u64) })
+    assert s.facts().over == 30u32
+    s.hear(d, .Side { who: .Server })
+    settle(mut s, d)
+    assert seen(s, d) == "0123456789|"
+}
+
+test "keys and their echo stay on one line" {
+    let d = talk(["<login: ", ">b", "<b", ">o", "<o", ">\r\n", "<\r\nPassword: "])
+    let s = open(.Follow, d, 60u64, 20u64)
+    assert seen(s, d) == "login: bboo||Password: |"
+    // Each letter knows who wrote it.
+    let cells: Vec<vamptap.talk.Cell> = Vec.new()
+    let .Some(first) = s.book.row(d, 0u64) else { assert false; return }
+    s.book.cells(d, first, mut cells)
+    assert cells[6u64].side == 1u8 && cells[7u64].side == 0u8 && cells[8u64].side == 1u8 && cells[9u64].side == 0u8
+}
+
+test "long lines are wrapped, tabs and wide letters take their columns" {
+    let d = plain("0123456789012345678901234567890123456789\nab\tc\n日本語日本語日本語日本語\nend")
+    let s = open(.Text, d, 20u64, 20u64)
+    assert seen(s, d) == "01234567890123456789|01234567890123456789|ab\tc|日本語日本語日本語日|本語|end|"
+    s.hear(d, .Wrap { on: false })
+    settle(mut s, d)
+    assert seen(s, d) == "0123456789012345678901234567890123456789|ab\tc|日本語日本語日本語日本語|end|"
+    // Text for reading is broken between words.
+    let t = plain("The quick brown fox jumps over the lazy dog")
+    let r = open(.Text, t, 20u64, 20u64)
+    assert seen(r, t) == "The quick brown fox |jumps over the lazy |dog|"
+}
+
+test "delta times stand before turns or before each packet" {
+    let d = talk([">a\n", ">b\n", "<c\n", ">d\n"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    s.hear(d, .Times { delta: .Turns })
+    settle(mut s, d)
+    assert seen(s, d) == "a|b|0.500000s|c|0.500000s|d|"
+    s.hear(d, .Times { delta: .All })
+    settle(mut s, d)
+    assert seen(s, d) == "a|0.500000s|b|0.500000s|c|0.500000s|d|"
+}
+
+test "the rows of a hex dump and of YAML are those of the saved file" {
+    let d = talk([">GET / HTTP/1.1\r\n\r\n", "<OK"])
+    let s = open(.Follow, d, 90u64, 40u64)
+    s.hear(d, .Show { form: .Hex })
+    settle(mut s, d)
+    assert seen(s, d) == "00000000  47 45 54 20 2f 20 48 54  54 50 2f 31 2e 31 0d 0a  GET / HT TP/1.1..|00000010  0d 0a                                             ..|    00000000  4f 4b                                             OK|"
+    s.hear(d, .Show { form: .Yaml })
+    settle(mut s, d)
+    assert seen(s, d) == "peers:|  - peer: 0|    host: 10.0.0.1|    port: 1000|  - peer: 1|    host: 10.0.0.2|    port: 80|packets:|  - packet: 10|    peer: 0|    index: 0|    timestamp: 100.000000000|    data: !!binary ||      R0VUIC8gSFRUUC8xLjENCg0K|  - packet: 20|    peer: 1|    index: 0|    timestamp: 100.500000000|    data: !!binary ||      T0s=|"
+}
+
+test "any row is found from its number, and its number from its place" {
+    // Rows of all lengths, over several marks.
+    let said: Vec<str> = Vec.new()
+    for k in 0u64..300u64 { said.push("${if k % 3u64 == 0u64 { "<" } else { ">" }}line $k ${"x".repeat(k % 47u64)}\nmore\n") }
+    let d = talk(said)
+    let s = open(.Follow, d, 30u64, 10u64)
+    let .Some(r) = s.book.start(d, 0u64, 0u8) else { assert false; return }
+    let n: u64 = 0u64
+    loop {
+        let .Some(q) = s.book.row(d, n) else { assert false; return }
+        assert q.part == r.part && q.zone == r.zone && q.at == r.at && q.to == r.to
+        let .Some((m, _)) = s.book.find(d, vamptap.talk.Spot { part: r.part, zone: r.zone, at: r.at }) else { assert false; return }
+        assert m == n
+        n += 1u64
+        let .Some(x) = s.book.next(d, r) else { break }
+        r = x
+    }
+    assert n == s.book.rows && n > 700u64
+}
+
+// ============================================================================
+// Selecting and copying
+// ============================================================================
+
+test "a drag over many rows copies them, in both directions" {
+    let d = talk([">GET / HTTP/1.1\r\nHost: a\r\n\r\n", "<HTTP/1.1 200 OK\r\nServer: x\r\n"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    drag(mut s, d, 4u64, 0u64, 8u64, 4u64)
+    assert copied(mut s, d) == "/ HTTP/1.1\nHost: a\n\n\nHTTP/1.1"
+    drag(mut s, d, 8u64, 4u64, 4u64, 0u64)
+    assert copied(mut s, d) == "/ HTTP/1.1\nHost: a\n\n\nHTTP/1.1"
+    // Within a row, and past its end.
+    drag(mut s, d, 6u64, 1u64, 50u64, 1u64)
+    assert copied(mut s, d) == "a"
+    // A click takes the selection away and copies nothing.
+    drag(mut s, d, 2u64, 1u64, 2u64, 1u64)
+    assert copied(mut s, d) == "(nothing)"
+}
+
+test "a row that was only wrapped is copied without a break" {
+    let d = plain("0123456789012345678901234567890123456789\nnext")
+    let s = open(.Bytes, d, 20u64, 20u64)
+    drag(mut s, d, 5u64, 0u64, 2u64, 2u64)
+    assert copied(mut s, d) == "56789012345678901234567890123456789\nne"
+}
+
+test "a double click takes words, a triple click lines" {
+    let d = plain("alpha beta_2 gamma\nHost: www.example.com\nlast line")
+    let s = open(.Text, d, 60u64, 20u64)
+    drag(mut s, d, 7u64, 0u64, 7u64, 0u64, 2u32)
+    assert copied(mut s, d) == "beta_2"
+    // Going on takes whole words, also backwards over the first one.
+    drag(mut s, d, 7u64, 0u64, 14u64, 0u64, 2u32)
+    assert copied(mut s, d) == "beta_2 gamma"
+    drag(mut s, d, 7u64, 0u64, 2u64, 0u64, 2u32)
+    assert copied(mut s, d) == "alpha beta_2"
+    drag(mut s, d, 7u64, 0u64, 1u64, 1u64, 2u32)
+    assert copied(mut s, d) == "beta_2 gamma\nHost"
+    drag(mut s, d, 7u64, 1u64, 7u64, 1u64, 3u32)
+    assert copied(mut s, d) == "Host: www.example.com\n"
+    drag(mut s, d, 7u64, 1u64, 2u64, 0u64, 3u32)
+    assert copied(mut s, d) == "alpha beta_2 gamma\nHost: www.example.com\n"
+}
+
+test "a word and a line go on over wrapped rows" {
+    let d = plain("ab cdefghijklmnopqrstuvwxyzabcdefghijklmnop end\nnext")
+    let s = open(.Bytes, d, 20u64, 20u64)
+    assert seen(s, d) == "ab cdefghijklmnopqrs|tuvwxyzabcdefghijklm|nop end|next|"
+    for (col, row) in [(6u64, 0u64), (6u64, 1u64), (1u64, 2u64)] {
+        drag(mut s, d, col, row, col, row, 2u32)
+        assert copied(mut s, d) == "cdefghijklmnopqrstuvwxyzabcdefghijklmnop"
+        drag(mut s, d, col, row, col, row, 3u32)
+        assert copied(mut s, d) == "ab cdefghijklmnopqrstuvwxyzabcdefghijklmnop end\n"
+    }
+}
+
+test "shift and the keys move the end of the selection" {
+    let d = plain("one two three\nfour\nfive six seven\n")
+    let s = open(.Text, d, 60u64, 20u64)
+    let shift = ui.Mods { shift: true }
+    drag(mut s, d, 4u64, 0u64, 4u64, 0u64)
+    press(mut s, d, .Right, 3u64, shift)
+    assert copied(mut s, d) == "two"
+    press(mut s, d, .Left, 1u64, shift)
+    assert copied(mut s, d) == "tw"
+    // Down and up keep to the column, also over a shorter row.
+    press(mut s, d, .Down, 2u64, shift)
+    assert copied(mut s, d) == "two three\nfour\nfive s"
+    press(mut s, d, .Up, 1u64, shift)
+    assert copied(mut s, d) == "two three\nfour"
+    press(mut s, d, .Up, 1u64, shift)
+    assert copied(mut s, d) == "tw"
+    // By words, to the end of the row, and to the end of the text.
+    press(mut s, d, .Right, 1u64, ui.Mods { shift: true, opt: true })
+    assert copied(mut s, d) == "two"
+    press(mut s, d, .Right, 1u64, ui.Mods { shift: true, opt: true })
+    assert copied(mut s, d) == "two three"
+    press(mut s, d, .Home, 1u64, shift)
+    assert copied(mut s, d) == "one "
+    press(mut s, d, .Right, 1u64, ui.Mods { shift: true, cmd: true })
+    assert copied(mut s, d) == "two three"
+    press(mut s, d, .End, 1u64, ui.Mods { shift: true, cmd: true })
+    assert copied(mut s, d) == "two three\nfour\nfive six seven"
+    // Over the start of a row and back.
+    drag(mut s, d, 0u64, 1u64, 0u64, 1u64)
+    press(mut s, d, .Left, 2u64, shift)
+    assert copied(mut s, d) == "e\n"
+    press(mut s, d, .Escape, 1u64, ui.Mods {})
+    assert copied(mut s, d) == "(nothing)"
+}
+
+test "a click with shift takes everything up to it" {
+    let d = plain("one two three\nfour\nfive")
+    let s = open(.Text, d, 60u64, 20u64)
+    drag(mut s, d, 4u64, 0u64, 4u64, 0u64)
+    s.hear(d, .Down { x: x_of(2u64), y: y_of(2u64), clicks: 1u32, shift: true })
+    s.hear(d, .Up)
+    assert copied(mut s, d) == "two three\nfour\nfi"
+}
+
+test "all of it is copied as the window shows it" {
+    let d = talk([">GET\r\n", "<OK\r\n"])
+    let s = open(.Follow, d, 90u64, 3u64)
+    press(mut s, d, .Char { ch: 97u32 }, 1u64, ui.Mods { cmd: true })
+    assert copied(mut s, d) == "GET\n\nOK\n"
+    s.hear(d, .Show { form: .Hex })
+    settle(mut s, d)
+    s.hear(d, .All)
+    assert copied(mut s, d) == "00000000  47 45 54 0d 0a                                    GET..\n    00000000  4f 4b 0d 0a                                       OK..\n"
+    // Only a piece of the bytes.
+    drag(mut s, d, 10u64, 0u64, 18u64, 0u64)
+    assert copied(mut s, d) == "47 45 54"
+}
+
+test "a long selection is copied piece by piece, and nothing is lost" {
+    let o = std.bytes.Bytes.new()
+    for k in 0u64..60000u64 { o.push_str("line number $k\n") }
+    let d = vamptap.data.Talk { bytes: o.into_vec(), turns: [], sides: [], note: "" }
+    let s = open(.Text, d, 60u64, 20u64)
+    s.hear(d, .All)
+    let _ = s.take_wants()
+    s.hear(d, .Copy)
+    assert s.busy() && s.take_wants().tick
+    settle(mut s, d)
+    let text = s.take_wants().copy.unwrap_or("")
+    assert std.bytes.eq(std.bytes.of_str(text), d.bytes)
+}
+
+test "the text is pulled along while the pointer is outside" {
+    let o = std.bytes.Bytes.new()
+    for k in 0u64..200u64 { o.push_str("line $k\n") }
+    let d = vamptap.data.Talk { bytes: o.into_vec(), turns: [], sides: [], note: "" }
+    let s = open(.Text, d, 60u64, 10u64)
+    s.hear(d, .Down { x: x_of(0u64), y: y_of(2u64), clicks: 1u32, shift: false })
+    s.hear(d, .Drag { x: x_of(0u64), y: 400.0 })
+    assert s.take_wants().tick
+    let was = s.top
+    for _ in 0u64..30u64 { s.hear(d, .Tick) }
+    assert s.top > was + 200.0
+    s.hear(d, .Up)
+    assert !s.take_wants().tick
+    let got = copied(mut s, d)
+    assert got.starts_with("line 2\nline 3\n") && got.contains("line 25\n")
+    // And up again.
+    s.hear(d, .Down { x: x_of(0u64), y: y_of(2u64), clicks: 1u32, shift: false })
+    s.hear(d, .Drag { x: x_of(0u64), y: -900.0 })
+    for _ in 0u64..200u64 { s.hear(d, .Tick) }
+    s.hear(d, .Up)
+    assert s.top == 0.0 && copied(mut s, d).starts_with("line 0\nline 1\n")
+}
+
+test "a click goes to the packet, a drag does not" {
+    let d = talk([">GET\r\n", "<HTTP/1.1 200\r\n", "<body\r\n"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    drag(mut s, d, 1u64, 3u64, 1u64, 3u64)
+    assert s.take_wants().go is .Some(f) && f == 30u32
+    drag(mut s, d, 1u64, 0u64, 3u64, 3u64)
+    assert s.take_wants().go is .None
+    s.hear(d, .Menu { x: x_of(1u64), y: y_of(2u64) })
+    assert s.take_wants().menu is .Some(_) && s.facts().over == 20u32
+    // Under the text there is none.
+    s.hear(d, .Over { x: x_of(1u64), y: y_of(9u64) })
+    assert s.facts().over == 0u32
+}
+
+// ============================================================================
+// Finding
+// ============================================================================
+
+test "words are found, counted, and gone through in a ring" {
+    let d = talk([">Host: a\r\nhost: b\r\n", "<the HOST answers\r\n"])
+    let s = open(.Follow, d, 60u64, 20u64)
+    s.hear(d, .Find { text: "host", exact: false, pattern: false })
+    settle(mut s, d)
+    assert s.facts().hits == 3u64 && s.facts().hit == 1u64 && copied(mut s, d) == "Host"
+    s.hear(d, .Next)
+    assert s.facts().hit == 2u64 && copied(mut s, d) == "host"
+    s.hear(d, .Next)
+    s.hear(d, .Next)
+    assert s.facts().hit == 1u64
+    s.hear(d, .Previous)
+    assert s.facts().hit == 3u64 && copied(mut s, d) == "HOST"
+    s.hear(d, .Find { text: "host", exact: true, pattern: false })
+    settle(mut s, d)
+    assert s.facts().hits == 1u64
+    s.hear(d, .Find { text: "", exact: true, pattern: false })
+    assert s.facts().hits == 0u64 && !s.busy()
+}
+
+test "a pattern is found line by line, and says what is wrong with it" {
+    let d = plain("a1 b22\nc333\nno digits\n")
+    let s = open(.Text, d, 60u64, 20u64)
+    s.hear(d, .Find { text: "[a-z][0-9]+", exact: false, pattern: true })
+    settle(mut s, d)
+    assert s.facts().hits == 3u64 && copied(mut s, d) == "a1"
+    s.hear(d, .Next)
+    s.hear(d, .Next)
+    assert copied(mut s, d) == "c333"
+    s.hear(d, .Find { text: "[a-z", exact: false, pattern: true })
+    assert s.facts().hits == 0u64 && s.sought().1 != ""
+}
+
+test "what is found may go over the end of a wrapped row, and hex digits are found too" {
+    let d = plain("0123456789012345678needle9012345678901234567 needle")
+    let s = open(.Bytes, d, 20u64, 20u64)
+    s.hear(d, .Find { text: "needle", exact: false, pattern: false })
+    settle(mut s, d)
+    assert s.facts().hits == 2u64 && copied(mut s, d) == "needle"
+    s.hear(d, .Show { form: .Hex })
+    settle(mut s, d)
+    // The words stay when the form changes: here the text beside the digits.
+    assert s.sought().0 == "needle"
+    s.hear(d, .Find { text: "6e 65", exact: false, pattern: false })
+    settle(mut s, d)
+    assert s.facts().hits == 2u64 && copied(mut s, d) == "6e 65"
+}
+
+test "going to a hit brings it into view" {
+    let o = std.bytes.Bytes.new()
+    for k in 0u64..5000u64 { o.push_str(if k == 3210u64 { "here it is\n" } else { "line $k\n" }) }
+    let d = vamptap.data.Talk { bytes: o.into_vec(), turns: [], sides: [], note: "" }
+    let s = open(.Text, d, 60u64, 10u64)
+    s.hear(d, .Find { text: "here it", exact: false, pattern: false })
+    settle(mut s, d)
+    assert seen(s, d).contains("|here it is|line 3211|")
+}
+
+// ============================================================================
+// Staying where the reader is
+// ============================================================================
+
+test "the text at the top stays there when the window gets another width and when the stream grows" {
+    let o = std.bytes.Bytes.new()
+    for k in 0u64..3000u64 { o.push_str("line $k has some more words to be wrapped in a small window\n") }
+    let d = vamptap.data.Talk { bytes: o.into_vec(), turns: [], sides: [], note: "" }
+    let s = open(.Bytes, d, 80u64, 10u64)
+    s.hear(d, .Wheel { dx: 0.0, dy: 18.0 * 1500.0 + 10.0 })
+    assert seen(s, d).starts_with("line 1500 has")
+    s.sized(d, 44.5 + 30.0 * 7.42, 190.0)
+    settle(mut s, d)
+    assert seen(s, d).starts_with("line 1500 has")
+    for x in std.bytes.of_str("one more\n") { d.bytes.push(x) }
+    s.load(d)
+    settle(mut s, d)
+    assert seen(s, d).starts_with("line 1500 has")
+    // Another stream begins at its start.
+    let e = vamptap.data.Talk { note: "tcp.stream eq 1", ..d.clone() }
+    let q = s.clone()
+    q.load(e)
+    settle(mut q, e)
+    assert seen(q, e).starts_with("line 0 has")
+    s.hear(d, .Key { key: .End, mods: ui.Mods {} })
+    assert seen(s, d).ends_with("|one more|")
+}
+
+test "a packet is brought into view" {
+    let said: Vec<str> = Vec.new()
+    for k in 0u64..500u64 { said.push("${if k % 2u64 == 0u64 { ">" } else { "<" }}packet $k says this\n") }
+    let d = talk(said)
+    let s = open(.Follow, d, 60u64, 10u64)
+    s.hear(d, .Packet { frame: 3000u32 })
+    assert seen(s, d).contains("packet 299 says")
+}
+
+// ============================================================================
+// Show Packet Bytes
+// ============================================================================
+
+test "the bytes of a field in all forms" {
+    let d = plain("{\"a\":[1,2],\"b\":\"x\"}")
+    let s = open(.Bytes, d, 90u64, 40u64)
+    assert seen(s, d) == "{\"a\":[1,2],\"b\":\"x\"}|"
+    s.hear(d, .Show { form: .Json })
+    settle(mut s, d)
+    assert seen(s, d).starts_with("{|    \"a\": [|        1,|        2|    ],|    \"b\": \"x\"|}|")
+    s.hear(d, .Show { form: .Hex })
+    settle(mut s, d)
+    assert seen(s, d).starts_with("0000  7b 22 61 22 3a 5b 31 2c  32 5d 2c 22 62 22 3a 22  {\"a\":[1, 2],\"b\":\"|0010  78 22 7d")
+    s.hear(d, .Show { form: .Raw })
+    settle(mut s, d)
+    assert seen(s, d) == "7b2261223a5b312c325d2c2262223a2278227d|"
+    s.hear(d, .Show { form: .Rust })
+    settle(mut s, d)
+    assert seen(s, d).starts_with("let packet_bytes: [u8; _] = [|  0x7b, 0x22, 0x61, 0x22, 0x3a, 0x5b, 0x31, 0x2c,|")
+    s.hear(d, .Show { form: .Control })
+    settle(mut s, d)
+    assert seen(s, d).starts_with("{\"a\"")
+    // Nothing at all.
+    let e = plain("")
+    let n = open(.Bytes, e, 40u64, 10u64)
+    assert seen(n, e) == "" && !n.busy()
+}
+
+// ============================================================================
+// With a pointer and keys, as in a window
+// ============================================================================
+
+priv struct Stage { s: vamptap.talk.State, d: vamptap.data.Talk, sc: ui.Scene<vamptap.talk.Act>, sh: ui.Window, texts: str = "" }
+
+priv fn stage(move s: vamptap.talk.State, d: vamptap.data.Talk) -> Stage {
+    let sc = ui.Scene.open<vamptap.talk.Act>(1024u64, s.w, s.h)
+    sc.prefer(.Instant)
+    let g = Stage { s: move s, d: d.clone(), sc, sh: ui.Window.headless(.Dark) }
+    g.frame()
+    g
+}
+
+priv fn Stage.frame(mut g: Stage) {
+    g.sc.invalidate()
+    let look = vamptap.look_of(true)
+    let d = g.d.clone()
+    let _ = g.sc.step_outline_with(g.s, mut g.sh, ui.OutlineText {}, |s: vamptap.talk.State, mut v: ui.View<vamptap.talk.Act>| -> () { vamptap.talk.draw(mut v, "text", d, s, look) })
+}
+
+priv fn Stage.put(mut g: Stage, ev: ui.Input) {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut g.sc, ev, 0u64)
+    let look = vamptap.look_of(true)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { vamptap.talk.draw(mut g.sc.draft, "text", g.d, g.s, look); pump = drv.after_draw(mut g.sc) }
+            .On { msg } => { let sink = ui.dispatch_prepare(mut g.sc); g.s.hear(g.d, move msg); ui.dispatch_commit(mut g.sc, move sink); pump = .Draw }
+        }
+    }
+    g.frame()
+}
+
+test "pointer, wheel and keys reach the text" {
+    let said: Vec<str> = Vec.new()
+    for k in 0u64..100u64 { said.push("${if k % 2u64 == 0u64 { ">" } else { "<" }}packet $k says this\n") }
+    let d = talk(said)
+    let g = stage(open(.Follow, d, 60u64, 12u64), d)
+    // The first move tells how wide a letter is here.
+    g.put(.Move { x: 30.0, y: 20.0 })
+    let step = g.s.step
+    g.put(.Move { x: 30.0, y: 21.0 })
+    assert g.s.facts().over == 10u32
+    g.put(.Down { x: 26.0 + step * 7.0, y: 19.0 })
+    g.put(.Move { x: 26.0 + step * 8.0, y: 19.0 + 36.0 })
+    g.put(.Up { x: 26.0 + step * 8.0, y: 19.0 + 36.0 })
+    g.put(.Key { key: .Char { ch: 99u32 }, mods: ui.Mods { cmd: true } })
+    assert g.s.take_wants().copy.unwrap_or("") == "0 says this\n\npacket 1"
+    g.put(.Wheel { x: 40.0, y: 40.0, dy: 180.0, precise: true })
+    assert g.s.top == 180.0
+    g.put(.Key { key: .End, mods: ui.Mods {} })
+    assert seen(g.s, d).contains("packet 99 says")
+    g.put(.Down { x: 40.0, y: 60.0 })
+    g.put(.Up { x: 40.0, y: 60.0 })
+    assert g.s.take_wants().go is .Some(f) && f > 900u32
+}
+
+test "a picture is read, handed to the window, and drawn at a size that fits" {
+    let img = image.Image { w: 40u32, h: 10u32, pixels: Vec.filled(1600u64, 200u8) }
+    let png = vamptap.graph.encoded(img, .Png) catch { _ => Vec.new() }
+    let d = vamptap.data.Talk { bytes: png, turns: [], sides: [], note: "" }
+    assert vamptap.talk.is_picture(d.bytes) && !vamptap.talk.is_picture(std.bytes.of_str("GET / HTTP/1.1"))
+    let s = open(.Bytes, d, 60u64, 10u64)
+    s.hear(d, .Show { form: .Image })
+    let w = s.take_wants()
+    assert w.picture is .Some(p) && p.w == 40u32 && p.h == 10u32 && p.rgba.len() == 1600u64 && p.rgba[0u64] == 200u8
+    assert seen(s, d) == "" && !s.busy()
+    s.hear(d, .Loaded { image: ui.ImageId { raw: 7u32 } })
+    assert s.picture_size() == (40.0, 10.0)
+    s.sized(d, 40.0, 100.0)
+    assert s.picture_size() == (20.0, 5.0)
+    let g = stage(move s, d)
+    g.put(.Move { x: 10.0, y: 20.0 })
+    // Something else is said to be none.
+    let t = plain("no picture")
+    let n = open(.Bytes, t, 60u64, 10u64)
+    n.hear(t, .Show { form: .Image })
+    assert n.take_wants().picture is .None && n.picture.fault != ""
+}
+
+priv fn page(name: str) -> vamptap.talk.Form { let out: vamptap.talk.Form = .Ascii; for (f, n) in vamptap.talk.pages() { if n == name { out = f } }; out }
+
+test "UTF-16 is read in the order its mark says" {
+    let d = vamptap.data.Talk { bytes: [0xFFu8, 0xFEu8, 0x48u8, 0u8, 0x69u8, 0u8], turns: [], sides: [], note: "" }
+    let s = open(.Bytes, d, 60u64, 10u64)
+    s.hear(d, .Show { form: page("UTF-16") })
+    assert seen(s, d).contains("Hi|")
+    s.hear(d, .Show { form: page("UTF-16BE") })
+    assert !seen(s, d).contains("Hi|")
+}

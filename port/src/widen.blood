@@ -1,0 +1,167 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace port
+
+// ============================================================================
+// A `long` of 8 bytes
+// ============================================================================
+//
+// On the Mac and on Linux C's `long` has 8 bytes, for clang's 32-bit target it has 4. This writes copies of Wireshark's
+// sources in which `long` is `long long`, strtol is strtoll and so on. clang reads them in place of the real ones.
+
+priv enum Kind { Space, Note, Text, Word, Number, Other }
+priv struct Token { kind: Kind, from: u64, to: u64 }
+
+priv const WIDE_NAMES: [(str, str); 14] = [("strtol", "strtoll"), ("strtoul", "strtoull"), ("atol", "atoll"), ("labs", "llabs"), ("LONG_MAX", "LLONG_MAX"),
+    ("LONG_MIN", "LLONG_MIN"), ("ULONG_MAX", "ULLONG_MAX"), ("glong", "gint64"), ("gulong", "guint64"), ("G_MAXLONG", "G_MAXINT64"), ("G_MINLONG", "G_MININT64"),
+    ("G_MAXULONG", "G_MAXUINT64"), ("lrint", "llrint"), ("lround", "llround")]
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u8) -> bool { let l = c | 32; (l >= 'a' && l <= 'z') || c == '_' }
+priv fn is_blank(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+/// Where a text or character ends that begins at `from`, or `from` if it does not end in its line.
+priv fn end_of_text(b: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < b.len() && b[i] != 10 {
+        if b[i] == b[from] { return i + 1 }
+        i = if b[i] == '\\' { i + 2 } else { i + 1 }
+    }
+    from
+}
+
+/// C's text in pieces, without a gap.
+priv fn tokens(b: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        let from = i
+        let c = b[i]
+        let kind: Kind = .Other
+        i = i + 1
+        if c == '/' && i < n && b[i] == '/' {
+            while i < n && b[i] != 10 { i = i + 1 }
+            kind = .Note
+        } else if c == '/' && i < n && b[i] == '*' {
+            i = i + 1
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i = i + 1 }
+            i = std.num.min(i + 2, n)
+            kind = .Note
+        } else if c == '"' || c == '\'' {
+            let end = end_of_text(b, from)
+            if end != from { i = end; if c == '"' { kind = .Text } }
+        } else if is_letter(c) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i])) { i = i + 1 }
+            kind = .Word
+        } else if is_digit(c) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '.' || b[i] == '\'') { i = i + 1 }
+            kind = .Number
+        } else if is_blank(c) {
+            while i < n && is_blank(b[i]) { i = i + 1 }
+            kind = .Space
+        }
+        out.push(Token { kind, from, to: i })
+    }
+    out
+}
+
+/// "%08lx" becomes "%08llx".
+priv fn widen_format(b: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        if b[i] != '%' { out.push(b[i]); i = i + 1; continue }
+        let j = i + 1
+        while j < n && (b[j] == '-' || b[j] == '+' || b[j] == ' ' || b[j] == '#' || b[j] == '0') { j = j + 1 }
+        j = after_count(b, j)
+        if j < n && b[j] == '.' { j = after_count(b, j + 1) }
+        if j + 1 < n && b[j] == 'l' && "diouxX".contains(std.text.from_utf8_lossy(b[j + 1..j + 2])) {
+            out.push_bytes(b[i..j])
+            out.push_bytes(b"ll")
+            out.push(b[j + 1])
+            i = j + 2
+        } else { out.push(b[i]); i = i + 1 }
+    }
+}
+priv fn after_count(b: [u8], from: u64) -> u64 {
+    let j = from
+    if j < b.len() && b[j] == '*' { return j + 1 }
+    while j < b.len() && is_digit(b[j]) { j = j + 1 }
+    j
+}
+
+/// Whether this number is a `long`: 10L, 0x10UL.
+priv fn is_long(t: str) -> bool {
+    let l = t.lower()
+    if !l.ends_with("l") || l.ends_with("ll") || l.contains(".") { return false }
+    let digits = if l.starts_with("0x") { l[2..l.len() - 1].clone() } else { "0" }
+    if digits.ends_with("u") { digits = digits[0..digits.len() - 1].clone() }
+    !digits.is_empty()
+}
+
+/// The text with a wide `long`, or nothing if it has no `long`.
+fn widened(b: [u8]) -> Option<Vec<u8>> {
+    let all = tokens(b)
+    let words: Vec<u64> = []
+    for i in 0..all.len() { match all[i].kind { .Space | .Note => {}, _ => { words.push(i) } } }
+    let instead = Map.new<u64, str>()
+    let names = Map.new<str, str>()
+    for (from, to) in WIDE_NAMES { names.insert(from.clone(), to.clone()) }
+    for k in 0..words.len() {
+        let t = all[words[k]]
+        if t.kind is .Word {} else { continue }
+        let word = std.text.from_utf8_lossy(b[t.from..t.to])
+        let before = if k > 0 { std.text.from_utf8_lossy(b[all[words[k - 1]].from..all[words[k - 1]].to]) } else { "" }
+        if word == "long" {
+            let after = if k + 1 < words.len() { std.text.from_utf8_lossy(b[all[words[k + 1]].from..all[words[k + 1]].to]) } else { "" }
+            if before != "long" && before != "double" && after != "long" && after != "double" { instead.insert(words[k], "long long") }
+        } else {
+            let wide = names.get_cloned(word) ?? ""
+            // A member of that name is something else.
+            if !wide.is_empty() && before != "." && before != ">" { instead.insert(words[k], move wide) }
+        }
+    }
+    if instead.is_empty() { return .None }
+    let out = Vec.with_capacity<u8>(b.len() + b.len() / 50)
+    for i in 0..all.len() {
+        let t = all[i]
+        let text = b[t.from..t.to]
+        let wide = instead.get_cloned(i) ?? ""
+        if !wide.is_empty() { out.push_bytes(std.bytes.of_str(wide)); continue }
+        match t.kind {
+            .Text => { widen_format(text, mut out) }
+            .Number => { out.push_bytes(text); if is_long(std.text.from_utf8_lossy(text)) { out.push(text[text.len() - 1]) } }
+            _ => { out.push_bytes(text) }
+        }
+    }
+    .Some(move out)
+}
+
+/// `port widen SRC OUT LIST`: LIST names files under SRC, one on each line. Writes those that change to OUT, and prints the
+/// entries for clang's file overlay.
+fn widen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dirs = Map.new<str, Vec<str>>()
+    for f in std.text.from_utf8_lossy(std.sys.Fs.read(args[3])?).lines() {
+        if f.is_empty() { continue }
+        if widened(std.sys.Fs.read("${args[1]}/$f")?[..]) is .Some(text) {
+            let cut = f.rfind("/") catch { NotFound => { 0 } }
+            let dir = f[0..cut].clone()
+            let name = if cut == 0 { f.clone() } else { f[cut + 1..f.len()].clone() }
+            let to = if dir.is_empty() { args[2].clone() } else { "${args[2]}/$dir" }
+            std.sys.Fs.make_dir_all(to)?
+            std.sys.Fs.write("$to/$name", text)?
+            let files = dirs.get_cloned(dir) ?? []
+            files.push("{ \"type\": \"file\", \"name\": \"$name\", \"external-contents\": \"$to/$name\" }")
+            dirs.insert(move dir, move files)
+        }
+    }
+    let names = dirs.keys()
+    names.sort()
+    for d in names {
+        let at = if d.is_empty() { args[1].clone() } else { "${args[1]}/$d" }
+        std.sys.Stdio.write_out("  { \"type\": \"directory\", \"name\": \"$at\", \"contents\": [\n    ${std.text.join(dirs.get_cloned(d) ?? [], ",\n    ")} ] },\n")?
+    }
+    0
+}

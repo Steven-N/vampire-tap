@@ -1,0 +1,454 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Looks for the interfaces there are, and keeps what the user has chosen for each. In Wireshark this is C inside its window, so
+// it is not in the translated library.
+//
+// Ported from Wireshark: ui/qt/manager/interface_list_manager.cpp (once ui/iface_lists.c), ui/qt/interface_frame.cpp
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+
+namespace vamptap.desk
+
+pub const OPTS: u32 = ws.g.global_capture_opts
+/// `all_ifaces` is a GArray of `interface_t`.
+const ALL_IFACES: u32 = OPTS + ws.at_of.capture_options_all_ifaces
+const DEFAULTS: u32 = OPTS + ws.at_of.capture_options_default_options
+
+/// The `interface_t` of every interface, those that are hidden too. Good until the list changes.
+@overflow(wrap)
+pub fn devices(c: rt.Cx) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let a = c.u32(ALL_IFACES)
+    if a == 0 { return v }
+    for i in 0..c.u32(a + ws.at_of.GArray_len) { v.push(c.u32(a + ws.at_of.GArray_data) + i * ws.at_of.size_interface_t) }
+    v
+}
+pub fn device_name(c: rt.Cx, d: u32) -> str { text_at(c, c.u32(d.wrapping_add(ws.at_of.interface_t_name))) }
+/// The device of that name, or 0.
+pub fn device_named(c: rt.Cx, name: str) -> u32 { for d in devices(c) { if device_name(c, d) == name { return d } }; 0 }
+/// A pipe can change its name, so its key is its place in the list.
+pub fn device_of_key(c: rt.Cx, key: u64) -> u32 {
+    let all = devices(c)
+    if key < all.len() { return all[key] }
+    for d in all { if device_key(device_name(c, d)) == key { return d } }
+    0
+}
+
+/// Real live-capture permission state (macOS BPF or Linux AF_PACKET / CAP_NET_RAW).
+priv enum BpfState { Allowed, Denied, NeedsRelogin }
+
+/// True when `scan_interfaces` already obtained link-layer capabilities for at least one
+/// local network interface via `dumpcap` (e.g. a `setcap`-privileged `vamptap-dumpcap` helper).
+@overflow(wrap)
+priv fn linux_dumpcap_has_caps(c: rt.Cx) -> bool {
+    for d in devices(c) {
+        if !c.bool(d + ws.at_of.interface_t_local) { continue }
+        let t = c.u32(d + ws.at_of.interface_t_if_info_type)
+        if t == ws.at_of.IF_PIPE || t == ws.at_of.IF_STDIN || t == ws.at_of.IF_EXTCAP { continue }
+        if c.u32(d + ws.at_of.interface_t_links) != 0u32 { return true }
+    }
+    false
+}
+
+/// Checks whether live packet capture is permitted right now.
+/// - On macOS: tests real kernel `open(/dev/bpf*, O_RDWR)` so live `access_bpf` group changes
+///   after `Install ChmodBPF.pkg` take effect without restarting the app.
+/// - On Linux: probes `socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL))` (and `/proc/self/status`
+///   `CapEff`), and also honors successful `dumpcap` link-type capability probes when capture
+///   privilege is delegated to a `setcap`-enabled `vamptap-dumpcap` helper.
+priv fn bpf_state(mut c: rt.Cx) -> BpfState needs { rt.World } {
+    if std.os.linux() {
+        let probe = rt.linux_probe_packet_capture()
+        if probe == 0i32 { return .Allowed }
+        if rt.linux_read_cap_eff() is .Some(eff) && rt.cap_eff_has_net_raw(eff) && probe != 0i32 - rt.EPERM && probe != 0i32 - rt.EACCES {
+            return .Allowed
+        }
+        if linux_dumpcap_has_caps(c) { return .Allowed }
+        return .Denied
+    }
+    if !(std.os.target() is .MacOs) { return .Allowed }
+    let saw_busy = false
+    for i in 0u32..256u32 {
+        let fd = rt.Os.open(std.bytes.of_str("/dev/bpf$i"), 2i32, 0u32)
+        if fd >= 0 { let _ = rt.Os.close(fd); return .Allowed }
+        if fd == 0i32 - rt.EBUSY { saw_busy = true; continue }
+        if fd == 0i32 - rt.ENOENT { break }
+        if fd == 0i32 - rt.EACCES || fd == 0i32 - rt.EPERM {
+            let p = give_text(mut c, "/dev/bpf0")
+            let group_rw = c.access(p, 6) == 0
+            c.free(p)
+            return if group_rw { .NeedsRelogin } else { .Denied }
+        }
+        break
+    }
+    if saw_busy {
+        let p = give_text(mut c, "/dev/bpf0")
+        let ok = c.access(p, 6) == 0
+        c.free(p)
+        return if ok { .Allowed } else { .Denied }
+    }
+    let p = give_text(mut c, "/dev/bpf0")
+    let ok = c.access(p, 6) == 0
+    c.free(p)
+    if ok { .Allowed } else { .Denied }
+}
+
+/// Whether somebody of the user's rights can capture on the network cards of this computer.
+fn may_capture(mut c: rt.Cx) -> bool needs { rt.World } { bpf_state(mut c) is .Allowed }
+
+/// The words for the sort of interface.
+fn device_kind(t: u32) -> str {
+    match t {
+        ws.at_of.IF_WIRED => "Wired"
+        ws.at_of.IF_AIRPCAP => "AirPCAP"
+        ws.at_of.IF_PIPE => "Pipe"
+        ws.at_of.IF_STDIN => "STDIN"
+        ws.at_of.IF_BLUETOOTH => "Bluetooth"
+        ws.at_of.IF_WIRELESS => "Wireless"
+        ws.at_of.IF_DIALUP => "Dial-Up"
+        ws.at_of.IF_USB => "USB"
+        ws.at_of.IF_EXTCAP => "External Capture"
+        ws.at_of.IF_VIRTUAL => "Virtual"
+        ws.at_of.IF_TUNNEL => "Tunnel Interfaces"
+        ws.at_of.IF_LOOPBACK => "Loopback Devices"
+        _ => "Unknown"
+    }
+}
+
+/// The library asks for the list too, when an interface is named by its number.
+pub fn rt.Cx.cb_interface_list(mut c: rt.Cx, err: u32, err_str: u32) -> u32 needs { rt.World } fails { rt.Thrown } { c.capture_interface_list(err, err_str, 0)? }
+
+/// Puts a text of C in the place of another one there.
+fn own_text(mut c: rt.Cx, at: u32, p: u32) needs { rt.World } fails { rt.Thrown } {
+    let old = c.u32(at)
+    let new = c.g_strdup(p)?
+    c.set_u32(at, new)
+    c.g_free(old)?
+}
+fn put_words(mut c: rt.Cx, at: u32, s: str) needs { rt.World } fails { rt.Thrown } {
+    let p = give_text(mut c, s)
+    own_text(mut c, at, p)?
+    c.free(p)
+}
+
+/// What the list calls an interface: the comment of the user, or a name from the system, and then the short name.
+@overflow(wrap)
+fn display_name(mut c: rt.Cx, info: u32) -> str needs { rt.World } fails { rt.Thrown } {
+    let name = text_at(c, c.u32(info + ws.at_of.if_info_t_name))
+    let d = c.capture_dev_user_descr_find(c.u32(info + ws.at_of.if_info_t_name))?
+    let own = text_at(c, d)
+    c.g_free(d)?
+    if !own.is_empty() { return "$own: $name" }
+    for at in [ws.at_of.if_info_t_friendly_name, ws.at_of.if_info_t_vendor_description] {
+        let p = c.u32(info + at)
+        if p != 0 { return "${text_at(c, p)}: $name" }
+    }
+    name
+}
+
+/// Takes over what an interface that was captured on had. False if it was not.
+@overflow(wrap)
+priv fn fill_from_ifaces(mut c: rt.Cx, d: u32) -> bool needs { rt.World } fails { rt.Thrown } {
+    let a = c.u32(OPTS + ws.at_of.capture_options_ifaces)
+    for i in 0..c.u32(a + ws.at_of.GArray_len) {
+        let o = c.u32(a + ws.at_of.GArray_data) + i * ws.at_of.size_interface_options
+        if raw_at(c, c.u32(o + ws.at_of.interface_options_name)) != raw_at(c, c.u32(d + ws.at_of.interface_t_name)) { continue }
+        c.set_i32(d + ws.at_of.interface_t_buffer, c.i32(o + ws.at_of.interface_options_buffer_size))
+        c.set_bool(d + ws.at_of.interface_t_monitor_mode_enabled, c.bool(o + ws.at_of.interface_options_monitor_mode))
+        c.set_bool(d + ws.at_of.interface_t_pmode, c.bool(o + ws.at_of.interface_options_promisc_mode))
+        c.set_bool(d + ws.at_of.interface_t_has_snaplen, c.bool(o + ws.at_of.interface_options_has_snaplen))
+        c.set_i32(d + ws.at_of.interface_t_snaplen, c.i32(o + ws.at_of.interface_options_snaplen))
+        own_text(mut c, d + ws.at_of.interface_t_cfilter, c.u32(o + ws.at_of.interface_options_cfilter))?
+        c.set_i32(d + ws.at_of.interface_t_optimize, c.i32(o + ws.at_of.interface_options_optimize))
+        own_text(mut c, d + ws.at_of.interface_t_timestamp_type, c.u32(o + ws.at_of.interface_options_timestamp_type))?
+        let link = c.i32(o + ws.at_of.interface_options_linktype)
+        if link != -1 { c.set_i32(d + ws.at_of.interface_t_active_dlt, link) }
+        return true
+    }
+    false
+}
+
+/// A new interface with all that the user has said about it, or what is said for all.
+@overflow(wrap)
+priv fn set_first_values(mut c: rt.Cx, d: u32, name: u32) needs { rt.World } fails { rt.Thrown } {
+    let f = DEFAULTS
+    if !c.capture_dev_user_pmode_find(name, d + ws.at_of.interface_t_pmode)? { c.set_bool(d + ws.at_of.interface_t_pmode, c.bool(f + ws.at_of.interface_options_promisc_mode)) }
+    if !c.capture_dev_user_snaplen_find(name, d + ws.at_of.interface_t_has_snaplen, d + ws.at_of.interface_t_snaplen)? {
+        c.set_bool(d + ws.at_of.interface_t_has_snaplen, c.bool(f + ws.at_of.interface_options_has_snaplen))
+        c.set_i32(d + ws.at_of.interface_t_snaplen, c.i32(f + ws.at_of.interface_options_snaplen))
+    }
+    own_text(mut c, d + ws.at_of.interface_t_cfilter, c.u32(f + ws.at_of.interface_options_cfilter))?
+    c.set_i32(d + ws.at_of.interface_t_optimize, c.i32(f + ws.at_of.interface_options_optimize))
+    own_text(mut c, d + ws.at_of.interface_t_timestamp_type, c.u32(f + ws.at_of.interface_options_timestamp_type))?
+    let size = c.capture_dev_user_buffersize_find(name)?
+    c.set_i32(d + ws.at_of.interface_t_buffer, if size == -1 { c.i32(f + ws.at_of.interface_options_buffer_size) } else { size })
+}
+
+/// The addresses of an interface, one a line.
+@overflow(wrap)
+priv fn addresses_of(mut c: rt.Cx, info: u32) -> Vec<str> needs { rt.World } fails { rt.Thrown } {
+    let v: Vec<str> = []
+    let fp = c.enter(ws.at_of.size_address)?
+    for a in list_at(c, c.u32(info + ws.at_of.if_info_t_addrs)) {
+        if a == 0 { continue }
+        let six = c.u32(a + ws.at_of.if_addr_t_ifat_type) == ws.at_of.IF_AT_IPv6
+        c.memset(fp, 0, ws.at_of.size_address)
+        c.set_u32(fp + ws.at_of.address_type, if six { ws.at_of.AT_IPv6 } else { ws.at_of.AT_IPv4 })
+        c.set_i32(fp + ws.at_of.address_len, if six { 16 } else { 4 })
+        c.set_u32(fp + ws.at_of.address_data, a + ws.at_of.if_addr_t_addr)
+        let p = c.address_to_str(0, fp)?
+        v.push(text_at(c, p))
+        c.wmem_free(0, p)?
+    }
+    c.leave(fp)
+    v
+}
+
+/// The link-layer types an interface offers, from what was found out about it, and whether it can monitor.
+@overflow(wrap)
+fn take_abilities(mut c: rt.Cx, d: u32, caps: u32, monitor: bool) needs { rt.World } fails { rt.Thrown } {
+    c.g_list_free_full(c.u32(d + ws.at_of.interface_t_links), ws.f.capture_opts_free_link_row)?
+    c.set_u32(d + ws.at_of.interface_t_links, 0)
+    if caps == 0 || c.u32(caps + ws.at_of.if_capabilities_t_primary_msg) != 0 {
+        c.set_bool(d + ws.at_of.interface_t_monitor_mode_enabled, false)
+        c.set_bool(d + ws.at_of.interface_t_monitor_mode_supported, false)
+        c.set_i32(d + ws.at_of.interface_t_active_dlt, -1)
+        return
+    }
+    let can = c.bool(caps + ws.at_of.if_capabilities_t_can_set_rfmon)
+    c.set_bool(d + ws.at_of.interface_t_monitor_mode_enabled, monitor && can)
+    c.set_bool(d + ws.at_of.interface_t_monitor_mode_supported, can)
+    let which = if monitor && can { ws.at_of.if_capabilities_t_data_link_types_rfmon } else { ws.at_of.if_capabilities_t_data_link_types }
+    let kinds = list_at(c, c.u32(caps + which))
+    let own = 0u32
+    if kinds.is_empty() {
+        // They were asked for in the other mode.
+        own = c.capture_get_if_capabilities(c.u32(d + ws.at_of.interface_t_name), monitor, 0, 0, 0, 0)?
+        if own != 0 { kinds = list_at(c, c.u32(own + which)) }
+    }
+    let found = false
+    let active = c.i32(d + ws.at_of.interface_t_active_dlt)
+    for k in kinds {
+        let link = c.g_malloc(ws.at_of.size_link_row)?
+        let words = c.u32(k + ws.at_of.data_link_info_t_description)
+        let dlt = if words != 0 { c.i32(k + ws.at_of.data_link_info_t_dlt) } else { -1i32 }
+        c.set_u32(link + ws.at_of.link_row_name, 0)
+        if words != 0 { own_text(mut c, link + ws.at_of.link_row_name, words)? } else { put_words(mut c, link + ws.at_of.link_row_name, "${text_at(c, c.u32(k + ws.at_of.data_link_info_t_name))} (not supported)")? }
+        c.set_i32(link + ws.at_of.link_row_dlt, dlt)
+        if dlt != -1 && dlt == active { found = true }
+        c.set_u32(d + ws.at_of.interface_t_links, c.g_list_append(c.u32(d + ws.at_of.interface_t_links), link)?)
+    }
+    if own != 0 { c.free_if_capabilities(own)? }
+    if !found { c.set_active_dlt(d, c.i32(DEFAULTS + ws.at_of.interface_options_linktype))? }
+}
+
+/// Finds all interfaces: those of the system, and those of the external capture programs. What was set for one that was there
+/// before stays. It starts `dumpcap` twice and each external program several times.
+@overflow(wrap)
+fn scan_interfaces(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    c.set_u32(OPTS + ws.at_of.capture_options_get_iface_list, ws.f.cb_interface_list)
+    c.extcap_clear_interfaces()?
+    let size = ws.at_of.size_interface_t
+    let d = c.enter(size)?
+    c.g_free(c.u32(OPTS + ws.at_of.capture_options_ifaces_err_info))?
+    c.set_u32(OPTS + ws.at_of.capture_options_ifaces_err_info, 0)
+    let list = c.capture_interface_list(OPTS + ws.at_of.capture_options_ifaces_err, OPTS + ws.at_of.capture_options_ifaces_err_info, 0)?
+    let infos = list_at(c, list)
+    c.g_list_free(list)?
+
+    // What each can do is asked for all of them at once.
+    let asks: u32 = 0
+    for i in infos {
+        if c.u32(i + ws.at_of.if_info_t_caps) != 0 { continue }
+        let q = c.g_malloc0(ws.at_of.size_if_cap_query_t)?
+        let name = c.u32(i + ws.at_of.if_info_t_name)
+        c.set_u32(q + ws.at_of.if_cap_query_t_name, name)
+        c.set_bool(q + ws.at_of.if_cap_query_t_monitor_mode, c.prefs_capture_device_monitor_mode(name)?)
+        asks = c.g_list_append(asks, q)?
+    }
+    let known = c.capture_get_if_list_capabilities(asks, 0, 0, 0)?
+    c.g_list_free_full(asks, ws.f.g_free)?
+
+    // Those that are gone. Pipes are never found, so they stay.
+    let all = c.u32(ALL_IFACES)
+    let i = c.u32(all + ws.at_of.GArray_len)
+    while i > 0 {
+        i = i - 1
+        c.copy_to(d, c.u32(all) + i * size, size)
+        let t = c.u32(d + ws.at_of.interface_t_if_info_type)
+        if !c.bool(d + ws.at_of.interface_t_local) || t == ws.at_of.IF_PIPE || t == ws.at_of.IF_STDIN { continue }
+        let there = false
+        for x in infos { if raw_at(c, c.u32(x + ws.at_of.if_info_t_name)) == raw_at(c, c.u32(d)) { there = true; break } }
+        if there { continue }
+        let _ = c.g_array_remove_index(all, i)?
+        if c.bool(d + ws.at_of.interface_t_selected) { count_selected(mut c, -1) }
+        c.capture_opts_free_interface_t(d)?
+    }
+
+    let at: u32 = 0
+    for info in infos {
+        let name = c.u32(info + ws.at_of.if_info_t_name)
+        let found = false
+        for k in 0..c.u32(all + ws.at_of.GArray_len) {
+            let p = c.u32(all) + k * size
+            if raw_at(c, c.u32(p)) != raw_at(c, name) { continue }
+            c.copy_to(d, p, size)
+            let _ = c.g_array_remove_index(all, k)?
+            found = true
+            break
+        }
+        let monitor = false
+        if found {
+            for x in [ws.at_of.interface_t_display_name, ws.at_of.interface_t_addresses, ws.at_of.interface_t_if_info_name, ws.at_of.interface_t_if_info_friendly_name, ws.at_of.interface_t_if_info_vendor_description, ws.at_of.interface_t_if_info_extcap] {
+                c.g_free(c.u32(d + x))?
+                c.set_u32(d + x, 0)
+            }
+            c.g_slist_free_full(c.u32(d + ws.at_of.interface_t_if_info_addrs), ws.f.g_free)?
+            if c.u32(d + ws.at_of.interface_t_if_info_caps) != 0 { c.free_if_capabilities(c.u32(d + ws.at_of.interface_t_if_info_caps))? }
+            monitor = c.bool(d + ws.at_of.interface_t_monitor_mode_enabled)
+        } else {
+            c.memset(d, 0, size)
+            own_text(mut c, d + ws.at_of.interface_t_name, name)?
+            c.set_bool(d + ws.at_of.interface_t_hidden, c.prefs_is_capture_device_hidden(name)?)
+            c.set_bool(d + ws.at_of.interface_t_local, true)
+            set_first_values(mut c, d, name)?
+            monitor = c.prefs_capture_device_monitor_mode(name)?
+            c.set_i32(d + ws.at_of.interface_t_active_dlt, -1)
+        }
+        let words = display_name(mut c, info)?
+        put_words(mut c, d + ws.at_of.interface_t_display_name, words)?
+        let where = addresses_of(mut c, info)?
+        let lines = ""
+        for w in where { lines = if lines.is_empty() { w.clone() } else { "$lines\n$w" } }
+        put_words(mut c, d + ws.at_of.interface_t_addresses, lines)?
+        c.set_i32(d + ws.at_of.interface_t_no_addresses, where.len().to_i32())
+
+        let caps = c.u32(info + ws.at_of.if_info_t_caps)
+        if caps == 0 && known != 0 { caps = c.g_hash_table_lookup(known, name)? }
+        take_abilities(mut c, d, caps, monitor)?
+
+        if fill_from_ifaces(mut c, d)? && !c.bool(d + ws.at_of.interface_t_selected) { c.set_bool(d + ws.at_of.interface_t_selected, true); count_selected(mut c, 1) }
+        // What was found out about it is the device's from now on.
+        c.copy_to(d + ws.at_of.interface_t_if_info, info, ws.at_of.size_if_info_t)
+        c.g_free(info)?
+        if c.u32(all + ws.at_of.GArray_len) <= at { let _ = c.g_array_append_vals(all, d, 1)?; at = c.u32(all + ws.at_of.GArray_len) - 1 } else { let _ = c.g_array_insert_vals(all, at, d, 1)? }
+        at = at + 1
+    }
+    // Re-add non-discoverable interfaces from the command line (`-i - -X stdin_descr:...`, pipes),
+    // matching Wireshark's InterfaceListManager::refreshLocalInterfaceList (X-WS-51).
+    let ifaces = c.u32(OPTS + ws.at_of.capture_options_ifaces)
+    if ifaces != 0 {
+        for k in 0..c.u32(ifaces + ws.at_of.GArray_len) {
+            let o = c.u32(ifaces + ws.at_of.GArray_data) + k * ws.at_of.size_interface_options
+            let oname = c.u32(o + ws.at_of.interface_options_name)
+            if oname == 0 { continue }
+            let existing = device_named(c, text_at(c, oname))
+            if existing != 0 {
+                let _ = fill_from_ifaces(mut c, existing)?
+                if !c.bool(existing + ws.at_of.interface_t_selected) { select_device(mut c, existing, true) }
+                if c.u32(existing + ws.at_of.interface_t_if_info_type) == ws.at_of.IF_STDIN {
+                    let words = display_name(mut c, existing + ws.at_of.interface_t_if_info)?
+                    put_words(mut c, existing + ws.at_of.interface_t_display_name, words)?
+                }
+                continue
+            }
+            c.memset(d, 0, size)
+            own_text(mut c, d + ws.at_of.interface_t_name, oname)?
+            own_text(mut c, d + ws.at_of.interface_t_if_info_name, oname)?
+            own_text(mut c, d + ws.at_of.interface_t_if_info_friendly_name, c.u32(o + ws.at_of.interface_options_hardware))?
+            own_text(mut c, d + ws.at_of.interface_t_if_info_vendor_description, c.u32(o + ws.at_of.interface_options_descr))?
+            own_text(mut c, d + ws.at_of.interface_t_if_info_extcap, c.u32(o + ws.at_of.interface_options_extcap))?
+            let if_type = c.u32(o + ws.at_of.interface_options_if_type)
+            c.set_u32(d + ws.at_of.interface_t_if_info_type, if_type)
+            c.set_bool(d + ws.at_of.interface_t_local, true)
+            c.set_bool(d + ws.at_of.interface_t_hidden, c.prefs_is_capture_device_hidden(oname)?)
+            c.set_i32(d + ws.at_of.interface_t_buffer, c.i32(o + ws.at_of.interface_options_buffer_size))
+            c.set_bool(d + ws.at_of.interface_t_monitor_mode_enabled, c.bool(o + ws.at_of.interface_options_monitor_mode))
+            c.set_bool(d + ws.at_of.interface_t_pmode, c.bool(o + ws.at_of.interface_options_promisc_mode))
+            c.set_bool(d + ws.at_of.interface_t_has_snaplen, c.bool(o + ws.at_of.interface_options_has_snaplen))
+            c.set_i32(d + ws.at_of.interface_t_snaplen, c.i32(o + ws.at_of.interface_options_snaplen))
+            own_text(mut c, d + ws.at_of.interface_t_cfilter, c.u32(o + ws.at_of.interface_options_cfilter))?
+            c.set_i32(d + ws.at_of.interface_t_optimize, c.i32(o + ws.at_of.interface_options_optimize))
+            own_text(mut c, d + ws.at_of.interface_t_timestamp_type, c.u32(o + ws.at_of.interface_options_timestamp_type))?
+            c.set_i32(d + ws.at_of.interface_t_active_dlt, c.i32(o + ws.at_of.interface_options_linktype))
+            let words = display_name(mut c, d + ws.at_of.interface_t_if_info)?
+            put_words(mut c, d + ws.at_of.interface_t_display_name, words)?
+            put_words(mut c, d + ws.at_of.interface_t_addresses, "")?
+            c.set_i32(d + ws.at_of.interface_t_no_addresses, 0)
+            c.set_bool(d + ws.at_of.interface_t_selected, true)
+            count_selected(mut c, 1)
+            let _ = c.g_array_append_vals(all, d, 1)?
+        }
+    }
+    if known != 0 { c.g_hash_table_destroy(known)? }
+    c.leave(d)
+    select_default(mut c)
+}
+
+@overflow(wrap)
+fn count_selected(mut c: rt.Cx, by: i32) { let at = OPTS + ws.at_of.capture_options_num_selected; c.set_u32(at, (c.i32(at) + by).to_u32()) }
+/// Selects an interface, or lets go of it.
+@overflow(wrap)
+fn select_device(mut c: rt.Cx, d: u32, on: bool) {
+    if c.bool(d + ws.at_of.interface_t_selected) == on { return }
+    c.set_bool(d + ws.at_of.interface_t_selected, on)
+    count_selected(mut c, if on { 1 } else { -1 })
+}
+
+/// If none is selected, the one of the preferences.
+@overflow(wrap)
+priv fn select_default(mut c: rt.Cx) {
+    let want = c.u32(ws.g.prefs + ws.at_of.e_prefs_capture_device)
+    if want == 0 || c.u32(OPTS + ws.at_of.capture_options_num_selected) != 0 { return }
+    for d in devices(c) {
+        if !c.bool(d + ws.at_of.interface_t_hidden) && raw_at(c, c.u32(d + ws.at_of.interface_t_display_name)) == raw_at(c, want) { select_device(mut c, d, true); return }
+    }
+}
+
+/// Another profile is in use, or the preferences were changed: names, what is hidden and the link types come from there.
+@overflow(wrap)
+fn interfaces_from_settings(mut c: rt.Cx) needs { rt.World } fails { rt.Thrown } {
+    for d in devices(c) {
+        let name = c.u32(d + ws.at_of.interface_t_name)
+        if c.u32(d + ws.at_of.interface_t_if_info_type) != ws.at_of.IF_PIPE {
+            c.set_i32(d + ws.at_of.interface_t_active_dlt, c.capture_dev_user_linktype_find(name)?)
+            let words = display_name(mut c, d + ws.at_of.interface_t_if_info)?
+            put_words(mut c, d + ws.at_of.interface_t_display_name, words)?
+        }
+        c.set_bool(d + ws.at_of.interface_t_hidden, c.prefs_is_capture_device_hidden(name)?)
+        let _ = fill_from_ifaces(mut c, d)?
+    }
+}
+
+/// The list for the first page, and why there is nothing in it.
+@overflow(wrap)
+fn interface_list(mut c: rt.Cx, looked: bool) -> (Vec<Interface>, str) needs { rt.World } {
+    let v: Vec<Interface> = []
+    let seen = false
+    for d in devices(c) {
+        let hidden = c.bool(d + ws.at_of.interface_t_hidden)
+        if !hidden { seen = true }
+        let kind = c.u32(d + ws.at_of.interface_t_if_info_type)
+        let where: Vec<str> = []
+        for a in text_at(c, c.u32(d + ws.at_of.interface_t_addresses)).split("\n") { if !a.is_empty() { where.push(a.clone()) } }
+        v.push(Interface {
+            name: device_name(c, d), title: text_at(c, c.u32(d + ws.at_of.interface_t_display_name)), kind: device_kind(kind), addresses: move where
+            filter: text_at(c, c.u32(d + ws.at_of.interface_t_cfilter)), hidden, extcap: kind == ws.at_of.IF_EXTCAP
+        })
+    }
+    let note = match bpf_state(mut c) {
+        .Allowed => ""
+        .Denied => if std.os.linux() {
+            "You don't have permission to capture on local interfaces. Grant capture capabilities with: sudo setcap cap_net_raw,cap_net_admin=eip $(command -v vamptap-dumpcap || command -v dumpcap)"
+        } else {
+            "You don't have permission to capture on local interfaces."
+        }
+        .NeedsRelogin => "ChmodBPF is installed, but this session does not have BPF permission yet. Log out and back in, or refresh after updating group membership."
+    }
+    if !seen {
+        note = text_at(c, c.u32(OPTS + ws.at_of.capture_options_ifaces_err_info))
+        if note.is_empty() { note = "No interfaces found." }
+        if !looked && c.bool(ws.g.prefs + ws.at_of.e_prefs_capture_no_interface_load) { note = "Interfaces not loaded (due to preference). Go to Capture → Refresh Interfaces to load." }
+    }
+    (v, note)
+}

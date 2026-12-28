@@ -1,0 +1,140 @@
+name: CI
+
+# Run on pushes to main and manual dispatch. pull_request is intentionally
+# disabled so CI does not run automatically when external PRs are opened.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  build:
+    # Only Linux: the build needs 14 GB of memory, and GitHub's machines with macOS have 7.
+    name: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk and add swap
+        run: sh .github/swap.sh
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm rsync pigz libcap2-bin
+
+      - name: Prepare and verify PGO profile
+        run: sh make.sh pgo-check
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: The translator
+        run: |
+          sh port/cenv/tools/check-manifest.sh
+          (cd port && blood check && blood test)
+          sh tests/port/torture.sh 'own/*'
+
+      - name: Check and engine tests
+        run: |
+          blood pkg fetch
+          blood check
+          blood test pkg/audio/audio_tests.blood
+          sh make.sh test-engine tests/desk_tests.blood tests/settings_desk_tests.blood tests/rt_alloc.blood tests/rt_bytes.blood tests/rt_image.blood tests/rt_linux_capture.blood tests/rt_math.blood tests/rt_text.blood tests/rt_signals.blood tests/rt_time.blood --timeout='rt_tests.malloc storm=180'
+
+      - name: Build
+        run: sh make.sh dist
+
+      - name: Verify standalone dumpcap
+        run: sh tests/dumpcap_split.sh
+
+      - name: Live loopback capture (Linux AF_PACKET)
+        run: |
+          set -eu
+          CLEANUP_TMP=""
+          trap 'rm -f $CLEANUP_TMP /tmp/ci-lo.pcapng /tmp/ci-any.pcapng /tmp/ci-idle.pcapng' EXIT
+
+          if [ -x out/vamptap-dumpcap ]; then
+            DUMPCAP=out/vamptap-dumpcap
+          else
+            # Standalone fallback before 2C provides out/vamptap-dumpcap: copy to out/dumpcap so
+            # argv[0] dispatches dumpcap, ../share/vamptap resolves image.bin, and out/vamptap stays unprivileged.
+            cp out/vamptap out/dumpcap
+            chmod 755 out/dumpcap
+            DUMPCAP=out/dumpcap
+            CLEANUP_TMP="out/dumpcap"
+          fi
+
+          sudo setcap cap_net_raw,cap_net_admin=eip "$DUMPCAP"
+          CAPS=$(getcap "$DUMPCAP")
+          printf 'Capabilities: %s\n' "$CAPS"
+          printf '%s\n' "$CAPS" | grep -q 'cap_net_raw'
+          printf '%s\n' "$CAPS" | grep -q 'cap_net_admin'
+
+          # Interface enumeration must expose both loopback (lo) and the Linux "any" pseudo-device.
+          DEVS=$("$DUMPCAP" -D)
+          printf '%s\n' "$DEVS"
+          printf '%s\n' "$DEVS" | grep -qE '[[:space:]]lo([[:space:]]|\(|$)'
+          printf '%s\n' "$DEVS" | grep -qE '[[:space:]]any([[:space:]]|\(|$)'
+
+          # Capture 5 UDP packets on loopback (SOCK_RAW / DLT_EN10MB + kernel SO_ATTACH_FILTER).
+          python3 - "$DUMPCAP" <<'PY'
+          import socket, subprocess, sys, time
+
+          dumpcap = sys.argv[1]
+          rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          rx.bind(("127.0.0.1", 0))
+          port = rx.getsockname()[1]
+
+          def run_capture(iface, count, out_path):
+              proc = subprocess.Popen(
+                  [dumpcap, "-i", iface, "-f", f"udp port {port}", "-c", str(count), "-a", "duration:5", "-w", out_path],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+              )
+              time.sleep(0.5)
+              tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              for i in range(10):
+                  tx.sendto(f"vt-ci-loopback-{iface}-{i}".encode(), ("127.0.0.1", port))
+                  time.sleep(0.05)
+              tx.close()
+              out, err = proc.communicate(timeout=15)
+              if proc.returncode != 0:
+                  print(out)
+                  print(err, file=sys.stderr)
+                  sys.exit(proc.returncode)
+
+          run_capture("lo", 5, "/tmp/ci-lo.pcapng")
+          run_capture("any", 2, "/tmp/ci-any.pcapng")
+          rx.close()
+          with open("/tmp/ci-lo.port", "w") as f:
+              f.write(str(port))
+          PY
+
+          PORT=$(cat /tmp/ci-lo.port)
+          rm -f /tmp/ci-lo.port
+
+          LO_OUT=$(out/vamptap tshark -r /tmp/ci-lo.pcapng -Y "udp.port == $PORT")
+          printf 'Loopback capture:\n%s\n' "$LO_OUT"
+          LO_COUNT=$(printf '%s\n' "$LO_OUT" | grep -c .)
+          test "$LO_COUNT" -eq 5
+
+          ANY_OUT=$(out/vamptap tshark -r /tmp/ci-any.pcapng -Y "udp.port == $PORT")
+          printf 'Any-device capture:\n%s\n' "$ANY_OUT"
+          ANY_COUNT=$(printf '%s\n' "$ANY_OUT" | grep -c .)
+          test "$ANY_COUNT" -eq 2
+
+          # Idle capture with -a duration:1 must exit 0 cleanly without hanging.
+          timeout 10 "$DUMPCAP" -i lo -f "udp port 1" -a duration:1 -w /tmp/ci-idle.pcapng
+
+      - name: Test
+        run: sh make.sh test
+
+      - name: Compare with the output of tshark
+        run: sh tests/parity.sh --saved

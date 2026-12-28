@@ -1,0 +1,552 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// SCTP associations, their ends and their chunks. Ledger: D-ANA-29, D-TEL-141 to 159. Made of: Table.
+// What it can do is from Wireshark's ui/qt/sctp_all_assocs_dialog.cpp, sctp_assoc_analyse_dialog.cpp and
+//   sctp_chunk_statistics_dialog.cpp, Copyright 2010-2013 Irene Ruengeler.
+//
+// Wireshark has a window for the list, one for each association and one for its chunks. Here the list is above, and what is known of
+// the chosen association stands below it: the two ends side by side, and beside them the chunks by type.
+
+namespace vamptap.screen.sctp
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "SCTPAllAssocsDialog"
+
+/// A type of chunk, in the reader's order.
+pub struct Type { id: u32, name: str, shown: bool }
+/// How often one occurs: in the association, from the one end, from the other.
+@derive(Copy)
+pub struct Count { id: u32, all: u32, one: u32, two: u32 }
+/// The addresses of an end, and where they are from.
+pub struct End { from: str, list: Vec<str> }
+
+pub struct State {
+    list: vamptap.pane.Pane
+    chunks: vamptap.pane.Pane
+    /// What is known of the association `now`, a key of the table.
+    now: u64
+    checksum: str
+    rows: Vec<(str, str, str)>
+    ends: Vec<End>
+    types: Vec<Type>
+    counts: Vec<Count>
+    /// The types came from the library and the reader has not changed them since; they are read again with the next capture.
+    saved: bool
+    /// The library does not tell the associations apart.
+    merged: bool
+    /// The packet whose association is looked for.
+    frame: u32
+    menu: vamptap.menu.State
+    button: str
+    said: str
+    trouble: str
+}
+
+pub enum Act {
+    List { act: vamptap.table.Act }
+    Chunks { act: vamptap.table.Act }
+    Foot { id: str, at: ui.Rect }
+    Menu { act: vamptap.menu.Act }
+    Do { verb: str }
+}
+
+priv const LINE: f32 = 22.0
+priv const HEAD: f32 = 38.0
+/// The columns of the two ends.
+priv const END_W: f32 = 118.0
+priv const GRAPHS: [(str, str); 3] = [("tsn", "TSN"), ("bytes", "Bytes"), ("arwnd", "Advertised Receiver Window")]
+
+pub fn open(about: str, here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let list = vamptap.pane.Pane.new("list", vamptap.window.inside())
+    list.table.sort = [vamptap.table.Sort { column: "id", down: false }]
+    list.table.bars = ["packets", "chunks", "bytes"]
+    list.table.offers = vamptap.table.Offers { filter: true }
+    list.table.more = list_entries()
+    let chunks = vamptap.pane.Pane.new("chunks", vamptap.window.inside().child("below"))
+    chunks.table.sort = []
+    chunks.table.many = false
+    chunks.table.bars = ["all"]
+    chunks.table.more = type_entries(false)
+    vamptap.windows.Opened {
+        state: State {
+            list: move list, chunks: move chunks, now: 0u64, checksum: "", rows: [], ends: [], types: [], counts: [], saved: true, merged: false, frame: frame_of(about)
+            menu: vamptap.menu.State.new(), button: "", said: "", trouble: ""
+        }
+        title: "SCTP Associations", about: here.file.clone(), w: 1080.0, h: 720.0, report: "sctp,assocs"
+    }
+}
+/// `one,FRAME` from the menu of the main window; `all` for the list.
+priv fn frame_of(about: str) -> u32 { if about.starts_with("one,") { (std.num.parse_u64(about[4u64..about.len()]) ?? 0u64).to_u32() } else { 0u32 } }
+
+// ----------------------------------------------------------------------------
+// The chunks
+// ----------------------------------------------------------------------------
+
+priv fn count_of(s: State, id: u32) -> Count { for c in s.counts { if c.id == id { return c } }; Count { id, all: 0u32, one: 0u32, two: 0u32 } }
+
+/// The table of the chunk types that are on show. Its keys are the numbers of the types + 1.
+priv fn show_chunks(mut s: State, here: vamptap.windows.Here) {
+    let count: vamptap.data.Unit = .Count
+    let sheet = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "type", title: "Chunk Type" }, vamptap.data.Column { id: "all", title: "Association", unit: count.clone() }
+        vamptap.data.Column { id: "one", title: "Endpoint 1", unit: count.clone() }, vamptap.data.Column { id: "two", title: "Endpoint 2", unit: count.clone() }
+    ])
+    for t in s.types {
+        if !t.shown { continue }
+        let c = count_of(s, t.id)
+        sheet.keys.push(t.id.to_u64() + 1u64)
+        sheet.push_text(0u64, t.name)
+        sheet.push_num(1u64, c.all.to_f64())
+        sheet.push_num(2u64, c.one.to_f64())
+        sheet.push_num(3u64, c.two.to_f64())
+    }
+    let m = rooms(s, here)
+    s.chunks.take(here, ui.Rect { x: 0.0, y: 0.0, w: m.right, h: m.below }, move sheet)
+    s.chunks.table.more = type_entries(s.chunks.table.chosen > 0u64)
+}
+
+/// Another place in the order, among those on show.
+priv fn move_type(mut s: State, id: u32, up: bool) {
+    let at: Option<u64> = .None
+    for k in 0u64..s.types.len() { if s.types[k].id == id { at = .Some(k) } }
+    let .Some(k) = at else { return }
+    let to = k
+    loop {
+        if up { if to == 0u64 { return }; to -= 1u64 } else { to += 1u64; if to >= s.types.len() { return } }
+        if s.types[to].shown { break }
+    }
+    let one = s.types[k].clone()
+    s.types[k] = s.types[to].clone()
+    s.types[to] = move one
+    // Those that are hidden stay where they are; only the two change places.
+    s.saved = false
+}
+
+// ----------------------------------------------------------------------------
+// Drawing
+// ----------------------------------------------------------------------------
+
+priv struct Rooms { w: f32, list: f32, below: f32, left: f32, right: f32 }
+priv fn rooms(s: State, here: vamptap.windows.Here) -> Rooms {
+    let box = vamptap.window.room(here, if s.merged { 1u32 } else { 0u32 })
+    let list = std.num.clamp(vamptap.table.HEAD_H + vamptap.table.ROW_H * s.list.sheet.len().to_f32() + 14.0, 92.0, vamptap.fmax(box.h * 0.38, 92.0)).floor()
+    let left = if here.w < 960.0 { 452.0f32 } else { 500.0f32 }
+    Rooms { w: box.w, list, below: vamptap.fmax(box.h - list - 1.0, 0.0), left, right: vamptap.fmax(box.w - left - 1.0, 0.0) }
+}
+
+priv fn label(mut v: ui.View<Act>, key: str, words: str, l: vamptap.Look) { v.text(key, words, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+priv fn row_box(mut v: ui.View<Act>, h: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fixed(h), align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) } }
+priv fn at_end(mut v: ui.View<Act>, key: str, words: str, l: vamptap.Look, strong: bool) {
+    v.row(key, ui.Box { w: .Fixed(END_W), h: .Fixed(LINE), align: .Center, justify: .End }) { mut v =>
+        v.text("words", words, v.style(ui.Style { color: .Some(if strong { l.text } else { l.soft }), font: vamptap.face(12.0, if strong { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }) }))
+    }
+}
+priv fn send(id: str, at: ui.Rect) -> Act { .Foot { id: id.clone(), at } }
+priv fn grouped(words: str) -> str { let n = std.num.parse_u64(words) ?? 0u64; if n > 999u64 && !words.starts_with("0x") { vamptap.commas(n) } else { words.clone() } }
+
+/// How many lines each of two lists gets.
+priv fn shares(room: u64, a: u64, b: u64) -> (u64, u64) {
+    if a + b <= room { return (a, b) }
+    let x = std.num.min(a, std.num.max(room / 2u64, room - std.num.min(room, b)))
+    (x, room - std.num.min(room, x))
+}
+
+/// The two ends side by side, and their addresses below.
+priv fn draw_ends(s: State, mut v: ui.View<Act>, l: vamptap.Look, h: f32) {
+    v.row("name", row_box(mut v, HEAD)) { mut v =>
+        v.text("which", "Association ${s.now - 1u64}", v.style(ui.Style { color: .Some(l.text), font: vamptap.face(13.0, ui.FACE_SEMIBOLD) }))
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        at_end(mut v, "h1", "Endpoint 1", l, false)
+        at_end(mut v, "h2", "Endpoint 2", l, false)
+    }
+    for (title, one, two) in s.rows {
+        v.row("row-$title", row_box(mut v, LINE)) { mut v =>
+            label(mut v, "title", title, l)
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            at_end(mut v, "one", if one.is_empty() { "–" } else if title == "Port" { one.clone() } else { grouped(one) }, l, true)
+            at_end(mut v, "two", if two.is_empty() { "–" } else if title == "Port" { two.clone() } else { grouped(two) }, l, true)
+        }
+    }
+    v.row("graphs", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE - 8.0 } }) }) { mut v =>
+        label(mut v, "title", "Graphs of What It Sent", l)
+        v.spacer("rest", .Fill, .Fixed(1.0))
+        for k in 1u32..3u32 {
+            v.row("g$k", ui.Box { w: .Fixed(END_W), h: .Fixed(LINE), align: .Center, justify: .End }) { mut v => vamptap.window.action(mut v, vamptap.window.menu("graph.$k", "Graph"), l, send) }
+        }
+    }
+    let used = HEAD + s.rows.len().to_f32() * LINE + 30.0
+    // As many addresses as there is room for.
+    let room = vamptap.fmax((h - used - 2.0 * 34.0) / 20.0, 0.0).to_u64()
+    let lens: [u64; 2] = [if s.ends.len() > 0u64 { s.ends[0u64].list.len() } else { 0u64 }, if s.ends.len() > 1u64 { s.ends[1u64].list.len() } else { 0u64 }]
+    let share = shares(room, lens[0u64], lens[1u64])
+    for k in 0u64..s.ends.len() {
+        let e = s.ends[k]
+        let mine = if k == 0u64 { share.0 } else { share.1 }
+        v.row_ix(k, ui.Box { w: .Fill, h: .Fixed(30.0), align: .End, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE, bottom: 4.0 } }) }) { mut v =>
+            v.text("which", "Addresses of Endpoint ${k + 1u64}", v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.0, ui.FACE_MEDIUM) }))
+            label(mut v, "from", e.from, l)
+        }
+        let all = e.list.len()
+        let fit = if all <= mine { all } else { std.num.max(mine, 1u64) - 1u64 }
+        for a in 0u64..fit { v.row("address-$k-$a", row_box(mut v, 20.0)) { mut v => v.text("words", e.list[a], v.style(ui.Style { color: .Some(l.text), font: vamptap.face(12.0, ui.FACE_REGULAR) })) } }
+        if fit < all { v.row("more-$k", row_box(mut v, 20.0)) { mut v => label(mut v, "words", "and ${all - fit} more", l) } }
+        if all == 0u64 { v.row("none-$k", row_box(mut v, 20.0)) { mut v => label(mut v, "words", "none", l) } }
+    }
+}
+
+priv fn facts(s: State) -> Vec<str> {
+    let n = s.list.sheet.len()
+    if n == 0u64 { return [] }
+    let out: Vec<str> = [vamptap.pane.counted(n, "association", "associations")]
+    if s.list.table.chosen > 1u64 { out.push("${s.list.table.chosen} selected") }
+    if s.checksum.len() > 0u64 && s.now != 0u64 { out.push("checksum ${s.checksum}") }
+    if s.said.len() > 0u64 { out.push(s.said.clone()) }
+    out
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let any = s.list.sheet.len() > 0u64
+    let some = s.list.table.chosen > 0u64
+    let m = rooms(s, here)
+    v.key(.Backspace, ui.Mods {}, .Do { verb: "hide" })
+    v.key(.Up, ui.Mods { opt: true }, .Do { verb: "up" })
+    v.key(.Down, ui.Mods { opt: true }, .Do { verb: "down" })
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: facts(s), trouble: s.trouble.clone()
+        actions: [
+            vamptap.window.menu("types", "Chunk Types", any), vamptap.window.menu("copy", "Copy", any)
+            vamptap.window.press("prepare", "Prepare Filter", some), vamptap.window.press("go", "Go to First Packet", some)
+        ]
+    }, send, |mut v: ui.View<Act>| -> () {
+        if !any { vamptap.window.empty(mut v, "none", l, if s.list.filled || here.file.is_empty() { vamptap.window.none(here, "SCTP associations", false) } else { "Looking for associations …" }); return }
+        if s.merged {
+            v.row("merged", row_box(mut v, vamptap.window.LINE_H - 1.0)) { mut v =>
+                v.text("why", "Wireshark counts all SCTP packets as one association unless it is told to number them.", v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.5, ui.FACE_REGULAR) }))
+                v.spacer("rest", .Fill, .Fixed(1.0))
+                vamptap.window.action(mut v, vamptap.window.main("apart", "Tell Associations Apart"), l, send)
+            }
+            v.col("under", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+        }
+        s.list.draw(mut v, l, m.w, m.list, |move act| -> Act { .List { act } })
+        v.col("split", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+        if s.now == 0u64 || s.rows.len() == 0u64 { return }
+        v.row("below", ui.Box { w: .Fill, h: .Fixed(m.below) }) { mut v =>
+            v.col("ends", ui.Box { w: .Fixed(m.left), h: .Fill }) { mut v => draw_ends(s, mut v, l, m.below) }
+            v.col("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+            s.chunks.draw(mut v, l, m.right, m.below, |move act| -> Act { .Chunks { act } })
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        s.list.draw_menu(mut v, l, |move act| -> Act { .List { act } })
+        s.chunks.draw_menu(mut v, l, |move act| -> Act { .Chunks { act } })
+        let list = if s.button == "copy" { s.list.copy_menu() } else { vamptap.voice.menu_of(entries(s)) }
+        v.scope("menu", |move act: vamptap.menu.Act| -> Act { .Menu { act } }, |mut v: ui.View<vamptap.menu.Act>| -> () { vamptap.menu.draw(mut v, "menu", list, s.menu, l) })
+    })
+}
+
+// ----------------------------------------------------------------------------
+// Menus
+// ----------------------------------------------------------------------------
+
+priv fn e(verb: str, words: str, key: str, on: bool) -> (str, str, str, bool) { (verb.clone(), words.clone(), key.clone(), on) }
+priv fn alt(key: str) -> str { if std.os.target() is .MacOs { "⌥$key" } else { "Alt+$key" } }
+priv fn entries(s: State) -> Vec<(str, str, str, bool)> {
+    if s.button.starts_with("graph.") { return [e("tsn", "TSNs and Acknowledgements over Time", "", true), e("bytes", "Data Bytes over Time", "", true), e("arwnd", "Advertised Receiver Window over Time", "", true)] }
+    let one = s.chunks.table.chosen > 0u64
+    [
+        e("hide", "Hide Chunk Type", if std.os.target() is .MacOs { "⌫" } else { "Backspace" }, one), e("up", "Move Up", alt("↑"), one), e("down", "Move Down", alt("↓"), one), e("", "", "", false)
+        e("all", "Show All Chunk Types with Names", "", true), e("table", "Chunk Type Preferences …", "", true), e("", "", "", false)
+        e("keep", "Save Order and Visibility", "", s.types.len() > 0u64)
+    ]
+}
+priv fn row(verb: str, label: str, keys: str, on: bool) -> vamptap.table.Entry { vamptap.table.Entry { verb: verb.clone(), label: label.clone(), keys: keys.clone(), on } }
+priv fn type_entries(one: bool) -> Vec<vamptap.table.Entry> {
+    [
+        row("hide", "Hide Chunk Type", if std.os.target() is .MacOs { "⌫" } else { "Backspace" }, one), row("up", "Move Up", alt("↑"), one), row("down", "Move Down", alt("↓"), one)
+        row("all", "Show All Chunk Types with Names", "", true), row("table", "Chunk Type Preferences …", "", true), row("keep", "Save Order and Visibility", "", true)
+    ]
+}
+priv fn list_entries() -> Vec<vamptap.table.Entry> {
+    let one: Vec<vamptap.table.Entry> = []
+    let two: Vec<vamptap.table.Entry> = []
+    for (kind, words) in GRAPHS { one.push(row("$kind.1", words, "", true)); two.push(row("$kind.2", words, "", true)) }
+    [vamptap.table.Entry { label: "Graph of Endpoint 1", under: move one }, vamptap.table.Entry { label: "Graph of Endpoint 2", under: move two }]
+}
+
+// ----------------------------------------------------------------------------
+// What is done
+// ----------------------------------------------------------------------------
+
+priv fn ask(here: vamptap.windows.Here, verb: str, move keys: Vec<u64>, value: str) -> vamptap.windows.Effect { .Ask { ask: .Do { win: here.win, verb: verb.clone(), keys: move keys, value: value.clone() } } }
+
+priv fn run(mut s: State, here: vamptap.windows.Here, verb: str) -> Vec<vamptap.windows.Effect> {
+    s.trouble = ""
+    s.said = ""
+    let picked = s.list.table.selection(s.list.sheet)
+    let id = if s.chunks.table.current is .Some(key) { (key - 1u64).to_u32() } else { 0xFFFFFFFFu32 }
+    match verb {
+        "prepare" => if picked.len() == 0u64 { [] } else { [ask(here, "prepare.is", move picked, "")] }
+        "go" => {
+            for r in 0u64..s.list.sheet.len() { if picked.len() > 0u64 && s.list.sheet.keys[r] == picked[0u64] && s.list.sheet.frame[r] != 0u32 { return [.Go { frame: s.list.sheet.frame[r], field: "" }] } }
+            []
+        }
+        "apart" => [ask(here, "apart", [], "")]
+        "hide" => {
+            for k in 0u64..s.types.len() { if s.types[k].id == id { s.types[k].shown = false; s.saved = false } }
+            show_chunks(mut s, here)
+            []
+        }
+        "up" | "down" => { move_type(mut s, id, verb == "up"); show_chunks(mut s, here); [] }
+        "all" => if s.now == 0u64 { [] } else { s.saved = true; [ask(here, "all", [s.now], "")] }
+        "table" => { s.saved = true; [.Open { kind: .UserTables, about: "Chunk types for the statistics dialog" }] }
+        "keep" => {
+            let lines: str = ""
+            for t in s.types { lines.push("${t.id}\t${if t.shown { "1" } else { "0" }}\t${t.name}\n") }
+            [ask(here, "keep", [], lines)]
+        }
+        _ => {
+            // `KIND.END`, a graph of the current association.
+            for (kind, _) in GRAPHS { if verb.starts_with("$kind.") && s.now != 0u64 { return [.Open { kind: .SctpGraphs, about: "$kind,${s.now - 1u64},${verb[kind.len() + 1u64..verb.len()]}" }] } }
+            []
+        }
+    }
+}
+
+/// Another association is the current one.
+priv fn choose(mut s: State, here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> {
+    let .Some(key) = s.list.table.current else { return [] }
+    if key == s.now { return [] }
+    s.now = key
+    [ask(here, "one", [key], "")]
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    let m = rooms(s, here)
+    match move act {
+        .List { act } => {
+            if act is .Letters { text } && s.list.table.find.is_empty() && text == "g" { return run(mut s, here, "go") }
+            let out = s.list.hear(here, ui.Rect { x: 0.0, y: 0.0, w: m.w, h: m.list }, move act)
+            for x in move choose(mut s, here) { out.push(move x) }
+            for (verb, _) in move s.list.asked() { for x in move run(mut s, here, verb) { out.push(move x) } }
+            out
+        }
+        .Chunks { act } => {
+            // The table would go to the next row.
+            if act is .Key { key, mods, .. } && mods.opt && (key is .Up || key is .Down) { return run(mut s, here, if key is .Up { "up" } else { "down" }) }
+            let out = s.chunks.hear(here, ui.Rect { x: 0.0, y: 0.0, w: m.right, h: m.below }, move act)
+            s.chunks.table.more = type_entries(s.chunks.table.chosen > 0u64)
+            for (verb, _) in move s.chunks.asked() { for x in move run(mut s, here, verb) { out.push(move x) } }
+            out
+        }
+        .Do { verb } => if s.chunks.table.focused { run(mut s, here, verb) } else { [] }
+        .Foot { id, at } => {
+            if id == "prepare" || id == "go" || id == "apart" { return run(mut s, here, id) }
+            s.button = id
+            s.menu.open_under(at)
+            []
+        }
+        .Menu { act } => {
+            if s.button == "copy" { return s.list.copied(here, ui.Rect { x: 0.0, y: 0.0, w: m.w, h: m.list }, mut s.menu, act, "sctp-associations") }
+            let list = entries(s)
+            let .Some(k) = s.menu.hear(vamptap.voice.menu_of(list), act) else { return [] }
+            let verb = if s.button.starts_with("graph.") { "${list[k.to_u64()].0}.${s.button[6u64..s.button.len()]}" } else { list[k.to_u64()].0.clone() }
+            run(mut s, here, verb)
+        }
+    }
+}
+
+priv fn num_at(w: [str], k: u64) -> u32 { (std.num.parse_u64(w[k]) ?? 0u64).to_u32() }
+
+/// Reads what the desk says about an association, see src/gui/desk/sctp.blood.
+priv fn read(mut s: State, text: str, types: bool) {
+    s.rows.clear()
+    s.ends.clear()
+    s.counts.clear()
+    if types { s.types.clear() }
+    for line in text.split("\n") {
+        let w = line.split("\t")
+        match w[0u64] {
+            "checksum" => { s.checksum = w[1u64].clone() }
+            "row" => if w.len() > 3u64 { s.rows.push((w[1u64].clone(), w[2u64].clone(), w[3u64].clone())) }
+            "addresses" => if w.len() > 2u64 { let end = End { from: w[2u64].clone(), list: [] }; for k in 3u64..w.len() { end.list.push(w[k].clone()) }; s.ends.push(move end) }
+            "type" => if types && w.len() > 3u64 { s.types.push(Type { id: num_at(w, 1u64), name: w[3u64].clone(), shown: w[2u64] == "1" }) }
+            "count" => if w.len() > 4u64 { s.counts.push(Count { id: num_at(w, 1u64), all: num_at(w, 2u64), one: num_at(w, 3u64), two: num_at(w, 4u64) }) }
+            _ => {}
+        }
+    }
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                let first = !s.list.filled || s.list.sheet.len() == 0u64
+                s.list.sheet = vamptap.data.Sheet.new([])
+                let n = of.len()
+                s.merged = of.note == "one" && n > 0u64
+                let box = vamptap.window.room(here)
+                s.list.take(here, ui.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h * 0.38 }, move of)
+                if n == 0u64 { s.now = 0u64; s.rows.clear(); return [] }
+                let out: Vec<vamptap.windows.Effect> = []
+                let there = false
+                for k in s.list.sheet.keys { if k == s.now { there = true } }
+                if !there { let key = s.list.sheet.keys[0u64]; s.list.table.select(s.list.sheet, key); s.now = key }
+                out.push(ask(here, "one", [s.now], ""))
+                if s.frame != 0u32 { out.push(ask(here, "find", [], "${s.frame}")) }
+                if first { out.push(s.list.wants_focus()) }
+                return out
+            }
+            []
+        }
+        .Text { verb, text, .. } => match verb {
+            "about" => {
+                s.trouble = ""
+                s.frame = frame_of(text)
+                if s.frame != 0u32 { [ask(here, "find", [], "${s.frame}")] } else { [] }
+            }
+            "find" => {
+                s.frame = 0u32
+                let key = std.num.parse_u64(text) ?? 0u64
+                if key == 0u64 { s.trouble = "No association was found for this packet."; return [] }
+                s.list.table.select(s.list.sheet, key)
+                choose(mut s, here)
+            }
+            "one" | "all" => {
+                if text.is_empty() { return [] }
+                read(mut s, text, verb == "all" || s.saved || s.types.len() == 0u64)
+                show_chunks(mut s, here)
+                []
+            }
+            "keep" => { s.saved = true; s.said = text; [] }
+            "saved" => []
+            _ => vamptap.pane.filtered(here, verb, text)
+        }
+        .Trouble { text, title, .. } => { s.trouble = if text.is_empty() { title } else { text }; [] }
+        _ => []
+    }
+}
+
+pub fn tick(mut _s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { [] }
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+fn made(count: u32) -> vamptap.data.Body {
+    let port: vamptap.data.Unit = .Real { digits: 0u8 }
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "id", title: "ID", unit: port.clone() }, vamptap.data.Column { id: "port1", title: "Port 1", unit: port.clone() }, vamptap.data.Column { id: "port2", title: "Port 2", unit: port.clone() }
+        vamptap.data.Column { id: "packets", title: "Number of Packets", unit: .Count }, vamptap.data.Column { id: "chunks", title: "Number of DATA Chunks", unit: .Count }, vamptap.data.Column { id: "bytes", title: "Number of Bytes", unit: .Count }
+    ])
+    for n in 0u32..count {
+        s.keys.push((n + 1u32).to_u64())
+        s.frame.push(n * 7u32 + 1u32)
+        let k = n.to_f64()
+        for (at, x) in [(0u64, k), (1u64, 32836.0 + k), (2u64, 9001.0), (3u64, 2342.0 / (k + 1.0)), (4u64, 1829.0 / (k + 1.0)), (5u64, 2633288.0 / (k + 1.0))] { s.push_num(at, x.floor()) }
+    }
+    .Sheet { of: move s }
+}
+fn one_text() -> str {
+    let o = "checksum\tCRC32C\nrow\tPort\t32836\t9001\nrow\tVerification Tag\t0x4e2a5db4\t0x8c1f0a23\nrow\tDATA Chunks Sent\t1829\t0\nrow\tData Bytes Sent\t2633288\t0\nrow\tRequested Inbound Streams\t10\t65535\nrow\tMinimum Inbound Streams\t10\t10\nrow\tProvided Outbound Streams\t10\t10\nrow\tMinimum Outbound Streams\t10\t10\naddresses\t1\tfrom the INIT chunk\t10.0.1.17\tfd00:16:1:0:21d:92ff:fe8b:9f59\naddresses\t2\tfrom the INIT ACK chunk\t10.0.1.253\n"
+    let names: [str; 21] = ["DATA", "INIT", "INIT_ACK", "SACK", "HEARTBEAT", "HEARTBEAT_ACK", "ABORT", "SHUTDOWN", "SHUTDOWN_ACK", "ERROR", "COOKIE_ECHO", "COOKIE_ACK", "ECNE", "CWR", "SHUTDOWN_COMPLETE", "AUTH", "NR_SACK", "I_DATA", "ASCONF_ACK", "RE_CONFIG", "FORWARD_TSN"]
+    for k in 0u64..21u64 { o.push("type\t$k\t1\t${names[k]}\n") }
+    o.push("type\t200\t0\t200\ncount\t0\t1829\t1829\t0\ncount\t1\t1\t1\t0\ncount\t2\t1\t0\t1\ncount\t3\t1012\t0\t1012\ncount\t4\t14\t7\t7\ncount\t5\t14\t7\t7\ncount\t10\t1\t1\t0\ncount\t11\t1\t0\t1\n")
+    o
+}
+fn bench_of(count: u32) -> vamptap.windows.Bench {
+    let b = vamptap.windows.Bench.open(.Sctp, "all")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: made(count) })
+    b.told(.Text { win: b.id, verb: "one", text: one_text() })
+    b
+}
+priv fn asks(b: vamptap.windows.Bench) -> str {
+    let last = ""
+    for x in b.did { if x is .Ask { ask } && ask is .Do { verb, keys, value, .. } { last = "$verb $value"; for k in keys { last = "$last #$k" } } }
+    last
+}
+priv fn opened(b: vamptap.windows.Bench) -> str { let last = ""; for x in b.did { if x is .Open { kind, about } { last = "${kind.name()} $about" } }; last }
+/// The names on show in the table of the chunks.
+priv fn names(b: vamptap.windows.Bench) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.wins.list[b.wins.at(b.id) ?? 0u64].screen is .Sctp { s } { for r in s.chunks.table.seen { out.push(s.chunks.sheet.words(r.to_u64(), 0u64)) } }
+    out
+}
+priv fn row_y(k: u64) -> f32 { vamptap.window.TITLE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (k.to_f32() + 0.5) }
+
+test "the first association is shown with its two ends and its chunks" {
+    let b = vamptap.windows.Bench.open(.Sctp, "all")
+    assert b.asked("sctp,assocs") && b.shows("Looking for associations")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: made(3u32) })
+    assert asks(b) == "one  #1" && b.shows("3 associations")
+    b.told(.Text { win: b.id, verb: "one", text: one_text() })
+    assert b.shows("Association 0") && b.shows("0x4e2a5db4") && b.shows("2,633,288") && b.shows("from the INIT ACK chunk") && b.shows("fd00:16:1:0:21d:92ff:fe8b:9f59") && b.shows("checksum CRC32C")
+    assert names(b).len() == 21u64 && names(b)[0u64] == "DATA"
+    b.click(60.0, row_y(1u64))
+    assert asks(b) == "one  #2" && b.shows("Association 1")
+    b.type("g")
+    assert b.went_to() is .Some(8u32)
+    assert b.act("prepare")
+    assert asks(b) == "prepare.is  #2"
+}
+
+test "the association of a packet, and none" {
+    let b = vamptap.windows.Bench.open(.Sctp, "one,77")
+    b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: made(3u32) })
+    assert asks(b) == "find 77"
+    b.told(.Text { win: b.id, verb: "find", text: "3" })
+    assert asks(b) == "one  #3"
+    b.told(.Text { win: b.id, verb: "about", text: "one,5" })
+    assert asks(b) == "find 5"
+    b.told(.Text { win: b.id, verb: "find", text: "" })
+    assert b.shows("No association was found")
+}
+
+test "chunk types are hidden, moved, saved and shown again" {
+    let b = bench_of(2u32)
+    let x: f32 = 560.0
+    let top = vamptap.window.TITLE_H + 92.0 + 1.0 + vamptap.table.HEAD_H
+    b.click(x, top + vamptap.table.ROW_H * 1.5)
+    b.press(.Backspace, ui.Mods {})
+    assert names(b).len() == 20u64 && names(b)[1u64] == "INIT_ACK"
+    b.click(x, top + vamptap.table.ROW_H * 1.5)
+    b.press(.Up, ui.Mods { opt: true })
+    assert names(b)[0u64] == "INIT_ACK" && names(b)[1u64] == "DATA"
+    b.press(.Down, ui.Mods { opt: true })
+    assert names(b)[0u64] == "DATA" && names(b)[1u64] == "INIT_ACK"
+    // Another association leaves the order alone.
+    b.told(.Text { win: b.id, verb: "one", text: one_text() })
+    assert names(b).len() == 20u64
+    let _ = b.act("types")
+    if b.wins.list[b.wins.at(b.id) ?? 0u64].screen is .Sctp { s } {
+        let mine = s.clone()
+        let out = run(mut mine, b.here, "keep")
+        assert out[0u64] is .Ask { ask } && ask is .Do { value, .. } && value.starts_with("0\t1\tDATA\n1\t0\tINIT\n2\t1\tINIT_ACK\n")
+        let _ = run(mut mine, b.here, "all")
+        read(mut mine, one_text(), true)
+        assert mine.types[1u64].shown
+        assert run(mut mine, b.here, "table")[0u64] is .Open { about, .. } && about == "Chunk types for the statistics dialog"
+        assert run(mut mine, b.here, "bytes.2")[0u64] is .Open { about, .. } && about == "bytes,0,2"
+        for g in ["bytes", "tsn", "arwnd"] { assert run(mut mine, b.here, "$g.1")[0u64] is .Open { about, .. } && about == "$g,0,1" }
+    } else { assert false }
+}
+
+test "associations that are not told apart" {
+    let b = vamptap.windows.Bench.open(.Sctp, "all")
+    if made(1u32) is .Sheet { of } { let one = of.clone(); one.note = "one"; b.told(.Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: move one } }) }
+    assert b.shows("counts all SCTP packets as one")
+    assert b.hit(vamptap.window.inside().child("merged").child("act-apart"))
+    assert asks(b) == "apart "
+    b.told(.Body { win: b.id, rev: 2u64, part: 0u16, body: made(3u32) })
+    assert !b.shows("counts all SCTP packets as one")
+}
+
+test "nothing there" {
+    let b = vamptap.windows.Bench.open_in(vamptap.windows.Here { look: vamptap.look_of(true) }, .Sctp, "all")
+    assert b.shows("No capture is open.")
+    let c = vamptap.windows.Bench.open(.Sctp, "all")
+    c.told(.Body { win: c.id, rev: 1u64, part: 0u16, body: made(0u32) })
+    assert c.shows("No SCTP associations in this capture.")
+}

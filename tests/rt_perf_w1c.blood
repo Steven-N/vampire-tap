@@ -1,0 +1,822 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace rt_tests
+
+// Exhaustive unit tests for Wave 1C (E1.5 + E1.6) runtime performance overrides:
+//   - src/over/proto_fast.blood
+//   - src/over/tvbuff.blood
+//   - src/over/json_fast.blood
+
+priv layer W1cCalls: rt.Calls needs { rt.Os, std.tasks.Tasks } {
+    fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } {
+        provide { W1cCalls } { w1c_call(mut c, f, a)? }
+    }
+}
+
+priv const W1C_LOG: u32 = 0xe100u32
+priv const W1C_CUSTOM_CLEANUP: u32 = 0x9001u32
+priv const W1C_CUSTOM_INIT: u32 = 0x9002u32
+priv const W1C_CUSTOM_CMP: u32 = 0x9003u32
+priv const W1C_CUSTOM_VSE: u32 = 0x9004u32
+
+@overflow(wrap)
+priv fn w1c_call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
+    let n = c.u32(W1C_LOG)
+    let a0 = if a.len() > 0u64 { a[0].to_u32() } else { 0u32 }
+    c.set_u32(W1C_LOG + 4u32 + n * 8u32, f)
+    c.set_u32(W1C_LOG + 8u32 + n * 8u32, a0)
+    c.set_u32(W1C_LOG, n + 1u32)
+    if f == W1C_CUSTOM_INIT {
+        c.set_u64(a0 + 8u32, 0x12345678u64)
+        return 0u64
+    }
+    if f == W1C_CUSTOM_CMP {
+        let cmp_ptr = a[2].to_u32()
+        c.set_i32(cmp_ptr, -1i32)
+        return 0u64
+    }
+    if f == W1C_CUSTOM_VSE {
+        let vse = a[1].to_u32()
+        return c.u32(vse + 12u32).to_u64()
+    }
+    0u64
+}
+
+priv fn w1c_log_count(c: rt.Cx) -> u32 { c.u32(W1C_LOG) }
+priv fn w1c_log_clear(mut c: rt.Cx) { c.set_u32(W1C_LOG, 0u32) }
+
+/// Reference C implementation of module_check_valid_name for exhaustive differential testing.
+priv fn ref_module_check_valid_name(s: [u8], lower_only: bool) -> u8 {
+    if s.len() > 0u64 && s[0] == 45u8 { return 45u8 }
+    let cur = 46u8
+    let last = 0u8
+    let i = 0u64
+    while true {
+        last = cur
+        cur = if i < s.len() { s[i] } else { 0u8 }
+        i += 1u64
+        if cur == 46u8 && last == 46u8 { break }
+        let ok = cur == 45u8 || cur == 46u8 || cur == 95u8
+            || (cur >= 48u8 && cur <= 57u8)
+            || (cur >= 97u8 && cur <= 122u8)
+            || (!lower_only && cur >= 65u8 && cur <= 90u8)
+        if !ok { break }
+    }
+    if last == 46u8 { return 46u8 }
+    cur
+}
+
+/// Reference C implementation of xml_escape for exhaustive 256-byte differential testing.
+priv fn ref_xml_escape_byte(b: u8) -> Vec<u8> {
+    if b == 60u8 { return std.bytes.of_str("&lt;") }
+    if b == 62u8 { return std.bytes.of_str("&gt;") }
+    if b == 38u8 { return std.bytes.of_str("&amp;") }
+    if b == 39u8 { return std.bytes.of_str("&#x27;") }
+    if b == 34u8 { return std.bytes.of_str("&quot;") }
+    if b == 9u8 || b == 10u8 || b == 13u8 { return [b] }
+    if b < 32u8 || b == 127u8 {
+        if b < 16u8 { return std.bytes.of_str("\\x${hex_digits(b.to_u64(), 1u32)}") }
+        return std.bytes.of_str("\\x${hex_digits(b.to_u64(), 2u32)}")
+    }
+    [b]
+}
+
+/// Builds a fake tvbuff_t in `c.m` at a fresh allocation.
+@overflow(wrap)
+priv fn make_tvb(mut c: rt.Cx, real_data: u32, length: u32, reported: u32, contained: u32, flags: u32, init: bool) -> u32 {
+    let t = c.malloc(64u32)
+    let _ = c.memset(t, 0i32, 64u32)
+    c.set_bool(t + 8u32, init)
+    c.set_u32(t + 12u32, flags)
+    c.set_u32(t + 20u32, real_data)
+    c.set_u32(t + 24u32, length)
+    c.set_u32(t + 28u32, reported)
+    c.set_u32(t + 32u32, contained)
+    t
+}
+
+/// Gets raw bytes `[0..len]` from `c.m[p..p+len]` as a Vec<u8>.
+@overflow(wrap)
+priv fn get_bytes(c: rt.Cx, p: u32, len: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0u32..len { v.push(c.u8(p + i)) }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. ws_escape_null (add_quotes=false & true, all 256 byte values, SWAR lengths)
+// ---------------------------------------------------------------------------
+
+test "w1c: ws_escape_null all 256 bytes and SWAR boundaries" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    // Empty input
+    let empty = put(mut c, "")
+    let o0 = c.ws_escape_null(0u32, empty, 0u32, false) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, o0) == ""
+    c.free(o0)
+    let o1 = c.ws_escape_null(0u32, empty, 0u32, true) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, o1) == "\"\""
+    c.free(o1)
+
+    // All 256 byte values individually
+    let buf = c.malloc(32u32)
+    for b in 0u32..256u32 {
+        c.set_u8(buf, b.to_u8())
+        // add_quotes = false: only NUL -> "\0", everything else (incl. '"' and '\') verbatim
+        let r0 = c.ws_escape_null(0u32, buf, 1u32, false) catch { rt.Thrown {} => { assert false; 0u32 } }
+        if b == 0u32 {
+            assert c.strlen(r0) == 2u32 && c.u8(r0) == 92u8 && c.u8(r0 + 1u32) == 48u8
+        } else {
+            assert c.strlen(r0) == 1u32 && c.u8(r0) == b.to_u8()
+        }
+        c.free(r0)
+        // add_quotes = true: NUL -> "\0", '"' -> '\"', '\' -> '\\', wrapped in quotes
+        let r1 = c.ws_escape_null(0u32, buf, 1u32, true) catch { rt.Thrown {} => { assert false; 0u32 } }
+        if b == 0u32 {
+            assert get(c, r1) == "\"\\0\""
+        } else if b == 34u32 {
+            assert get(c, r1) == "\"\\\"\""
+        } else if b == 92u32 {
+            assert get(c, r1) == "\"\\\\\""
+        } else {
+            assert c.strlen(r1) == 3u32 && c.u8(r1) == 34u8 && c.u8(r1 + 1u32) == b.to_u8() && c.u8(r1 + 2u32) == 34u8
+        }
+        c.free(r1)
+    }
+
+    // Multi-word SWAR clean and dirty inputs across lengths 0..33
+    let raw = c.malloc(64u32)
+    for i in 0u32..33u32 { c.set_u8(raw + i, (65u32 + (i % 26u32)).to_u8()) }
+    for n in 0u32..34u32 {
+        let r = c.ws_escape_null(0u32, raw, n, false) catch { rt.Thrown {} => { assert false; 0u32 } }
+        assert c.strlen(r) == n
+        assert c.memcmp(r, raw, n) == 0i32
+        c.free(r)
+        let rq = c.ws_escape_null(0u32, raw, n, true) catch { rt.Thrown {} => { assert false; 0u32 } }
+        assert c.strlen(rq) == n + 2u32 && c.u8(rq) == 34u8 && c.u8(rq + n + 1u32) == 34u8
+        assert c.memcmp(rq + 1u32, raw, n) == 0i32
+        c.free(rq)
+    }
+
+    // Embedded NULs, quotes, backslashes after 10 clean bytes
+    let mix = c.malloc(32u32)
+    let _ = c.memcpy(mix, put(mut c, "0123456789\"\\end"), 15u32)
+    c.set_u8(mix + 10u32, 0u8)   // NUL at 10
+    c.set_u8(mix + 11u32, 34u8)  // '"' at 11
+    c.set_u8(mix + 12u32, 92u8)  // '\' at 12
+    c.set_u8(mix + 13u32, 0u8)   // NUL at 13
+    c.set_u8(mix + 14u32, 122u8) // 'z' at 14
+    let m0 = c.ws_escape_null(0u32, mix, 15u32, false) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, m0) == "0123456789\\0\"\\\\0z"
+    c.free(m0)
+    let m1 = c.ws_escape_null(0u32, mix, 15u32, true) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, m1) == "\"0123456789\\0\\\"\\\\\\0z\""
+    c.free(m1)
+
+    // Negative len (-1i32 as u32) uses strlen
+    let s = put(mut c, "hello\"world")
+    let neg = c.ws_escape_null(0u32, s, 0xffffffffu32, true) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, neg) == "\"hello\\\"world\""
+    c.free(neg)
+} }
+
+// ---------------------------------------------------------------------------
+// 2. xml_escape (all 256 byte values, unpadded lowercase \x%x, SWAR runs)
+// ---------------------------------------------------------------------------
+
+test "w1c: xml_escape all 256 bytes and unpadded hex" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    // Empty string
+    let e = c.xml_escape(put(mut c, "")) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, e) == ""
+    c.free(e)
+
+    // Every single non-NUL byte 1..=255
+    let one_buf = c.malloc(16u32)
+    c.set_u8(one_buf + 1u32, 0u8)
+    for b in 1u32..256u32 {
+        c.set_u8(one_buf, b.to_u8())
+        let got_p = c.xml_escape(one_buf) catch { rt.Thrown {} => { assert false; 0u32 } }
+        let wb = ref_xml_escape_byte(b.to_u8())
+        let got_len = c.strlen(got_p)
+        assert got_len == wb.len().to_u32()
+        for k in 0u64..wb.len() { assert c.u8(got_p + k.to_u32()) == wb[k] }
+        c.free(got_p)
+    }
+
+    // Specific unpadded \x%x spot checks + high bytes + XML entities + >16-byte SWAR run
+    let long_s = put(mut c, "0123456789abcdef<tag attr='a' k=\"b\">&\t\n\r")
+    let lo = c.xml_escape(long_s) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, lo) == "0123456789abcdef&lt;tag attr=&#x27;a&#x27; k=&quot;b&quot;&gt;&amp;\t\n\r"
+    c.free(lo)
+
+    let ctrl = c.malloc(32u32)
+    let _ = c.memcpy(ctrl, put(mut c, "abcdefgh"), 8u32)
+    c.set_u8(ctrl + 8u32, 1u8)   // \x1 (NOT \x01!)
+    c.set_u8(ctrl + 9u32, 11u8)  // \xb
+    c.set_u8(ctrl + 10u32, 15u8) // \xf
+    c.set_u8(ctrl + 11u32, 16u8) // \x10
+    c.set_u8(ctrl + 12u32, 31u8) // \x1f
+    c.set_u8(ctrl + 13u32, 127u8) // \x7f
+    c.set_u8(ctrl + 14u32, 0u8)
+    let co = c.xml_escape(ctrl) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, co) == "abcdefgh\\x1\\xb\\xf\\x10\\x1f\\x7f"
+    c.free(co)
+} }
+
+// ---------------------------------------------------------------------------
+// 3. ws_label_strcpy (all 256 bytes, flags 0 & 1, UTF-8, C1, truncation)
+// ---------------------------------------------------------------------------
+
+test "w1c: ws_label_strcpy all 256 bytes, UTF-8, and truncation" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    let dst = c.malloc(128u32)
+    let src = c.malloc(32u32)
+
+    // Test every ASCII byte 1..=127 under flags=0 and flags=1
+    c.set_u8(src + 1u32, 0u8)
+    for b in 1u32..128u32 {
+        c.set_u8(src, b.to_u8())
+        let n0 = c.ws_label_strcpy(dst, 128u32, 0u32, src, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+        let s0 = get(c, dst)
+        assert n0 == c.strlen(dst)
+        if b >= 32u32 && b <= 126u32 {
+            assert n0 == 1u32 && c.u8(dst) == b.to_u8()
+        } else if b == 7u32 { assert s0 == "\\a" }
+        else if b == 8u32 { assert s0 == "\\b" }
+        else if b == 9u32 { assert s0 == "\\t" }
+        else if b == 10u32 { assert s0 == "\\n" }
+        else if b == 11u32 { assert s0 == "\\v" }
+        else if b == 12u32 { assert s0 == "\\f" }
+        else if b == 13u32 { assert s0 == "\\r" }
+        else {
+            assert n0 == 4u32 && c.u8(dst) == 92u8 && c.u8(dst + 1u32) == 120u8
+            let hi = "0123456789ABCDEF"[(b >> 4u32).to_u64()..(b >> 4u32).to_u64() + 1u64]
+            let lo = "0123456789ABCDEF"[(b & 15u32).to_u64()..(b & 15u32).to_u64() + 1u64]
+            assert s0 == "\\x$hi$lo"
+        }
+
+        // flags = 1 (FORMAT_LABEL_REPLACE_SPACE): \t,\n,\f,\r -> ' ', but \v stays \v!
+        let n1 = c.ws_label_strcpy(dst, 128u32, 0u32, src, 1i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+        let s1 = get(c, dst)
+        if b == 9u32 || b == 10u32 || b == 12u32 || b == 13u32 || b == 32u32 {
+            assert n1 == 1u32 && s1 == " "
+        } else {
+            assert n1 == n0 && s1 == s0
+        }
+    }
+
+    // Invalid lead bytes 0x80..0xC1 and 0xF5..0xFF stop immediately at pos
+    for b in 128u32..256u32 {
+        if (b >= 194u32 && b <= 244u32) { continue }
+        c.set_u8(src, b.to_u8())
+        c.set_u8(src + 1u32, 65u8)
+        c.set_u8(src + 2u32, 0u8)
+        let n = c.ws_label_strcpy(dst, 128u32, 0u32, src, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+        assert n == 0u32 && get(c, dst) == ""
+    }
+
+    // UTF-8 C1 controls (0xC2 0x80..0x9F) -> \u00HH uppercase; U+00A0 (0xC2 0xA0) passed through
+    c.set_u8(src, 0xc2u8); c.set_u8(src + 1u32, 0x80u8); c.set_u8(src + 2u32, 0xc2u8); c.set_u8(src + 3u32, 0x9fu8)
+    c.set_u8(src + 4u32, 0xc2u8); c.set_u8(src + 5u32, 0xa0u8); c.set_u8(src + 6u32, 0u8)
+    let nc1 = c.ws_label_strcpy(dst, 128u32, 0u32, src, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert nc1 == 14u32
+    assert c.memcmp(dst, put(mut c, "\\u0080\\u009F"), 12u32) == 0i32
+    assert c.u8(dst + 12u32) == 0xc2u8 && c.u8(dst + 13u32) == 0xa0u8 && c.u8(dst + 14u32) == 0u8
+
+    // 3-byte & 4-byte UTF-8 + SWAR printable prefix (>16 bytes) + truncation
+    let u = put(mut c, "0123456789abcdef\u{20ac}ok")
+    let nu = c.ws_label_strcpy(dst, 128u32, 0u32, u, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert nu == 21u32 && get(c, dst) == "0123456789abcdef\u{20ac}ok"
+
+    // Truncate right before 3-byte UTF-8 (buf_size = 19 => free_len = 18 => only 2 bytes left after 16 ASCII -> must NOT write partial UTF-8!)
+    let nt = c.ws_label_strcpy(dst, 19u32, 0u32, u, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert nt == 21u32 && get(c, dst) == "0123456789abcdef"
+
+    // Truncate inside printable run (buf_size = 11 => 10 chars + NUL)
+    let nt2 = c.ws_label_strcpy(dst, 11u32, 0u32, u, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert nt2 == 21u32 && get(c, dst) == "0123456789"
+
+    // pos >= buf_size returns pos immediately
+    let nt3 = c.ws_label_strcpy(dst, 10u32, 10u32, u, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert nt3 == 10u32
+} }
+
+// ---------------------------------------------------------------------------
+// 4. wsutil_to_str: hex, decimal, ip_addr_to_str_buf / ip_num_to_str_buf
+// ---------------------------------------------------------------------------
+
+test "w1c: bytes_to_hexstr, uint_to_str_back, and ip_addr_to_str_buf" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    let src = c.malloc(256u32)
+    let out = c.malloc(1024u32)
+    for i in 0u32..256u32 { c.set_u8(src + i, i.to_u8()) }
+
+    // bytes_to_hexstr on all 256 byte values + lengths 0..17
+    let end = c.bytes_to_hexstr(out, src, 256u32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert end == out + 512u32
+    for i in 0u32..256u32 {
+        let want = hex_digits(i.to_u64(), 2u32)
+        let wb = std.bytes.of_str(want)
+        assert c.u8(out + i * 2u32) == wb[0] && c.u8(out + i * 2u32 + 1u32) == wb[1]
+    }
+    for n in 0u32..18u32 {
+        let e = c.bytes_to_hexstr(out, src + 3u32, n) catch { rt.Thrown {} => { assert false; 0u32 } }
+        assert e == out + n * 2u32
+    }
+
+    // bytes_to_hexstr_punct
+    let ep = c.bytes_to_hexstr_punct(out, src + 0x0au32, 4u32, 58i8) catch { rt.Thrown {} => { assert false; 0u32 } }
+    c.set_u8(ep, 0u8)
+    assert get(c, out) == "0a:0b:0c:0d"
+
+    // word/dword/qword hex helpers
+    let w1 = c.word_to_hex(out, 0x1a2bu16) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(w1, 0u8)
+    assert get(c, out) == "1a2b"
+    let w2 = c.word_to_hex_punct(out, 0x1a2bu16, 45i8) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(w2, 0u8)
+    assert get(c, out) == "1a-2b"
+    let w3 = c.word_to_hex_npad(out, 0x0000u16) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(w3, 0u8)
+    assert get(c, out) == "0"
+    let w4 = c.word_to_hex_npad(out, 0x00a5u16) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(w4, 0u8)
+    assert get(c, out) == "a5"
+    let d1 = c.dword_to_hex(out, 0xdeadbeefu32) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(d1, 0u8)
+    assert get(c, out) == "deadbeef"
+    let q1 = c.qword_to_hex(out, 0x0123456789abcdefu64) catch { rt.Thrown {} => { assert false; 0u32 } }; c.set_u8(q1, 0u8)
+    assert get(c, out) == "0123456789abcdef"
+
+    // hex_to_str_back_len / hex64_to_str_back_len
+    let tail = out + 64u32
+    c.set_u8(tail, 0u8)
+    let h0 = c.hex_to_str_back_len(tail, 0u32, 0i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, h0) == "0x0"
+    let h1 = c.hex_to_str_back_len(tail, 0u32, 4i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, h1) == "0x0000"
+    let h2 = c.hex_to_str_back_len(tail, 0x10u32, 1i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, h2) == "0x10"
+    let h3 = c.hex_to_str_back_len(tail, 0x105u32, 4i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, h3) == "0x0105"
+    let h4 = c.hex64_to_str_back_len(tail, 0x123456789abcdef0u64, 16i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, h4) == "0x123456789abcdef0"
+
+    // uint_to_str_back, uint_to_str_back_len, uint64_to_str_back, int*_to_str_back
+    let ucases: [(u32, str); 8] = [
+        (0u32, "0"), (1u32, "1"), (9u32, "9"), (10u32, "10"),
+        (99u32, "99"), (100u32, "100"), (9999u32, "9999"), (4294967295u32, "4294967295")
+    ]
+    for (v, want) in ucases {
+        let p = c.uint_to_str_back(tail, v) catch { rt.Thrown {} => { assert false; 0u32 } }
+        assert get(c, p) == want
+        c.uint32_to_str_buf(v, out, 32u32) catch { rt.Thrown {} => { assert false } }
+        assert get(c, out) == want
+    }
+    let pl = c.uint_to_str_back_len(tail, 42u32, 5i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, pl) == "00042"
+    let u64p = c.uint64_to_str_back(tail, 18446744073709551615u64) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, u64p) == "18446744073709551615"
+    c.uint64_to_str_buf(18446744073709551615u64, out, 21u32) catch { rt.Thrown {} => { assert false } }
+    assert get(c, out) == "18446744073709551615"
+    let i32m = c.int_to_str_back(tail, -2147483648i32) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, i32m) == "-2147483648"
+    let i64m = c.int64_to_str_back(tail, -9223372036854775807i64 - 1i64) catch { rt.Thrown {} => { assert false; 0u32 } }
+    assert get(c, i64m) == "-9223372036854775808"
+
+    // ip_addr_to_str_buf & ip_num_to_str_buf
+    let ip = c.malloc(8u32)
+    let ip_cases: [(u8, u8, u8, u8, str); 6] = [
+        (0u8, 0u8, 0u8, 0u8, "0.0.0.0"),
+        (1u8, 2u8, 3u8, 4u8, "1.2.3.4"),
+        (10u8, 0u8, 100u8, 255u8, "10.0.100.255"),
+        (127u8, 0u8, 0u8, 1u8, "127.0.0.1"),
+        (192u8, 168u8, 1u8, 42u8, "192.168.1.42"),
+        (255u8, 255u8, 255u8, 255u8, "255.255.255.255")
+    ]
+    for (a0, a1, a2, a3, want) in ip_cases {
+        c.set_u8(ip, a0); c.set_u8(ip + 1u32, a1); c.set_u8(ip + 2u32, a2); c.set_u8(ip + 3u32, a3)
+        // Guard byte at out + 16 must NEVER be overwritten!
+        c.set_u8(out + 16u32, 0xaau8)
+        c.ip_addr_to_str_buf(ip, out, 16i32) catch { rt.Thrown {} => { assert false } }
+        assert get(c, out) == want && c.u8(out + 16u32) == 0xaau8
+        let num = (a0.to_u32() << 24u32) | (a1.to_u32() << 16u32) | (a2.to_u32() << 8u32) | a3.to_u32()
+        c.ip_num_to_str_buf(num, out, 16i32) catch { rt.Thrown {} => { assert false } }
+        assert get(c, out) == want && c.u8(out + 16u32) == 0xaau8
+    }
+} }
+
+// ---------------------------------------------------------------------------
+// 5. json_dumper end-to-end via open_memstream (escaping, pretty, dot->under, wrap)
+// ---------------------------------------------------------------------------
+
+test "w1c: json_dumper escaping, pretty-print, dot-to-underscore, and buffer flush" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    let ptr_out = c.malloc(8u32)
+    let sz_out = c.malloc(8u32)
+    let f = c.open_memstream(ptr_out, sz_out)
+    assert f != 0u32
+    let dumper = c.malloc(9400u32)
+    let _ = c.memset(dumper, 0i32, 9400u32)
+    c.set_u32(dumper, f)
+    c.set_i32(dumper + 8u32, 2i32) // JSON_DUMPER_DOT_TO_UNDERSCORE
+
+    // Build an object with dotted keys, control chars, </script> across word boundary, ints, array
+    c.json_dumper_begin_object(dumper) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name(dumper, put(mut c, "tcp.src.port")) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_uint(dumper, 443u64) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name_noesc(dumper, put(mut c, "neg"), 3u32) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_int(dumper, -9876543210i64) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name_noesc(dumper, put(mut c, "xss"), 3u32) catch { rt.Thrown {} => { assert false } }
+    // '<' at byte 7, '/' at byte 8 to test SWAR word-boundary lookbehind!
+    c.json_dumper_value_string(dumper, put(mut c, "0123456</script>a/b\"\\\u{08}\t\n\u{0c}\r\u{01}\u{1f}")) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name_noesc(dumper, put(mut c, "nil"), 3u32) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_string(dumper, 0u32) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name_noesc(dumper, put(mut c, "arr"), 3u32) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_begin_array(dumper) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_string_noesc(dumper, put(mut c, "ok"), 2u32) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_anyf(dumper, put(mut c, "%X"), c.va([0xabu64])) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_end_array(dumper) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_end_object(dumper) catch { rt.Thrown {} => { assert false } }
+    let ok = c.json_dumper_finish(dumper) catch { rt.Thrown {} => { assert false; false } }
+    assert ok
+    assert c.fclose(f) == 0i32
+    let out_p = c.u32(ptr_out)
+    let want = "{\"tcp_src_port\":443,\"neg\":-9876543210,\"xss\":\"0123456<\\/script>a/b\\\"\\\\\\b\\t\\n\\f\\r\\u0001\\u001f\",\"nil\":null,\"arr\":[\"ok\",AB]}\n"
+    assert get(c, out_p) == want
+    c.free(out_p)
+
+    // Test >8192-byte buffer wrap flush
+    let f2 = c.open_memstream(ptr_out, sz_out)
+    let _ = c.memset(dumper, 0i32, 9400u32)
+    c.set_u32(dumper, f2)
+    let big = c.malloc(9001u32)
+    let _ = c.memset(big, 65i32, 9000u32)
+    c.set_u8(big + 9000u32, 0u8)
+    c.json_dumper_value_string(dumper, big) catch { rt.Thrown {} => { assert false } }
+    assert c.json_dumper_finish(dumper) catch { rt.Thrown {} => { assert false; false } }
+    assert c.fclose(f2) == 0i32
+    assert c.u32(sz_out) == 9003u32 // '"' + 9000*'A' + '"' + '\n'
+    c.free(c.u32(ptr_out))
+
+    // Test pretty-print mode (flags = 1) + error state with NO_DEBUG (flags = 131072)
+    let f3 = c.open_memstream(ptr_out, sz_out)
+    let _ = c.memset(dumper, 0i32, 9400u32)
+    c.set_u32(dumper, f3)
+    c.set_i32(dumper + 8u32, 1i32) // JSON_DUMPER_FLAGS_PRETTY_PRINT
+    c.json_dumper_begin_object(dumper) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name(dumper, put(mut c, "k")) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_value_int(dumper, 7i64) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_end_object(dumper) catch { rt.Thrown {} => { assert false } }
+    assert c.json_dumper_finish(dumper) catch { rt.Thrown {} => { assert false; false } }
+    assert c.fclose(f3) == 0i32
+    assert get(c, c.u32(ptr_out)) == "{\n  \"k\": 7\n}\n"
+    c.free(c.u32(ptr_out))
+
+    // Error state: setting name twice sets JSON_DUMPER_FLAGS_ERROR (65536) and finish returns false
+    let _ = c.memset(dumper, 0i32, 9400u32)
+    c.set_i32(dumper + 8u32, 131072i32) // JSON_DUMPER_FLAGS_NO_DEBUG
+    c.json_dumper_begin_object(dumper) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name(dumper, put(mut c, "a")) catch { rt.Thrown {} => { assert false } }
+    c.json_dumper_set_member_name(dumper, put(mut c, "b")) catch { rt.Thrown {} => { assert false } }
+    assert (c.i32(dumper + 8u32) & 65536i32) != 0i32
+    assert !(c.json_dumper_finish(dumper) catch { rt.Thrown {} => { assert false; true } })
+} }
+
+// ---------------------------------------------------------------------------
+// 6. module_check_valid_name (all 256 bytes at multiple positions, both modes)
+// ---------------------------------------------------------------------------
+
+test "w1c: module_check_valid_name exhaustive 256-byte differential" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    let buf = c.malloc(64u32)
+
+    // Edge cases
+    let edges: [str; 12] = [
+        "", "-", ".", "..", "-abc", ".abc", "abc.", "a..b", "a.!", "!",
+        "tcp.port_1-2", "abcdefghijklmno.pqrstuvwxyz_09-A"
+    ]
+    for s in edges {
+        let sb = std.bytes.of_str(s)
+        let p = put(mut c, s)
+        for lower in [true, false] {
+            let got = c.module_check_valid_name(p, lower) catch { rt.Thrown {} => { assert false; 0u8 } }
+            let want = ref_module_check_valid_name(sb, lower)
+            assert got == want
+        }
+    }
+
+    // All 256 bytes at index 0, index 1 (after 'a'), index 2 (after "a."), and index 10 (after 10 lowercase letters)
+    for b in 0u32..256u32 {
+        for lower in [true, false] {
+            // pos 0: [b, 0]
+            c.set_u8(buf, b.to_u8()); c.set_u8(buf + 1u32, 0u8)
+            assert (c.module_check_valid_name(buf, lower) catch { rt.Thrown {} => 255u8 }) == ref_module_check_valid_name([b.to_u8()], lower)
+            // pos 1: ['a', b, 0]
+            c.set_u8(buf, 97u8); c.set_u8(buf + 1u32, b.to_u8()); c.set_u8(buf + 2u32, 0u8)
+            assert (c.module_check_valid_name(buf, lower) catch { rt.Thrown {} => 255u8 }) == ref_module_check_valid_name([97u8, b.to_u8()], lower)
+            // pos 2 after dot: ['a', '.', b, 0]
+            c.set_u8(buf, 97u8); c.set_u8(buf + 1u32, 46u8); c.set_u8(buf + 2u32, b.to_u8()); c.set_u8(buf + 3u32, 0u8)
+            assert (c.module_check_valid_name(buf, lower) catch { rt.Thrown {} => 255u8 }) == ref_module_check_valid_name([97u8, 46u8, b.to_u8()], lower)
+            // pos 10 after 10 lowercase letters (exercises 8-byte SWAR skip!): "abcdefghij" + [b, 'z', 0]
+            let v: Vec<u8> = [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, b.to_u8(), 122u8]
+            for k in 0u64..v.len() { c.set_u8(buf + k.to_u32(), v[k]) }
+            c.set_u8(buf + 12u32, 0u8)
+            assert (c.module_check_valid_name(buf, lower) catch { rt.Thrown {} => 255u8 }) == ref_module_check_valid_name(v, lower)
+        }
+    }
+} }
+
+// ---------------------------------------------------------------------------
+// 7. tvbuff: all 14 getters (unaligned BE/LE/signed) + bounds exceptions 1/2/3/4
+// ---------------------------------------------------------------------------
+
+test "w1c: tvb_get_* unaligned BE/LE and exact bounds exceptions 1/2/3/4" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    let data = c.malloc(32u32)
+    // Fill pattern: 0x00, 0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, ...
+    let bytes: [u8; 16] = [
+        0x00u8, 0x81u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8,
+        0xefu8, 0xfeu8, 0xdcu8, 0xbau8, 0x98u8, 0x76u8, 0x54u8, 0x32u8
+    ]
+    for i in 0u64..16u64 { c.set_u8(data + i.to_u32(), bytes[i]) }
+    let tvb = make_tvb(mut c, data, 16u32, 16u32, 16u32, 0u32, true)
+
+    // Unaligned offset 1 tests for all 14 getters
+    assert (c.tvb_get_uint8(tvb, 1u32) catch { rt.Thrown {} => 0u8 }) == 0x81u8
+    assert (c.tvb_get_int8(tvb, 1u32) catch { rt.Thrown {} => 0i8 }) == -127i8
+    assert (c.tvb_get_ntohs(tvb, 1u32) catch { rt.Thrown {} => 0u16 }) == 0x8123u16
+    assert (c.tvb_get_ntohis(tvb, 1u32) catch { rt.Thrown {} => 0i16 }) == (0x8123u16).to_i16()
+    assert (c.tvb_get_ntoh24(tvb, 1u32) catch { rt.Thrown {} => 0u32 }) == 0x812345u32
+    assert (c.tvb_get_ntohl(tvb, 1u32) catch { rt.Thrown {} => 0u32 }) == 0x81234567u32
+    assert (c.tvb_get_ntohil(tvb, 1u32) catch { rt.Thrown {} => 0i32 }) == (0x81234567u32).to_i32()
+    assert (c.tvb_get_ntoh64(tvb, 1u32) catch { rt.Thrown {} => 0u64 }) == 0x8123456789abcdefu64
+    assert (c.tvb_get_letohs(tvb, 1u32) catch { rt.Thrown {} => 0u16 }) == 0x2381u16
+    assert (c.tvb_get_letohis(tvb, 1u32) catch { rt.Thrown {} => 0i16 }) == (0x2381u16).to_i16()
+    assert (c.tvb_get_letoh24(tvb, 1u32) catch { rt.Thrown {} => 0u32 }) == 0x452381u32
+    assert (c.tvb_get_letohl(tvb, 1u32) catch { rt.Thrown {} => 0u32 }) == 0x67452381u32
+    assert (c.tvb_get_letohil(tvb, 1u32) catch { rt.Thrown {} => 0i32 }) == (0x67452381u32).to_i32()
+    assert (c.tvb_get_letoh64(tvb, 1u32) catch { rt.Thrown {} => 0u64 }) == 0xefcdab8967452381u64
+
+    // tvb_ensure_bytes_exist & tvb_ensure_captured_length_remaining success paths
+    c.tvb_ensure_bytes_exist(tvb, 12u32, 4i32) catch { rt.Thrown {} => { assert false } }
+    c.tvb_ensure_bytes_exist(tvb, 16u32, 0i32) catch { rt.Thrown {} => { assert false } }
+    assert (c.tvb_ensure_captured_length_remaining(tvb, 10u32) catch { rt.Thrown {} => 0u32 }) == 6u32
+
+    // Exception precedence tests: length=10, contained=12, reported=14, flags=0
+    let t_exc = make_tvb(mut c, data, 10u32, 14u32, 12u32, 0u32, true)
+    // end=12 <= contained(12) => BoundsError (1)
+    let got1 = 0u32
+    let _ = c.tvb_get_ntohl(t_exc, 8u32) catch { rt.Thrown {} => { got1 = c.exc_code; 0u32 } }
+    assert got1 == 1u32
+    // end=14 <= reported(14) && > contained(12), flags=0 => ContainedBoundsError (2)
+    let got2 = 0u32
+    let _ = c.tvb_get_ntohl(t_exc, 10u32) catch { rt.Thrown {} => { got2 = c.exc_code; 0u32 } }
+    assert got2 == 2u32
+    // end=15 > reported(14) => ReportedBoundsError (3)
+    let got3 = 0u32
+    let _ = c.tvb_get_ntohl(t_exc, 11u32) catch { rt.Thrown {} => { got3 = c.exc_code; 0u32 } }
+    assert got3 == 3u32
+    // Same end=14 with TVBUFF_FRAGMENT (1) => FragmentBoundsError (4)
+    let t_frag = make_tvb(mut c, data, 10u32, 14u32, 12u32, 1u32, true)
+    let got4 = 0u32
+    let _ = c.tvb_get_ntohl(t_frag, 10u32) catch { rt.Thrown {} => { got4 = c.exc_code; 0u32 } }
+    assert got4 == 4u32
+    // u32 overflow (0xfffffffe + 4) => BoundsError (1)
+    let got_ovf = 0u32
+    let _ = c.tvb_get_ntohl(t_exc, 0xfffffffeu32) catch { rt.Thrown {} => { got_ovf = c.exc_code; 0u32 } }
+    assert got_ovf == 1u32
+
+    // tvb_ensure_bytes_exist negative length => ReportedBoundsError (3)
+    let got_neg = 0u32
+    c.tvb_ensure_bytes_exist(t_exc, 0u32, -1i32) catch { rt.Thrown {} => { got_neg = c.exc_code } }
+    assert got_neg == 3u32
+    // tvb_ensure_bytes_exist validates offset FIRST: offset=11 (<= contained 12 => BoundsError 1), even though end=15 (> reported 14)
+    let got_off_first = 0u32
+    c.tvb_ensure_bytes_exist(t_exc, 11u32, 4i32) catch { rt.Thrown {} => { got_off_first = c.exc_code } }
+    assert got_off_first == 1u32
+
+    // tvb_ensure_captured_length_remaining when offset == length (rem == 0): strict `<` checks!
+    // offset=10 < contained(12) => BoundsError (1)
+    let rem1 = 0u32
+    let _ = c.tvb_ensure_captured_length_remaining(t_exc, 10u32) catch { rt.Thrown {} => { rem1 = c.exc_code; 0u32 } }
+    assert rem1 == 1u32
+    // contained=10, reported=14, flags=0: offset=10 == contained, < reported => ContainedBoundsError (2)
+    let t_rem2 = make_tvb(mut c, data, 10u32, 14u32, 10u32, 0u32, true)
+    let rem2 = 0u32
+    let _ = c.tvb_ensure_captured_length_remaining(t_rem2, 10u32) catch { rt.Thrown {} => { rem2 = c.exc_code; 0u32 } }
+    assert rem2 == 2u32
+    // contained=10, reported=10, flags=0: offset=10 == reported => ReportedBoundsError (3)
+    let t_rem3 = make_tvb(mut c, data, 10u32, 10u32, 10u32, 0u32, true)
+    let rem3 = 0u32
+    let _ = c.tvb_ensure_captured_length_remaining(t_rem3, 10u32) catch { rt.Thrown {} => { rem3 = c.exc_code; 0u32 } }
+    assert rem3 == 3u32
+    // contained=10, reported=14, flags=1: offset=10 => FragmentBoundsError (4)
+    let t_rem4 = make_tvb(mut c, data, 10u32, 14u32, 10u32, 1u32, true)
+    let rem4 = 0u32
+    let _ = c.tvb_ensure_captured_length_remaining(t_rem4, 10u32) catch { rt.Thrown {} => { rem4 = c.exc_code; 0u32 } }
+    assert rem4 == 4u32
+} }
+
+// ---------------------------------------------------------------------------
+// 8. try_val_to_str_ext / try_val64_to_str_ext (indexed, bsearch, linear, fallback)
+// ---------------------------------------------------------------------------
+
+test "w1c: try_val_to_str_ext and val64 indexed/bsearch/linear/fallback" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    w1c_log_clear(mut c)
+    let s0 = put(mut c, "zero"); let s1 = put(mut c, "ten"); let s2 = put(mut c, "twenty"); let s3 = put(mut c, "thirty")
+    let idx = c.malloc(4u32)
+
+    // 32-bit binary search table: [(0, s0), (10, s1), (20, s2), (30, s3)]
+    let arr = c.malloc(40u32)
+    c.set_u32(arr + 0u32, 0u32);  c.set_u32(arr + 4u32, s0)
+    c.set_u32(arr + 8u32, 10u32); c.set_u32(arr + 12u32, s1)
+    c.set_u32(arr + 16u32, 20u32); c.set_u32(arr + 20u32, s2)
+    c.set_u32(arr + 24u32, 30u32); c.set_u32(arr + 28u32, s3)
+    let vse = c.malloc(24u32)
+    c.set_u32(vse + 0u32, ws.at.wsutil_value_string_fn + 1u32) // VS_BIN_SEARCH
+    c.set_u32(vse + 4u32, 0u32)
+    c.set_u32(vse + 8u32, 4u32)
+    c.set_u32(vse + 12u32, arr)
+    assert (c.try_val_to_str_ext(0u32, vse) catch { rt.Thrown {} => 0u32 }) == s0
+    assert (c.try_val_to_str_idx_ext(20u32, vse, idx) catch { rt.Thrown {} => 0u32 }) == s2 && c.i32(idx) == 2i32
+    assert (c.try_val_to_str_idx_ext(30u32, vse, idx) catch { rt.Thrown {} => 0u32 }) == s3 && c.i32(idx) == 3i32
+    assert (c.try_val_to_str_idx_ext(15u32, vse, idx) catch { rt.Thrown {} => 1u32 }) == 0u32 && c.i32(idx) == -1i32
+    assert (c.try_val_to_str_idx_ext(99u32, vse, idx) catch { rt.Thrown {} => 1u32 }) == 0u32 && c.i32(idx) == -1i32
+    assert w1c_log_count(c) == 0u32 // ZERO c.call!
+
+    // 32-bit direct indexed table with negative wrap-around base (-2 = 0xfffffffe)
+    c.set_u32(arr + 0u32, 0xfffffffeu32); c.set_u32(arr + 8u32, 0xffffffffu32); c.set_u32(arr + 16u32, 0u32); c.set_u32(arr + 24u32, 1u32)
+    c.set_u32(vse + 0u32, ws.at.wsutil_value_string_fn + 2u32) // VS_INDEX
+    c.set_u32(vse + 4u32, 0xfffffffeu32)
+    assert (c.try_val_to_str_idx_ext(0xfffffffeu32, vse, idx) catch { rt.Thrown {} => 0u32 }) == s0 && c.i32(idx) == 0i32
+    assert (c.try_val_to_str_idx_ext(0u32, vse, idx) catch { rt.Thrown {} => 0u32 }) == s2 && c.i32(idx) == 2i32
+    assert (c.try_val_to_str_idx_ext(2u32, vse, idx) catch { rt.Thrown {} => 1u32 }) == 0u32 && c.i32(idx) == -1i32
+    assert w1c_log_count(c) == 0u32
+
+    // 32-bit linear search + NULL vse + unknown matcher fallback
+    c.set_u32(vse + 0u32, ws.at.wsutil_value_string_fn + 0u32) // VS_LINEAR
+    assert (c.try_val_to_str_ext(1u32, vse) catch { rt.Thrown {} => 0u32 }) == s3
+    assert (c.try_val_to_str_idx_ext(1u32, 0u32, idx) catch { rt.Thrown {} => 1u32 }) == 0u32 && c.i32(idx) == -1i32
+    c.set_u32(vse + 0u32, W1C_CUSTOM_VSE)
+    assert (c.try_val_to_str_ext(0u32, vse) catch { rt.Thrown {} => 0u32 }) == s0
+    assert w1c_log_count(c) == 1u32
+    w1c_log_clear(mut c)
+
+    // 64-bit bsearch + indexed
+    let arr64 = c.malloc(80u32)
+    c.set_u64(arr64 + 0u32, 10000000000u64); c.set_u32(arr64 + 8u32, s0)
+    c.set_u64(arr64 + 16u32, 20000000000u64); c.set_u32(arr64 + 24u32, s1)
+    c.set_u64(arr64 + 32u32, 30000000000u64); c.set_u32(arr64 + 40u32, s2)
+    let vse64 = c.malloc(32u32)
+    c.set_u32(vse64 + 0u32, ws.at.wsutil_value_string_fn + 4u32) // VS64_BIN_SEARCH
+    c.set_u64(vse64 + 8u32, 10000000000u64)
+    c.set_u32(vse64 + 16u32, 3u32)
+    c.set_u32(vse64 + 20u32, arr64)
+    assert (c.try_val64_to_str_idx_ext(20000000000u64, vse64, idx) catch { rt.Thrown {} => 0u32 }) == s1 && c.i32(idx) == 1i32
+    assert (c.try_val64_to_str_ext(25000000000u64, vse64) catch { rt.Thrown {} => 1u32 }) == 0u32
+    assert w1c_log_count(c) == 0u32
+} }
+
+// ---------------------------------------------------------------------------
+// 9. proto_tree_reset post-order walk + proto_tree_add_item + fvalue integer fast paths
+// ---------------------------------------------------------------------------
+
+test "w1c: fvalue scalar int fast paths and proto_tree_reset post-order" { provide { std.sys.Host, rt.NoOs, W1cCalls } {
+    let c = new_machine()
+    w1c_log_clear(mut c)
+
+    // Construct fake ftype_t descriptors for uint32, sint32, uint64, sint64, bool, custom
+    let ft_u32 = c.malloc(128u32); let _ = c.memset(ft_u32, 0i32, 128u32)
+    c.set_u32(ft_u32 + 8u32, ws.at.epan_ftypes_ftype_integer_fn + 0u32)   // int_fvalue_new
+    c.set_u32(ft_u32 + 48u32, ws.at.epan_ftypes_ftype_integer_fn + 5u32)  // uint64_val_to_u64
+    c.set_u32(ft_u32 + 52u32, ws.at.epan_ftypes_ftype_integer_fn + 6u32)  // uint64_val_to_s64
+    c.set_u32(ft_u32 + 60u32, ws.at.epan_ftypes_ftype_integer_fn + 8u32)  // set_uinteger
+    c.set_u32(ft_u32 + 64u32, ws.at.epan_ftypes_ftype_integer_fn + 9u32)  // get_uinteger
+    c.set_u32(ft_u32 + 68u32, ws.at.epan_ftypes_ftype_integer_fn + 10u32) // uint64_cmp_order
+
+    let ft_s64 = c.malloc(128u32); let _ = c.memset(ft_s64, 0i32, 128u32)
+    c.set_u32(ft_s64 + 8u32, ws.at.epan_ftypes_ftype_integer_fn + 28u32)  // int64_fvalue_new
+    c.set_u32(ft_s64 + 48u32, ws.at.epan_ftypes_ftype_integer_fn + 43u32) // sint64_val_to_u64
+    c.set_u32(ft_s64 + 52u32, ws.at.epan_ftypes_ftype_integer_fn + 44u32) // sint64_val_to_s64
+    c.set_u32(ft_s64 + 60u32, ws.at.epan_ftypes_ftype_integer_fn + 67u32) // set_sinteger64
+    c.set_u32(ft_s64 + 64u32, ws.at.epan_ftypes_ftype_integer_fn + 68u32) // get_sinteger64
+    c.set_u32(ft_s64 + 68u32, ws.at.epan_ftypes_ftype_integer_fn + 48u32) // sint64_cmp_order
+
+    let ft_u64 = c.malloc(128u32); let _ = c.memset(ft_u64, 0i32, 128u32)
+    c.set_u32(ft_u64 + 8u32, ws.at.epan_ftypes_ftype_integer_fn + 28u32)
+    c.set_u32(ft_u64 + 48u32, ws.at.epan_ftypes_ftype_integer_fn + 5u32)
+    c.set_u32(ft_u64 + 52u32, ws.at.epan_ftypes_ftype_integer_fn + 6u32)
+    c.set_u32(ft_u64 + 60u32, ws.at.epan_ftypes_ftype_integer_fn + 31u32) // set_uinteger64
+    c.set_u32(ft_u64 + 64u32, ws.at.epan_ftypes_ftype_integer_fn + 32u32) // get_uinteger64
+    c.set_u32(ft_u64 + 68u32, ws.at.epan_ftypes_ftype_integer_fn + 10u32)
+
+    let ft_bool = c.malloc(128u32); let _ = c.memset(ft_bool, 0i32, 128u32)
+    c.set_u32(ft_bool + 48u32, ws.at.epan_ftypes_ftype_integer_fn + 5u32)
+    c.set_u32(ft_bool + 60u32, ws.at.epan_ftypes_ftype_integer_fn + 31u32)
+    c.set_u32(ft_bool + 68u32, ws.at.epan_ftypes_ftype_integer_fn + 79u32) // boolean_cmp_order
+
+    let ft_custom = c.malloc(128u32); let _ = c.memset(ft_custom, 0i32, 128u32)
+    c.set_u32(ft_custom + 8u32, W1C_CUSTOM_INIT)
+    c.set_u32(ft_custom + 16u32, W1C_CUSTOM_CLEANUP)
+    c.set_u32(ft_custom + 68u32, W1C_CUSTOM_CMP)
+
+    // Register in type_list (ws.at.epan_ftypes_ftypes_rw)
+    let tl = ws.at.epan_ftypes_ftypes_rw
+    c.set_u32(tl + 7u32 * 4u32, ft_u32)
+    c.set_u32(tl + 11u32 * 4u32, ft_u64)
+    c.set_u32(tl + 19u32 * 4u32, ft_s64)
+    c.set_u32(tl + 2u32 * 4u32, ft_bool)
+    c.set_u32(tl + 40u32 * 4u32, ft_custom)
+
+    let fv_a = c.malloc(32u32); let _ = c.memset(fv_a, 0xffi32, 32u32)
+    let fv_b = c.malloc(32u32); let _ = c.memset(fv_b, 0xffi32, 32u32)
+    let fv_c = c.malloc(32u32); let _ = c.memset(fv_c, 0xffi32, 32u32)
+    let fv_bool = c.malloc(32u32)
+
+    // fvalue_init + set/get + comparisons (ALL with ZERO c.call!)
+    c.fvalue_init(fv_a, 7u32) catch { rt.Thrown {} => { assert false } }
+    assert c.u64(fv_a + 8u32) == 0u64 && c.u64(fv_a + 16u32) == 0u64 && c.u64(fv_a + 24u32) == 0u64
+    c.fvalue_set_uinteger(fv_a, 80u32) catch { rt.Thrown {} => { assert false } }
+    assert (c.fvalue_get_uinteger(fv_a) catch { rt.Thrown {} => 0u32 }) == 80u32
+
+    c.fvalue_init(fv_b, 19u32) catch { rt.Thrown {} => { assert false } }
+    c.fvalue_set_sinteger64(fv_b, -5i64) catch { rt.Thrown {} => { assert false } }
+    assert (c.fvalue_get_sinteger64(fv_b) catch { rt.Thrown {} => 0i64 }) == -5i64
+
+    c.fvalue_init(fv_c, 11u32) catch { rt.Thrown {} => { assert false } }
+    c.fvalue_set_uinteger64(fv_c, 0xffffffffffffffffu64) catch { rt.Thrown {} => { assert false } }
+    assert (c.fvalue_get_uinteger64(fv_c) catch { rt.Thrown {} => 0u64 }) == 0xffffffffffffffffu64
+
+    // Unsigned 80 vs negative -5 => 80 > -5 (FT_UNDERFLOW -> cmp = +1)
+    assert (c.fvalue_gt(fv_a, fv_b) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert (c.fvalue_lt(fv_a, fv_b) catch { rt.Thrown {} => -1i32 }) == 0i32
+    assert (c.fvalue_ne(fv_a, fv_b) catch { rt.Thrown {} => -1i32 }) == 1i32
+    // Signed -5 vs U64_MAX => -5 < U64_MAX (FT_OVERFLOW -> cmp = -1)
+    assert (c.fvalue_lt(fv_b, fv_c) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert (c.fvalue_le(fv_b, fv_c) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert (c.fvalue_ge(fv_b, fv_c) catch { rt.Thrown {} => -1i32 }) == 0i32
+    // Same-value eq/ge/le
+    assert (c.fvalue_eq(fv_a, fv_a) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert (c.fvalue_ge(fv_a, fv_a) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert (c.fvalue_le(fv_a, fv_a) catch { rt.Thrown {} => -1i32 }) == 1i32
+    // Bool true (5 != 0) vs uint 80 (true) => eq!
+    c.fvalue_init(fv_bool, 2u32) catch { rt.Thrown {} => { assert false } }
+    c.fvalue_set_uinteger64(fv_bool, 5u64) catch { rt.Thrown {} => { assert false } }
+    assert (c.fvalue_eq(fv_bool, fv_a) catch { rt.Thrown {} => -1i32 }) == 1i32
+    assert w1c_log_count(c) == 0u32 // ZERO c.call for ALL integer/bool fast paths!
+
+    // Custom ftype falls back cleanly to c.call
+    let fv_cust = c.malloc(32u32)
+    c.fvalue_init(fv_cust, 40u32) catch { rt.Thrown {} => { assert false } }
+    assert c.u64(fv_cust + 8u32) == 0x12345678u64 && w1c_log_count(c) == 1u32
+    assert (c.fvalue_lt(fv_cust, fv_a) catch { rt.Thrown {} => -1i32 }) == 1i32 && w1c_log_count(c) == 2u32
+    w1c_log_clear(mut c)
+
+    // proto_tree_reset post-order test:
+    //   root -> [child1 (custom fv1) -> [grandchild1 (custom fv2), fake_leaf], child2 (int fv_a)]
+    // Expected post-order cleanup calls: fv2 FIRST, then fv1 (ZERO calls for fake_leaf or int fv_a!)
+    let root = c.malloc(28u32); let _ = c.memset(root, 0i32, 28u32)
+    let tdata = c.malloc(28u32); let _ = c.memset(tdata, 0i32, 28u32)
+    c.set_u32(tdata + 8u32, 42u32); c.set_u32(tdata + 16u32, 1u32); c.set_u32(tdata + 20u32, 2u32); c.set_u32(tdata + 24u32, 3u32)
+    c.set_u32(root + 24u32, tdata)
+
+    let child1 = c.malloc(28u32); let _ = c.memset(child1, 0i32, 28u32)
+    let grand1 = c.malloc(28u32); let _ = c.memset(grand1, 0i32, 28u32)
+    let fake_leaf = c.malloc(28u32); let _ = c.memset(fake_leaf, 0i32, 28u32)
+    let child2 = c.malloc(28u32); let _ = c.memset(child2, 0i32, 28u32)
+
+    let fi1 = c.malloc(48u32); let _ = c.memset(fi1, 0i32, 48u32)
+    let fi2 = c.malloc(48u32); let _ = c.memset(fi2, 0i32, 48u32)
+    let fi3 = c.malloc(48u32); let _ = c.memset(fi3, 0i32, 48u32)
+    let fv1 = c.malloc(32u32); c.set_u32(fv1, ft_custom)
+    let fv2 = c.malloc(32u32); c.set_u32(fv2, ft_custom)
+    c.set_u32(fi1 + 36u32, fv1)
+    c.set_u32(fi2 + 36u32, fv2)
+    c.set_u32(fi3 + 36u32, fv_a)
+
+    c.set_u32(root, child1); c.set_u32(root + 4u32, child2)
+    c.set_u32(child1, grand1); c.set_u32(child1 + 8u32, child2); c.set_u32(child1 + 20u32, fi1)
+    c.set_u32(grand1 + 8u32, fake_leaf); c.set_u32(grand1 + 20u32, fi2)
+    c.set_u32(child2 + 20u32, fi3)
+
+    c.proto_tree_reset(root) catch { rt.Thrown {} => { assert false } }
+    assert w1c_log_count(c) == 2u32
+    assert c.u32(W1C_LOG + 4u32) == W1C_CUSTOM_CLEANUP && c.u32(W1C_LOG + 8u32) == fv2
+    assert c.u32(W1C_LOG + 12u32) == W1C_CUSTOM_CLEANUP && c.u32(W1C_LOG + 16u32) == fv1
+    assert c.u32(fi1 + 36u32) == 0u32 && c.u32(fi2 + 36u32) == 0u32 && c.u32(fi3 + 36u32) == 0u32
+    assert c.u32(tdata + 8u32) == 0u32 && c.u32(tdata + 16u32) == 0u32 && c.u32(tdata + 20u32) == 0u32 && c.u32(tdata + 24u32) == 0u32
+    assert c.u32(root) == 0u32 && c.u32(root + 4u32) == 0u32 && c.u32(root + 8u32) == 0u32
+
+    // proto_tree_add_item NULL-tree fast path: valid hfindex + in-bounds returns 0; OOB throws exact exception
+    let hfi_arr = c.malloc(16u32)
+    let hfinfo = c.malloc(64u32); let _ = c.memset(hfinfo, 0i32, 64u32)
+    c.set_u32(hfinfo + 8u32, 7u32) // FT_UINT32 (> 1)
+    c.set_u32(hfi_arr + 4u32, hfinfo)
+    c.set_u32(ws.at.epan_proto_rw + 32u32, 2u32)        // gpa_hfinfo.len = 2
+    c.set_u32(ws.at.epan_proto_rw + 40u32, hfi_arr)     // gpa_hfinfo.hfi = hfi_arr
+    let data = c.malloc(16u32)
+    let tvb = make_tvb(mut c, data, 8u32, 8u32, 8u32, 0u32, true)
+    assert (c.proto_tree_add_item(0u32, 1i32, tvb, 0u32, 8i32, 0u32) catch { rt.Thrown {} => 99u32 }) == 0u32
+    let oob_code = 0u32
+    let _ = c.proto_tree_add_item(0u32, 1i32, tvb, 6u32, 4i32, 0u32) catch { rt.Thrown {} => { oob_code = c.exc_code; 0u32 } }
+    assert oob_code == 3u32 // ReportedBoundsError
+} }

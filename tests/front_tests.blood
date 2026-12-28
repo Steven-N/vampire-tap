@@ -1,0 +1,458 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// The main window with everything around it, without a screen and without the library: tests/window.sh has those.
+
+priv fn front_with(path: str) -> Front needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let f = Front.new(true)
+    f.app.w = 1280.0
+    f.app.h = 800.0
+    f.app.desk = true
+    if path.len() > 0u64 { f.look_at(path) }
+    f.settle()
+    f.asks = []
+    f.jobs = []
+    f
+}
+
+priv fn acts(f: Front, verb: str) -> Vec<str> { let out: Vec<str> = []; for a in f.asks { if a is .Do { verb: v, value, .. } && v == verb { out.push(value.clone()) } }; out }
+
+test "messages that come together are one, and the list has the keys afterwards" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.told(.Trouble { win: 0u32, title: "One", text: "a" })
+    assert f.question is .Some(q) && q.title == "One" && q.text == "a"
+    f.told(.Trouble { win: 0u32, title: "Two", text: "b" })
+    assert f.question is .Some(q) && q.title == "Multiple problems found" && q.text == "One\na\n\nTwo\nb"
+    f.hear(.Asked { act: .Give { id: "ok" } })
+    assert f.question is .None && f.unread.len() == 0u64
+    let given = false
+    for j in f.jobs { if j is .Focus { win, id } && win == 0u32 && id == f.app.pane_id(PANE_LIST) { given = true } }
+    assert given
+    f.finish()
+} } }
+
+test "a file that was changed is not lost without a question" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.info.unsaved = true
+    f.run(.Close)
+    assert f.app.open && f.question is .Some(_)
+    f.hear(.Asked { act: .Give { id: "cancel" } })
+    assert f.app.open && f.question is .None
+    f.run(.Close)
+    f.hear(.Asked { act: .Give { id: "discard" } })
+    assert !f.app.open && f.question is .None
+    f.finish()
+} } }
+
+test "opening from a chooser or file set asks when unsaved, and save resumes afterwards" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    // Non-scratch file with unsaved comments: open.file from Open/File Set prompts, Save waits for open.save.
+    let f = front_with("tests/data/odd.pcap")
+    f.app.info.unsaved = true
+    let open_ask: vamptap.desk.Ask = .Do { win: 1u32, verb: "open.file", keys: [], value: "path: tests/data/odd2.pcap\ntype: 0\nfilter: tcp" }
+    f.effect(1u32, .Ask { ask: open_ask.clone() })
+    assert f.question is .Some(q) && q.title.contains("before opening another file") && acts(f, "open.file").len() == 0u64
+    f.hear(.Asked { act: .Give { id: "cancel" } })
+    assert f.question is .None && acts(f, "open.file").len() == 0u64
+    f.effect(1u32, .Ask { ask: open_ask.clone() })
+    f.hear(.Asked { act: .Give { id: "save" } })
+    assert acts(f, "open.save").len() == 1u64 && acts(f, "open.file").len() == 0u64
+    // A failed save cancels the pending action.
+    f.told(.Trouble { win: 0u32, title: "", text: "The file was not saved." })
+    f.told(.Text { win: 0u32, verb: "open.save", text: "tests/data/odd.pcap" })
+    assert acts(f, "open.file").len() == 0u64
+    // A successful save carries on with the chosen open.file (keeping its filter).
+    f.asks = []
+    f.effect(1u32, .Ask { ask: open_ask.clone() })
+    f.hear(.Asked { act: .Give { id: "save" } })
+    f.told(.Text { win: 0u32, verb: "open.save", text: "tests/data/odd.pcap" })
+    assert acts(f, "open.file") == ["path: tests/data/odd2.pcap\ntype: 0\nfilter: tcp"]
+    f.finish()
+
+    // Live scratch capture: Stop and Save stops capture, opens Save As when live ends, and quits after Save As finishes.
+    let g = front_with("tests/data/odd.pcap")
+    g.app.info.unsaved = true
+    g.app.info.scratch = true
+    g.app.info.live = true
+    g.run(.Quit)
+    assert g.question is .Some(q) && q.title.contains("stop the capture and save") && !g.over
+    g.hear(.Asked { act: .Give { id: "save" } })
+    assert acts(g, "capture.stop").len() == 1u64 && g.wins.list.len() == 0u64 && !g.over
+    let stopped = vamptap.desk.FileFacts { live: false, scratch: true, unsaved: true, ..g.app.info.clone() }
+    g.told(.Facts { of: stopped })
+    assert g.wins.list.len() == 1u64 && g.wins.list[0u64].kind == .Open && !g.over
+    let sid = g.wins.list[0u64].id
+    // Closing Save As without saving cancels quitting.
+    g.shut(sid)
+    assert !g.over && g.wins.list.len() == 0u64
+    // Repeating Save As and finishing it quits.
+    g.app.info.unsaved = true
+    g.app.info.scratch = true
+    g.app.info.live = false
+    g.run(.Quit)
+    g.hear(.Asked { act: .Give { id: "save" } })
+    assert g.wins.list.len() == 1u64 && !g.over
+    let sid2 = g.wins.list[0u64].id
+    g.told(.Text { win: sid2, verb: "open.save-as", text: "/tmp/saved.pcapng" })
+    assert g.over && g.wins.list.len() == 0u64
+    g.finish()
+
+    // Live capture with Stop and Quit without Saving stops the capture and quits.
+    let h = front_with("tests/data/odd.pcap")
+    h.app.info.unsaved = true
+    h.app.info.scratch = true
+    h.app.info.live = true
+    h.run(.Quit)
+    h.hear(.Asked { act: .Give { id: "discard" } })
+    assert acts(h, "capture.stop").len() == 1u64 && h.over
+    h.finish()
+} } }
+
+test "the first page starts a capture on what is selected" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("")
+    let en: Vec<vamptap.desk.Interface> = [vamptap.desk.Interface { name: "en0", title: "Wi-Fi: en0", kind: "Wireless" }, vamptap.desk.Interface { name: "lo0", title: "Loopback: lo0", kind: "Loopback Devices" }, vamptap.desk.Interface { name: "x", title: "X", kind: "Wired", hidden: true }]
+    f.told(.Interfaces { of: move en, note: "" })
+    assert f.app.listed().len() == 2u64
+    f.hear(.Main { act: .Hello { act: .Interface { name: "en0", more: false } } })
+    f.hear(.Main { act: .Hello { act: .Interface { name: "lo0", more: true } } })
+    f.app.sieve.set(f.app.books.capture, "port 53")
+    f.asks = []
+    f.hear(.Main { act: .Hello { act: .Start } })
+    let v = acts(f, "capture.start")
+    assert v.len() == 1u64 && v[0u64] == "interfaces: en0\tlo0\nfilter: port 53"
+    // One type of interface is hidden, and shown again.
+    f.run(.ShowInterfaces { type_: "Wireless" })
+    assert f.app.listed().len() == 1u64 && f.app.hidden_types == "5"
+    f.run(.ShowInterfaces { type_: "Wireless" })
+    assert f.app.listed().len() == 2u64
+    f.finish()
+} } }
+
+test "each interface has its own capture filter, and the field follows what is selected" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("")
+    let some: Vec<vamptap.desk.Interface> = [vamptap.desk.Interface { name: "en0", title: "Wi-Fi: en0", kind: "Wireless", filter: "port 53" }, vamptap.desk.Interface { name: "lo0", title: "Loopback: lo0", kind: "Loopback Devices" }]
+    f.told(.Interfaces { of: move some, note: "" })
+    f.hear(.Main { act: .Hello { act: .Interface { name: "en0", more: false } } })
+    assert f.app.sieve.value() == "port 53"
+    // Two with different filters: an empty field keeps both.
+    f.hear(.Main { act: .Hello { act: .Interface { name: "lo0", more: true } } })
+    assert f.app.sieve.value() == "" && f.app.sieve_mixed && f.app.sieve.hint.starts_with("Multiple filters selected.")
+    f.asks = []
+    f.hear(.Main { act: .Hello { act: .Start } })
+    assert acts(f, "capture.start") == ["interfaces: en0\tlo0"] && acts(f, "interfaces.cell").len() == 0u64
+    // What is typed is for the one that is selected.
+    f.hear(.Main { act: .Hello { act: .Interface { name: "lo0", more: false } } })
+    f.app.sieve.write(f.app.books.capture, "arp")
+    f.hear(.Main { act: .Hello { act: .Interface { name: "en0", more: false } } })
+    assert f.app.sieve.value() == "port 53" && f.app.interfaces[1u64].filter == "arp" && acts(f, "interfaces.cell") == ["filter\tarp"]
+    // An empty field: the filter of the last time is gone.
+    f.app.sieve.write(f.app.books.capture, "")
+    f.asks = []
+    f.hear(.Main { act: .Hello { act: .Start } })
+    assert acts(f, "capture.start") == ["interfaces: en0\nfilter: "] && f.app.interfaces[0u64].filter == ""
+    (move f).finish()
+} } }
+
+test "a command is found by its words" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.fresh = true
+    f.settle()
+    f.facts = f.facts_now()
+    f.live = f.live_now()
+    f.run(.Commands)
+    assert f.finder.open
+    f.hear(.Finder { act: .Type { change: ui.FieldChange { operation: .Type, selection: f.finder.text.selection, text: "endpoints" } } })
+    f.hear(.Finder { act: .Return })
+    assert !f.finder.open && f.wins.list.len() == 1u64 && f.wins.list[0u64].kind == .Traffic
+    f.finish()
+} } }
+
+test "every command can be given, with a file and without" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    for path in ["tests/data/odd.pcap", ""] {
+        let n: u64 = 0u64
+        let f = front_with(path)
+        for c in vamptap.commands.COMMANDS[..] {
+            if c.run is .Quit || c.run is .Close { continue }
+            f.hear(.Run { win: 0u32, run: c.run.clone() })
+            f.question = .None
+            f.after = .Nothing
+            f.jobs = []
+            f.asks = []
+            for w in [w.id for w in f.wins.list] { f.shut(w) }
+            n += 1u64
+        }
+        assert n > 500u64 && !f.over
+        f.finish()
+    }
+} } }
+
+test "a message in the foot goes after nine seconds" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.trouble = "It could not be written."
+    f.now_ns = 1000000000u64
+    assert !f.pass()
+    f.now_ns = 9900000000u64
+    assert !f.pass()
+    assert f.app.trouble.len() > 0u64
+    f.now_ns = 10000000000u64
+    assert f.pass()
+    assert f.app.trouble == ""
+    // The first page keeps it.
+    let g = Front.new(true)
+    g.app.trouble = "There is no such file."
+    assert !g.pass()
+    g.now_ns = 99000000000u64
+    assert !g.pass()
+    assert g.app.trouble.len() > 0u64
+    (move g).finish()
+    (move f).finish()
+} } }
+
+test "the appearance changes the look" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.system_dark = false
+    let dark = f.app.look.page
+    f.app.setting("gui.color_scheme", "light")
+    assert !f.app.dark
+    assert f.app.look.page != dark
+    f.app.setting("gui.color_scheme", "dark")
+    assert f.app.dark
+    f.app.setting("gui.color_scheme", "system")
+    assert !f.app.dark
+    (move f).finish()
+} } }
+
+priv fn id_of(run: vamptap.commands.Run) -> str { match vamptap.commands.doing(run) { .Some(c) => c.id, .None => "" } }
+
+test "a window can run a command of the menus" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.open_window(.Shortcuts, "")
+    let id = f.wins.list[0u64].id
+    // Two commands have the id M-LAY-05: back and forth ends where it began, twice back does not.
+    let pane = f.app.pane
+    f.effect(id, .Do { run: .Pane { back: true } })
+    let back = f.app.pane
+    f.effect(id, .Do { run: .Pane { back: false } })
+    assert f.app.pane == pane
+    f.effect(id, .Do { run: .Pane { back: false } })
+    assert back != pane && f.app.pane != back
+    let had = f.app.view.details
+    f.effect(id, .Run { id: id_of(.Show { part: .Details }) })
+    assert f.app.view.details != had
+    // What cannot be used now does nothing: no capture is running.
+    f.jobs = []
+    f.effect(id, .Run { id: id_of(.Stop) })
+    assert f.jobs.len() == 0u64
+    (move f).finish()
+} } }
+
+test "what is pasted comes into the filter, and the types of interfaces have their menu" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.hear(.Run { win: 0u32, run: .Type { what: .Paste } })
+    let asked = false
+    for j in f.jobs { if j is .Paste { win, verb } { asked = win == 0u32 && verb == "filter" } }
+    assert asked
+    f.say_to(0u32, "filter", "tcp.port == 80")
+    assert f.app.typed() == "tcp.port == 80"
+    (move f).finish()
+    let g = front_with("")
+    g.hear(.Main { act: .Hello { act: .Types { x: 10.0, y: 10.0 } } })
+    g.settle()
+    let ticks = false
+    for r in g.built.runs { if r is .HiddenInterfaces { ticks = true } }
+    assert ticks
+    (move g).finish()
+} } }
+
+test "a cell is copied as the filter Wireshark makes of it" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.view.time_format = 5u8
+    let seen: u64 = 0u64
+    for k in 0u64..f.app.cols.len() {
+        let c = f.app.cols[k]
+        for i in 0u64..f.app.picks.len() {
+            let text = f.app.cell_filter(bytes_in(f.book), i, k) ?? ""
+            if c.own == OWN_NUMBER { assert text == "frame.number == ${i + 1u64}"; seen += 1u64 }
+            if c.own == OWN_TIME && text.len() > 0u64 { assert text.starts_with("frame.time_relative == "); seen += 1u64 }
+            if c.own == OWN_SOURCE && text.starts_with("ip.") { assert text.starts_with("ip.src == ") && !text.contains("\""); seen += 1u64 }
+        }
+    }
+    assert seen > 3u64
+    (move f).finish()
+} } }
+
+test "import, export of PDUs and strip headers ask about a file that is not saved, keys do not" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.info.unsaved = true
+    for about in ["pdus", "strip"] {
+        f.run(.Window { kind: .ExportPdus, about: about.clone() })
+        assert f.question is .Some(_) && f.wins.list.len() == 0u64
+        f.hear(.Asked { act: .Give { id: "cancel" } })
+        assert f.app.open && f.wins.list.len() == 0u64
+    }
+    f.run(.Window { kind: .ExportPdus, about: "tls" })
+    assert f.question is .None && f.wins.list.len() == 1u64
+    f.shut(f.wins.list[0u64].id)
+    f.run(.Window { kind: .HexDump, about: "" })
+    assert f.question is .Some(_)
+    // Without saving: the window opens, and the file stays until something takes its place.
+    f.hear(.Asked { act: .Give { id: "discard" } })
+    assert f.app.open && f.wins.list.len() == 1u64
+    f.finish()
+} } }
+
+test "several files become one, and root is warned once" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("")
+    f.take_files(["/a", "/b"], true)
+    assert f.asks.len() > 0u64 && f.asks[f.asks.len() - 1u64] is .Do { verb, value, .. } && verb == "open.several" && value == "/a\n/b"
+    f.app.info.live = true
+    f.asks = []
+    f.take_files(["/a", "/b"], true)
+    assert f.asks.len() == 0u64 && f.app.word == "Unable to drop files during capture."
+    f.warn_of_rights("root\nwheel")
+    assert f.question is .Some(q) && q.title.contains("root") && q.tick.len() > 0u64
+    f.hear(.Asked { act: .Tick })
+    f.hear(.Asked { act: .Return })
+    assert f.question is .None && f.app.asks.len() + f.asks.len() == 1u64
+    assert said_no([vamptap.desk.Setting { name: "a", value: "FALSE" }], "a") && !said_no([], "a")
+    f.finish()
+} } }
+
+test "a window that was moved is written when it rests, or at the end" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("")
+    f.app.asks = []
+    f.now_ns = 1u64
+    let a = Whereabouts { w: 1000.0, h: 700.0, x: .Some(5i32), y: .Some(6i32) }
+    assert !f.keep_places([("", a)], false) && f.app.asks.len() == 0u64
+    assert f.keep_places([("", Whereabouts { w: 1100.0, ..a })], false) && f.app.asks.len() == 0u64
+    f.now_ns = 2u64 + REST
+    assert !f.keep_places([("", Whereabouts { w: 1100.0, ..a })], false) && f.app.asks.len() == 5u64
+    assert f.app.asks[1u64] is .Set { name, value } && name == "gui.geometry_main_width" && value == "1100"
+    f.app.asks = []
+    let _ = f.keep_places([("ExpertInfoDialog", a)], false)
+    assert !f.keep_places([("ExpertInfoDialog", Whereabouts { x: .Some(50i32), ..a })], true) && f.app.asks.len() == 1u64
+    assert f.app.asks[0u64] is .Set { name, value } && name == "gui.geom.ExpertInfoDialog" && value == "1000 700 50 6"
+    f.finish()
+} } }
+
+test "the window follows the system, unless it was told what to be" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("")
+    let was = f.app.system_dark
+    assert f.app.view.appearance is .System && f.follow_system(!was) && f.app.dark != was && !f.follow_system(!was)
+    let _ = f.app.setting("gui.color_scheme", "dark")
+    assert !f.follow_system(false) && f.app.dark
+    f.finish()
+} } }
+
+test "filter buttons are pulled to another place or into the field" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.buttons = [vamptap.desk.Saved { name: "One", filter: "tcp" }, vamptap.desk.Saved { name: "Two", filter: "udp" }, vamptap.desk.Saved { name: "Six", filter: "ip", from: "Work" }]
+    let at = [p.x + 12.0 for p in f.app.bar_places().pills]
+    let field = f.app.bar_places().field + 60.0
+    f.pull(0u64, at[0u64], at[1u64], ui.Mods {})
+    assert button_names(f) == "Two One Six" && acts(f, "filters.buttons") == ["TRUE\tTwo\tudp\t\nTRUE\tOne\ttcp\t\n"]
+    // One that is inherited stays, and is never written.
+    f.pull(0u64, at[0u64], at[2u64], ui.Mods {})
+    f.app.button_at = .Some(2u64)
+    f.on_button(.Remove)
+    f.on_button(.Edit)
+    assert button_names(f) == "Two One Six" && f.app.slip is .None && !f.facts_now().here.own
+    // A press without a pull runs it.
+    f.pull(1u64, at[1u64], at[1u64], ui.Mods {})
+    assert f.app.used == "tcp"
+    // With text in the field a menu asks how to join them; an empty field takes it, with Shift without running it.
+    f.pull(0u64, at[0u64], field, ui.Mods {})
+    assert f.built.entries.len() > 5u64 && f.app.typed() == "tcp"
+    f.app.write_filter(bytes_in(f.book), "")
+    f.pull(0u64, at[0u64], field, ui.Mods { shift: true })
+    assert f.app.typed() == "udp" && f.app.used == "tcp"
+    f.app.write_filter(bytes_in(f.book), "")
+    f.app.hand = vamptap.drag.Hand { thing: .Field { name: "tcp.port", filter: "tcp.port == 80" }, down: true, far: true }
+    f.app.let_go(bytes_in(f.book), field, 20.0, ui.Mods { opt: true, shift: true })
+    assert f.app.typed() == "tcp.port"
+    // A field that is dropped beside the buttons becomes one.
+    f.app.hand = vamptap.drag.Hand { thing: .Field { name: "tcp.port", filter: "tcp.port == 80" }, down: true, far: true }
+    f.app.let_go(bytes_in(f.book), at[2u64] + 40.0, 20.0, ui.Mods {})
+    assert f.app.buttons.len() == 4u64 && f.app.buttons[3u64].filter == "tcp.port == 80" && f.app.buttons[3u64].name.len() > 0u64
+    // Edited in its place, with its comment.
+    f.app.buttons[1u64].comment = "Mine"
+    f.app.button_at = .Some(1u64)
+    f.on_button(.Edit)
+    assert f.app.slip is .Some((_, p)) && p.text("comment") == "Mine" && f.app.buttons.len() == 4u64
+    f.finish()
+} } }
+
+priv fn button_names(f: Front) -> str { std.text.join([b.name.clone() for b in f.app.buttons], " ") }
+
+priv fn Front.pull(mut f: Front, k: u64, from: f32, to: f32, mods: ui.Mods) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    for x in [(TUG_DOWN, from), (TUG_MOVE, to), (TUG_UP, to)] { f.app.hear(bytes_in(f.book), .Tug { k, what: x.0, x: x.1, y: 26.0, mods }) }
+    f.settle()
+}
+
+test "a filter from a button is checked, the signs of the field move, and a missing file leaves no name" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = front_with("tests/data/odd.pcap")
+    f.app.use_filter(bytes_in(f.book), "some.field")
+    let checks = 0u32
+    for a in f.app.asks { if a is .Check { text, .. } && text == "some.field" { checks += 1u32 } }
+    assert checks == 1u32
+    f.app.asks = []
+    f.app.hear_field(bytes_in(f.book), .Open { list: .Edit })
+    for k in 0u64..f.app.find.lines.len() { if f.app.find.lines[k].show == "Left align buttons" { f.app.hear_field(bytes_in(f.book), .Pick { k }); break } }
+    let kept = ""
+    for a in f.app.asks { if a is .Set { name, value } && name == "gui.geometry_leftalign_actions" { kept = value.clone() } }
+    assert f.app.find.left && f.app.view.buttons_left && kept == "TRUE"
+    f.app.info.severity = 3u8
+    assert f.app.foot_words()[0u64] == "expert Warning"
+    f.open_file("/nowhere/gone.pcap")
+    f.app.say("Merging 2 files…")
+    f.told(.Trouble { win: 0u32, title: "", text: "The file doesn’t exist." })
+    assert f.app.title() == "Vampire Tap" && f.app.word == "" && f.app.trouble.len() > 0u64
+    f.open_file("/nowhere/gone.pcap")
+    f.told(.Trouble { win: 0u32, title: "The file \"gone.pcap\" doesn’t exist.", text: "" })
+    assert f.app.title() == "Vampire Tap" && !(f.question is .None)
+    (move f).finish()
+} } }
+
+test "welcome page ChmodBPF install action and hide warning preference" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.told(b"", .Interfaces { of: [], note: "You don't have permission to capture on local interfaces." })
+    assert f.app.warn_no_capture && f.app.interfaces_note.contains("permission")
+    f.app.hello(.Page { url: "chmodbpf:" })
+    f.settle()
+    let got_page = ""
+    for j in f.jobs { if j is .Page { url } { got_page = url.clone() } }
+    assert got_page == "chmodbpf:"
+    let watched = false
+    for a in f.asks { if a is .Do { verb, .. } && verb == "interfaces.watch_bpf" { watched = true } }
+    assert watched
+    // Once ChmodBPF finishes, desk sends a refreshed interface list with an empty note and the warning clears.
+    f.app.told(b"", .Interfaces { of: [], note: "" })
+    assert f.app.interfaces_note == ""
+    f.app.told(b"", .Interfaces { of: [], note: "You don't have permission to capture on local interfaces." })
+    f.app.hello(.HideCaptureNote)
+    f.settle()
+    let kept = ""
+    for a in f.asks { if a is .Set { name, value } && name == "sys.warn_if_no_capture" { kept = value.clone() } }
+    assert !f.app.warn_no_capture && kept == "FALSE"
+    assert f.app.setting("sys.warn_if_no_capture", "TRUE") && f.app.warn_no_capture
+    (move f).finish()
+} } }
+
+test "top-bar hover tooltips appear on toolbar and filter-bar icons and clear on leave or action" { provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+    let f = Front.new(true)
+    f.app.open = true
+    assert f.app.bar_tip is .None
+    f.app.hear(b"", .HoverTip { tip: .Some(BarTip { key: "s2", text: "Go to a packet  ⌘G", x: 1200.0, y: BAR_H }) })
+    assert f.app.bar_tip is .Some(t) && t.key == "s2" && t.text.contains("Go to a packet")
+    f.app.hear(b"", .HoverTip { tip: .None })
+    assert f.app.bar_tip is .None
+    f.app.hear(b"", .Field { act: .Tip { key: "bookmark", text: "Saved display filters", x: 420.0 } })
+    assert f.app.bar_tip is .Some(t) && t.key == "f-bookmark" && t.text == "Saved display filters"
+    f.app.hear(b"", .Field { act: .TipGone { key: "bookmark" } })
+    assert f.app.bar_tip is .None
+    f.app.hear(b"", .HoverTip { tip: .Some(BarTip { key: "plus", text: "New filter button", x: 1100.0, y: BAR_H }) })
+    f.app.hear(b"", .NewButton)
+    assert f.app.bar_tip is .None
+    (move f).finish()
+} } }

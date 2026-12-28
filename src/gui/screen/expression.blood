@@ -1,0 +1,636 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Builds a display filter from a field, a relation and a value. Ledger: D-ANA-05 to 13. Made of: vamptap.fields, filter field, Table.
+//
+// The filter stands above, and is made anew with each choice; it can also be typed in. What a field can be compared with comes from
+// the desk with the field, and so do the values that have a name.
+//
+// What is chosen at first and how the filter is put together is from Wireshark's ui/qt/display_filter_expression_dialog.cpp,
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>. Three things are done better: the range is put into the filter, several values
+//   have a comma between them, as the filter language wants it, and a text is quoted whatever is in it.
+
+namespace vamptap.screen.expression
+
+/// Whether there is only one window of this kind.
+pub const ALONE: bool = true
+/// Wireshark's name for the window, under which its place and size are kept.
+pub const PLACE: str = "DisplayFilterExpressionDialog"
+
+pub struct State {
+    tree: vamptap.fields.Tree
+    find: ui.TextField
+    /// The field that was chosen, and the name of its type.
+    field: str
+    kind: str
+    /// Its value is a text, and a part of it can be taken.
+    text: bool
+    slice: bool
+    /// The relations that go with it.
+    can: Vec<str>
+    how: str
+    /// Any of its values, or all of them.
+    all: bool
+    range: ui.TextField
+    value: ui.TextField
+    names: vamptap.data.Sheet
+    names_t: vamptap.table.Table
+    /// The values with a name have not come yet.
+    fresh: bool
+    filter: vamptap.filter_field.Field
+    trouble: str
+}
+
+pub enum Act {
+    Tree { act: vamptap.table.Act }
+    Names { act: vamptap.table.Act }
+    Filter { act: vamptap.filter_field.Act }
+    Find { change: ui.FieldChange }
+    Range { change: ui.FieldChange }
+    Value { change: ui.FieldChange }
+    How { of: str }
+    All { on: bool }
+    Foot { id: str }
+    Escape
+}
+
+pub fn open(_about: str, _here: vamptap.windows.Here) -> vamptap.windows.Opened<State> {
+    let tree = vamptap.fields.Tree.new("Fields")
+    tree.table.use_layout("name=210,filter=0,type=-160,about=-240")
+    tree.table.wide = "filter"
+    tree.table.many = false
+    let t = vamptap.table.Table.new()
+    t.title = "Predefined Values"
+    t.wide = "name"
+    t.empty = "This field has no values with a name."
+    t.many = false
+    vamptap.windows.Opened {
+        state: State {
+            tree: move tree, find: ui.TextField {}, field: "", kind: "", text: false, slice: false, can: [], how: PRESENT, all: false, range: ui.TextField {}, value: ui.TextField {}
+            names: no_names(), names_t: move t, fresh: false, filter: vamptap.filter_field.Field.new(.Form), trouble: ""
+        }
+        title: "Display Filter Expression", w: 900.0, h: 640.0, report: "expression"
+    }
+}
+
+fn no_names() -> vamptap.data.Sheet { vamptap.data.Sheet.new([vamptap.data.Column { id: "value", title: "Value" }, vamptap.data.Column { id: "name", title: "Name" }]) }
+
+// ============================================================================
+// The filter
+// ============================================================================
+
+priv const PRESENT: str = "is present"
+/// The relations as they are drawn: three groups. From the fourth one on they can be about any or all values.
+priv const GROUPS: [[str; 5]; 3] = [["is present", "==", "!=", "===", "!=="], [">", "<", ">=", "<=", ""], ["contains", "matches", "in", "", ""]]
+
+fn counts_values(how: str) -> bool { how != PRESENT && how != "==" && how != "!=" }
+
+/// A text in quotes. What has them already is taken as it is.
+fn quoted(text: str) -> str {
+    if text.len() > 1u64 && (text.starts_with("\"") || text.starts_with("r\"")) && text.ends_with("\"") { return text.clone() }
+    if !text.contains("\"") { return if text.contains("\\") { "r\"$text\"" } else { "\"$text\"" } }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn State.made(s: State) -> str {
+    if s.field.is_empty() { return "" }
+    let part = s.range.value.trim()
+    let out = if s.how != PRESENT && s.slice && part.len() > 0u64 { "${s.field}[$part]" } else { s.field.clone() }
+    if counts_values(s.how) { out = "${if s.all { "all" } else { "any" }} $out" }
+    if s.how == PRESENT { return out }
+    let value = s.value.value.trim()
+    if value.is_empty() { return "$out ${s.how}" }
+    if s.how == "in" { return "$out in {$value}" }
+    "$out ${s.how} ${if s.text || s.how == "matches" { quoted(value) } else { value.clone() }}"
+}
+
+/// A value is wanted, and there is none yet.
+priv fn State.lacks(s: State) -> bool { !s.field.is_empty() && s.how != PRESENT && s.value.value.trim().is_empty() }
+
+fn State.good(s: State) -> bool { !s.filter.value().trim().is_empty() && s.filter.good() }
+
+/// Writes the filter anew, and asks what is to be asked about it.
+fn State.make(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    let text = s.made()
+    if s.filter.value() != text { s.filter.write(here.books.display, text) }
+    s.wants(here, mut out)
+}
+
+priv fn filter_id() -> ui.Id { vamptap.window.above().child("filter").child("df").child("f") }
+
+fn State.wants(mut s: State, here: vamptap.windows.Here, mut out: Vec<vamptap.windows.Effect>) {
+    let take = false
+    for w in move std.mem.replace(mut s.filter.wants, []) {
+        match move w {
+            .Check { text } => out.push(.Ask { ask: .Check { win: here.win, text, capture: false } })
+            .Values { field } => out.push(.Ask { ask: .Values { win: here.win, field } })
+            .Apply { .. } => { take = true }
+            .Copy { text } => out.push(.Copy { text })
+            .Paste => out.push(.Paste { verb: "paste-filter" })
+            .Save { text } => out.push(.Open { kind: .Filters, about: "display,add,$text" })
+            .Remove { .. } | .Manage => out.push(.Open { kind: .Filters, about: "display" })
+            .Focus => out.push(.Focus { id: filter_id().child("box").child("mid").child("text") })
+            .Leave => s.focus(mut out)
+            _ => {}
+        }
+    }
+    if take { s.insert(mut out) }
+}
+
+/// OK: the filter goes into the main window, where it is not used yet.
+fn State.insert(mut s: State, mut out: Vec<vamptap.windows.Effect>) {
+    if !s.good() { return }
+    out.push(.Filter { text: s.filter.value().trim().clone(), apply: false })
+    out.push(.Close)
+}
+
+/// Another field was chosen.
+fn State.choose(mut s: State, here: vamptap.windows.Here, name: str, mut out: Vec<vamptap.windows.Effect>) {
+    if name == s.field { return }
+    s.field = name.clone()
+    s.kind = ""
+    s.text = false
+    s.slice = false
+    s.can = []
+    s.how = PRESENT
+    s.range = ui.TextField {}
+    s.value = ui.TextField {}
+    s.names = no_names()
+    s.names_t.picked.clear()
+    s.names_t.current = .None
+    s.names_t.find = ""
+    s.names_t.many = false
+    s.names_t.fill(s.names)
+    s.fresh = true
+    out.push(.Ask { ask: .Do { win: here.win, verb: "field", keys: [], value: name.clone() } })
+    out.push(.Ask { ask: .Values { win: here.win, field: name.clone() } })
+    s.make(here, mut out)
+}
+
+/// The values that were picked from the list.
+fn State.picked(mut s: State) {
+    let text = ""
+    for r in 0u64..s.names.len() { if s.names_t.picked.contains(s.names.keys[r]) { text = if text.is_empty() { s.names.words(r, 0u64) } else { "$text, ${s.names.words(r, 0u64)}" } } }
+    if text.len() > 0u64 { s.value.set(text) }
+}
+
+fn State.compare(mut s: State, how: str) {
+    s.how = how.clone()
+    s.names_t.many = how == "in"
+    // Only `in` takes several values.
+    if how != "in" && s.names_t.picked.len() > 1u64 { if s.names_t.current is .Some(key) { s.names_t.select(s.names, key); s.picked() } }
+}
+
+// ============================================================================
+// The window
+// ============================================================================
+
+/// How wide the choices are.
+priv fn right_w(w: f32) -> f32 { if w >= 800.0 { 380.0 } else { vamptap.fmax((w * 0.52).floor(), 220.0) } }
+
+/// The room of the fields, without their search line.
+priv fn left_room(here: vamptap.windows.Here) -> ui.Rect {
+    let box = vamptap.window.room(here, 2u32)
+    ui.Rect { x: 0.0, y: box.y, w: vamptap.fmax(here.w - right_w(here.w), 60.0), h: box.h }
+}
+
+/// The relations in lines: as many groups in one as there is room for.
+priv fn State.lines(s: State, w: f32) -> Vec<Vec<Vec<str>>> {
+    let out: Vec<Vec<Vec<str>>> = []
+    let left: f32 = 0.0
+    for g in GROUPS {
+        let names: Vec<str> = []
+        let wide: f32 = 12.0
+        for n in g { if n.len() > 0u64 && (n == PRESENT || s.can.contains(n)) { names.push(n.clone()); wide += n.len().to_f64().to_f32() * (if n.byte(0u64) >= 97u8 { 6.4 } else { 8.0 }) + 24.0 } }
+        if names.is_empty() { continue }
+        if out.is_empty() || wide > left { out.push([]); left = w }
+        left -= wide
+        out[out.len() - 1u64].push(move names)
+    }
+    out
+}
+
+priv const GAP: f32 = 14.0
+
+priv fn leave(mut v: ui.View<Act>, key: str, h: f32) { v.col(key, ui.Box { w: .Fill, h: .Fixed(h) }) { mut _v => } }
+
+/// The height of everything above the values with a name.
+priv fn State.upper(s: State, w: f32) -> f32 { 56.0 + 22.0 + s.lines(w - 2.0 * GAP).len().to_f64().to_f32() * 34.0 + 6.0 + 22.0 + 28.0 + 12.0 + 22.0 + 28.0 + 12.0 + 22.0 + 28.0 + 12.0 + 24.0 }
+
+priv fn names_room(s: State, here: vamptap.windows.Here) -> ui.Rect {
+    let w = right_w(here.w) - 1.0
+    let box = vamptap.window.room(here, 1u32)
+    ui.Rect { x: here.w - w, y: 0.0, w, h: vamptap.fmax(box.h - s.upper(w), 66.0) }
+}
+
+priv fn hint(s: State) -> str {
+    if s.filter.value().trim().is_empty() { return "Choose a field to begin" }
+    if s.lacks() && s.filter.value() == s.made() { return "Now type a value, or pick one" }
+    if s.filter.good() { "OK puts this filter into the main window" } else { "" }
+}
+
+priv fn State.message(s: State, here: vamptap.windows.Here) -> str {
+    if !s.trouble.is_empty() { return s.trouble.clone() }
+    if !s.tree.bad.is_empty() { return "Not a regular expression: ${s.tree.bad}" }
+    if s.filter.good() || s.filter.value().trim().is_empty() || (s.lacks() && s.filter.value() == s.made()) { "" } else { s.filter.message(here.books.display) }
+}
+
+priv fn facts(s: State) -> Vec<str> {
+    let f = s.tree
+    let out: Vec<str> = [hint(s)]
+    if !f.done && f.tops > 0u64 { out.push("Reading the fields: ${f.come} of ${f.tops} protocols") }
+    if f.slow() { out.push("Searching …") } else if f.word.len() > 0u64 { out.push("${vamptap.data.Unit.words(.Count, f.found.to_f64())} fields found") }
+    out
+}
+
+priv fn caption(mut v: ui.View<Act>, key: str, words: str, more: str, on: bool, l: vamptap.Look) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0 }) { mut v =>
+        v.text("t", words, v.style(ui.Style { color: .Some(if on { l.soft } else { l.faint }), font: vamptap.face(12.0, ui.FACE_MEDIUM) }))
+        if more.len() > 0u64 { v.text("m", more, v.style(ui.Style { color: .Some(l.faint), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+    }
+}
+
+/// The relation, the quantifier, the range and the value, and below them the values with a name.
+priv fn draw_choices(mut v: ui.View<Act>, s: State, here: vamptap.windows.Here) {
+    let l = here.look
+    let w = right_w(here.w) - 1.0
+    let some = !s.field.is_empty()
+    let compares = some && s.how != PRESENT
+    let wide = w - 2.0 * GAP
+    v.col("what", ui.Box { w: .Fill, h: .Fixed(56.0), gap: 3.0, pad: ui.Insets { left: GAP, right: GAP, top: 9.0 } }) { mut v =>
+        v.text("name", if some { s.field.clone() } else { "No field chosen" }, v.style(ui.Style { color: .Some(if some { l.text } else { l.faint }), font: if some { vamptap.face(13.0, ui.FACE_MONO) } else { vamptap.face(13.0, ui.FACE_MEDIUM) } }))
+        v.text("kind", if some { s.kind.clone() } else { "Choose one on the left" }, v.style(ui.Style { color: .Some(l.soft), font: vamptap.face(12.0, ui.FACE_REGULAR) }))
+    }
+    v.col("how", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: GAP, right: GAP } }) { mut v =>
+        caption(mut v, "relation", "Relation", "", some, l)
+        let lines = s.lines(wide)
+        for k in 0u64..lines.len() {
+            v.row("line$k", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+                for g in 0u64..lines[k].len() {
+                    let names = lines[k][g].clone()
+                    let at = names.len()
+                    for j in 0u64..names.len() { if names[j] == s.how { at = j } }
+                    vamptap.parts.segments(mut v, "g$g", names.clone(), if some { at } else { names.len() }, some, l, .None, |j| -> Act { .How { of: names[j].clone() } })
+                }
+            }
+        }
+        leave(mut v, "s0", 6.0)
+        let counts = compares && counts_values(s.how)
+        caption(mut v, "quantity", "Quantifier", if counts { "of the values in a packet" } else { "" }, counts, l)
+        vamptap.parts.segments(mut v, "any", ["Any", "All"], if !counts { 2u64 } else if s.all { 1u64 } else { 0u64 }, counts, l, .None, |j| -> Act { .All { on: j == 1u64 } })
+        leave(mut v, "s1", 12.0)
+        caption(mut v, "values", "Value", if s.how == "in" { "separated by commas; 80..90 for a range" } else { s.kind }, compares, l)
+        if compares { vamptap.window.field(mut v, "value", "", s.value, wide, l, |move change| -> Act { .Value { change } }, false, true) } else { blank(mut v, "value-off", wide, l) }
+        leave(mut v, "s2", 12.0)
+        caption(mut v, "part", "Range", "offset:length", compares && s.slice, l)
+        if compares && s.slice { vamptap.window.field(mut v, "range", "0:4", s.range, wide, l, |move change| -> Act { .Range { change } }, false, true) } else { blank(mut v, "range-off", wide, l) }
+        leave(mut v, "s3", 12.0)
+        caption(mut v, "named", "Predefined Values", if s.names.len() > 0u64 { "${s.names.len()}" } else { "" }, s.names.len() > 0u64, l)
+    }
+    let box = names_room(s, here)
+    if s.names.len() > 0u64 { grid(mut v, "names", s.names, s.names_t, box.w, box.h, l, |move act| -> Act { .Names { act } }) } else {
+        v.col("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: GAP, right: GAP } }) { mut v => v.text("t", if some && !s.fresh { "This field has no values with a name." } else { "" }, v.style(ui.Style { color: .Some(l.faint), font: vamptap.face(12.0, ui.FACE_REGULAR) })) }
+    }
+}
+
+/// The place of a field that cannot be used now.
+priv fn blank(mut v: ui.View<Act>, key: str, w: f32, l: vamptap.Look) { v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0), style: v.style(ui.Style { border_w: 1.0, border: .Some(l.line), radius: vamptap.parts.ROUND }) }) { mut _v => } }
+
+priv fn grid(mut v: ui.View<Act>, key: str, sheet: vamptap.data.Sheet, table: vamptap.table.Table, w: f32, h: f32, l: vamptap.Look, send: |move vamptap.table.Act| -> Act) {
+    if table.w != w || table.h != h {
+        let t = table.clone()
+        t.sized(w, h)
+        vamptap.table.draw(mut v, key, sheet, t, l, send)
+    } else { vamptap.table.draw(mut v, key, sheet, table, l, send) }
+}
+
+pub fn draw(s: State, here: vamptap.windows.Here, mut v: ui.View<Act>) {
+    let l = here.look
+    let some = s.tree.sheets[0].len() > 0u64
+    vamptap.window.page(mut v, here, vamptap.window.Foot {
+        facts: facts(s), trouble: s.message(here)
+        actions: [vamptap.window.press("cancel", "Cancel"), vamptap.window.main("ok", "OK", s.good())]
+    }, |id, _| -> Act { .Foot { id: id.clone() } }, |mut v: ui.View<Act>| -> () {
+        if s.tree.table.menu is .None && s.names_t.menu is .None && s.filter.list == .None {
+            v.key(.Escape, ui.Mods {}, .Escape)
+            v.key(.Enter, ui.Mods {}, .Foot { id: "ok" })
+        }
+        leave(mut v, "line", vamptap.window.LINE_H)
+        let left = left_room(here)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("fields", ui.Box { w: .Fixed(left.w), h: .Fill }) { mut v =>
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(vamptap.window.LINE_H), align: .Center, pad: ui.Insets { left: vamptap.window.SIDE, right: vamptap.window.SIDE } }) { mut v =>
+                    vamptap.window.field(mut v, "find", "Search all fields", s.find, left.w - 2.0 * vamptap.window.SIDE, l, |move change| -> Act { .Find { change } }, !s.tree.bad.is_empty())
+                }
+                if some { vamptap.fields.draw(mut v, s.tree, left.w, left.h, l, |move act| -> Act { .Tree { act } }) } else { vamptap.window.empty(mut v, "none", l, "Reading the fields …") }
+            }
+            v.col("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) { mut _v => }
+            v.col("choices", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_choices(mut v, s, here) }
+        }
+    }, |mut v: ui.View<Act>| -> () {
+        // Above the rest, for the list of the filter field.
+        v.col("filter", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: vamptap.window.TITLE_H + 8.0, left: vamptap.window.SIDE } }) { mut v =>
+            v.scope("df", |move act: vamptap.filter_field.Act| -> Act { .Filter { act } }, |mut v: ui.View<vamptap.filter_field.Act>| -> () { vamptap.filter_field.draw(mut v, "f", s.filter, l, here.w - 2.0 * vamptap.window.SIDE) })
+        }
+        vamptap.table.draw_menu(mut v, s.tree.sheets[s.tree.on], s.tree.table, l, |move act| -> Act { .Tree { act } })
+        vamptap.table.draw_menu(mut v, s.names, s.names_t, l, |move act| -> Act { .Names { act } })
+    })
+}
+
+fn State.sized(mut s: State, here: vamptap.windows.Here) {
+    let a = left_room(here)
+    s.tree.table.sized(a.w, a.h)
+    let b = names_room(s, here)
+    s.names_t.sized(b.w, b.h)
+}
+
+priv fn left_id() -> ui.Id { vamptap.window.inside().child("body").child("fields") }
+
+fn State.focus(mut s: State, mut out: Vec<vamptap.windows.Effect>) {
+    if s.tree.table.focus(left_id(), "rows") is .Some(id) { out.push(.Focus { id }) }
+    if s.names_t.focus(vamptap.window.inside().child("body").child("choices"), "names") is .Some(id) { out.push(.Focus { id }) }
+}
+
+/// The field of the current row.
+fn State.here_field(s: State) -> str {
+    let .Some(k) = s.tree.table.at else { return "" }
+    s.tree.sheets[s.tree.on].words(s.tree.table.seen[k].to_u64(), 1u64)
+}
+
+pub fn hear(mut s: State, here: vamptap.windows.Here, move act: Act) -> Vec<vamptap.windows.Effect> {
+    s.sized(here)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move act {
+        .Tree { act } => {
+            for w in move s.tree.hear(move act) {
+                match move w {
+                    .Copy { text } => out.push(.Copy { text })
+                    .Selected => { let name = s.here_field(); if !name.is_empty() { s.choose(here, name, mut out) } }
+                    .Open { .. } => s.insert(mut out)
+                    _ => {}
+                }
+            }
+            s.tree.follow(mut s.find)
+            s.focus(mut out)
+        }
+        .Names { act } => {
+            for w in move s.names_t.hear(mut s.names, move act) {
+                match move w {
+                    .Copy { text } => out.push(.Copy { text })
+                    .Selected => {
+                        // A value says more than that the field is there.
+                        if s.how == PRESENT && s.can.contains("==") { s.compare("==") }
+                        s.picked()
+                        s.make(here, mut out)
+                    }
+                    .Open { .. } => s.insert(mut out)
+                    _ => {}
+                }
+            }
+            s.focus(mut out)
+        }
+        .Filter { act } => { s.filter.hear(here.books.display, move act); s.wants(here, mut out) }
+        .Find { change } => {
+            let old = s.find.value.clone()
+            let _ = s.find.apply_change(change)
+            if s.find.value != old { s.tree.look(s.find.value); out.push(.Tick { on: s.tree.slow() }) }
+        }
+        .Range { change } => { let _ = s.range.apply_change(change); s.make(here, mut out) }
+        .Value { change } => { let _ = s.value.apply_change(change); s.make(here, mut out) }
+        .How { of } => {
+            s.compare(of)
+            s.make(here, mut out)
+            if s.lacks() { out.push(.Focus { id: vamptap.window.inside().child("body").child("choices").child("how").child("value") }) }
+        }
+        .All { on } => { s.all = on; s.make(here, mut out) }
+        .Foot { id } => { if id == "cancel" { return [.Close] }; s.insert(mut out) }
+        // The word goes first, then the window.
+        .Escape => { if s.find.value.is_empty() { return [.Close] }; s.find = ui.TextField {}; s.tree.look(""); out.push(.Tick { on: false }) }
+    }
+    out
+}
+
+pub fn told(mut s: State, here: vamptap.windows.Here, move t: vamptap.desk.Told) -> Vec<vamptap.windows.Effect> {
+    s.sized(here)
+    let out: Vec<vamptap.windows.Effect> = []
+    match move t {
+        .Body { body, .. } => {
+            if move body is .Sheet { of } {
+                let first = s.tree.sheets[0].len() == 0u64
+                if s.tree.take(move of) { out.push(.Ask { ask: .Do { win: here.win, verb: "more", keys: [], value: "" } }) }
+                if first { out.push(.Focus { id: left_id().child("line").child("find") }) }
+            }
+        }
+        .Text { verb, text, .. } => {
+            if verb == "paste-filter" { s.filter.paste(here.books.display, text); s.wants(here, mut out) }
+            if verb == "field" {
+                let l: Vec<str> = []
+                for x in text.split("\n") { l.push(x.clone()) }
+                // The answer about a field that was left meanwhile.
+                if l.len() < 5u64 || l[0] != s.field { return out }
+                s.kind = l[1].clone()
+                s.text = l[2] == "text"
+                s.slice = l[3] == "slice"
+                s.can = []
+                for x in l[4].split("|") { s.can.push(x.clone()) }
+                if !s.can.contains(s.how) { s.compare(PRESENT) }
+                s.sized(here)
+                s.make(here, mut out)
+            }
+        }
+        .Values { field, values, .. } => {
+            if field == s.field && s.fresh {
+                s.fresh = false
+                for k in 0u64..values.len() { s.names.add(k + 1u64); s.names.push_text(0u64, values[k].text); s.names.push_text(1u64, values[k].label) }
+                s.names_t.fill(s.names)
+                // As in Wireshark: with values to choose from, the field is compared with the first.
+                if values.len() > 0u64 && s.how == PRESENT && s.value.value.is_empty() {
+                    s.compare("==")
+                    s.names_t.select(s.names, 1u64)
+                    s.picked()
+                    s.make(here, mut out)
+                }
+            }
+            s.filter.valued(here.books.display, field, move values)
+        }
+        .Verdict { of, .. } => { s.filter.judged(here.books.display, of); s.wants(here, mut out) }
+        .Trouble { title, text, .. } => { s.trouble = if title.is_empty() { text } else { "$title $text" } }
+        _ => {}
+    }
+    out
+}
+
+pub fn tick(mut s: State, _here: vamptap.windows.Here) -> Vec<vamptap.windows.Effect> { if s.tree.step() { [.Tick { on: false }] } else { [] } }
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn put(mut s: vamptap.data.Sheet, key: u64, depth: u8, name: str, filter: str, kind: str) {
+    s.add_at(key, depth)
+    s.push_text(0u64, name)
+    s.push_text(1u64, filter)
+    s.push_text(2u64, kind)
+    s.push_text(3u64, "")
+}
+
+fn some_fields(b: vamptap.windows.Bench) -> vamptap.desk.Told {
+    let s = vamptap.data.Sheet.new([
+        vamptap.data.Column { id: "name", title: "Name" }, vamptap.data.Column { id: "filter", title: "Filter" }
+        vamptap.data.Column { id: "type", title: "Type" }, vamptap.data.Column { id: "about", title: "Description" }
+    ])
+    put(mut s, 1u64, 0u8, "HTTP", "http", "Protocol")
+    put(mut s, 10u64, 1u8, "Host", "http.host", "Character string")
+    put(mut s, 2u64, 0u8, "TCP", "tcp", "Protocol")
+    put(mut s, 20u64, 1u8, "Destination Port", "tcp.dstport", "Unsigned integer (16 bits)")
+    put(mut s, 21u64, 1u8, "Syn", "tcp.flags.syn", "Boolean")
+    s.note = "0 2 2"
+    .Body { win: b.id, rev: 1u64, part: 0u16, body: .Sheet { of: s } }
+}
+
+/// What the desk says about a field.
+fn about_field(mut b: vamptap.windows.Bench, field: str, kind: str, how: str, can: str, move values: Vec<vamptap.filter_field.Value>) {
+    b.told(.Text { win: b.id, verb: "field", text: "$field\n$kind\n$how\nis present|$can" })
+    b.told(.Values { win: b.id, field: field.clone(), values })
+}
+
+/// The desk finds the filter good, as long as it is the one that is there.
+fn agree(mut b: vamptap.windows.Bench, text: str) { b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: text.clone(), is: .Good } }) }
+
+fn find(mut b: vamptap.windows.Bench, word: str) {
+    b.hit(left_id().child("line").child("find"))
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    if word.is_empty() { b.press(.Backspace) } else { b.type(word) }
+}
+
+/// The middle of a row of the fields.
+fn row_y(k: u64) -> f32 { vamptap.window.TITLE_H + 2.0 * vamptap.window.LINE_H + vamptap.table.HEAD_H + vamptap.table.ROW_H * (k.to_f32() + 0.5) }
+
+/// Clicks into a control, `share` of its width from the left.
+fn press_in(mut b: vamptap.windows.Bench, name: str, share: f32) {
+    let id = vamptap.window.inside().child("body").child("choices").child("how")
+    for part in name.split(".") { id = id.child(part) }
+    if b.sc.rect_of(id) is .Some(at) { b.click(at.x + at.w * share, at.y + at.h / 2.0) }
+}
+
+/// The filter that went to the main window.
+fn given(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Filter { text, apply } { out = if apply { "applied!" } else { text.clone() } } }
+    out
+}
+
+fn last_check(b: vamptap.windows.Bench) -> str {
+    let out = ""
+    for e in b.did { if e is .Ask { ask } { if ask is .Check { text, .. } { out = text.clone() } } }
+    out
+}
+
+priv const NUMBERS: str = "==|!=|===|!==|>|<|>=|<=|in"
+
+test "a filter is built from a field, a relation and a value" {
+    let b = vamptap.windows.Bench.open(.Expression, "")
+    assert b.asked("expression") && b.shows("Reading the fields") && b.shows("Choose a field to begin")
+    b.told(some_fields(b))
+    find(mut b, "dstport")
+    b.click(120.0, row_y(1u64))
+    assert b.last_do() == "field  tcp.dstport"
+    about_field(mut b, "tcp.dstport", "Unsigned integer (16 bits)", "\n", NUMBERS, [])
+    assert b.shows("Unsigned integer (16 bits)") && b.shows("no values with a name")
+    agree(mut b, "tcp.dstport")
+    assert b.shows("OK puts this filter")
+    // `>`: the value is asked for, and what is typed goes there.
+    press_in(mut b, "line1.g0", 0.1)
+    assert b.shows("any tcp.dstport >") && b.shows("Now type a value")
+    b.type("1024")
+    assert b.shows("any tcp.dstport > 1024")
+    press_in(mut b, "any", 0.8)
+    assert b.shows("all tcp.dstport > 1024")
+    // `==` needs no quantifier.
+    press_in(mut b, "line0.g0", 0.42)
+    assert b.shows("tcp.dstport == 1024") && !b.shows("all tcp")
+    // `in` takes several.
+    press_in(mut b, "line1.g1", 0.5)
+    press_in(mut b, "value", 0.9)
+    b.type(", 2000..3000")
+    assert b.shows("all tcp.dstport in {1024, 2000..3000}")
+    b.told(.Verdict { win: b.id, of: vamptap.filter_field.Verdict { text: "all tcp.dstport in {1024, 2000..3000}", is: .Bad, at: 0u64, len: 3u64, why: "No good." } })
+    assert b.shows("No good")
+    b.press_at(["foot", "ok"])
+    assert !b.closed()
+    agree(mut b, "all tcp.dstport in {1024, 2000..3000}")
+    b.press_at(["foot", "ok"])
+    assert b.closed() && given(b) == "all tcp.dstport in {1024, 2000..3000}"
+}
+
+test "the first of the named values is there at once" {
+    let b = vamptap.windows.Bench.open(.Expression, "")
+    b.told(some_fields(b))
+    find(mut b, "syn")
+    b.click(120.0, row_y(1u64))
+    about_field(mut b, "tcp.flags.syn", "Boolean", "\n", NUMBERS, [vamptap.filter_field.Value { text: "1", label: "Set" }, vamptap.filter_field.Value { text: "0", label: "Not set" }])
+    assert b.shows("tcp.flags.syn == 1") && b.shows("Not set")
+    // The second one, below the heads of its table.
+    let at = b.sc.rect_of(vamptap.window.inside().child("body").child("choices").child("names")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let y = at.y + vamptap.table.HEAD_H + vamptap.table.ROW_H * 1.5
+    b.click(at.x + 100.0, y)
+    assert b.shows("tcp.flags.syn == 0")
+    // With `in` both can be picked.
+    press_in(mut b, "line1.g1", 0.5)
+    b.click(at.x + 100.0, y - vamptap.table.ROW_H)
+    b.press(.Down, ui.Mods { shift: true })
+    assert b.shows("any tcp.flags.syn in {1, 0}")
+    // Another field starts anew.
+    find(mut b, "")
+    b.click(120.0, row_y(0u64))
+    assert b.last_do() == "field  http" && !b.shows("Not set") && !b.shows("{1, 0}")
+    b.told(.Text { win: b.id, verb: "field", text: "tcp.flags.syn\nBoolean\n\n\nis present|==" })
+    assert !b.shows("Boolean")
+}
+
+test "a text is quoted, and a part of a field can be taken" {
+    assert quoted("www") == "\"www\"" && quoted("\"www\"") == "\"www\"" && quoted("a\\.b") == "r\"a\\.b\"" && quoted("say \"a\\b\"!") == "\"say \\\"a\\\\b\\\"!\""
+    let b = vamptap.windows.Bench.open(.Expression, "")
+    b.told(some_fields(b))
+    find(mut b, "host")
+    b.click(120.0, row_y(1u64))
+    about_field(mut b, "http.host", "Character string", "text\nslice", "==|!=|===|!==|>|<|>=|<=|contains|matches|in", [])
+    // `matches`
+    press_in(mut b, "line1.g1", 0.6)
+    b.type("^w+\\.")
+    assert b.shows("any http.host matches r\"^w+\\.\"")
+    press_in(mut b, "line0.g0", 0.42)
+    press_in(mut b, "value", 0.5)
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    b.type("www")
+    press_in(mut b, "range", 0.5)
+    b.type("0:3")
+    assert b.shows("http.host[0:3] == \"www\"")
+    // Letters typed on the list of fields go into the search.
+    b.click(120.0, row_y(1u64))
+    b.give_focus()
+    b.type("q")
+    assert b.shows("hostq") && b.shows("0 fields found")
+    b.press(.Escape)
+    assert !b.shows("hostq")
+    // The filter can be typed too, and then goes as it is.
+    b.hit(filter_id().child("box").child("mid").child("text"))
+    b.press(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    b.type("arp")
+    agree(mut b, "arp")
+    b.press_at(["foot", "ok"])
+    assert given(b) == "arp"
+}
+
+test "a narrow window has it all" {
+    let b = vamptap.windows.Bench.open(.Expression, "")
+    b.told(some_fields(b))
+    b.size(520.0, 620.0)
+    find(mut b, "syn")
+    b.click(100.0, row_y(1u64))
+    about_field(mut b, "tcp.flags.syn", "Boolean", "\n", NUMBERS, [vamptap.filter_field.Value { text: "1", label: "Set" }, vamptap.filter_field.Value { text: "0", label: "Not set" }])
+    assert b.shows("Set") && b.shows("Any") && b.shows("tcp.flags.syn == 1")
+    b.press(.Escape)
+    b.press(.Escape)
+    assert b.closed()
+}

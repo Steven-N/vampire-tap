@@ -1,0 +1,174 @@
+// Vampire Tap - standalone dumpcap executable tests
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap_dumpcap_tests
+
+priv fn unpack_checked(bytes: [u8]) -> Result<Vec<str>, str> {
+    if bytes.len() < vamptap_dumpcap.WIRE_HELLO_LEN { return .Err("truncated wire header") }
+    if !bytes[0u64..6u64].eq(b"VTWIRE") { return .Err("bad wire magic") }
+    if bytes.load_u16_le(6u64) != vamptap_dumpcap.WIRE_VERSION { return .Err("bad wire version") }
+    let payload = bytes[vamptap_dumpcap.WIRE_HELLO_LEN..bytes.len()]
+    try {
+        let r = bind.reader_with_budget(0u64, 1073741824u64, 16777216u64)
+        let out: Vec<str> = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        .Ok(move out)
+    } catch { std.Malformed => .Err("malformed packed args") }
+}
+
+test "VTWIRE v1 header and argument packing match wire.blood" {
+    let h = vamptap_dumpcap.wire_hello()
+    assert h.len() == 8u64
+    assert h[0u64..6u64].eq(b"VTWIRE")
+    assert h[0u64..8u64].load_u16_le(6u64) == 1u16
+
+    // Empty argument list still carries the 8-byte VTWIRE v1 prefix and unpacks cleanly.
+    let empty = vamptap_dumpcap.pack_str_list([])
+    assert empty.len() > 8u64
+    assert empty[0u64..6u64].eq(b"VTWIRE")
+    assert empty[0u64..8u64].load_u16_le(6u64) == 1u16
+    match unpack_checked(empty.view_of()) {
+        .Ok(items) => { assert items.is_empty() }
+        .Err(_) => { assert false }
+    }
+
+    // Typical dumpcap invocations including empty args, spaces, and UTF-8 round-trip byte-accurately.
+    let want: Vec<str> = ["-i", "lo0", "-f", "udp port 53", "", "-a", "duration:1", "-q", "café"]
+    let packed = vamptap_dumpcap.pack_str_list(want.clone())
+    assert packed[0u64..8u64].eq(h[0u64..8u64])
+    match unpack_checked(packed.view_of()) {
+        .Ok(got) => { assert got == want }
+        .Err(_) => { assert false }
+    }
+}
+
+test "depth guard matches src/programs.blood" {
+    assert vamptap_dumpcap.DEPTH_VAR == "VAMPTAP_DEPTH"
+    assert vamptap_dumpcap.MAX_DEPTH == 6u64
+
+    assert vamptap_dumpcap.parse_depth(.None) == 0u64
+    assert vamptap_dumpcap.parse_depth(.Some("")) == 0u64
+    assert vamptap_dumpcap.parse_depth(.Some("not-a-number")) == 0u64
+    assert vamptap_dumpcap.parse_depth(.Some("-1")) == 0u64
+    assert vamptap_dumpcap.parse_depth(.Some("0")) == 0u64
+    assert vamptap_dumpcap.parse_depth(.Some("6")) == 6u64
+    assert vamptap_dumpcap.parse_depth(.Some("7")) == 7u64
+
+    assert !vamptap_dumpcap.is_too_deep(0u64)
+    assert !vamptap_dumpcap.is_too_deep(1u64)
+    assert !vamptap_dumpcap.is_too_deep(6u64)
+    assert vamptap_dumpcap.is_too_deep(7u64)
+    assert vamptap_dumpcap.is_too_deep(99u64)
+}
+
+test "path helpers split basename and collapse parent steps" {
+    assert vamptap_dumpcap.last_part("/usr/local/bin/vamptap-dumpcap") == "vamptap-dumpcap"
+    assert vamptap_dumpcap.last_part("vamptap-dumpcap") == "vamptap-dumpcap"
+    assert vamptap_dumpcap.last_part("/a/b/") == ""
+    assert vamptap_dumpcap.without_steps_back("/a/V.app/Contents/MacOS/../Resources/share/vamptap") == "/a/V.app/Contents/Resources/share/vamptap"
+    assert vamptap_dumpcap.without_steps_back("/a/b/../../c") == "/c"
+    assert vamptap_dumpcap.without_steps_back("../x/../y") == "../y"
+    assert vamptap_dumpcap.without_steps_back("/../x") == "/../x"
+}
+
+priv fn mk(path: str) needs { std.os.FdAtSys, std.os.Libc } {
+    let _ = try { std.os.mkdir_bytes(std.bytes.of_str(path), 0o755u32)?; 0i32 } catch { _ => 0i32 }
+}
+priv fn rm_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; 0i32 } catch { _ => 0i32 }
+}
+priv fn rm_dir(path: str) needs { std.os.FdAtSys, std.os.Libc } {
+    let _ = try { std.os.rmdir_bytes(std.bytes.of_str(path))?; 0i32 } catch { _ => 0i32 }
+}
+
+test "find_home_for resolves VAMPTAP_SHARE, Linux bin, macOS bundle, sibling share, and symlinks" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, std.sys.FsSys } {
+        let pid = std.sys.FsSys.getpid()
+        let base = "/tmp/vt_dumpcap_test_$pid"
+        mk(base)
+
+        // 1. VAMPTAP_SHARE override (present vs missing image.bin).
+        let override_dir = "$base/override"
+        mk(override_dir)
+        assert vamptap_dumpcap.find_home_for(.Some(override_dir.clone()), "") is .None
+        assert (try { std.sys.Fs.write("$override_dir/image.bin", b"img")?; true } catch { _ => false })
+        match vamptap_dumpcap.find_home_for(.Some(override_dir.clone()), "") {
+            .Some(h) => { assert h.image == "$override_dir/image.bin" && h.share == override_dir }
+            .None => { assert false }
+        }
+
+        // 2. Linux/build layout: bin/vamptap-dumpcap -> ../share/vamptap/image.bin + dumpcap symlink.
+        let lin = "$base/lin"
+        mk(lin)
+        mk("$lin/bin")
+        mk("$lin/share")
+        mk("$lin/share/vamptap")
+        assert (try { std.sys.Fs.write("$lin/bin/vamptap-dumpcap", b"bin")?; true } catch { _ => false })
+        assert (try { std.sys.Fs.write("$lin/share/vamptap/image.bin", b"img")?; true } catch { _ => false })
+        assert (try { std.os.symlink("vamptap-dumpcap", "$lin/bin/dumpcap")?; true } catch { _ => false })
+        match vamptap_dumpcap.find_home_for(.None, "$lin/bin/vamptap-dumpcap") {
+            .Some(h) => { assert h.image == "$lin/share/vamptap/image.bin" && h.share == "$lin/share/vamptap" }
+            .None => { assert false }
+        }
+        match vamptap_dumpcap.find_home_for(.None, "$lin/bin/dumpcap") {
+            .Some(h) => { assert h.image == "$lin/share/vamptap/image.bin" && h.share == "$lin/share/vamptap" }
+            .None => { assert false }
+        }
+
+        // 3. macOS app bundle layout: Contents/MacOS/vamptap-dumpcap -> ../Resources/share/vamptap/image.bin.
+        let app = "$base/VampireTap.app"
+        mk(app)
+        mk("$app/Contents")
+        mk("$app/Contents/MacOS")
+        mk("$app/Contents/Resources")
+        mk("$app/Contents/Resources/share")
+        mk("$app/Contents/Resources/share/vamptap")
+        assert (try { std.sys.Fs.write("$app/Contents/MacOS/vamptap-dumpcap", b"bin")?; true } catch { _ => false })
+        assert (try { std.sys.Fs.write("$app/Contents/Resources/share/vamptap/image.bin", b"img")?; true } catch { _ => false })
+        match vamptap_dumpcap.find_home_for(.None, "$app/Contents/MacOS/vamptap-dumpcap") {
+            .Some(h) => { assert h.image == "$app/Contents/Resources/share/vamptap/image.bin" && h.share == "$app/Contents/Resources/share/vamptap" }
+            .None => { assert false }
+        }
+
+        // 4. Flat layout: sibling share/vamptap/image.bin.
+        let flat = "$base/flat"
+        mk(flat)
+        mk("$flat/share")
+        mk("$flat/share/vamptap")
+        assert (try { std.sys.Fs.write("$flat/vamptap-dumpcap", b"bin")?; true } catch { _ => false })
+        assert (try { std.sys.Fs.write("$flat/share/vamptap/image.bin", b"img")?; true } catch { _ => false })
+        match vamptap_dumpcap.find_home_for(.None, "$flat/vamptap-dumpcap") {
+            .Some(h) => { assert h.image == "$flat/share/vamptap/image.bin" && h.share == "$flat/share/vamptap" }
+            .None => { assert false }
+        }
+
+        // 5. Missing image.bin or empty exe_path returns .None.
+        assert vamptap_dumpcap.find_home_for(.None, "") is .None
+        assert vamptap_dumpcap.find_home_for(.None, "$base/nonexistent/vamptap-dumpcap") is .None
+
+        // Clean up temp tree.
+        rm_file("$override_dir/image.bin")
+        rm_dir(override_dir)
+        rm_file("$lin/bin/dumpcap")
+        rm_file("$lin/bin/vamptap-dumpcap")
+        rm_file("$lin/share/vamptap/image.bin")
+        rm_dir("$lin/bin")
+        rm_dir("$lin/share/vamptap")
+        rm_dir("$lin/share")
+        rm_dir(lin)
+        rm_file("$app/Contents/MacOS/vamptap-dumpcap")
+        rm_file("$app/Contents/Resources/share/vamptap/image.bin")
+        rm_dir("$app/Contents/MacOS")
+        rm_dir("$app/Contents/Resources/share/vamptap")
+        rm_dir("$app/Contents/Resources/share")
+        rm_dir("$app/Contents/Resources")
+        rm_dir("$app/Contents")
+        rm_dir(app)
+        rm_file("$flat/vamptap-dumpcap")
+        rm_file("$flat/share/vamptap/image.bin")
+        rm_dir("$flat/share/vamptap")
+        rm_dir("$flat/share")
+        rm_dir(flat)
+        rm_dir(base)
+    }
+}

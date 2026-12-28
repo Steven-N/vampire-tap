@@ -1,0 +1,417 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+namespace vamptap
+
+// ============================================================================
+// The details of one packet: a tree of labelled fields over its bytes
+// ============================================================================
+
+/// One line of the details.
+@derive(Copy, bind.Pack)
+pub struct Node {
+    /// Where its display-filter name, such as `ip.ttl`, sits in [[Tree.names]].
+    field: u32
+    field_len: u32
+    /// The bytes this line describes, as offsets into the packet.
+    at: u32
+    len: u32
+    /// Its number, when it has one. See [[Node.known]].
+    val: u64
+    /// Where its text sits in [[Tree.o]].
+    from: u32
+    to: u32
+    /// Length of the label before the colon.
+    name: u32
+    depth: u8
+    /// Worked out by the program rather than read from the packet. Shown in brackets.
+    gen: bool
+    /// Bytes no dissector understood.
+    raw: bool
+    /// `SEV_*`, or 0.
+    sev: u8
+    /// Whether `val` was set. Otherwise the number is read from the packet again.
+    known: bool
+    /// Known to filters, but not shown.
+    hidden: bool
+}
+
+pub const SEV_CHAT: u8 = 1u8
+pub const SEV_NOTE: u8 = 2u8
+pub const SEV_WARN: u8 = 3u8
+pub const SEV_ERROR: u8 = 4u8
+
+pub struct Tree {
+    nodes: Vec<Node>
+    /// The text of every line, one after the other.
+    o: std.bytes.Bytes
+    names: std.bytes.Bytes
+    depth: u64
+    /// Protocol names, as in `eth:ethertype:ip`.
+    protos: std.bytes.Bytes
+    /// The protocol being read, for the line that says it was cut off.
+    now: str
+    /// Where the network packet ends; the rest of the frame is padding.
+    end: u64
+    /// Whether the packet was read to its end: 0 yes, 1 not captured, 2 malformed.
+    cut: u8
+    /// Only `cut` is wanted, so the slow parts are left out.
+    quick: bool
+}
+
+impl bind.Pack for Tree {
+    fn pack(x: Tree, mut out: buf<u8>) {
+        x.nodes.pack(mut out)
+        bind.pack_u8_vec(x.o.view_of().to_vec(), mut out)
+        bind.pack_u8_vec(x.names.view_of().to_vec(), mut out)
+        x.depth.pack(mut out)
+        bind.pack_u8_vec(x.protos.view_of().to_vec(), mut out)
+        x.now.pack(mut out)
+        x.end.pack(mut out)
+        x.cut.pack(mut out)
+        x.quick.pack(mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Tree fails { std.Malformed } {
+        let nodes: Vec<Node> = bind.Pack.unpack(bytes, mut r)?
+        let o_v = bind.unpack_u8_vec(bytes, mut r)?
+        let o = std.bytes.Bytes.with_capacity(o_v.len()); o.push_bytes(o_v.view_of())
+        let names_v = bind.unpack_u8_vec(bytes, mut r)?
+        let names = std.bytes.Bytes.with_capacity(names_v.len()); names.push_bytes(names_v.view_of())
+        let depth: u64 = bind.Pack.unpack(bytes, mut r)?
+        let protos_v = bind.unpack_u8_vec(bytes, mut r)?
+        let protos = std.bytes.Bytes.with_capacity(protos_v.len()); protos.push_bytes(protos_v.view_of())
+        let now: str = bind.Pack.unpack(bytes, mut r)?
+        let end: u64 = bind.Pack.unpack(bytes, mut r)?
+        let cut: u8 = bind.Pack.unpack(bytes, mut r)?
+        let quick: bool = bind.Pack.unpack(bytes, mut r)?
+        Tree { nodes: move nodes, o: move o, names: move names, depth, protos: move protos, now: move now, end, cut, quick }
+    }
+}
+
+/// Longer lines are cut, as Wireshark cuts them.
+priv const LABEL_MAX: u64 = 239u64
+
+pub fn Tree.new() -> Tree {
+    Tree {
+        nodes: Vec.with_capacity(128u64), o: std.bytes.Bytes.with_capacity(8192u64), names: std.bytes.Bytes.with_capacity(2048u64)
+        depth: 0u64, protos: std.bytes.Bytes.with_capacity(64u64), now: "", end: 0u64, cut: 0u8, quick: false
+    }
+}
+
+pub fn Tree.clear(mut t: Tree) {
+    t.nodes.clear()
+    t.o.clear()
+    t.names.clear()
+    t.protos.clear()
+    t.depth = 0u64
+    t.cut = 0u8
+}
+
+pub fn Tree.text(t: Tree, i: u64) -> str {
+    let n: Node = t.nodes[i]
+    let s = std.text.from_utf8_lossy(t.o.view_of()[n.from.to_u64()..n.to.to_u64()])
+    if n.gen { "[$s]" } else { s }
+}
+
+/// The display-filter name of line `i`.
+pub fn Tree.field(t: Tree, i: u64) -> str {
+    let n: Node = t.nodes[i]
+    std.text.from_utf8_lossy(t.names.view_of()[n.field.to_u64()..(n.field + n.field_len).to_u64()])
+}
+
+/// Ends the line being written.
+pub fn Tree.seal(mut t: Tree) {
+    let n = t.nodes.len()
+    if n == 0u64 || t.nodes[n - 1u64].to != 0u32 { return }
+    let from = t.nodes[n - 1u64].from.to_u64()
+    if t.o.len() - from > LABEL_MAX { t.shorten(from, t.nodes[n - 1u64].name.to_u64()) }
+    t.nodes[n - 1u64].to = t.o.len().to_u32()
+}
+
+priv fn Tree.shorten(mut t: Tree, from: u64, name: u64) {
+    let old = std.bytes.Bytes.with_capacity(t.o.len() - from)
+    old.push_bytes(t.o.view_of()[from..t.o.len()])
+    t.o.truncate(from + name)
+    t.o.push_str(" […]")
+    let v = old.view_of()
+    let end = name + LABEL_MAX - (t.o.len() - from)
+    while end > name && (v[end] & 192u8) == 128u8 { end -= 1u64 }
+    t.o.push_bytes(v[name..end])
+}
+
+/// Starts a line. Its text is whatever is pushed to `t.o` before the next one starts.
+pub fn Tree.begin(mut t: Tree, field: str, at: u64, len: u64) {
+    t.seal()
+    let from = t.o.len().to_u32()
+    let name_at = t.names.len().to_u32()
+    t.names.push_str(field)
+    t.nodes.push(Node {
+        field: name_at, field_len: field.len().to_u32(), at: at.to_u32(), len: len.to_u32(), from, to: 0u32, name: 0u32
+        val: 0u64, depth: t.depth.to_u8(), gen: false, raw: false, sev: 0u8, known: false, hidden: false
+    })
+}
+
+/// Starts the line `label: `.
+pub fn Tree.item(mut t: Tree, field: str, at: u64, len: u64, label: str) {
+    t.begin(field, at, len)
+    t.o.push_str(label)
+    let n = t.nodes.len() - 1u64
+    t.nodes[n].name = label.len().to_u32()
+    t.o.push_str(": ")
+}
+
+/// Adds a whole line.
+pub fn Tree.line(mut t: Tree, field: str, at: u64, len: u64, text: str) {
+    t.begin(field, at, len)
+    t.o.push_str(text)
+}
+
+/// Adds to the text of an earlier line.
+pub fn Tree.append(mut t: Tree, k: u64, text: str) {
+    t.seal()
+    let n: Node = t.nodes[k]
+    let old = std.bytes.Bytes.with_capacity((n.to - n.from).to_u64())
+    old.push_bytes(t.o.view_of()[n.from.to_u64()..n.to.to_u64()])
+    t.nodes[k].from = t.o.len().to_u32()
+    t.o.push_bytes(old.view_of())
+    t.o.push_str(text)
+    t.nodes[k].to = t.o.len().to_u32()
+}
+
+/// Marks the line just added as worked out by the program.
+pub fn Tree.gen(mut t: Tree) {
+    let n = t.nodes.len() - 1u64
+    t.nodes[n].gen = true
+}
+
+/// Keeps the line just added for filters only.
+pub fn Tree.hide(mut t: Tree) {
+    let n = t.nodes.len() - 1u64
+    t.nodes[n].hidden = true
+}
+
+/// Moves the line just added `by` bytes further into the packet.
+pub fn Tree.shift(mut t: Tree, by: u64) {
+    let n = t.nodes.len() - 1u64
+    t.nodes[n].at += by.to_u32()
+}
+
+/// Whether a checksum is right: `Good`, `Bad`, `Unverified`, `Not present` or `Illegal`.
+pub fn Tree.verdict(mut t: Tree, field: str, at: u64, len: u64, label: str, word: str) {
+    t.say(field, at, len, label, word)
+    t.val(match word { "Bad" => 0u64, "Good" => 1u64, "Unverified" => 2u64, "Not present" => 3u64, _ => 4u64 })
+}
+
+/// Says that something holds.
+pub fn Tree.yes(mut t: Tree, field: str, label: str) {
+    t.say(field, 0u64, 0u64, label, "True")
+    t.val(1u64)
+    t.gen()
+}
+
+/// Gives the line just added its number.
+pub fn Tree.val(mut t: Tree, v: u64) {
+    let n = t.nodes.len() - 1u64
+    t.nodes[n].val = v
+    t.nodes[n].known = true
+}
+
+pub fn Tree.down(mut t: Tree) { t.depth += 1u64 }
+pub fn Tree.up(mut t: Tree) { t.depth -= 1u64 }
+
+/// Starts the top line of a protocol and opens it.
+pub fn Tree.proto(mut t: Tree, name: str, at: u64, len: u64, title: str) {
+    t.layer(name)
+    t.line(name, at, len, title)
+}
+
+/// Adds a name to the list of protocols.
+pub fn Tree.layer(mut t: Tree, name: str) {
+    if t.protos.len() > 0u64 { t.protos.push_byte(58u8) }
+    t.protos.push_str(name)
+}
+
+pub fn Tree.num(mut t: Tree, field: str, at: u64, len: u64, label: str, v: u64) {
+    t.item(field, at, len, label)
+    t.val(v)
+    t.o.push_u64(v)
+}
+
+/// A length of time in nanoseconds.
+pub fn Tree.ago(mut t: Tree, field: str, at: u64, len: u64, label: str, ns: i64) {
+    t.item(field, at, len, label)
+    t.val(bits_of(ns))
+    t.o.push_str(rel_time(ns))
+}
+
+pub fn Tree.hexed(mut t: Tree, field: str, at: u64, len: u64, label: str, v: u64, width: u64) {
+    t.item(field, at, len, label)
+    t.val(v)
+    t.o.push_str("0x")
+    hex(mut t.o, v, width)
+}
+
+pub fn Tree.say(mut t: Tree, field: str, at: u64, len: u64, label: str, text: str) {
+    t.item(field, at, len, label)
+    t.o.push_str(text)
+}
+
+/// `label: 474554…`
+pub fn Tree.bytes(mut t: Tree, field: str, b: [u8], at: u64, len: u64, label: str) {
+    t.item(field, at, len, label)
+    if len == 0u64 { t.o.push_str("<MISSING>"); return }
+    // No more than a line shows.
+    for i in 0u64..min64(len, 128u64) { hex(mut t.o, r8(b, at + i), 2u64) }
+}
+
+pub fn Tree.ip4(mut t: Tree, field: str, at: u64, label: str, v: u64) {
+    t.item(field, at, 4u64, label)
+    t.val(v)
+    put_ip4(mut t.o, v)
+}
+
+pub fn Tree.ip6(mut t: Tree, field: str, b: [u8], at: u64, label: str) {
+    t.item(field, at, 16u64, label)
+    put_ip6(mut t.o, b, at)
+}
+
+/// Writes the bits of `v` under `mask`, as in `...0 1000`.
+pub fn put_bits(mut o: std.bytes.Bytes, v: u64, mask: u64, width: u64) {
+    let i = width
+    while i > 0u64 {
+        i -= 1u64
+        let bit = 1u64 << i
+        o.push_byte(if (mask & bit) == 0u64 { 46u8 } else if (v & bit) != 0u64 { 49u8 } else { 48u8 })
+        if i > 0u64 && i % 4u64 == 0u64 { o.push_byte(32u8) }
+    }
+}
+
+/// Starts the line `0101 .... = label: ` for the bits of `v` under `mask`.
+pub fn Tree.bits(mut t: Tree, field: str, at: u64, len: u64, v: u64, mask: u64, width: u64, label: str) {
+    t.begin(field, at, len)
+    t.val(if mask == 0u64 { 0u64 } else { (v & mask) / (mask & (~mask + 1u64)) })
+    put_bits(mut t.o, v, mask, width)
+    t.o.push_str(" = ")
+    t.o.push_str(label)
+    t.o.push_str(": ")
+}
+
+pub fn Tree.flag(mut t: Tree, field: str, at: u64, len: u64, v: u64, mask: u64, width: u64, label: str, yes: str, no: str) {
+    t.bits(field, at, len, v, mask, width, label)
+    t.o.push_str(if (v & mask) != 0u64 { yes } else { no })
+}
+
+/// `Set` or `Not set`.
+pub fn Tree.bit(mut t: Tree, field: str, at: u64, len: u64, v: u64, mask: u64, width: u64, label: str) {
+    t.flag(field, at, len, v, mask, width, label, "Set", "Not set")
+}
+
+/// Attaches a remark to the line just added.
+pub fn Tree.expert(mut t: Tree, field: str, sev: u8, group: str, text: str) {
+    t.seal()
+    let n: Node = t.nodes[t.nodes.len() - 1u64]
+    t.expert_on(field, sev, group, text, n.at.to_u64(), n.len.to_u64())
+}
+
+/// Adds a remark one level below the current depth.
+pub fn Tree.expert_on(mut t: Tree, field: str, sev: u8, group: str, text: str, at: u64, len: u64) {
+    let word = sev_word(sev)
+    t.down()
+    t.line("_ws.expert", at, len, "Expert Info ($word/$group): $text")
+    t.gen()
+    let k = t.nodes.len() - 1u64
+    t.nodes[k].sev = sev
+    t.down()
+    t.expert_rows(field, sev, group, text, at, len)
+    // Filters find every mistake of this kind under one name.
+    if group == "Malformed" { t.line("_ws.malformed", at, len, "Malformed Packet"); t.hide() }
+    t.up()
+    t.up()
+}
+
+/// A remark that stands on its own line, with its explanation below it.
+pub fn Tree.remark(mut t: Tree, field: str, sev: u8, group: str, summary: str, text: str, at: u64, len: u64) {
+    t.line("", at, len, text)
+    t.expert(field, sev, group, summary)
+}
+
+priv fn Tree.expert_rows(mut t: Tree, field: str, sev: u8, group: str, text: str, at: u64, len: u64) {
+    t.line(field, at, len, text)
+    t.gen()
+    t.say("_ws.expert.severity", at, len, "Severity level", sev_word(sev))
+    t.val(sev.to_u64() << 21u64)
+    t.gen()
+    t.say("_ws.expert.group", at, len, "Group", group)
+    let k: u64 = match group {
+        "Checksum" => 1u64, "Sequence" => 2u64, "Response" => 3u64, "Request" => 4u64, "Undecoded" => 5u64, "Reassemble" => 6u64
+        "Malformed" => 7u64, "Debug" => 8u64, "Protocol" => 9u64, "Security" => 10u64, "Comment" => 11u64, "Decryption" => 12u64
+        "Assumption" => 13u64, "Deprecated" => 14u64, _ => 0u64
+    }
+    t.val(k << 24u64)
+    t.gen()
+}
+
+priv fn sev_word(sev: u8) -> str {
+    match sev { 1u8 => "Chat", 2u8 => "Note", 3u8 => "Warning", _ => "Error" }
+}
+
+/// Prints the tree the way `tshark -V` does. Bytes nobody understood are dumped unless `quiet`.
+pub fn Tree.print(t: Tree, mut o: std.bytes.Bytes, b: [u8], quiet: bool) {
+    let text = t.o.view_of()
+    for n in t.nodes {
+        if n.hidden { continue }
+        for _ in 0u8..n.depth { o.push_str("    ") }
+        if n.gen { o.push_byte(91u8) }
+        o.push_bytes(text[n.from.to_u64()..n.to.to_u64()])
+        if n.gen { o.push_byte(93u8) }
+        o.push_byte(10u8)
+        if n.raw && !quiet {
+            o.push_byte(10u8)
+            put_dump(mut o, b[n.at.to_u64()..(n.at.to_u64() + n.len.to_u64())])
+        }
+    }
+}
+
+/// A hex dump, sixteen bytes to a line.
+pub fn put_dump(mut o: std.bytes.Bytes, b: [u8]) {
+    let h: [u8] = b"0123456789abcdef"
+    let width: u64 = if b.len() > 65536u64 { 8u64 } else { 4u64 }
+    let at: u64 = 0u64
+    while at < b.len() {
+        hex(mut o, at, width)
+        o.push_byte(32u8)
+        let end = min64(b.len(), at + 16u64)
+        for i in at..(at + 16u64) {
+            o.push_byte(32u8)
+            if i < end {
+                let v = b[i]
+                o.push_byte(h[(v >> 4u8).to_u64()])
+                o.push_byte(h[(v & 15u8).to_u64()])
+            } else { o.push_str("  ") }
+        }
+        o.push_str("   ")
+        for i in at..end {
+            let v = b[i]
+            o.push_byte(if v >= 32u8 && v < 127u8 { v } else { 46u8 })
+        }
+        o.push_byte(10u8)
+        at = end
+    }
+}
+
+test "a long value is cut where Wireshark cuts it" {
+    let b: Vec<u8> = Vec.zeroed_u8(200u64)
+    let t = Tree.new()
+    t.bytes("data.data", b.view_of(), 0u64, 116u64, "Data")
+    t.bytes("data.data", b.view_of(), 0u64, 117u64, "Data")
+    t.seal()
+    assert t.text(0u64).len() == 238u64
+    assert t.text(1u64).len() == 239u64
+    assert t.text(1u64).starts_with("Data […]: 0")
+}
+
+test "bit patterns are grouped by four" {
+    let o = std.bytes.Bytes.with_capacity(32u64)
+    put_bits(mut o, 0x020000u64, 0x020000u64, 24u64)
+    assert done(move o) == ".... ..1. .... .... .... ...."
+}

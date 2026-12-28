@@ -1,0 +1,414 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows Wireshark's capture/capture_sync.c and GLib's gspawn-posix.c:
+//
+//   Copyright 1998 Gerald Combs <gerald@wireshark.org>
+//   Copyright 2000 Red Hat, Inc.
+
+namespace rt
+
+// ============================================================================
+// Starting other programs
+// ============================================================================
+//
+// C makes a second copy of itself with `fork`, which prepares its files and then becomes the other
+// program. A machine cannot be made twice, so here the system starts the program at once, with a
+// list of the files it is to get.
+//
+// These replace functions that are `static` in C: the translator has to run again for their files
+// when one of them is new.
+
+priv fn say_error(mut c: Cx, code: i32) -> str needs { World } fails { Thrown } { let s = c.g_strerror(code)?; str_at(c, s) }
+
+/// When `path` is `dumpcap` or ends with `/dumpcap`, returns the sibling path for `sibling`
+/// (e.g. `.../vamptap-dumpcap` or `.../vamptap`), or `""` if `path` is not a `dumpcap` path.
+pub fn dumpcap_sibling_path(path: str, sibling: str) -> str {
+    if path == "dumpcap" { return sibling.clone() }
+    if path.ends_with("/dumpcap") { return "${path[0..path.len() - 7u64]}$sibling" }
+    ""
+}
+
+/// True if `path` (following symlinks) is an existing regular file with execute permission for us.
+priv fn is_executable_regular(c: Cx, path: u32) -> bool needs { Os } {
+    let s = no_info()
+    if Os.stat(host_path(c, path), true, mut s) != 0 { return false }
+    let mode = s.mode.to_u32()
+    if (mode & S_IFMT) != S_IFREG { return false }
+    let uid = Os.uid()
+    let may = if uid == 0u32 { mode & 0o111u32 }
+        else if uid == s.uid { (mode >> 6u32) & 1u32 }
+        else { (mode | (mode >> 3u32)) & 1u32 }
+    may != 0u32
+}
+
+/// Resolves the executable to spawn for `sync_pipe_open_command`: when `orig` names `dumpcap`,
+/// prefers an executable sibling `vamptap-dumpcap` (separate zero-UI inode for Linux `setcap`),
+/// then `orig` (`.../dumpcap`) if present, then sibling `vamptap` as a final fallback.
+/// Leaves `argv[0]` untouched so the child still sees `.../dumpcap` as its program name.
+pub fn resolve_dumpcap_exe(mut c: Cx, orig: u32) -> (u32, bool) needs { Os } {
+    if orig == 0 { return (orig, false) }
+    let orig_str = str_at(c, orig)
+    let dedicated = dumpcap_sibling_path(orig_str, "vamptap-dumpcap")
+    if dedicated == "" { return (orig, false) }
+    let cand = new_text(mut c, std.bytes.of_str(dedicated))
+    if is_executable_regular(c, cand) { return (cand, true) }
+    c.free(cand)
+    let s = no_info()
+    if Os.stat(host_path(c, orig), true, mut s) == 0 { return (orig, false) }
+    let fallback = new_text(mut c, std.bytes.of_str(dumpcap_sibling_path(orig_str, "vamptap")))
+    if is_executable_regular(c, fallback) { return (fallback, true) }
+    c.free(fallback)
+    (orig, false)
+}
+
+/// Starts dumpcap with these arguments, which are freed. `data_read_fd` and `message_read_io` get the
+/// ends of the pipes to read from; dumpcap writes to its standard output and to the file that `-Z` names.
+///
+/// `fetch_dumpcap_pid` is left out, as nobody sets it.
+@overflow(wrap)
+pub fn Cx.sync_pipe_open_command(mut c: Cx, argv: u32, data_read_fd: u32, message_read_io: u32, signal_write_fd: u32, fork_child: u32, ifaces: u32, msg: u32, update_cb: u32) -> i32 needs { World } fails { Thrown } {
+    c.set_i32(fork_child, -1)
+    if data_read_fd != 0 { c.set_i32(data_read_fd, -1) }
+    c.set_u32(message_read_io, 0)
+    if msg == 0 { c.g_strfreev(argv)?; return -1 }
+    let ends = c.malloc(16)
+    c.set_i32(ends + 8, -1)
+    c.set_i32(ends + 12, -1)
+    let bad = ""
+    if c.pipe(ends) < 0 { bad = "Couldn't create sync pipe: ${say_error(mut c, c.errno())?}" }
+    else if data_read_fd != 0 && c.pipe(ends + 8) < 0 {
+        bad = "Couldn't create data pipe: ${say_error(mut c, c.errno())?}"
+        let _ = c.close(c.i32(ends))
+        let _ = c.close(c.i32(ends + 4))
+    }
+    let (messages, tell) = (c.i32(ends), c.i32(ends + 4))
+    let (data, give) = (c.i32(ends + 8), c.i32(ends + 12))
+    c.free(ends)
+    if bad != "" {
+        c.set_u32(msg, new_text(mut c, std.bytes.of_str(bad)))
+        c.g_strfreev(argv)?
+        return -1
+    }
+
+    // The same arguments, and `-Z` with the number of the pipe for messages.
+    let n: u32 = 0
+    while c.u32(argv + n * 4) != 0 { n = n + 1 }
+    let args = c.malloc((n + 3) * 4)
+    c.copy_to(args, argv, n * 4)
+    let option = new_text(mut c, b"-Z")
+    let number = new_text(mut c, std.bytes.of_str("$tell"))
+    c.set_u32(args + n * 4, option)
+    c.set_u32(args + n * 4 + 4, number)
+    c.set_u32(args + n * 4 + 8, 0)
+    let files: Vec<(i32, i32)> = [(tell, tell)]
+    if give >= 0 { files.push((give, 1)) }
+    let (exe, free_exe) = resolve_dumpcap_exe(mut c, c.u32(argv))
+    let pid = c.spawn_program(exe, false, args, 0, 0, files)
+    let error = c.errno()
+    if free_exe { c.free(exe) }
+    if pid < 0 {
+        // In C a second copy of us would be there by now, which says that it could not become dumpcap and
+        // ends with 1. Whoever reads the pipe and waits for that program finds the same here.
+        c.sync_pipe_write_int_msg(tell, 88, error)?
+        pid = Os.spawn("/bin/sh", ["sh", "-c", "exit 1"], [], "", [(-1, 0), (-1, 1), (-1, 2)])
+    }
+    for p in [args, option, number] { c.free(p) }
+    c.g_strfreev(argv)?
+
+    // Only the child has the ends to write to, so that we see when it is gone.
+    if give >= 0 { let _ = c.close(give) }
+    let _ = c.close(tell)
+    if pid < 0 {
+        c.set_u32(msg, new_text(mut c, std.bytes.of_str("Couldn't create child process: ${say_error(mut c, 0 - pid)?}")))
+        if data >= 0 { let _ = c.close(data) }
+        let _ = c.close(messages)
+        return -1
+    }
+    c.set_i32(fork_child, pid)
+    if data_read_fd != 0 { c.set_i32(data_read_fd, data) }
+    let io = c.g_io_channel_unix_new(messages)?
+    c.set_u32(message_read_io, io)
+    c.g_io_channel_set_encoding(io, 0, 0)?
+    c.g_io_channel_set_buffered(io, 0)?
+    c.g_io_channel_set_close_on_unref(io, 1)?
+    // The screen may be drawn while the child gets ready.
+    if update_cb != 0 { let _ = c.call(update_cb, NO_ARGS)? }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// GLib
+// ---------------------------------------------------------------------------
+
+// GSpawnError
+priv const SPAWN_CHDIR: i32 = 2
+priv const SPAWN_INVAL: i32 = 16
+priv const SPAWN_FAILED: i32 = 19
+
+/// The GSpawnError for what `exec` said.
+priv fn spawn_code(error: i32) -> i32 {
+    match error {
+        EACCES => 3
+        1 => 4
+        7 => 5
+        ENOEXEC => 6
+        63 => 7
+        ENOENT => 8
+        ENOMEM => 9
+        ENOTDIR => 10
+        62 => 11
+        5 => 13
+        23 => 14
+        EMFILE => 15
+        EINVAL => SPAWN_INVAL
+        EISDIR => 17
+        _ => SPAWN_FAILED
+    }
+}
+priv const ENOEXEC: i32 = 8
+priv const ESTALE: i32 = 70
+priv const ENODEV: i32 = 19
+
+/// Starts a program at `path`; one that the system cannot run is a script for the shell, as in `execvp`.
+@overflow(wrap) priv fn spawn_or_script(mut c: Cx, path: u32, args: u32, env: u32, files: Vec<(i32, i32)>) -> i32 needs { Os } {
+    let pid = c.spawn_program(path, false, args, env, 0, files)
+    if pid >= 0 || c.errno() != ENOEXEC { return pid }
+    let n: u32 = 0
+    while c.u32(args + n * 4) != 0 { n = n + 1 }
+    let list = c.malloc((n + 2) * 4)
+    let shell = new_text(mut c, b"/bin/sh")
+    c.set_u32(list, shell)
+    c.set_u32(list + 4, path)
+    if n > 0 { c.copy_to(list + 8, args + 4, n * 4) } else { c.set_u32(list + 8, 0) }
+    let pid = c.spawn_program(shell, false, list, env, 0, files)
+    c.free(shell)
+    c.free(list)
+    pid
+}
+/// The same for a name that is looked for in the directories of `where`, unless it has a slash.
+@overflow(wrap) priv fn spawn_from(mut c: Cx, name: u32, args: u32, env: u32, where: str, files: Vec<(i32, i32)>) -> i32 needs { Os } {
+    let file = str_at(c, name)
+    if where == "" || file.contains("/") { return spawn_or_script(mut c, name, args, env, files) }
+    let refused = false
+    for dir in where.split(":") {
+        let path = new_text(mut c, std.bytes.of_str(if dir == "" { file.clone() } else { "$dir/$file" }))
+        let pid = spawn_or_script(mut c, path, args, env, files)
+        c.free(path)
+        if pid >= 0 { return pid }
+        match c.errno() {
+            EACCES => { refused = true }
+            ENOENT | ESTALE | ENOTDIR | ENODEV | ETIMEDOUT => {}
+            _ => { return -1 }
+        }
+    }
+    if refused { c.set_errno(EACCES) }
+    -1
+}
+
+/// What `g_spawn_async` and `g_spawn_sync` stand on. The program gets pipes or files as its standard ones,
+/// or what we have; it starts in `working_directory` with the environment `envp`.
+///
+/// `child_setup` would have to run in the other program, which is not possible. With `intermediate_child` GLib
+/// makes the program an orphan, so that nobody has to wait for it; here it stays ours until we end.
+@overflow(wrap)
+pub fn Cx.fork_exec(mut c: Cx, intermediate_child: i32, working_directory: u32, argv: u32, envp: u32, close_descriptors: i32, search_path: i32, search_path_from_envp: i32, stdout_to_null: i32, stderr_to_null: i32, child_inherits_stdin: i32, file_and_argv_zero: i32, cloexec_pipes: i32, child_setup: u32, user_data: u32, child_pid: u32, stdin_pipe_out: u32, stdout_pipe_out: u32, stderr_pipe_out: u32, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, source_fds: u32, target_fds: u32, n_fds: u32, error: u32) -> i32 needs { World } fails { Thrown } {
+    if child_setup != 0 { c.not_ported("child_setup of g_spawn")? }
+    let ours: [i32; 3] = [-1i32; 3]
+    let theirs: [i32; 3] = [-1i32; 3]
+    let outs = [stdin_pipe_out, stdout_pipe_out, stderr_pipe_out]
+    let pid: i32 = -1
+    let failed = false
+    let ends = c.malloc(8)
+    for i in 0u64..3 {
+        if outs[i] == 0 { continue }
+        if c.g_unix_open_pipe(ends, if cloexec_pipes != 0 { 0x1000000 } else { 0 }, error)? == 0 { failed = true; break }
+        ours[i] = c.i32(ends + (if i == 0 { 4u32 } else { 0u32 }))
+        theirs[i] = c.i32(ends + (if i == 0 { 0u32 } else { 4u32 }))
+    }
+    c.free(ends)
+    if !failed {
+        let files: Vec<(i32, i32)> = []
+        let given = [stdin_fd, stdout_fd, stderr_fd]
+        let nothing = [child_inherits_stdin == 0, stdout_to_null != 0, stderr_to_null != 0]
+        for i in 0u64..3 {
+            let fd = if theirs[i] >= 0 { theirs[i] } else { given[i] }
+            if fd >= 0 || nothing[i] { files.push((fd, i.to_i32())) }
+        }
+        for i in 0u32..n_fds { files.push((c.i32(source_fds + i * 4), c.i32(target_fds + i * 4))) }
+        if close_descriptors == 0 {
+            // It gets all that is open and not marked to be closed, but not our ends of the pipes.
+            for fd in 3i32..256 {
+                if Os.close_on_exec(fd, -1) != 0 || taken_by(files, fd) || fd == ours[0] || fd == ours[1] || fd == ours[2] { continue }
+                files.push((fd, fd))
+            }
+        }
+        let where = ""
+        if search_path != 0 || search_path_from_envp != 0 {
+            let name = new_text(mut c, b"PATH")
+            let p: u32 = if search_path_from_envp != 0 { c.g_environ_getenv(envp, name)? } else { 0 }
+            if p == 0 && search_path != 0 { p = c.getenv(name) }
+            where = if p == 0 { "/bin:/usr/bin:." } else { str_at(c, p) }
+            c.free(name)
+        }
+        // A directory that is not there is another error than a program that is not there.
+        let back: u32 = 0
+        let code: i32 = SPAWN_FAILED
+        let words = ""
+        if working_directory != 0 {
+            back = c.getcwd(0, 0)
+            if c.chdir(working_directory) < 0 {
+                code = SPAWN_CHDIR
+                words = "Failed to change to directory “${str_at(c, working_directory)}” (${say_error(mut c, c.errno())?})"
+            }
+        }
+        if words == "" {
+            pid = spawn_from(mut c, c.u32(argv), if file_and_argv_zero != 0 { argv + 4 } else { argv }, envp, where, files)
+            if pid < 0 {
+                let e = c.errno()
+                code = spawn_code(e)
+                words = "Failed to execute child process “${str_at(c, c.u32(argv))}” (${say_error(mut c, e)?})"
+            }
+        }
+        if back != 0 { let _ = c.chdir(back); c.free(back) }
+        if words != "" {
+            let text = new_text(mut c, std.bytes.of_str(words))
+            c.g_set_error_literal(error, c.g_spawn_error_quark()?, code, text)?
+            c.free(text)
+        }
+    }
+    for i in 0u64..3 {
+        if theirs[i] >= 0 { let _ = c.close(theirs[i]) }
+        if ours[i] < 0 { continue }
+        if pid < 0 { let _ = c.close(ours[i]) } else { c.set_i32(outs[i], ours[i]) }
+    }
+    if pid < 0 { return 0 }
+    if child_pid != 0 { c.set_i32(child_pid, pid) }
+    1
+}
+
+// ============================================================================
+// The control pipe of an extcap program
+// ============================================================================
+
+/// What `control_in_reader_thread` knows while it waits: the pipe, whether somebody has opened the other
+/// end, a byte to read into, how many bytes of the head there are, the head, how much is left to skip.
+priv const CONTROL_PIPE: u32 = 0x5eb8
+
+/// Reads what tshark tells an extcap program: that it has to end. Nothing else is ever sent to those
+/// that we have. This thread opens the pipe itself. So it keeps that in mind, for when it is called again.
+@overflow(wrap)
+pub fn Cx.control_in_reader_thread(mut c: Cx, name: u32) -> u32 needs { World } fails { Thrown } {
+    let at = c.u32(CONTROL_PIPE)
+    if at == 0 {
+        let fd = c.open(name, 4, 0)
+        if fd < 0 { c.free(name); return 0 }
+        at = c.calloc(1, 24)
+        c.set_i32(at, fd)
+        c.set_u32(CONTROL_PIPE, at)
+    }
+    let fd = c.i32(at)
+    while true {
+        let n = c.read(fd, at + 8, 1)?
+        if n == 0 {
+            // Nobody has come yet, or everybody has gone.
+            if c.u32(at + 4) == 0 { wait_later(mut c, [], 100, false)? }
+            break
+        }
+        c.set_u32(at + 4, 1)
+        if n < 0 {
+            if c.errno() != EAGAIN && c.errno() != EINTR { break }
+            let list: Vec<u8> = []
+            ask_for(mut list, fd, 1)
+            list[5] = list[5] | BY_SELECT
+            wait_later(mut c, list, -1, false)?
+        }
+        if c.u32(at + 20) != 0 { c.set_u32(at + 20, c.u32(at + 20) - 1); continue }
+        let have = c.u32(at + 12)
+        c.set_u8(at + 16 + have, c.u8(at + 8))
+        c.set_u32(at + 12, (have + 1) & 3)
+        if have != 3 { continue }
+        c.set_u32(at + 20, 0)
+        let size = (c.u8(at + 17).to_u32() << 16) | (c.u8(at + 18).to_u32() << 8) | c.u8(at + 19).to_u32()
+        c.set_u32(at + 20, size)
+        // 'Q'. The program ends as it does for a signal.
+        if c.u8(at + 16) == 81 {
+            c.set_bool(ws.g.extcap_end_application, true)
+            let f = c.u32(HANDLERS + 15 * 12)
+            if f > 1 { c.call(f, [15])? }
+        }
+    }
+    let _ = c.close(fd)
+    c.free(at)
+    c.free(name)
+    c.set_u32(CONTROL_PIPE, 0)
+    0
+}
+
+/// Whether this system tells which program a socket belongs to. So far only macOS does.
+pub fn Cx.ws_process_lookup_supported(mut c: Cx) -> bool needs { World } fails { Thrown } { c.proc_listallpids(0, 0) > 0 }
+
+test "dumpcap_sibling_path rewrites dumpcap paths only" {
+    assert dumpcap_sibling_path("/opt/vamptap/bin/dumpcap", "vamptap-dumpcap") == "/opt/vamptap/bin/vamptap-dumpcap"
+    assert dumpcap_sibling_path("/dumpcap", "vamptap-dumpcap") == "/vamptap-dumpcap"
+    assert dumpcap_sibling_path("./dumpcap", "vamptap-dumpcap") == "./vamptap-dumpcap"
+    assert dumpcap_sibling_path("dumpcap", "vamptap-dumpcap") == "vamptap-dumpcap"
+    assert dumpcap_sibling_path("/opt/vamptap/bin/dumpcap", "vamptap") == "/opt/vamptap/bin/vamptap"
+    assert dumpcap_sibling_path("/opt/vamptap/bin/tshark", "vamptap-dumpcap") == ""
+    assert dumpcap_sibling_path("/opt/vamptap/bin/vamptap-dumpcap", "vamptap-dumpcap") == ""
+    assert dumpcap_sibling_path("/opt/vamptap/bin/mydumpcap", "vamptap-dumpcap") == ""
+    assert dumpcap_sibling_path("", "vamptap-dumpcap") == ""
+}
+
+test "resolve_dumpcap_exe prefers executable sibling vamptap-dumpcap over dumpcap and vamptap" {
+    provide { std.sys.Host, System } {
+        let c = Cx.new_machine([])
+        let base = "/tmp/vt_spawn_test_${Os.pid()}"
+        let _ = Os.mkdir(std.bytes.of_str(base), 0o755u32)
+        let orig_s = "$base/dumpcap"
+        let ded_s = "$base/vamptap-dumpcap"
+        let vt_s = "$base/vamptap"
+        let orig = new_text(mut c, std.bytes.of_str(orig_s))
+
+        // Helper: create file with given mode.
+        let fd_vt = Os.open(std.bytes.of_str(vt_s), 1i32 | O_CREAT | O_TRUNC, 0o755u32)
+        assert fd_vt >= 0
+        let _ = Os.close(fd_vt)
+        let _ = Os.chmod(std.bytes.of_str(vt_s), 0o755u32)
+
+        // 1. Only sibling `vamptap` exists -> falls back to `vamptap`.
+        let (e1, f1) = resolve_dumpcap_exe(mut c, orig)
+        assert f1 && str_at(c, e1) == vt_s
+        c.free(e1)
+
+        // 2. Non-executable `vamptap-dumpcap` is ignored; explicit `dumpcap` wins over `vamptap`.
+        let fd_dc = Os.open(std.bytes.of_str(orig_s), 1i32 | O_CREAT | O_TRUNC, 0o755u32)
+        assert fd_dc >= 0
+        let _ = Os.close(fd_dc)
+        let _ = Os.chmod(std.bytes.of_str(orig_s), 0o755u32)
+        let fd_ded = Os.open(std.bytes.of_str(ded_s), 1i32 | O_CREAT | O_TRUNC, 0o644u32)
+        assert fd_ded >= 0
+        let _ = Os.close(fd_ded)
+        let _ = Os.chmod(std.bytes.of_str(ded_s), 0o644u32)
+        let (e2, f2) = resolve_dumpcap_exe(mut c, orig)
+        assert !f2 && e2 == orig
+
+        // 3. Executable `vamptap-dumpcap` takes priority over `dumpcap` and `vamptap`.
+        let _ = Os.chmod(std.bytes.of_str(ded_s), 0o755u32)
+        let (e3, f3) = resolve_dumpcap_exe(mut c, orig)
+        assert f3 && str_at(c, e3) == ded_s
+        c.free(e3)
+
+        // 4. Non-dumpcap path is never rewritten.
+        let other = new_text(mut c, b"/bin/echo")
+        let (e4, f4) = resolve_dumpcap_exe(mut c, other)
+        assert !f4 && e4 == other
+        c.free(other)
+
+        c.free(orig)
+        let _ = Os.unlink(std.bytes.of_str(ded_s))
+        let _ = Os.unlink(std.bytes.of_str(orig_s))
+        let _ = Os.unlink(std.bytes.of_str(vt_s))
+        let _ = Os.rmdir(std.bytes.of_str(base))
+    }
+}

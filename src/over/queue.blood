@@ -1,0 +1,119 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Follows GLib's gasyncqueue.c and gthreadpool.c:
+//
+//   Copyright (C) 2000 Sebastian Wilhelmi; University of Karlsruhe
+
+namespace rt
+
+// A queue counts the threads that wait for it, and GLib's thread pool relies on that number. Ours does
+// not wait in the middle of a function: it is dropped and called again. So it has to be taken off the
+// count then, which `run_thread` does. It is dropped at once, before others run: those may need it, and
+// it could not go on below them. A thread that comes back to its queue has nothing in hand any more.
+
+const Q_COND: u32 = 8
+const Q_ITEMS: u32 = 20
+const Q_WAITING: u32 = 36
+
+/// Takes the first thing from a queue, and waits for it if there is nothing. The queue is locked.
+@overflow(wrap)
+pub fn Cx.g_async_queue_pop_unlocked(mut c: Cx, queue: u32) -> u32 needs { World } fails { Thrown } {
+    if c.g_queue_peek_tail_link(queue + Q_ITEMS)? == 0 {
+        let count = queue + Q_WAITING
+        c.set_u32(count, c.u32(count) + 1)
+        if !is_main(c) {
+            c.set_u32(this_thread(c) + T_COUNTED, count)
+            c.g_mutex_unlock(queue)?
+            wait_later(mut c, [], -1, true)?
+        }
+        while c.g_queue_peek_tail_link(queue + Q_ITEMS)? == 0 { c.g_cond_wait(queue + Q_COND, queue)? }
+        c.set_u32(count, c.u32(count) - 1)
+    }
+    c.g_queue_pop_tail(queue + Q_ITEMS)?
+}
+
+@overflow(wrap)
+pub fn Cx.g_async_queue_pop(mut c: Cx, queue: u32) -> u32 needs { World } fails { Thrown } {
+    c.g_mutex_lock(queue)?
+    let item = c.g_async_queue_pop_unlocked(queue)?
+    c.g_mutex_unlock(queue)?
+    item
+}
+
+// ============================================================================
+// The thread pool, after GLib's gthreadpool.c
+// ============================================================================
+//
+// GLib's starts a thread, hands it a task, and lets it come back for more. Here every task has a thread
+// of its own, as threads cost nothing. A task that waits for a program that it has started stays where it
+// is, and the next one starts while it waits. So all programs for extcap run side by side.
+
+// A pool: function, what it gets besides the task, exclusive, tasks that run or can run, the tasks that
+// have to wait for one of those, as a list of (next, task).
+const P_FUNC: u32 = 0
+const P_DATA: u32 = 4
+const P_EXCLUSIVE: u32 = 8
+const P_BUSY: u32 = 12
+const P_WAITING: u32 = 16
+/// The tasks that go on at the same time. Each lies on top of the one before.
+const P_MOST: u32 = 12
+
+@overflow(wrap)
+pub fn Cx.g_thread_pool_new(mut c: Cx, func: u32, user_data: u32, max_threads: i32, exclusive: i32, error: u32) -> u32 needs { World } fails { Thrown } {
+    let pool = c.g_malloc0(24)?
+    c.set_u32(pool + P_FUNC, func)
+    c.set_u32(pool + P_DATA, user_data)
+    c.set_i32(pool + P_EXCLUSIVE, exclusive)
+    pool
+}
+
+@overflow(wrap)
+pub fn Cx.g_thread_pool_push(mut c: Cx, pool: u32, data: u32, error: u32) -> i32 needs { World } fails { Thrown } {
+    let task = c.g_malloc(8)?
+    c.set_u32(task, 0)
+    c.set_u32(task + 4, data)
+    let at = pool + P_WAITING
+    while c.u32(at) != 0 { at = c.u32(at) }
+    c.set_u32(at, task)
+    if c.u32(pool + P_BUSY) < P_MOST {
+        c.set_u32(pool + P_BUSY, c.u32(pool + P_BUSY) + 1)
+        let attr = c.calloc(1, 16)
+        // Nobody waits for it by name: it is detached.
+        c.set_u32(attr + 4, 2)
+        let _ = c.pthread_create(0, attr, ws.f.cb_pool_thread, pool)
+        c.free(attr)
+    }
+    1
+}
+
+/// Does the tasks of a pool until there are none. The first one is there when it starts.
+@overflow(wrap)
+pub fn rt.Cx.cb_pool_thread(mut c: rt.Cx, pool: u32) -> u32 needs { rt.World } fails { rt.Thrown } {
+    // It has a task in hand from now on.
+    c.set_u32(this_thread(c) + T_STAYS, 1)
+    while c.u32(pool + P_WAITING) != 0 {
+        let task = c.u32(pool + P_WAITING)
+        c.set_u32(pool + P_WAITING, c.u32(task))
+        let data = c.u32(task + 4)
+        c.g_free(task)?
+        let _ = c.call(c.u32(pool + P_FUNC), [data.to_u64(), c.u32(pool + P_DATA).to_u64()])?
+    }
+    c.set_u32(pool + P_BUSY, c.u32(pool + P_BUSY) - 1)
+    0
+}
+
+/// `immediate` leaves out the tasks that have not begun. Nobody asks for that, or does not wait.
+@overflow(wrap)
+pub fn Cx.g_thread_pool_free(mut c: Cx, pool: u32, immediate: i32, wait: i32) needs { World } fails { Thrown } {
+    while immediate != 0 && c.u32(pool + P_WAITING) != 0 {
+        let task = c.u32(pool + P_WAITING)
+        c.set_u32(pool + P_WAITING, c.u32(task))
+        c.g_free(task)?
+    }
+    while c.u32(pool + P_BUSY) != 0 {
+        let _ = c.sched_yield()?
+        if c.u32(pool + P_BUSY) != 0 { let _ = c.usleep(1000)? }
+    }
+    c.g_free(pool)?
+}

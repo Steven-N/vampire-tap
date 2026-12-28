@@ -1,0 +1,121 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// What happens when something is done with the packet looked at: in its details, its bytes and its diagram, and with the splitters.
+// A window of one packet uses the same.
+
+namespace vamptap
+
+/// Reacts to what has to do with the packet looked at only. False: it was something else.
+pub fn App.hear_packet(mut s: App, d: [u8], msg: Act) -> bool {
+    match msg {
+        .Line { shown, toggle, x, y } => {
+            s.pane = PANE_TREE
+            if shown >= s.lines.len() { return true }
+            let k = s.lines[shown].to_u64()
+            s.line = .Some(k.to_u32())
+            s.held = .None
+            s.grab = GRAB_FIELD
+            s.pressed = .Some((x, y))
+            if toggle && s.has_more(k) { let open = s.is_open(k); s.set_open(k, !open) }
+            s.tell_line()
+            s.see_bytes()
+            s.see_cell()
+            s.settle()
+        }
+        .MoveLine { by } => {
+            let n = s.lines.len().to_i64()
+            if n == 0 { return true }
+            let at = if s.line_at() is .Some(j) { j.to_i64() + by } else { 0 }
+            s.held = .None
+            s.line = .Some(s.lines[(if at < 0 { 0 } else if at >= n { n - 1 } else { at }).to_u64()])
+            s.tell_line()
+            s.see_line()
+            s.see_bytes()
+            s.see_cell()
+            s.settle()
+        }
+        .Fold { open, reach } => {
+            if reach == FOLD_ALL { s.set_open_below(.None, open); return true }
+            let .Some(k) = s.line else { return true }
+            let k = k.to_u64()
+            if reach == FOLD_BELOW { s.set_open_below(.Some(k), open); return true }
+            if open {
+                if s.has_more(k) { if s.is_open(k) { s.pick_line(s.first_below(k)) } else { s.set_open(k, true) } }
+            } else if s.has_more(k) && s.is_open(k) { s.set_open(k, false) }
+            else {
+                // Goes to the line it belongs to.
+                let j = k
+                while j > 0u64 { j -= 1u64; if s.tree.nodes[j].depth < s.tree.nodes[k].depth { s.pick_line(j); break } }
+            }
+        }
+        .GoLink { line } => {
+            let .Some((frame, url)) = s.link_of(line) else { return true }
+            if url.len() > 0u64 { s.want_page = .Some(url) } else if !s.go_frame(d, frame, "") { s.want_frame = .Some(frame) }
+        }
+        .ScrollTree { by } => { s.tree_top += by; s.settle() }
+        .ScrollHex { by } => { s.hex_top += by; s.settle() }
+        .ScrollDiagram { by, side } => { s.dia_top += by; s.dia_left += side; s.settle() }
+        .PickByte { at, more, drag } => {
+            if at == NO_BYTE { s.pane = PANE_HEX; s.held = .None; return true }
+            if drag { s.grab = GRAB_HEX }
+            s.pick_byte(at, more)
+        }
+        .MoveByte { by, more } => s.move_byte(by, more)
+        .OverByte { at } => { s.hex_over = at }
+        .Source { k } => {
+            if k >= s.sources.len() { return true }
+            s.pane = PANE_HEX
+            s.source = k
+            s.held = .None
+            s.hex_over = .None
+            s.hex_top = 0.0
+            s.settle()
+        }
+        .PickField { line } => { s.pane = HOLD_DIAGRAM; let top = s.dia_top; s.pick_line(line); s.dia_top = top; s.settle() }
+        .MoveField { by } => { s.pane = HOLD_DIAGRAM; s.move_field(by) }
+        .Grab { what } => {
+            if s.grab == GRAB_COLUMN && what == GRAB_NONE { s.sizing = .None; if s.word.starts_with(WIDTH) { s.word = "" }; s.say_columns() }
+            if (s.grab == GRAB_SPLIT_OUTER || s.grab == GRAB_SPLIT_INNER) && what == GRAB_NONE { s.say_split() }
+            s.grab = what
+            if what == GRAB_NONE { s.cursor = .Default; s.pressed = .None; s.hand.give_up() }
+        }
+        .Split { outer, at } => { s.split(outer, at) }
+        .EvenSplit { outer } => {
+            let first = Arrangement.new(s.layout.kind)
+            if outer { s.layout.outer = first.outer } else { s.layout.inner = first.inner }
+            s.settle()
+            s.say_split()
+            s.color_strip()
+        }
+        .Point { cursor } => { s.cursor = cursor }
+        .AskMenu { of, x, y } => {
+            match of {
+                .Details { line } => { s.pane = PANE_TREE; s.held = .None; s.line = .Some(line.to_u32()); s.see_bytes() }
+                .Bytes { at } => { s.pane = PANE_HEX; if at is .Some(at) && s.held_range() is .None { s.pick_byte(at, false) } }
+                .Diagram => { s.pane = HOLD_DIAGRAM }
+                _ => return false
+            }
+            s.want_menu = .Some((of.clone(), x, y))
+        }
+        .Copy => { s.copy_now(d) }
+        .Wake => {}
+        _ => return false
+    }
+    true
+}
+
+/// ⌘C: the selected line of the details, the bytes, or the rows of the list, in the form that the settings have for this key.
+pub fn App.copy_now(mut s: App, d: [u8]) {
+    if (s.pane == PANE_TREE && s.line is .Some(_)) || s.pane == PANE_HEX { s.want_copy = s.copy_text(d); return }
+    s.copy_rows(d, "key", false, false)
+}
+
+pub fn App.copy_text(s: App, d: [u8]) -> Option<str> {
+    if s.pane == PANE_TREE && s.line is .Some(k) { return .Some(s.tree.text(k.to_u64())) }
+    if s.pane == PANE_HEX {
+        let (a, b) = s.chosen_bytes()
+        return if a < b { .Some(hex_bytes(s.raw(d), a, b)) } else { .None }
+    }
+    .None
+}
