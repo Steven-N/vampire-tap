@@ -2,7 +2,7 @@
 %define _build_id_links none
 
 Name:           vampire-tap
-Version:        %{?_vt_version}%{!?_vt_version:0.2.0}
+Version:        %{?_vt_version}%{!?_vt_version:0.2.1}
 Release:        1%{?dist}
 Summary:        Network capture viewer and protocol analyzer
 License:        GPL-3.0-or-later
@@ -81,5 +81,8 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/vampire-tap.svg
 
 %changelog
+* Mon Dec 28 2026 Steven Neville <steven44121@gmail.com> - 0.2.1-1
+- Add Intel macOS (macos-x86_64) support and Linux procfs/rt_image fixes
+
 * Mon Dec 28 2026 Steven Neville <steven44121@gmail.com> - 0.2.0-1
 - Initial Linux RPM package with AF_PACKET capture and setcap on vamptap-dumpcap

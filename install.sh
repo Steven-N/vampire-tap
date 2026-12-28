@@ -5,7 +5,7 @@
 # Installs a release of vamptap.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Steven-N/vampire-tap/main/install.sh | sh
-#   VAMPTAP_VERSION=v0.2.0 sh install.sh
+#   VAMPTAP_VERSION=v0.2.1 sh install.sh
 #
 # On a Mac it puts the app in ~/Applications, elsewhere the program in ~/.local/lib/vamptap; and a link to it in
 # ~/.local/bin. VAMPTAP_HOME and VAMPTAP_DIR name other places. With VAMPTAP_LINKS=1 there are links for
