@@ -676,6 +676,47 @@ function Build-Shim([string]$OutPath) {
     Run-Checked $clang @("-Os", "-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", $src, "-o", $OutPath)
 }
 
+function Find-InnoSetup {
+    return Find-Tool @(
+        $env:INNO_ISCC,
+        "ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+    )
+}
+
+function Build-Installer([string]$StageRoot, [string]$Version) {
+    $iscc = Find-InnoSetup
+    if (-not $iscc) {
+        if ($env:VT_REQUIRE_INSTALLER -eq "1") {
+            throw "Inno Setup compiler (ISCC.exe) not found and VT_REQUIRE_INSTALLER=1"
+        }
+        Say "[pack] ISCC.exe not found; skipping Windows setup .exe (install Inno Setup 6 to build it)"
+        return
+    }
+    $iss = Join-Path $Root "packaging\windows\vampire-tap.iss"
+    $distDir = Join-Path $Root "dist"
+    $baseName = "vamptap-$Version-windows-x86_64-setup"
+    $exePath = Join-Path $distDir "$baseName.exe"
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+    if (Test-Path $exePath) { Remove-Item -Force $exePath }
+    Say "[pack] building Windows installer dist\$baseName.exe..."
+    Run-Checked $iscc @(
+        "/Qp",
+        "/DMyAppVersion=$Version",
+        "/DMyRepoRoot=$Root",
+        "/DMySourceDir=$StageRoot",
+        "/DMyOutputDir=$distDir",
+        "/DMyOutputBase=$baseName",
+        $iss
+    ) $Root
+    if (-not (Test-Path $exePath)) { throw "Inno Setup did not produce $exePath" }
+    $sha = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -Path "$exePath.sha256" -Value "$sha  $baseName.exe"
+    Write-Host "dist\$baseName.exe"
+}
+
 function Pack-Release {
     Unpack-Image
     $pkgTxt = Get-Content -Raw (Join-Path $Root "package.blood")
@@ -707,6 +748,8 @@ function Pack-Release {
     } | ForEach-Object {
         Copy-Item -Recurse -Force $_.FullName (Join-Path "$stageRoot\share\vamptap" $_.Name)
     }
+    $ico = Join-Path $Root "assets\windows\vamptap.ico"
+    if (Test-Path $ico) { Copy-Item -Force $ico "$stageRoot\share\vamptap\vamptap.ico" }
 
     foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
         if (Test-Path (Join-Path $Root $doc)) { Copy-Item -Force (Join-Path $Root $doc) "$stageRoot\$doc" }
@@ -721,6 +764,8 @@ function Pack-Release {
     $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -Path "$zipPath.sha256" -Value "$sha  $name.zip"
     Write-Host "dist\$name.zip"
+
+    Build-Installer $stageRoot $version
 }
 
 switch ($Command) {
@@ -748,9 +793,20 @@ switch ($Command) {
         Run-Checked $BloodExe (@("test") + $ExtraArgs) (Join-Path $Root ".dist\.engine-test")
     }
     "pack" { Pack-Release }
+    "installer" {
+        $pkgTxt = Get-Content -Raw (Join-Path $Root "package.blood")
+        $m = [regex]::Match($pkgTxt, '(?m)^\s*version:\s*"([^"]+)"')
+        $version = if ($m.Success) { $m.Groups[1].Value } else { "0.2.2" }
+        $stageRoot = Join-Path $Root ".dist\vamptap-$version-windows-x86_64"
+        if (-not (Test-Path (Join-Path $stageRoot "bin\vamptap.exe"))) {
+            Pack-Release
+        } else {
+            Build-Installer $stageRoot $version
+        }
+    }
     "dist" { Build-All $false; Pack-Release }
     default {
-        Write-Host "Usage: .\make.ps1 [build|dev|engine|dumpcap|snapshot|stage-engine|stage-engine-test|test|test-engine|pgo-check|pack|dist]"
+        Write-Host "Usage: .\make.ps1 [build|dev|engine|dumpcap|snapshot|stage-engine|stage-engine-test|test|test-engine|pgo-check|pack|installer|dist]"
         exit 2
     }
 }
