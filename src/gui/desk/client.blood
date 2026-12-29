@@ -9,17 +9,27 @@ namespace vamptap.desk
 pub shareable extern service EngineSys {
     fn run_program(image_path: [u8], files_dir: [u8], name: [u8], argv0: [u8], args_packed: [u8]) -> u8 = "vt_engine_run_program"
     fn probe(image_path: [u8], files_dir: [u8], argv0: [u8], args_packed: [u8]) -> u8 = "vt_engine_probe"
-    fn run_desk(image_path: [u8], files_dir: [u8], args_packed: [u8], bell_w: i32, ask_r: i32, told_w: i32, gate_w: i32) -> u8 = "vt_engine_run_desk"
+    fn run_desk(image_path: [u8], files_dir: [u8], args_packed: [u8], bell_w: i64, ask_r: i64, told_w: i64, gate_w: i64) -> u8 = "vt_engine_run_desk"
     fn make_snapshot(image_path: [u8], files_dir: [u8], snap_path: [u8]) -> u8 = "vt_engine_make_snapshot"
 }
 
-pub bundle DeskSys = { EngineSys, std.os.Libc }
+pub shareable extern service WireWinSys {
+    @target(os = "windows") fn pair(mut a: i64, mut b: i64) -> i32 = "vt_wire_pair"
+    @target(os = "windows") fn read(h: i64, mut buf: [u8]) -> i64 = "vt_wire_read"
+    @target(os = "windows") fn write(h: i64, buf: [u8]) -> i64 = "vt_wire_write"
+    @target(os = "windows") fn set_nonblock(h: i64, on: i32) -> i32 = "vt_wire_set_nonblock"
+    @target(os = "windows") fn wait(h: i64, ms: i32) -> i32 = "vt_wire_wait"
+    @target(os = "windows") fn close(h: i64) -> i32 = "vt_wire_close"
+    @target(os = "windows") fn write_stderr(buf: [u8]) = "vt_wire_stderr"
+}
 
-/// The window's side of the desk, backed by `libvamptap_engine.a` over OS socket pairs.
+pub bundle DeskSys = { EngineSys, WireWinSys, std.os.Libc }
+
+/// The window's side of the desk, backed by `libvamptap_engine.a` / `vamptap_engine.dll` over OS socket pairs.
 pub struct Desk {
     told: view std.sync.Channel<Told>
-    bell_from: i32
-    ask_to: i32
+    bell_from: i64
+    ask_to: i64
     /// The number of the last question.
     no: u32 = 0
     /// Bytes of the bell that are not a whole message yet.
@@ -29,44 +39,61 @@ pub struct Desk {
     stands: u32 = 0
 }
 
-priv fn close_fd(fd: i32) needs { DeskSys } {
-    if fd >= 0 {
-        let _ = try { std.os.close(std.os.from_raw(fd))?; 0i32 } catch { std.os.Errno { .. } => -1i32 }
+priv fn close_fd(fd: i64) needs { DeskSys } {
+    if fd >= 0i64 {
+        if std.os.target() is .Windows {
+            let _ = WireWinSys.close(fd)
+            return
+        }
+        let _ = try { std.os.close(std.os.from_raw(fd.to_i32()))?; 0i32 } catch { std.os.Errno { .. } => -1i32 }
     }
 }
 
-priv fn cli_write_all(fd: i32, data: [u8]) -> bool needs { DeskSys } {
+priv fn cli_write_stderr(data: [u8]) needs { DeskSys } {
+    if std.os.target() is .Windows { WireWinSys.write_stderr(data); return }
+    let _ = cli_write_all(2i64, data)
+}
+
+priv fn cli_write_all(fd: i64, data: [u8]) -> bool needs { DeskSys } {
     let off: u64 = 0u64
     while off < data.len() {
-        let w = try { std.os.Libc.write(fd, data[off..data.len()])? } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                return false
+        let w = if std.os.target() is .Windows {
+            WireWinSys.write(fd, data[off..data.len()])
+        } else {
+            try { std.os.Libc.write(fd.to_i32(), data[off..data.len()])? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return false
+                }
             }
         }
-        if w <= 0 { return false }
+        if w <= 0i64 { return false }
         off = off + w.to_u64()
     }
     true
 }
 
-priv fn cli_read_exact(fd: i32, n: u64) -> Option<Vec<u8>> needs { DeskSys } {
+priv fn cli_read_exact(fd: i64, n: u64) -> Option<Vec<u8>> needs { DeskSys } {
     let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let off: u64 = 0u64
     while off < n {
-        let r = try { std.os.Libc.read(fd, mut out[off..n])? } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                return .None
+        let r = if std.os.target() is .Windows {
+            WireWinSys.read(fd, mut out[off..n])
+        } else {
+            try { std.os.Libc.read(fd.to_i32(), mut out[off..n])? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    return .None
+                }
             }
         }
-        if r <= 0 { return .None }
+        if r <= 0i64 { return .None }
         off = off + r.to_u64()
     }
     .Some(move out)
 }
 
-priv fn send_wire_in(fd: i32, move m: WireIn) needs { DeskSys } {
+priv fn send_wire_in(fd: i64, move m: WireIn) needs { DeskSys } {
     let body = pack_wire_in(m)
     let hdr = [0u8; 4]
     std.bytes.store_u32_le_slice(mut hdr[0..4], 0, body.len().to_u32())
@@ -74,7 +101,7 @@ priv fn send_wire_in(fd: i32, move m: WireIn) needs { DeskSys } {
     if body.len() > 0 { let _ = cli_write_all(fd, body.view_of()) }
 }
 
-priv fn drain_tolds(told_r: i32, told: std.sync.Channel<Told>) needs { DeskSys } {
+priv fn drain_tolds(told_r: i64, told: std.sync.Channel<Told>) needs { DeskSys } {
     loop {
         let hdr = match cli_read_exact(told_r, 4u64) { .Some(h) => h, .None => break }
         let len = hdr[0..4].load_u32_le(0).to_u64()
@@ -90,7 +117,7 @@ priv fn drain_tolds(told_r: i32, told: std.sync.Channel<Told>) needs { DeskSys }
 }
 
 /// The file to watch for answers.
-pub fn Desk.bell(d: Desk) -> i32 { d.bell_from }
+pub fn Desk.bell(d: Desk) -> i32 { d.bell_from.to_i32() }
 
 /// Asks. The answers come one by one, through [[Desk.hear]].
 pub fn Desk.ask(mut d: Desk, move a: Ask) needs { DeskSys } {
@@ -139,18 +166,22 @@ pub fn Desk.hear(mut d: Desk) -> Option<Told> needs { DeskSys } {
             continue
         }
         let b = [0u8; 4096]
-        let n = loop {
-            let r = try { std.os.Libc.read(d.bell_from, mut b[0..4096])? } catch {
-                std.os.Errno { code } => {
-                    if code == std.os.EINTR { continue }
-                    if code == std.os.EAGAIN { break -1i64 }
-                    break -2i64
+        let n = if std.os.target() is .Windows {
+            WireWinSys.read(d.bell_from, mut b[0..4096])
+        } else {
+            loop {
+                let r = try { std.os.Libc.read(d.bell_from.to_i32(), mut b[0..4096])? } catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR { continue }
+                        if code == std.os.EAGAIN { break -1i64 }
+                        break -2i64
+                    }
                 }
+                break r
             }
-            break r
         }
-        if n <= 0 {
-            if n == 0 || n == -2 { d.gone = true }
+        if n <= 0i64 {
+            if n == 0i64 || n == -2i64 { d.gone = true }
             return .None
         }
         d.rest.push_bytes(b[0..n.to_u64()])
@@ -160,7 +191,11 @@ pub fn Desk.hear(mut d: Desk) -> Option<Told> needs { DeskSys } {
 
 /// Sleeps until there may be something to hear; at most `ms`, -1 for as long as it takes.
 pub fn Desk.wait(d: Desk, ms: i32) needs { DeskSys } {
-    let b = std.os.poll_batch(d.bell_from, std.os.POLLIN)
+    if std.os.target() is .Windows {
+        let _ = WireWinSys.wait(d.bell_from, ms)
+        return
+    }
+    let b = std.os.poll_batch(d.bell_from.to_i32(), std.os.POLLIN)
     let _ = try { std.os.Libc.poll(mut b, std.ffi.CNfds.from_u64(1u64), ms)? } catch { std.os.Errno { .. } => 0i32 }
 }
 
@@ -174,27 +209,36 @@ priv fn next_ring(mut rest: Vec<u8>) -> Option<(u8, Vec<u8>)> {
     .Some((kind, move body))
 }
 
-priv fn make_pair() -> Option<(i32, i32)> needs { DeskSys } {
+priv fn make_pair() -> Option<(i64, i64)> needs { DeskSys } {
+    if std.os.target() is .Windows {
+        let a: i64 = -1i64
+        let b: i64 = -1i64
+        return if WireWinSys.pair(mut a, mut b) == 0i32 { .Some((a, b)) } else { .None }
+    }
     try {
         let (a, b) = std.os.unix_pair()?
-        .Some((std.os.into_raw(move a), std.os.into_raw(move b)))
+        .Some((std.os.into_raw(move a).to_i64(), std.os.into_raw(move b).to_i64()))
     } catch { std.os.Errno { .. } => .None }
 }
 
 priv fn say_without_window(m: Told) needs { DeskSys } {
     if m is .Trouble { title, text, .. } {
-        let _ = cli_write_all(2, std.bytes.of_str(if title == "" { "vamptap: $text\n" } else { "vamptap: $title $text\n" }))
+        cli_write_stderr(std.bytes.of_str(if title == "" { "vamptap: $text\n" } else { "vamptap: $title $text\n" }))
     }
+}
+
+priv fn engine_argv0(me: str) -> str {
+    if std.os.target() is .Windows { me.replace("\\", "/") } else { me.clone() }
 }
 
 pub fn run_program_client(home: vamptap.Home, name: str, me: str, args: Vec<str>) -> u8 needs { DeskSys } {
     let packed = pack_str_list(args)
-    EngineSys.run_program(std.bytes.of_str(home.image), std.bytes.of_str(home.files), std.bytes.of_str(name), std.bytes.of_str(me), packed.view_of())
+    EngineSys.run_program(std.bytes.of_str(home.image), std.bytes.of_str(home.files), std.bytes.of_str(name), std.bytes.of_str(engine_argv0(me)), packed.view_of())
 }
 
 pub fn probe_client(home: vamptap.Home, me: str, args: Vec<str>) -> u8 needs { DeskSys } {
     let packed = pack_str_list(args)
-    EngineSys.probe(std.bytes.of_str(home.image), std.bytes.of_str(home.files), std.bytes.of_str(me), packed.view_of())
+    EngineSys.probe(std.bytes.of_str(home.image), std.bytes.of_str(home.files), std.bytes.of_str(engine_argv0(me)), packed.view_of())
 }
 
 pub fn make_snapshot_client(home: vamptap.Home, snap_path: str) -> u8 needs { DeskSys } {
@@ -204,23 +248,32 @@ pub fn make_snapshot_client(home: vamptap.Home, snap_path: str) -> u8 needs { De
 /// Runs the engine desk on a thread of its own for as long as `body` takes, and gives the status for the end of the program.
 @inline pub fn with_desk(home: vamptap.Home, args: Vec<str>, body: |mut Desk| -> u8) -> u8 needs { DeskSys, std.sys.Process, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
-    let bell = match make_pair() { .Some(p) => p, .None => { let _ = cli_write_all(2, b"vamptap: could not open engine channels.\n"); return 2u8 } }
-    let ask = match make_pair() { .Some(p) => p, .None => { close_fd(bell.0); close_fd(bell.1); let _ = cli_write_all(2, b"vamptap: could not open engine channels.\n"); return 2u8 } }
-    let told_p = match make_pair() { .Some(p) => p, .None => { for fd in [bell.0, bell.1, ask.0, ask.1] { close_fd(fd) }; let _ = cli_write_all(2, b"vamptap: could not open engine channels.\n"); return 2u8 } }
-    let gate = match make_pair() { .Some(p) => p, .None => { for fd in [bell.0, bell.1, ask.0, ask.1, told_p.0, told_p.1] { close_fd(fd) }; let _ = cli_write_all(2, b"vamptap: could not open engine channels.\n"); return 2u8 } }
+    let bell = match make_pair() { .Some(p) => p, .None => { cli_write_stderr(b"vamptap: could not open engine channels.\n"); return 2u8 } }
+    let ask = match make_pair() { .Some(p) => p, .None => { close_fd(bell.0); close_fd(bell.1); cli_write_stderr(b"vamptap: could not open engine channels.\n"); return 2u8 } }
+    let told_p = match make_pair() { .Some(p) => p, .None => { for fd in [bell.0, bell.1, ask.0, ask.1] { close_fd(fd) }; cli_write_stderr(b"vamptap: could not open engine channels.\n"); return 2u8 } }
+    let gate = match make_pair() { .Some(p) => p, .None => { for fd in [bell.0, bell.1, ask.0, ask.1, told_p.0, told_p.1] { close_fd(fd) }; cli_write_stderr(b"vamptap: could not open engine channels.\n"); return 2u8 } }
     // Only the GUI read end of `bell` is non-blocking; engine writes and ask/told/gate stay blocking so frames never EAGAIN-drop.
-    let nb_ok = try { std.os.fcntl_nonblocking(bell.0, true)?; true } catch { std.os.Errno { .. } => false }
+    let nb_ok = if std.os.target() is .Windows {
+        WireWinSys.set_nonblock(bell.0, 1i32) == 0i32
+    } else {
+        try { std.os.fcntl_nonblocking(bell.0.to_i32(), true)?; true } catch { std.os.Errno { .. } => false }
+    }
     if !nb_ok {
         for fd in [bell.0, bell.1, ask.0, ask.1, told_p.0, told_p.1, gate.0, gate.1] { close_fd(fd) }
-        let _ = cli_write_all(2, b"vamptap: could not configure bell channel.\n")
+        cli_write_stderr(b"vamptap: could not configure bell channel.\n")
         return 2u8
     }
     let told = std.sync.Channel.unbounded<Told>()
     let img_b = std.bytes.of_str(home.image)
     let files_b = std.bytes.of_str(home.files)
-    let args_b = pack_str_list(args)
+    let desk_args = args.clone()
+    if std.os.target() is .Windows && desk_args.len() > 0u64 {
+        desk_args[0u64] = desk_args[0u64].replace("\\", "/")
+    }
+    let args_b = pack_str_list(desk_args)
     let r = scope {
-        let t = fork { EngineSys.run_desk(img_b, files_b, args_b.view_of(), bell.1, ask.0, told_p.1, gate.1) }
+        let tag = if std.os.target() is .Windows { 0x4000000000000000u64 } else { 0u64 }
+        let t = fork { EngineSys.run_desk(img_b, files_b, args_b.view_of(), (bell.1.to_u64() | tag).to_i64(), (ask.0.to_u64() | tag).to_i64(), (told_p.1.to_u64() | tag).to_i64(), (gate.1.to_u64() | tag).to_i64()) }
         let drainer = fork { drain_tolds(told_p.0, told) }
         let d = Desk { told: told, bell_from: bell.0, ask_to: ask.1 }
         let hello = wire_hello()
@@ -235,7 +288,7 @@ pub fn make_snapshot_client(home: vamptap.Home, snap_path: str) -> u8 needs { De
         }
         let r = 0u8
         if peer_hello is .Err(why) {
-            let _ = cli_write_all(2, std.bytes.of_str("vamptap: $why\n"))
+            cli_write_stderr(std.bytes.of_str("vamptap: $why\n"))
             close_fd(gate.0)
             close_fd(ask.1)
             r = 2u8

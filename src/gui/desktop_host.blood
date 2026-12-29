@@ -1,0 +1,132 @@
+// Vampire Tap - network capture viewer
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// First-party desktop integration host (native file dialogs, external URL opening,
+// file reveal, and PNG clipboard write), backed by platform C/Obj-C sources in
+// `src/native/desktop_{mac.m,none.c,win.c}` with an in-memory test layer.
+
+namespace vamptap
+
+pub enum DesktopErr {
+    Unsupported
+    InvalidInput
+    Failed { msg: str }
+}
+
+pub extern service DesktopSys {
+    fn open_url(url: [u8]) -> i32 = "vamptap_desktop_open_url"
+    fn reveal_file(path: [u8]) -> i32 = "vamptap_desktop_reveal_file"
+    fn clipboard_write_png(bytes: [u8]) -> i32 = "vamptap_desktop_clipboard_write_png"
+    fn open_file(dir: [u8], folder: i32, mut out: [u8], mut out_len: u64) -> i32 = "vamptap_desktop_open_file"
+    fn save_file(dir: [u8], default_name: [u8], mut out: [u8], mut out_len: u64) -> i32 = "vamptap_desktop_save_file"
+}
+
+pub service DesktopHost {
+    fn open_url(url: str) fails { DesktopErr }
+    fn reveal_file(path: str) fails { DesktopErr }
+    fn clipboard_write_png(bytes: [u8]) fails { DesktopErr }
+    fn open_file(dir: str, folder: bool) -> Option<str> fails { DesktopErr }
+    fn save_file(dir: str, default_name: str) -> Option<str> fails { DesktopErr }
+}
+
+priv fn is_allowed_web_url(url: str) -> bool {
+    if url.len() == 0u64 { return false }
+    let bs = std.bytes.of_str(url)
+    for i in 0u64..bs.len() {
+        if bs[i] < 0x20u8 || bs[i] == 0x7Fu8 { return false }
+    }
+    let low = url.lower()
+    low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")
+}
+
+priv fn is_abs_local_path(path: str) -> bool {
+    if path.len() == 0u64 { return false }
+    let bs = std.bytes.of_str(path)
+    for i in 0u64..bs.len() {
+        if bs[i] < 0x20u8 || bs[i] == 0x7Fu8 { return false }
+    }
+    if bs[0u64] == '/' { return true }
+    if bs.len() >= 3u64 && std.text.is_ascii_alpha(bs[0u64]) && bs[1u64] == ':' && (bs[2u64] == '\\' || bs[2u64] == '/') { return true }
+    if bs.len() >= 2u64 && bs[0u64] == '\\' && bs[1u64] == '\\' { return true }
+    false
+}
+
+priv fn desktop_status(rc: i32) fails { DesktopErr } {
+    if rc == 0i32 { return }
+    if rc == -1i32 { fail DesktopErr.Unsupported }
+    if rc == -2i32 { fail DesktopErr.InvalidInput }
+    fail DesktopErr.Failed { msg: "desktop call failed ($rc)" }
+}
+
+pub layer LiveDesktop: DesktopHost needs { DesktopSys } {
+    fn open_url(url: str) fails { DesktopErr } {
+        if !is_allowed_web_url(url) { fail DesktopErr.InvalidInput }
+        desktop_status(DesktopSys.open_url(std.bytes.of_str(url)))?
+    }
+    fn reveal_file(path: str) fails { DesktopErr } {
+        if !is_abs_local_path(path) { fail DesktopErr.InvalidInput }
+        desktop_status(DesktopSys.reveal_file(std.bytes.of_str(path)))?
+    }
+    fn clipboard_write_png(bytes: [u8]) fails { DesktopErr } {
+        if bytes.len() == 0u64 { fail DesktopErr.InvalidInput }
+        desktop_status(DesktopSys.clipboard_write_png(bytes))?
+    }
+    fn open_file(dir: str, folder: bool) -> Option<str> fails { DesktopErr } {
+        let buf = [0u8; 4096]
+        let n: u64 = 0u64
+        let rc = DesktopSys.open_file(std.bytes.of_str(dir), if folder { 1i32 } else { 0i32 }, mut buf[0u64..4096u64], mut n)
+        if rc == 1i32 { return .None }
+        desktop_status(rc)?
+        if n == 0u64 { return .None }
+        .Some(std.text.from_utf8_lossy(buf[0u64..std.num.min(n, 4096u64)]))
+    }
+    fn save_file(dir: str, default_name: str) -> Option<str> fails { DesktopErr } {
+        let buf = [0u8; 4096]
+        let n: u64 = 0u64
+        let rc = DesktopSys.save_file(std.bytes.of_str(dir), std.bytes.of_str(default_name), mut buf[0u64..4096u64], mut n)
+        if rc == 1i32 { return .None }
+        desktop_status(rc)?
+        if n == 0u64 { return .None }
+        .Some(std.text.from_utf8_lossy(buf[0u64..std.num.min(n, 4096u64)]))
+    }
+}
+
+pub struct MemoryDesktopState {
+    pub opened_urls: Vec<str> = []
+    pub revealed_files: Vec<str> = []
+    pub clipboard_pngs: Vec<Vec<u8>> = []
+    pub next_err: Option<DesktopErr> = .None
+}
+
+pub layer MemoryDesktop(move state: std.sync.Shared<std.sync.Mutex<MemoryDesktopState>>): DesktopHost {
+    fn open_url(url: str) fails { DesktopErr } {
+        if !is_allowed_web_url(url) { fail DesktopErr.InvalidInput }
+        let err: Option<DesktopErr> = state.with_mutex { mut s => std.mem.replace(mut s.next_err, .None) }
+        if move err is .Some(e) { fail move e }
+        state.with_mutex { mut s => s.opened_urls.push(url.clone()) }
+    }
+    fn reveal_file(path: str) fails { DesktopErr } {
+        if !is_abs_local_path(path) { fail DesktopErr.InvalidInput }
+        let err: Option<DesktopErr> = state.with_mutex { mut s => std.mem.replace(mut s.next_err, .None) }
+        if move err is .Some(e) { fail move e }
+        state.with_mutex { mut s => s.revealed_files.push(path.clone()) }
+    }
+    fn clipboard_write_png(bytes: [u8]) fails { DesktopErr } {
+        if bytes.len() == 0u64 { fail DesktopErr.InvalidInput }
+        let err: Option<DesktopErr> = state.with_mutex { mut s => std.mem.replace(mut s.next_err, .None) }
+        if move err is .Some(e) { fail move e }
+        let copy: Vec<u8> = []
+        copy.push_bytes(bytes)
+        state.with_mutex { mut s => s.clipboard_pngs.push(move copy) }
+    }
+    fn open_file(_dir: str, _folder: bool) -> Option<str> fails { DesktopErr } {
+        let err: Option<DesktopErr> = state.with_mutex { mut s => std.mem.replace(mut s.next_err, .None) }
+        if move err is .Some(e) { fail move e }
+        .None
+    }
+    fn save_file(_dir: str, _default_name: str) -> Option<str> fails { DesktopErr } {
+        let err: Option<DesktopErr> = state.with_mutex { mut s => std.mem.replace(mut s.next_err, .None) }
+        if move err is .Some(e) { fail move e }
+        .None
+    }
+}
