@@ -49,6 +49,39 @@ pub fn settled(text: [u8], natives: Map<str, Native>, non_throwing: Set<str>) ->
     out
 }
 
+/// Injects platform capture dispatch hooks (Linux AF_PACKET and Windows Npcap) into the delivered
+/// `libpcap_1_10_1_pcap_bpf.blood` unit whenever the corresponding native overrides are present,
+/// so `sh port/all.sh` and `sh port/all.sh link` never clobber cross-platform live capture.
+pub fn patch_pcap_bpf(move raw: Vec<u8>, natives: Map<str, Native>) -> Vec<u8> {
+    let has_linux = natives.contains("linux_pcap_create_interface") && natives.contains("linux_pcap_platform_finddevs") && natives.contains("linux_pcap_dispatch")
+    let has_win = natives.contains("win_pcap_create_interface") && natives.contains("win_pcap_platform_finddevs") && natives.contains("win_pcap_dispatch")
+    if !has_linux && !has_win { return raw }
+    let s = std.text.from_utf8_lossy(raw.view_of())
+
+    let create_hdr = "pub fn rt.Cx.pcap_create_interface(mut c: rt.Cx, device: u32, ebuf: u32) -> u32 needs { rt.World } fails { rt.Thrown } {\n"
+    let create_ins = create_hdr.clone()
+    if has_linux { create_ins.push("    if std.os.linux() { return c.linux_pcap_create_interface(device, ebuf)? }\n") }
+    if has_win { create_ins.push("    if std.os.target() is .Windows { return c.win_pcap_create_interface(device, ebuf)? }\n") }
+    s = s.replace(create_hdr, create_ins)
+
+    let find_hdr = "pub fn rt.Cx.pcap_platform_finddevs(mut c: rt.Cx, devlistp: u32, errbuf: u32) -> i32 needs { rt.World } fails { rt.Thrown } {\n"
+    let find_ins = find_hdr.clone()
+    if has_linux { find_ins.push("    if std.os.linux() { return c.linux_pcap_platform_finddevs(devlistp, errbuf)? }\n") }
+    if has_win { find_ins.push("    if std.os.target() is .Windows { return c.win_pcap_platform_finddevs(devlistp, errbuf)? }\n") }
+    s = s.replace(find_hdr, find_ins)
+
+    let bad_arm = "        _ => c.bad_call()?\n"
+    let disp_ins = ""
+    if has_linux { disp_ins.push("        100u32 | 101u32 | 102u32 | 103u32 | 104u32 | 105u32 | 106u32 | 107u32 | 108u32 | 109u32 | 110u32 | 111u32 | 112u32 => c.linux_pcap_dispatch(k - 100u32, a)?\n") }
+    if has_win { disp_ins.push("        113u32 | 114u32 | 115u32 | 116u32 | 117u32 | 118u32 | 119u32 | 120u32 | 121u32 | 122u32 | 123u32 | 124u32 | 125u32 => c.win_pcap_dispatch(k - 113u32, a)?\n") }
+    disp_ins.push(bad_arm)
+    s = s.replace(bad_arm, disp_ins)
+
+    let out = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(std.bytes.of_str(s))
+    out
+}
+
 /// Writes a file only when it is different, so that Blood checks no more than it has to.
 fn write_changed(path: str, b: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let old = read_or_nothing(path)
@@ -113,7 +146,9 @@ fn deliver(dir: str, pkg: str, units: Vec<str>, natives: Map<str, Native>, non_t
     let changed: u64 = 0u64
     for u in units {
         let text = std.sys.Fs.read("$dir/$u.blood")?
-        if write_changed("$to/$u.blood", settled(text, natives, non_throwing))? { changed += 1u64 }
+        let out = settled(text, natives, non_throwing)
+        if u == "libpcap_1_10_1_pcap_bpf" { out = patch_pcap_bpf(move out, natives) }
+        if write_changed("$to/$u.blood", out)? { changed += 1u64 }
         keep.insert("$u.blood")
     }
     for name in linked_blood {
