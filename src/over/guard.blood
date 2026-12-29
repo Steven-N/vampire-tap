@@ -136,30 +136,19 @@ priv struct GTok {
     raw_bytes: Vec<u8>
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.of_str(s)
-    let o = std.bytes.Bytes.with_capacity(b.len())
-    for i in 0u64..b.len() { o.push_byte(ascii_lower_byte(b[i])) }
-    o.into_str_lossy()
-}
-
 priv fn hex_val(c: u8) -> u64 {
-    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
-    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
-    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
-    else { 99u64 }
+    match std.enc.hex_nibble(c) {
+        .Some(v) => v.to_u64()
+        .None => 99u64
+    }
 }
 
 priv fn is_word_start(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8
+    std.text.is_ascii_alnum(c) || c == '_' || c == ':'
 }
 
 priv fn is_word_cont(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8 || c == 45u8
+    std.text.is_ascii_alnum(c) || c == '_' || c == ':' || c == '-'
 }
 
 priv fn read_quoted_bytes(s: [u8], i: u64, raw: bool) -> Option<(Vec<u8>, u64)> {
@@ -328,34 +317,16 @@ priv fn guard_tokenize(text: str) -> Option<Vec<GTok>> {
 
 priv fn parse_u64_lit(s: str) -> Option<u64> {
     let b = std.bytes.of_str(s)
-    if b.is_empty() { return .None }
+    if b.is_empty() || b[0] == '+' { return .None }
     if b.len() > 2u64 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') {
-        let v = 0u64
-        for i in 2u64..b.len() {
-            let d = hex_val(b[i])
-            if d >= 16u64 { return .None }
-            if v > 0x0fffffffffffffffu64 { return .None }
-            v = (v << 4u64) | d
-        }
-        return .Some(v)
+        if b[2] == '+' { return .None }
+        return try { .Some(std.num.parse_u64_radix(s[2u64..b.len()], 16u8)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     }
     if b.len() > 1u64 && b[0] == '0' {
-        let v = 0u64
-        for i in 1u64..b.len() {
-            if b[i] < '0' || b[i] > '7' { return .None }
-            if v > 0x1fffffffffffffffu64 { return .None }
-            v = (v << 3u64) | (b[i] - '0').to_u64()
-        }
-        return .Some(v)
+        if b[1] == '+' { return .None }
+        return try { .Some(std.num.parse_u64_radix(s[1u64..b.len()], 8u8)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
     }
-    let v = 0u64
-    for i in 0u64..b.len() {
-        if b[i] < '0' || b[i] > '9' { return .None }
-        let d = (b[i] - '0').to_u64()
-        if v > (0xffffffffffffffffu64 - d) / 10u64 { return .None }
-        v = v * 10u64 + d
-    }
-    .Some(v)
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
 priv fn parse_port_lit(s: str) -> Option<u16> {
@@ -366,31 +337,7 @@ priv fn parse_port_lit(s: str) -> Option<u16> {
 }
 
 priv fn parse_ipv4_only(b: [u8]) -> Option<u32> {
-    if b.is_empty() { return .None }
-    let out = 0u32
-    let parts = 0u32
-    let i = 0u64
-    while i < b.len() {
-        if parts >= 4u32 { return .None }
-        let v = 0u32
-        let digits = 0u32
-        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
-            v = v * 10u32 + (b[i] - '0').to_u32()
-            if v > 255u32 { return .None }
-            digits += 1u32
-            i += 1u64
-        }
-        if digits == 0u32 { return .None }
-        out = (out << 8u32) | v
-        parts += 1u32
-        if i < b.len() {
-            if b[i] != '.' { return .None }
-            i += 1u64
-            if i == b.len() { return .None }
-        }
-    }
-    if parts != 4u32 { return .None }
-    .Some(out)
+    try { .Some(std.sys.Ipv4Addr.parse_bytes(b)?.bits()) } catch { std.Malformed { .. } => .None }
 }
 
 /// Parses `a.b.c.d` or `a.b.c.d/prefix` into `(addr & mask, mask)`.
@@ -405,67 +352,12 @@ priv fn parse_ipv4_cidr(s: str) -> Option<(u32, u32)> {
     .Some((addr & mask, mask))
 }
 
-/// Parses an IPv6 address (with optional `::` compression and optional trailing IPv4) into `(hi, lo)`.
+/// Parses an IPv6 address (strict RFC 4291, optional `::` compression and embedded IPv4) into `(hi, lo)`.
 priv fn parse_ipv6_only(b: [u8]) -> Option<(u64, u64)> {
-    if b.len() < 2u64 { return .None }
-    let groups: Vec<u16> = []
-    let double_at: i32 = -1i32
-    let i = 0u64
-    if b[0] == ':' {
-        if b[1] != ':' { return .None }
-        double_at = 0i32
-        i = 2u64
-    }
-    while i < b.len() {
-        if groups.len() >= 8u64 { return .None }
-        // Check embedded IPv4 tail (contains `.`).
-        let next_colon = std.bytes.find_byte(b, i, b.len(), ':')
-        let dot = std.bytes.find_byte(b, i, next_colon, '.')
-        if dot < next_colon {
-            if next_colon != b.len() { return .None }
-            let v4 = match parse_ipv4_only(b[i..b.len()]) { .Some(a) => a, .None => { return .None } }
-            groups.push((v4 >> 16u32).to_u16())
-            groups.push((v4 & 0xffffu32).to_u16())
-            i = b.len()
-            break
-        }
-        let v = 0u64
-        let digits = 0u64
-        while i < next_colon {
-            let d = hex_val(b[i])
-            if d >= 16u64 || digits >= 4u64 { return .None }
-            v = (v << 4u64) | d
-            digits += 1u64
-            i += 1u64
-        }
-        if digits == 0u64 { return .None }
-        groups.push(v.to_u16())
-        if i < b.len() {
-            // b[i] == ':'
-            i += 1u64
-            if i == b.len() { return .None }
-            if b[i] == ':' {
-                if double_at >= 0i32 { return .None }
-                double_at = groups.len().to_i32()
-                i += 1u64
-                if i == b.len() { break }
-            }
-        }
-    }
-    let full = [0u16; 8]
-    if double_at < 0i32 {
-        if groups.len() != 8u64 { return .None }
-        for k in 0u64..8u64 { full[k] = groups[k] }
-    } else {
-        if groups.len() > 8u64 { return .None }
-        let split = double_at.to_u64()
-        let gap = 8u64 - groups.len()
-        for k in 0u64..split { full[k] = groups[k] }
-        for k in split..groups.len() { full[k + gap] = groups[k] }
-    }
-    let hi = (full[0].to_u64() << 48u64) | (full[1].to_u64() << 32u64) | (full[2].to_u64() << 16u64) | full[3].to_u64()
-    let lo = (full[4].to_u64() << 48u64) | (full[5].to_u64() << 32u64) | (full[6].to_u64() << 16u64) | full[7].to_u64()
-    .Some((hi, lo))
+    try {
+        let o = std.sys.Ipv6Addr.parse_bytes(b)?.octets()
+        .Some((std.bytes.load_u64_be(o[0u64..16u64], 0u64), std.bytes.load_u64_be(o[0u64..16u64], 8u64)))
+    } catch { std.Malformed { .. } => .None }
 }
 
 priv fn parse_ipv6_cidr(s: str) -> Option<(u64, u64, u8)> {
@@ -481,27 +373,34 @@ priv fn parse_ipv6_cidr(s: str) -> Option<(u64, u64, u8)> {
 /// Parses Wireshark hex byte-sequence literal (`aa:bb:cc`, `aa-bb-cc`, `aa.bb.cc`, or bare even hex `aabbcc`).
 priv fn parse_hex_bytes_lit(s: str) -> Option<Vec<u8>> {
     let b = std.bytes.of_str(s)
-    if b.len() < 2u64 { return .None }
+    let n = b.len()
+    if n < 2u64 { return .None }
+    if std.bytes.find_byte(b, 0u64, n, ':') == n
+        && std.bytes.find_byte(b, 0u64, n, '-') == n
+        && std.bytes.find_byte(b, 0u64, n, '.') == n
+    {
+        return try { .Some(std.enc.hex_decode_vec(s)?) } catch { std.Malformed { .. } => .None }
+    }
     let out: Vec<u8> = []
     let sep = 0u8
     let i = 0u64
     let saw_sep = false
-    while i < b.len() {
+    while i < n {
         let d0 = hex_val(b[i])
         if d0 >= 16u64 { return .None }
-        if i + 1u64 >= b.len() { return .None }
+        if i + 1u64 >= n { return .None }
         let d1 = hex_val(b[i + 1u64])
         if d1 >= 16u64 { return .None }
         out.push(((d0 << 4u64) | d1).to_u8())
         i += 2u64
-        if i < b.len() {
+        if i < n {
             let c = b[i]
             if c == ':' || c == '-' || c == '.' {
                 if sep != 0u8 && sep != c { return .None }
                 sep = c
                 saw_sep = true
                 i += 1u64
-                if i == b.len() { return .None }
+                if i == n { return .None }
             } else if saw_sep {
                 return .None
             }
@@ -531,7 +430,7 @@ priv fn GParser.op_name(p: GParser) -> str {
     let k = p.toks[p.i].kind
     if k == GT_OP { return p.toks[p.i].text.clone() }
     if k != GT_WORD { return "" }
-    match ascii_lower(p.toks[p.i].text) {
+    match std.text.ascii_lower_str(p.toks[p.i].text) {
         "and" => "&&", "or" => "||", "xor" => "^^", "not" => "!"
         "eq" | "any_eq" => "==", "all_eq" => "==="
         "ne" | "all_ne" => "!=", "any_ne" => "!=="
@@ -623,7 +522,7 @@ priv fn GParser.parse_value(mut p: GParser) -> AtomTerm {
         p.i += 1u64
     } else if p.cur_kind() == GT_WORD {
         let raw = p.toks[p.i].text.clone()
-        let low = ascii_lower(raw)
+        let low = std.text.ascii_lower_str(raw)
         p.i += 1u64
         // Function call `func(...)` -> opaque!
         if p.cur_kind() == GT_OP && p.toks[p.i].text == "(" {
@@ -921,7 +820,7 @@ priv fn GParser.parse_atom(mut p: GParser) -> u64 {
             let _ = p.parse_value()
             inner = 0u64
         }
-        if !p.failed && (is_rel_op(p.op_name()) || (p.op_name() == "!" && p.i + 1u64 < p.toks.len() && ascii_lower(p.toks[p.i + 1u64].text) == "in")) {
+        if !p.failed && (is_rel_op(p.op_name()) || (p.op_name() == "!" && p.i + 1u64 < p.toks.len() && std.text.ascii_lower_str(p.toks[p.i + 1u64].text) == "in")) {
             let _ = p.consume_trailing_relations()
             return 0u64
         }
@@ -930,7 +829,7 @@ priv fn GParser.parse_atom(mut p: GParser) -> u64 {
 
     // Optional `any` / `all` quantifier prefix.
     if p.cur_kind() == GT_WORD {
-        let low = ascii_lower(p.toks[p.i].text)
+        let low = std.text.ascii_lower_str(p.toks[p.i].text)
         if low == "any" || low == "all" { p.i += 1u64 }
     }
 
@@ -938,7 +837,7 @@ priv fn GParser.parse_atom(mut p: GParser) -> u64 {
     if p.failed { return 0u64 }
 
     // Check `not in { ... }`
-    if p.op_name() == "!" && p.i + 1u64 < p.toks.len() && p.toks[p.i + 1u64].kind == GT_WORD && ascii_lower(p.toks[p.i + 1u64].text) == "in" {
+    if p.op_name() == "!" && p.i + 1u64 < p.toks.len() && p.toks[p.i + 1u64].kind == GT_WORD && std.text.ascii_lower_str(p.toks[p.i + 1u64].text) == "in" {
         p.i += 2u64
         return p.parse_in_set(lhs.field, true)
     }
@@ -976,7 +875,7 @@ priv fn GParser.parse_atom(mut p: GParser) -> u64 {
 
 priv fn GParser.consume_trailing_relations(mut p: GParser) -> bool {
     while !p.failed {
-        if p.op_name() == "!" && p.i + 1u64 < p.toks.len() && ascii_lower(p.toks[p.i + 1u64].text) == "in" {
+        if p.op_name() == "!" && p.i + 1u64 < p.toks.len() && std.text.ascii_lower_str(p.toks[p.i + 1u64].text) == "in" {
             p.i += 2u64
             let _ = p.parse_in_set("", true)
             continue
@@ -996,7 +895,7 @@ priv fn GParser.consume_trailing_relations(mut p: GParser) -> bool {
 /// Checks whether display-filter text mentions any order-dependent, stream-index, column, or
 /// reference-based field that makes skipping unrelated frames unsound even in a conjunction.
 pub fn filter_text_has_unsafe_field(text: str) -> bool {
-    let low = ascii_lower(text)
+    let low = std.text.ascii_lower_str(text)
     if low.contains("$${") || low.contains("_ws.col") || low.contains("frame.time_delta_displayed") ||
        low.contains("frame.cum_bytes") || low.contains("frame.color_rule") || low.contains("frame.ignored") ||
        low.contains("frame.marked") || low.contains("tcp.stream") || low.contains("udp.stream") ||
@@ -1037,11 +936,9 @@ priv fn guard_uses_dns(nodes: Vec<GOp>, id: u64) -> bool {
 // Fast Single-Pass Capture Scanner + Exact Unsettled Rules + Conversation Closure
 // ============================================================================
 
-@inline priv fn be16(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8u64) | b[at + 1u64].to_u64() }
-@inline priv fn be32(b: [u8], at: u64) -> u64 {
-    (b[at].to_u64() << 24u64) | (b[at + 1u64].to_u64() << 16u64) | (b[at + 2u64].to_u64() << 8u64) | b[at + 3u64].to_u64()
-}
-@inline priv fn be64(b: [u8], at: u64) -> u64 { (be32(b, at) << 32u64) | be32(b, at + 4u64) }
+@inline priv fn be16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_be(b, at).to_u64() }
+@inline priv fn be32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_be(b, at).to_u64() }
+@inline priv fn be64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_be(b, at) }
 @inline priv fn rd16_e(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u16_le(b, at).to_u64() } else { be16(b, at) } }
 @inline priv fn rd32_e(b: [u8], at: u64, le: bool) -> u64 { if le { std.bytes.load_u32_le(b, at).to_u64() } else { be32(b, at) } }
 
@@ -1347,26 +1244,10 @@ priv fn parse_guard_frame(b: [u8], link: u64, num: u64, wire_len: u64) -> FrameM
 // Guard Evaluation Primitives
 // ---------------------------------------------------------------------------
 
-/// Fast exact raw byte substring search using `std.bytes.find_byte` for the first byte.
+/// Fast exact raw byte substring search using `std.bytes.find`.
 pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
-    let nlen = needle.len()
-    if nlen == 0u64 { return true }
-    let hlen = hay.len()
-    if nlen > hlen { return false }
-    let first = needle[0]
-    let limit = hlen - nlen + 1u64
-    let pos = 0u64
-    while pos < limit {
-        let hit = std.bytes.find_byte(hay, pos, limit, first)
-        if hit >= limit { return false }
-        let matched = true
-        for k in 1u64..nlen {
-            if hay[hit + k] != needle[k] { matched = false; break }
-        }
-        if matched { return true }
-        pos = hit + 1u64
-    }
-    false
+    if needle.is_empty() { return true }
+    std.bytes.find(hay, 0u64, hay.len(), needle) < hay.len()
 }
 
 /// Fast case-insensitive ASCII substring search (needle must be lowercase ASCII).
@@ -1383,7 +1264,7 @@ priv fn bytes_contains_ci(hay: [u8], lower_needle: [u8]) -> bool {
         if c != f_lo && c != f_hi { continue }
         let ok = true
         for k in 1u64..nlen {
-            if ascii_lower_byte(hay[i + k]) != lower_needle[k] { ok = false; break }
+            if std.text.ascii_lower(hay[i + k]) != lower_needle[k] { ok = false; break }
         }
         if ok { return true }
     }
@@ -1819,7 +1700,7 @@ priv fn has_order_dependent_columns(c: rt.Cx, cf: u32) -> bool {
         let col = cols + i * ws.at_of.size_col_item_t
         let fmt = c.u32(col + ws.at_of.col_item_t_col_fmt)
         if fmt == ws.at_of.COL_CUSTOM {
-            let cf_str = ascii_lower(cstr_at(c, c.u32(col + ws.at_of.col_item_t_col_custom_fields)))
+            let cf_str = std.text.ascii_lower_str(cstr_at(c, c.u32(col + ws.at_of.col_item_t_col_custom_fields)))
             if cf_str.contains("stream") || cf_str.contains("assoc_index") || cf_str.contains("conv_index") {
                 return true
             }
@@ -2042,7 +1923,7 @@ pub fn rt.Cx.vt_guard_output_fields_safe(mut c: rt.Cx, fields: u32) -> bool need
     for i in 0u32..len {
         let fp = c.u32(pdata + i * 4u32)
         if fp == 0u32 { return false }
-        let name = ascii_lower(cstr_at(c, fp))
+        let name = std.text.ascii_lower_str(cstr_at(c, fp))
         if name.is_empty() || name.contains("stream") || name.contains("assoc_index") ||
            name.contains("conv_index") || name.contains("conversation") || name.contains("connection.number") ||
            name.contains("displayed") || name.contains("cum_bytes") || name.contains("_ws.col") ||

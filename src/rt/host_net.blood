@@ -21,15 +21,16 @@ priv fn host_address(a: [u8]) -> std.os.SockAddrIn {
     let family = b[1].to_i32()
     std.os.SockAddrIn {
         len: if std.os.linux() { host_family(family).to_u8() } else { b[0] }, family: if std.os.linux() { 0u8 } else { b[1] },
-        port: b[2].to_u16() | (b[3].to_u16() << 8), addr: b[4].to_u32() | (b[5].to_u32() << 8) | (b[6].to_u32() << 16) | (b[7].to_u32() << 24), zero
+        port: std.bytes.load_u16_le(b[0..128], 2u64), addr: std.bytes.load_u32_le(b[0..128], 4u64), zero
     }
 }
 priv fn no_address() -> std.os.SockAddrIn { std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] } }
 /// The same the other way: the first `len` bytes of it.
 priv fn our_address(a: std.os.SockAddrIn, len: u32, mut into: Vec<u8>) {
     let family = if std.os.linux() { if a.len == 10 { 30u8 } else { a.len } } else { a.family }
-    let b: Vec<u8> = [if std.os.linux() { len.to_u8() } else { a.len }, family, (a.port & 255).to_u8(), (a.port >> 8).to_u8()]
-    for i in 0u32..4 { b.push(((a.addr >> (i * 8)) & 255).to_u8()) }
+    let b: Vec<u8> = [if std.os.linux() { len.to_u8() } else { a.len }, family]
+    b.push_u16_le(a.port)
+    b.push_u32_le(a.addr)
     b.push_bytes(a.zero[0..120])
     into.clear()
     into.push_bytes(b[0..std.num.min(len.to_u64(), 128u64)])
@@ -93,18 +94,17 @@ priv fn socket_option(fd: i32, level: i32, name: i32, mut into: Vec<u8>) -> i32 
 /// Sends one packet to an address of IPv4 or IPv6.
 priv fn send_packet(fd: i32, b: [u8], a: [u8]) -> i64 needs { std.os.Libc } {
     if a.len() < 16 || (a[1] == 30 && a.len() < 28) { return 0i64 - EINVAL.to_i64() }
-    let port = (a[2].to_u16() << 8) | a[3].to_u16()
+    let port = std.bytes.load_u16_be(a, 2u64)
     let to = if a[1] == 30 {
-        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: big_u64(a[8..16]), lo: big_u64(a[16..24]) }, port)
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(a, 8u64), lo: std.bytes.load_u64_be(a, 16u64) }, port)
     } else {
-        std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: (big_u64([0, 0, 0, 0, a[4], a[5], a[6], a[7]]) & 0xffffffff).to_u32() }, port)
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(a, 4u64) }, port)
     }
     let s = std.os.from_raw(fd)
     let r = try { std.os.send_to(s, to, b)?.to_i64() } catch { std.os.Errno { code } => minus(code) }
     let _ = std.os.into_raw(move s)
     r
 }
-priv fn big_u64(b: [u8]) -> u64 { let v: u64 = 0; for x in b { v = (v << 8) | x.to_u64() }; v }
 /// Receives one packet and tells who sent it. Only UDP says so: for all others it is a plain read, with
 /// nobody in `from`.
 priv fn receive_packet(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 needs { std.os.Libc } {
@@ -122,14 +122,18 @@ priv fn receive_packet(fd: i32, mut into: [u8], mut from: Vec<u8>) -> i64 needs 
         from.clear()
         match d.addr {
             .V4 { ip, .. } => {
-                from.push_bytes([16u8, 2, (port >> 8).to_u8(), (port & 255).to_u8()])
-                for i in 0u32..4 { from.push(((ip.addr >> (24 - i * 8)) & 255).to_u8()) }
+                from.push_bytes([16u8, 2])
+                from.push_u16_be(port)
+                from.push_u32_be(ip.addr)
                 for _ in 0u32..8 { from.push(0) }
             }
             .V6 { ip, scope_id, .. } => {
-                from.push_bytes([28u8, 30, (port >> 8).to_u8(), (port & 255).to_u8(), 0, 0, 0, 0])
-                for v in [ip.hi, ip.lo] { for i in 0u32..8 { from.push(((v >> (56 - i * 8)) & 255).to_u8()) } }
-                for i in 0u32..4 { from.push(((scope_id >> (i * 8)) & 255).to_u8()) }
+                from.push_bytes([28u8, 30])
+                from.push_u16_be(port)
+                from.push_u32_be(0u32)
+                from.push_u64_be(ip.hi)
+                from.push_u64_be(ip.lo)
+                from.push_u32_le(scope_id)
             }
         }
         d.len.to_i64()
