@@ -30,6 +30,7 @@
 #include <shellapi.h>
 #include <shobjidl_core.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -61,13 +62,15 @@ static void vt_normalize_slashes(wchar_t *w) {
 static bool vt_wide_to_utf8_out(const wchar_t *w, uint8_t *out, size_t cap, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!w || !w[0]) return true;
-    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
-    if (need <= 1) return false;
-    size_t bytes = (size_t)(need - 1);
+    size_t wlen = wcslen(w);
+    if (wlen > (size_t)INT_MAX) return false;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, NULL, 0, NULL, NULL);
+    if (need <= 0) return false;
+    size_t bytes = (size_t)need;
     if (!out || bytes > cap) return false;
-    int wrote = WideCharToMultiByte(CP_UTF8, 0, w, -1, (char *)out, (int)cap + 1, NULL, NULL);
-    if (wrote <= 1) return false;
-    if (out_len) *out_len = (size_t)(wrote - 1);
+    int wrote = WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, (char *)out, need, NULL, NULL);
+    if (wrote != need) return false;
+    if (out_len) *out_len = (size_t)wrote;
     return true;
 }
 

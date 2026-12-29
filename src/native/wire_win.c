@@ -69,9 +69,24 @@ int32_t vt_wire_pair(int64_t *out_a, int64_t *out_b) {
         closesocket(lst);
         return -1;
     }
-    SOCKET a = accept(lst, NULL, NULL);
+    struct sockaddr_in peer_addr;
+    int peer_len = sizeof(peer_addr);
+    SOCKET a = accept(lst, (struct sockaddr *)&peer_addr, &peer_len);
     closesocket(lst);
     if (a == INVALID_SOCKET) {
+        closesocket(c);
+        return -1;
+    }
+    struct sockaddr_in client_addr;
+    int client_len = sizeof(client_addr);
+    if (getsockname(c, (struct sockaddr *)&client_addr, &client_len) != 0 ||
+        peer_len != (int)sizeof(peer_addr) ||
+        client_len != (int)sizeof(client_addr) ||
+        peer_addr.sin_family != AF_INET ||
+        client_addr.sin_family != AF_INET ||
+        peer_addr.sin_addr.s_addr != client_addr.sin_addr.s_addr ||
+        peer_addr.sin_port != client_addr.sin_port) {
+        closesocket(a);
         closesocket(c);
         return -1;
     }
