@@ -410,6 +410,62 @@ function Unpack-Pgo {
     }
 }
 
+function Format-WinArgs([string[]]$ArgList) {
+    return ($ArgList | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join " "
+}
+
+function Run-EngineWithProgress([string]$Exe, [string[]]$ArgList, [string]$WorkDir, [System.Diagnostics.Stopwatch]$Stopwatch) {
+    $cacheRoot = if ($env:BLOOD_CACHE_DIR) { $env:BLOOD_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA "blood\cache" }
+    $objsDir = Join-Path $cacheRoot "objs"
+    $startUtc = [DateTime]::UtcNow
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = Format-WinArgs $ArgList
+    $psi.WorkingDirectory = $WorkDir
+    $psi.UseShellExecute = $false
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if (-not $proc) { throw "Failed to start $Exe" }
+
+    while (-not $proc.WaitForExit(15000)) {
+        $elapsed = $Stopwatch.Elapsed
+        $mm = [int][math]::Floor($elapsed.TotalMinutes)
+        $ss = $elapsed.Seconds
+        $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(blood|clang|lld-link)$' })
+        $clangCount = 0
+        $lldCount = 0
+        [int64]$rssBytes = 0
+        [int64]$commitBytes = 0
+        foreach ($p in $procs) {
+            if ($p.ProcessName -eq "clang") { $clangCount++ }
+            elseif ($p.ProcessName -eq "lld-link") { $lldCount++ }
+            try { $rssBytes += $p.WorkingSet64 } catch {}
+            try { $commitBytes += $p.PrivateMemorySize64 } catch {}
+        }
+        $objs = 0
+        if (Test-Path $objsDir) {
+            $objs = @(Get-ChildItem -Path $objsDir -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -ge $startUtc }).Count
+        }
+        $phase = if ($lldCount -gt 0) {
+            if ($objs -gt 0) { "lld-link ($objs .o cached)" } else { "lld-link" }
+        } elseif ($clangCount -gt 0) {
+            if ($objs -gt 0) { "clang x$clangCount ($objs .o cached)" } else { "clang x$clangCount" }
+        } elseif ($objs -gt 0) {
+            "codegen/linking ($objs .o cached)"
+        } else {
+            "blood frontend/emit"
+        }
+        $rssGb = $rssBytes / 1GB
+        $commitGb = $commitBytes / 1GB
+        Say ("  engine build: {0}m{1:D2}s | {2} | RSS {3:N1} GB | commit {4:N1} GB" -f $mm, $ss, $phase, $rssGb, $commitGb)
+    }
+    if ($proc.ExitCode -ne 0) {
+        throw "Command failed with exit code $($proc.ExitCode): $Exe $($ArgList -join ' ')"
+    }
+}
+
 function Build-Engine {
     Unpack-Image
     New-Item -ItemType Directory -Force -Path (Join-Path $Root "out"), (Join-Path $Root ".dist\.cache") | Out-Null
@@ -428,11 +484,15 @@ function Build-Engine {
         Reset-EngineK2Cache
     }
 
+    $ramGb = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
     if (-not $env:BLOOD_QUERY_CACHE_MB) {
-        $ramGb = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
         if ($ramGb -ge 24) { $env:BLOOD_QUERY_CACHE_MB = "4096" }
         elseif ($ramGb -ge 12) { $env:BLOOD_QUERY_CACHE_MB = "1024" }
         else { $env:BLOOD_QUERY_CACHE_MB = "256" }
+    }
+    if (-not $env:BLOOD_JOBS) {
+        if ($ramGb -lt 12) { $env:BLOOD_JOBS = "1" }
+        elseif ($ramGb -lt 24) { $env:BLOOD_JOBS = "2" }
     }
     if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = "0" }
 
@@ -445,9 +505,10 @@ function Build-Engine {
     }
     $buildArgs += @("-o", $dllPath)
 
+    $jobsLabel = if ($env:BLOOD_JOBS) { $env:BLOOD_JOBS } else { "auto" }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    Say "[engine] building out\vamptap_engine.dll (PGO=$(if ($usePgo) {'on'} else {'off'}))..."
-    Run-Checked $BloodExe $buildArgs (Join-Path $Root ".engine")
+    Say "[engine] building out\vamptap_engine.dll (RAM=${ramGb}GB, BLOOD_QUERY_CACHE_MB=$($env:BLOOD_QUERY_CACHE_MB), BLOOD_JOBS=$jobsLabel, PGO=$(if ($usePgo) {'on'} else {'off'}))..."
+    Run-EngineWithProgress $BloodExe $buildArgs (Join-Path $Root ".engine") $sw
     $sw.Stop()
     Say ("[engine] done in {0}m{1:D2}s" -f [int][math]::Floor($sw.Elapsed.TotalMinutes), $sw.Elapsed.Seconds)
     Set-Content -Path $ekFile -Value $ek
@@ -568,7 +629,10 @@ print(h.hexdigest()[:24])
         $psi.EnvironmentVariables["VAMPTAP_SHARE"] = (Join-Path $Root "share\vamptap")
         $psi.EnvironmentVariables["PATH"] = "$(Join-Path $Root 'out');$env:SystemRoot\System32;$env:SystemRoot"
         $proc = [System.Diagnostics.Process]::Start($psi)
-        $proc.WaitForExit()
+        if (-not $proc.WaitForExit(180000)) {
+            try { $proc.Kill() } catch {}
+            throw "Snapshot generation timed out after 180s"
+        }
         if ($proc.ExitCode -ne 0) { throw "Snapshot generation failed with exit code $($proc.ExitCode)" }
         Set-Content -Path $skeyFile -Value $skey
         Say "[snapshot] done (share\vamptap\epan.snap)"
