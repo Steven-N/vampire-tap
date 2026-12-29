@@ -314,7 +314,7 @@ Package {
     entry: "app.main"
     caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler, .Process, .Net]
     ffi: .Some { value: Ffi {
-        symbols: ["getifaddrs", "freeifaddrs", "getaddrinfo", "freeaddrinfo", "getnameinfo", "sysctlbyname", "calloc", "free", "bcopy", "select", "mkfifo", "mmap", "proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_name", "proc_pidpath", "sysctl", "fork", "posix_spawn_file_actions_addchdir_np", "getrlimit", "setrlimit", "setsockopt", "recvfrom"]
+        symbols: ["vt_win_*", "vt_npcap_*", "getifaddrs", "freeifaddrs", "getaddrinfo", "freeaddrinfo", "getnameinfo", "sysctlbyname", "calloc", "free", "bcopy", "select", "mkfifo", "mmap", "proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_name", "proc_pidpath", "sysctl", "fork", "posix_spawn_file_actions_addchdir_np", "getrlimit", "setrlimit", "setsockopt", "recvfrom"]
     } }
 }
 X
