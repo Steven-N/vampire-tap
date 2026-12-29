@@ -12,7 +12,7 @@ env:
 
 jobs:
   build:
-    # Only Linux: the build needs 14 GB of memory, and GitHub's machines with macOS have 7.
+    # macOS is omitted: the build needs ~14 GB of memory, and GitHub's free macOS runners have 7 GB.
     name: linux-x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -146,3 +146,153 @@ jobs:
 
       - name: Compare with the output of tshark
         run: sh tests/parity.sh --saved
+
+  build-windows:
+    name: windows-x86_64
+    runs-on: windows-2025
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:LOCALAPPDATA\blood", "$env:LOCALAPPDATA\Programs\Blood", $env:RUNNER_TEMP
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+
+          $cFreeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+          Write-Host "Initial C: free: ${cFreeGb} GB"
+          if ($cFreeGb -lt 30) {
+            foreach ($dir in @("C:\Android", "C:\hostedtoolcache\windows\CodeQL", "C:\SeleniumWebDrivers")) {
+              if (Test-Path $dir) {
+                Write-Host "Reclaiming $dir..."
+                cmd /c rd /s /q "$dir" 2>$null
+              }
+            }
+          }
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          $needLlvm = (-not (Test-Path "$llvmBin\clang.exe")) -or
+                      (-not (Test-Path "$llvmBin\lld-link.exe")) -or
+                      (-not (Test-Path "$llvmBin\llvm-profdata.exe"))
+          if ($needLlvm) {
+            Write-Host "Installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          $env:PATH = "$llvmBin;$env:PATH"
+
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} -AutoSize
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("RAM: {0:N1} GB total, {1:N1} GB free; Virtual: {2:N1} GB total, {3:N1} GB free" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB), ($os.TotalVirtualMemorySize/1MB), ($os.FreeVirtualMemory/1MB))
+          & "$llvmBin\clang.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$llvmBin\llvm-profdata.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Blood
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          try {
+            & curl.exe -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 --max-time 120 `
+              -o $tmp "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood install.ps1 (exit $LASTEXITCODE)" }
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File $tmp -Version $env:BLOOD_VERSION -NoPathUpdate
+            if ($LASTEXITCODE -ne 0) { throw "Blood install.ps1 failed (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+          }
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          & (Join-Path $bloodBin "blood.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed (exit $LASTEXITCODE)" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+
+      - name: Prepare and verify PGO profile
+        shell: pwsh
+        run: .\make.ps1 pgo-check
+
+      - name: Check and engine tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check --all-errors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test pkg/audio/audio_tests.blood
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\make.ps1 test-engine "--timeout=rt_tests.malloc storm=180"
+
+      - name: Build and pack
+        shell: pwsh
+        run: .\make.ps1 dist
+
+      - name: Verify standalone dumpcap
+        shell: bash
+        run: VAMPTAP_BIN=out/vamptap.exe DUMPCAP_BIN=out/vamptap-dumpcap.exe sh tests/dumpcap_split.sh
+
+      - name: Verify dumpcap imports and packaged shims
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $readobj = Get-Command llvm-readobj -ErrorAction SilentlyContinue
+          if ($readobj) {
+            $imports = & $readobj.Source --coff-imports out\vamptap-dumpcap.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $bad = $imports | Select-String -Pattern 'Name:\s*(d3d12|dxgi|dwrite|dcomp|dwmapi|imm32)\.dll' -CaseSensitive:$false
+            if ($bad) {
+              $bad | ForEach-Object { Write-Error $_.Line }
+              throw "vamptap-dumpcap.exe imports forbidden Windows UI DLLs"
+            }
+            Write-Host "PASS: llvm-readobj confirms zero Windows UI DLL imports in vamptap-dumpcap.exe"
+          }
+
+          $zip = Get-ChildItem dist\vamptap-*-windows-x86_64.zip | Select-Object -First 1
+          if (-not $zip) { throw "Expected dist\vamptap-*-windows-x86_64.zip" }
+          $tmp = Join-Path $env:RUNNER_TEMP ("vt-zip-smoke-" + [System.Guid]::NewGuid().ToString("N"))
+          $cfg = Join-Path $tmp "cfg"
+          New-Item -ItemType Directory -Force -Path $tmp, $cfg | Out-Null
+          try {
+            Expand-Archive -Path $zip.FullName -DestinationPath $tmp -Force
+            $pkgDir = Get-ChildItem $tmp -Directory | Where-Object { $_.Name -like "vamptap-*" } | Select-Object -First 1
+            if (-not $pkgDir) { throw "Extracted zip missing top-level vamptap-* directory" }
+            $env:WIRESHARK_CONFIG_DIR = $cfg
+            $env:TZ = "UTC"
+
+            $tsharkOut = & (Join-Path $pkgDir.FullName "bin\tshark.exe") -r tests\data\odd.pcap -c 3
+            if ($LASTEXITCODE -ne 0) { throw "Packaged tshark.exe shim failed (exit $LASTEXITCODE)" }
+            if (($tsharkOut | Measure-Object).Count -ne 3) {
+              throw "Expected 3 lines from packaged tshark.exe -c 3, got $(($tsharkOut | Measure-Object).Count)"
+            }
+            Write-Host "PASS: packaged bin\tshark.exe shim read 3 packets cleanly"
+
+            $dcVer = & (Join-Path $pkgDir.FullName "bin\dumpcap.exe") -v
+            if ($LASTEXITCODE -ne 0 -or -not ($dcVer -join "`n").Contains("Dumpcap")) {
+              throw "Packaged dumpcap.exe shim failed (exit $LASTEXITCODE)"
+            }
+            Write-Host "PASS: packaged bin\dumpcap.exe shim exited 0"
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+          }
+
+      - name: Test
+        shell: pwsh
+        run: .\make.ps1 test
+
+      - name: Compare with the output of tshark
+        shell: bash
+        run: VAMPTAP=out/vamptap.exe sh tests/parity.sh --saved

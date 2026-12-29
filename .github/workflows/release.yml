@@ -1,6 +1,6 @@
 name: Release
 
-# A tag v1.2.3 makes a draft of a release with the archives for Linux. The ones for macOS (Apple Silicon and
+# A tag v1.2.3 makes a draft of a release with the archives for Linux and Windows. The ones for macOS (Apple Silicon and
 # cross-compiled Intel) are built on an Apple Silicon Mac with 16 GB of memory or more, which GitHub's free
 # machines do not have:
 #
@@ -79,9 +79,104 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  build-windows:
+    name: Build (windows-x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag is the version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
+          $pkg = Get-Content -Raw package.blood
+          if ($pkg -notmatch ('version:\s*"' + [regex]::Escape($tag) + '"')) {
+            throw "package.blood version does not match tag $env:GITHUB_REF_NAME"
+          }
+
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:LOCALAPPDATA\blood", "$env:LOCALAPPDATA\Programs\Blood", $env:RUNNER_TEMP
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+
+          $cFreeGb = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
+          Write-Host "Initial C: free: ${cFreeGb} GB"
+          if ($cFreeGb -lt 30) {
+            foreach ($dir in @("C:\Android", "C:\hostedtoolcache\windows\CodeQL", "C:\SeleniumWebDrivers")) {
+              if (Test-Path $dir) {
+                Write-Host "Reclaiming $dir..."
+                cmd /c rd /s /q "$dir" 2>$null
+              }
+            }
+          }
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          $needLlvm = (-not (Test-Path "$llvmBin\clang.exe")) -or
+                      (-not (Test-Path "$llvmBin\lld-link.exe")) -or
+                      (-not (Test-Path "$llvmBin\llvm-profdata.exe"))
+          if ($needLlvm) {
+            Write-Host "Installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+
+      - name: Install Blood
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          try {
+            & curl.exe -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 --max-time 120 `
+              -o $tmp "https://raw.githubusercontent.com/anomalyco/blood/v$($env:BLOOD_VERSION)/tools/install/install.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood install.ps1 (exit $LASTEXITCODE)" }
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File $tmp -Version $env:BLOOD_VERSION -NoPathUpdate
+            if ($LASTEXITCODE -ne 0) { throw "Blood install.ps1 failed (exit $LASTEXITCODE)" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+          }
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          & (Join-Path $bloodBin "blood.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed (exit $LASTEXITCODE)" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+
+      - name: Prepare and verify PGO profile
+        shell: pwsh
+        run: .\make.ps1 pgo-check
+
+      - name: Build and pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\make.ps1 dist
+
+      - name: Compare with the output of tshark
+        shell: bash
+        run: VAMPTAP=out/vamptap.exe sh tests/parity.sh --saved
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vamptap-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
   publish:
     name: Draft
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-24.04
 
     steps:
