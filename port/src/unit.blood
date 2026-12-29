@@ -191,13 +191,21 @@ pub fn G.global(mut g: G, x: Node) -> u32 {
     i
 }
 
-/// How the code names the address of a global.
-pub fn G.global_text(mut g: G, k: u32) -> str {
+/// The place of a global: file-private static globals inline directly as `S/D + off`;
+/// extern globals remain named (`data_name` or `ws.g.<name>`).
+pub fn G.global_place(mut g: G, k: u32, ty: u32) -> Place {
     let i = k.to_u64()
-    if g.globals[i].defined { g.use_global(k); return g.data_name(k) }
+    if g.globals[i].defined {
+        g.use_global(k)
+        if g.globals[i].is_static {
+            let base: str = if g.globals[i].ro { "S" } else { "D" }
+            return .Mem { base, rank: 0u8, off: g.globals[i].off, ty }
+        }
+        return .Mem { base: g.data_name(k), rank: 0u8, off: 0u32, ty }
+    }
     let name = g.globals[i].name.clone()
     if !g.globals[i].used { g.globals[i].used = true; g.wants.push(name.clone()) }
-    "ws.g.${safe(name)}"
+    .Mem { base: "ws.g.${safe(name)}", rank: 0u8, off: 0u32, ty }
 }
 
 /// A name for the data that no function, constant or local has.
@@ -625,13 +633,12 @@ priv fn G.place_constant(mut g: G, n: u32) -> Option<(u8, str, u32)> {
         .Ref => {
             if x.to_kind == .Function {
                 let name = g.t.text(x.name)
-                let s = g.function_number(name)
-                if s.starts_with("fn_") { let k = g.func_named.lookup(name) ?? 0u32; return .Some((R_OWN, "", g.funcs[k.to_u64()].slot)) }
+                if g.take_function(name) is .Some(slot) { return .Some((R_OWN, "", slot)) }
                 return .Some((R_FN, name, 0u32))
             }
             if g.locals.contains(x.to) { return .None }
             let k = g.global(x)
-            let _ = g.global_text(k)
+            let _ = g.global_place(k, T_U32)
             let i = k.to_u64()
             if g.globals[i].defined { return .Some((if g.globals[i].ro { R_RO } else { R_RW }, "", g.globals[i].off)) }
             .Some((R_VAR, g.globals[i].name.clone(), 0u32))
@@ -1089,7 +1096,7 @@ pub fn G.new(move t: Tree, unit: str, path: str, move natives: Map<str, Native>)
         t: move t, y: Types.new(), unit: unit.clone(), path: path.clone(), enums: Map.new<u64, i64>(), enum_names: Map.new<u64, str>(),
         globals: [], global_of: Map.new<u64, u32>(), global_named: Map.new<str, u32>(), funcs: [], func_named: Map.new<str, u32>(),
         natives: move natives, sources: Map.new<str, Vec<u8>>(), ro: [], rw: [], relocs: [], strings: Map.new<str, u32>(),
-        consts: [], const_named: Map.new<str, str>(), calls: Set.new<str>(), outer: Set.new<str>(), taken: Set.new<str>(), taken_static: [],
+        calls: Set.new<str>(), outer: Set.new<str>(), taken: Set.new<str>(), taken_static: [],
         todo: [], troubles: [], fname: "", locals: Map.new<u64, Local>(), names: Set.new<str>(), params_set: Set.new<u64>(), mem_ids: Set.new<u64>(),
         frame: 0u32, has_frame: false, ret: 0u32, ret_struct: false, temps: 0u64, frames: [], brk: .Nowhere, cont: .Nowhere,
         labels: Map.new<u64, (u64, u32)>(), label_at: Map.new<u64, str>(), hoisted: Set.new<u64>(), settled: Set.new<u64>(), flat: Flat { frame: 0u64, at: "", count: 0u32, ended: false, open: 0u32 }, case_at: Map.new<u32, u32>(), local_ids: [], folding: false, tops: [],
@@ -1120,7 +1127,7 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
         let name = g.t.text(x.name)
         let k = g.func_named.lookup(name) ?? 0u32
         if g.funcs[k.to_u64()].node == 0u32 || starts.contains(name) { continue }
-        let _ = g.function_number(name)
+        let _ = g.take_function(name)
         starts.push(name)
     }
     // extern variables may be used from anywhere
@@ -1142,14 +1149,11 @@ pub fn G.run_unit(mut g: G, main: str) -> Done {
     if !g.notes.is_empty() { for l in note_lines(g.notes[0].text) { o.push_str(if l.is_empty() { "//\n" } else { "//   $l\n" }) } }
     o.push_str("\nnamespace ws.${g.unit}\n\nconst S: u32 = ws.at.${g.unit}_ro\nconst D: u32 = ws.at.${g.unit}_rw\nconst F: u32 = ws.at.${g.unit}_fn\n")
     o.push_str("\n")
-    for c in g.consts { let (name, kind, value) = c; o.push_str("const $name: $kind = $value\n") }
     for i in 0u64..g.globals.len() {
-        if !g.globals[i].placed { continue }
+        if !g.globals[i].placed || g.globals[i].is_static { continue }
         let base: str = if g.globals[i].ro { "S" } else { "D" }
-        let vis: str = if g.globals[i].is_static { "" } else { "pub " }
-        o.push_str("${vis}const ${g.data_name(i.to_u32())}: u32 = $base + ${g.globals[i].off}\n")
+        o.push_str("pub const ${g.data_name(i.to_u32())}: u32 = $base + ${g.globals[i].off}\n")
     }
-    for i in 0u64..g.taken_static.len() { o.push_str("const fn_${safe(g.taken_static[i])}: u32 = F + $i\n") }
     // functions in the order of the C file
     for i in 0u64..g.funcs.len() {
         let s = texts.get_view(i.to_u32())

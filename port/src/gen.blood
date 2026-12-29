@@ -78,9 +78,6 @@ pub struct G {
     rw: Vec<u8>
     relocs: Vec<Reloc>
     strings: Map<str, u32>
-    /// Named constants used by the code: name to value and type.
-    consts: Vec<(str, str, str)>
-    const_named: Map<str, str>
     calls: Set<str>
     outer: Set<str>
     taken: Set<str>
@@ -182,7 +179,6 @@ pub fn G.local_name(mut g: G, name: str) -> str {
 // ---------------------------------------------------------------------------
 
 pub fn atom(move s: str, ty: u32) -> E { E { s: move s, rank: 0u8, lit: false, ty, cv: .None } }
-pub fn atom_const(move s: str, ty: u32, v: i64) -> E { E { s: move s, rank: 0u8, lit: false, ty, cv: .Some(v) } }
 pub fn ranked(move s: str, rank: u8, ty: u32) -> E { E { s: move s, rank, lit: false, ty, cv: .None } }
 
 /// The text with parentheses unless it holds together at least as well as `rank`.
@@ -411,94 +407,10 @@ fn calc(op: str, a: i64, b: i64, signed: bool, size: u32) -> Option<i64> {
     }
 }
 
-/// The name that a constant had in the C source: an enum's or a macro's.
-pub fn G.constant_name(mut g: G, n: u32) -> Option<str> {
-    let k = n
-    while true {
-        let x = g.t.at(k)
-        if x.kind == .Implicit || x.kind == .Paren || x.kind == .Const { if x.has(F_MACRO) { break }; k = x.child; continue }
-        break
-    }
-    let x = g.t.at(k)
-    if x.kind == .Ref && x.to_kind == .EnumConst { return .Some(g.t.text(x.name)) }
-    if !x.has(F_MACRO) { return .None }
-    let bare = x.kind == .Int || x.kind == .Char
-    if bare { return g.defined_as(x) }
-    if !x.has(F_MACRO_ARG) && x.at == x.end && x.file == x.end_file { return g.word_at(x.file, x.at, x.end_len) }
-    .None
-}
-
-/// The macro whose definition is just this number: `#define NAME 5` or `#define NAME (5)`.
-priv fn G.defined_as(g: G, x: Node) -> Option<str> {
-    let src = g.sources.get_view(g.t.files[x.sp_file.to_u64()])
-    if src is .Some(s) {
-        let at = x.sp_at.to_u64()
-        if at >= s.len() { return .None }
-        let i = at
-        while i > 0u64 && s[i - 1u64] != '\n' { i -= 1u64 }
-        let line = std.text.from_utf8_lossy(s.view_of()[i..at])
-        let head = line.trim()
-        if !head.starts_with("#") { return .None }
-        let rest = head[1u64..head.len()].trim()
-        if !rest.starts_with("define") { return .None }
-        let name = rest[6u64..rest.len()].clone().replace("(", " ( ").trim()
-        while name.ends_with("(") { name = name[0u64..name.len() - 1u64].trim() }
-        for ch in std.bytes.of_str(name) { if !is_word(ch) { return .None } }
-        if name.is_empty() { return .None }
-        return .Some(move name)
-    }
-    .None
-}
-
-/// The word that the source has at a place, when it is a name.
-priv fn G.word_at(mut g: G, file: u16, at: u32, len: u32) -> Option<str> {
-    let path = g.t.files[file.to_u64()].clone()
-    if !g.sources.contains(path) { return .None }
-    let src = g.sources.get_view(path)
-    if src is .Some(s) {
-        let a = at.to_u64()
-        let b = a + len.to_u64()
-        if b > s.len() || len == 0u32 { return .None }
-        let i = a
-        while i < b { if !is_word(s[i]) { return .None }; i += 1u64 }
-        if s[a] >= '0' && s[a] <= '9' { return .None }
-        let q = b
-        while q < s.len() && s[q] == ' ' { q += 1u64 }
-        if q < s.len() && s[q] == '(' { return .None }
-        return .Some(std.text.from_utf8_lossy(s.view_of()[a..b]))
-    }
-    .None
-}
-
-/// A constant of type `ty`, by its name if it had one.
+/// A constant of type `ty`, inlined directly as a literal (avoids emitting thousands of private
+/// top-level `const` items per translated file).
 pub fn G.constant_text(mut g: G, n: u32, v: i64, ty: u32) -> E {
-    let shape = g.y.at(ty).shape
-    if shape == .Bool || shape == .Ptr { return g.lit(v, ty) }
-    let named = g.constant_name(n)
-    if named is .Some(given) {
-        let name = given.clone()
-        if name == "true" || name == "false" || name == "NULL" || name.starts_with("__") { return g.lit(v, ty) }
-        let kind = g.y.blood(ty)
-        let q = g.y.at(ty)
-        let w = wrap_to(v, q.size, q.signed && shape == .Int)
-        let value = g.lit(v, ty).s
-        // in a pattern a name with a small first letter would be a new variable
-        if name.len() == 1u64 || name.byte(0u64) >= 'a' && name.byte(0u64) <= 'z' || name.starts_with("_") { name = "K_$name" }
-        let what = "$kind = $value"
-        let use = safe(name)
-        let k: u64 = 1u64
-        // the same name may stand for another value or type elsewhere in the file
-        while true {
-            let old = g.const_named.lookup(use)
-            if old is .Some(was) { if was == what { return atom_const(move use, ty, w) } } else { break }
-            k += 1u64
-            use = if k == 2u64 { "${safe(name)}_$kind" } else { "${safe(name)}_$kind$k" }
-        }
-        if g.func_named.contains(use) || g.global_named.contains(use) || g.names.contains(use) { return g.lit(v, ty) }
-        g.const_named.insert(use.clone(), what)
-        g.consts.push((use.clone(), kind, value))
-        return atom_const(move use, ty, w)
-    }
+    let _ = n
     g.lit(v, ty)
 }
 
