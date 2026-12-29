@@ -73,6 +73,7 @@ function Ensure-ToolchainPath {
 }
 
 Ensure-ToolchainPath
+if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = "20" }
 
 $BloodExe = Find-Tool @("blood", "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe")
 if (-not $BloodExe) { throw "blood.exe not found in PATH or $env:LOCALAPPDATA\Programs\Blood\bin" }
@@ -107,16 +108,29 @@ function Unpack-Image {
 
 function Get-EngineKey {
     $sharedStr = $EngineShared -join " "
+    $bloodVer = (& $BloodExe --version 2>$null | Select-Object -First 1)
+    if (-not $bloodVer) { $bloodVer = "unknown" }
+    $noPgo = if ($env:VT_NO_PGO -eq "1") { "1" } else { "0" }
+    $cpu = if ($env:BLOOD_CPU) { $env:BLOOD_CPU } else { "default" }
     $py = @'
 import hashlib, os, sys
 root = sys.argv[1]
 shared = [x.strip() for x in sys.argv[2].split() if x.strip()]
+meta = sys.argv[3:]
 h = hashlib.sha256()
+for item in meta:
+    h.update(item.encode() + b"\0")
+h.update(b"\n")
 def add_file(rel):
     p = os.path.join(root, rel)
     if not os.path.exists(p): return
-    st = os.stat(p)
-    h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+    h.update(rel.encode() + b"\0")
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk: break
+            h.update(chunk)
+    h.update(b"\0")
 for rel in ("assets/engine.package.in", "assets/engine_ui_stub.in", "assets/engine_graph_stub.in", "assets/engine_talk_stub.in", "assets/engine_train_main.in", "port/profile.proftext.gz", "port/profile.profdata.gz", "src/native/rt_win.c", "src/native/npcap_win.c"):
     add_file(rel)
 for rel in sorted(shared):
@@ -137,7 +151,7 @@ for sub in ("src/ws", "src/rt", "src/over", "src/gui/desk"):
             add_file(rel)
 print(h.hexdigest()[:24])
 '@
-    return ($py | & $PythonExe - $Root $sharedStr).Trim()
+    return ($py | & $PythonExe - $Root $sharedStr "windows-x86_64" "cdylib" $cpu $noPgo $bloodVer).Trim()
 }
 
 function Get-RtKey {
@@ -472,7 +486,9 @@ function Build-Engine {
     $ek = Get-EngineKey
     $ekFile = Join-Path $Root ".dist\.cache\engine.key"
     $dllPath = Join-Path $Root "out\vamptap_engine.dll"
-    if ((Test-Path $dllPath) -and (Test-Path $ekFile) -and ((Get-Content -Raw $ekFile).Trim() -eq $ek)) {
+    $libPath = Join-Path $Root "out\vamptap_engine.lib"
+    $dllLibPath = Join-Path $Root "out\vamptap_engine.dll.lib"
+    if ((Test-Path $dllPath) -and ((Test-Path $libPath) -or (Test-Path $dllLibPath)) -and (Test-Path $ekFile) -and ((Get-Content -Raw $ekFile).Trim() -eq $ek)) {
         Say "[engine] up to date (out\vamptap_engine.dll)"
         return
     }
@@ -494,7 +510,6 @@ function Build-Engine {
         if ($ramGb -lt 12) { $env:BLOOD_JOBS = "1" }
         elseif ($ramGb -lt 24) { $env:BLOOD_JOBS = "2" }
     }
-    if (-not $env:BLOOD_CACHE_MAX_GB) { $env:BLOOD_CACHE_MAX_GB = "0" }
 
     $usePgo = ($env:VT_NO_PGO -ne "1") -and (Unpack-Pgo)
     $buildArgs = @("build", "vamptap_engine", "--emit", "cdylib", "--opt", "2", "--rt-prefix", "vt_eng")
@@ -772,6 +787,7 @@ switch ($Command) {
     "build" { Build-All $false }
     "dev" { Build-All $true }
     "engine" { Build-Engine }
+    "engine-key" { Write-Output (Get-EngineKey) }
     "stage-engine" { Stage-Engine; Say "[engine] staged .engine\" }
     "stage-engine-test" { Stage-EngineTest; Say "[engine-test] staged .dist\.engine-test\" }
     "dumpcap" { Build-Engine; Build-Dumpcap $false }

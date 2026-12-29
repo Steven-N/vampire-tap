@@ -12,6 +12,7 @@
 #   sh make.sh pack         packs what is in out
 set -eu
 cd "$(dirname "$0")"
+export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-20}"
 
 LINKS="tshark capinfos captype editcap mergecap reordercap text2pcap randpkt rawshark sharkd dftest mmdbresolve"
 CATCHERS="androiddump ciscodump randpktdump sshdump udpdump wifidump"
@@ -162,18 +163,34 @@ host_ram_gb() {
   fi
 }
 
-# Fast content/stat fingerprint of everything compiled into libvamptap_engine.a.
+# Deterministic content fingerprint of everything compiled into libvamptap_engine.
 engine_key() {
-  python3 - "$PWD" "$ENGINE_SHARED" <<'PY'
+  ek_cpu="${BLOOD_CPU:-}"
+  if [ -z "$ek_cpu" ]; then
+    case "$TARGET_ARCH" in
+      arm64 | aarch64) ek_cpu="-mno-outline" ;;
+    esac
+  fi
+  ek_blood=$(blood --version 2>/dev/null | head -n 1 || echo "unknown")
+  python3 - "$PWD" "$ENGINE_SHARED" "$TARGET" "$ENGINE_KIND" "${MACOSX_DEPLOYMENT_TARGET:-}" "$ek_cpu" "${VT_NO_PGO:-0}" "$ek_blood" <<'PY'
 import hashlib, os, sys
 root = sys.argv[1]
 shared = [x.strip() for x in sys.argv[2].split() if x.strip()]
+meta = sys.argv[3:]
 h = hashlib.sha256()
+for item in meta:
+    h.update(item.encode() + b"\0")
+h.update(b"\n")
 def add_file(rel):
     p = os.path.join(root, rel)
     if not os.path.exists(p): return
-    st = os.stat(p)
-    h.update(f"{rel}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+    h.update(rel.encode() + b"\0")
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk: break
+            h.update(chunk)
+    h.update(b"\0")
 for rel in ("assets/engine.package.in", "assets/engine_ui_stub.in", "assets/engine_graph_stub.in", "assets/engine_talk_stub.in", "assets/engine_train_main.in", "port/profile.proftext.gz", "port/profile.profdata.gz"):
     add_file(rel)
 for rel in sorted(shared):
@@ -190,7 +207,7 @@ for sub in ("src/ws", "src/rt", "src/over", "src/gui/desk"):
         for fn in sorted(fns):
             if not fn.endswith(".blood"): continue
             if sub == "src/gui/desk" and fn == "client.blood": continue
-            rel = os.path.relpath(os.path.join(dp, fn), root)
+            rel = os.path.relpath(os.path.join(dp, fn), root).replace("\\", "/")
             add_file(rel)
 print(h.hexdigest()[:24])
 PY
@@ -380,9 +397,6 @@ build_engine() {
   unpack
   mkdir -p "$OUT_DIR" .dist/.cache
   ek=$(engine_key)
-  if [ "$IS_CROSS" = 1 ]; then
-    ek=$(printf '%s\n%s\n%s\n%s\n%s\n' "$ek" "$TARGET" "$ENGINE_KIND" "${MACOSX_DEPLOYMENT_TARGET:-}" "${BLOOD_CPU:-}" | sha256_stdin | cut -c1-24)
-  fi
   if [ -f "$OUT_DIR/$ENGINE_LIB" ] && [ "$(cat ".dist/.cache/${CACHE_PREFIX}engine.key" 2>/dev/null || true)" = "$ek" ]; then
     say "[engine] up to date ($OUT_DIR/$ENGINE_LIB)"
     return 0
@@ -408,7 +422,6 @@ build_engine() {
     elif [ "$ram_gb" -lt 24 ]; then export BLOOD_JOBS=2
     fi
   fi
-  export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-0}"
   case "$TARGET_ARCH" in
     arm64 | aarch64) export BLOOD_CPU="${BLOOD_CPU:--mno-outline}" ;;
   esac
@@ -815,6 +828,7 @@ case ${1:-} in
   dev) configure_target; build dev ;;
   dumpcap) configure_target; build_engine; build_dumpcap ;;
   engine) configure_target; build_engine ;;
+  engine-key) configure_target; engine_key ;;
   stage-engine) configure_target; stage_engine ;;
   pgo-check) configure_target; unpack_pgo && say "[pgo] verified port/profile.profdata with ${BLOOD_CC:-clang}" ;;
   snapshot) configure_target; unpack; make_snapshot ;;
