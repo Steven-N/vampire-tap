@@ -403,7 +403,11 @@ build_engine() {
     else BLOOD_QUERY_CACHE_MB=256; fi
   fi
   export BLOOD_QUERY_CACHE_MB
-  if [ -z "${BLOOD_JOBS:-}" ] && [ "$ram_gb" -lt 12 ]; then export BLOOD_JOBS=1; fi
+  if [ -z "${BLOOD_JOBS:-}" ]; then
+    if [ "$ram_gb" -lt 12 ]; then export BLOOD_JOBS=1
+    elif [ "$ram_gb" -lt 24 ]; then export BLOOD_JOBS=2
+    fi
+  fi
   export BLOOD_CACHE_MAX_GB="${BLOOD_CACHE_MAX_GB:-0}"
   case "$TARGET_ARCH" in
     arm64 | aarch64) export BLOOD_CPU="${BLOOD_CPU:--mno-outline}" ;;
@@ -612,6 +616,7 @@ PY
   (cd share/vamptap && tar -cf - --exclude='image.bin' --exclude='image.bin.gz' --exclude='epan.snap' --exclude='*.part' .) | tar -xf - -C "$snap_tmp/data"
   here_snap=$PWD
   rc=0
+  snap_to=$(command -v timeout 2>/dev/null || true)
   (cd "$snap_tmp/home" && env -i \
     HOME="$snap_tmp/home" \
     TMPDIR="$snap_tmp/tmp" \
@@ -619,7 +624,7 @@ PY
     WIRESHARK_DATA_DIR="$snap_tmp/data" \
     VAMPTAP_SHARE="$here_snap/share/vamptap" \
     PATH="/usr/bin:/bin" \
-    "$here_snap/$snap_bin" --make-snapshot "$here_snap/share/vamptap/epan.snap") || rc=$?
+    ${snap_to:+"$snap_to" 180} "$here_snap/$snap_bin" --make-snapshot "$here_snap/share/vamptap/epan.snap") || rc=$?
   rm -rf "$snap_tmp"
   [ "$rc" -eq 0 ] || exit "$rc"
   printf '%s\n' "$skey" > .dist/.cache/snap.key
