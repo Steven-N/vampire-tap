@@ -119,7 +119,7 @@ Of the 2,719 rows in [docs/LEDGER.md](docs/LEDGER.md), 2,644 are `done` (97.2%),
 
 ## Build and contribute
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.24, `clang`, and 16 GB of memory (`pigz` is optional and speeds up packaging).
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28, `clang`, and 16 GB of memory (`pigz` is optional and speeds up packaging).
 
 ```sh
 sh make.sh              # out/vamptap (~85 s clean; ~4–10 s after window edits)
