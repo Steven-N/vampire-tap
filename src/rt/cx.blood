@@ -25,10 +25,115 @@ pub struct Thrown {}
 /// when something is written to it.
 pub const MEMORY: u64 = 0x100000010u64
 
+/// Compact dynamic-memory mode flag expected by c2blood-generated helpers (false on POSIX; Windows always grows).
+pub const DYN_MEM: bool = false
+/// Debug safety flag expected by c2blood-generated helpers (constant-folded away when false).
+pub const DEBUG_SAFETY: bool = false
+
 /// Initial backing size for tiny/test machines on Windows (16 MiB), avoiding 4 GiB upfront commit.
 pub const WIN_INITIAL_MEM: u64 = 0x1000000u64
 /// Extra headroom pre-allocated above static data or snapshot payload on Windows (64 MiB).
 pub const WIN_HEADROOM: u64 = 0x4000000u64
+
+/// Structured fault codes recorded by `Cx.trip` (matching c2blood's runtime contract).
+pub const FAULT_NONE: u8 = 0u8
+pub const FAULT_OOB: u8 = 1u8
+pub const FAULT_STACK: u8 = 2u8
+pub const FAULT_CALL: u8 = 3u8
+pub const FAULT_BAD_FREE: u8 = 4u8
+pub const FAULT_DOUBLE_FREE: u8 = 5u8
+pub const FAULT_HEAP: u8 = 6u8
+pub const FAULT_STEP_LIMIT: u8 = 7u8
+pub const FAULT_NULL_DEREF: u8 = 8u8
+pub const FAULT_RO_WRITE: u8 = 9u8
+pub const FAULT_CANARY: u8 = 10u8
+pub const FAULT_BAD_JMP: u8 = 11u8
+pub const FAULT_UNREACHABLE: u8 = 12u8
+
+/// Exception group identifying fatal unwinding guest faults (`"faul"`).
+pub const FAULT_GROUP: u32 = 0x6661756cu32
+
+/// Canonical symbolic name for a structured guest fault code (`0..12`).
+pub fn fault_name(code: u8) -> str {
+    match code {
+        0u8 => "FAULT_NONE"
+        1u8 => "FAULT_OOB"
+        2u8 => "FAULT_STACK"
+        3u8 => "FAULT_CALL"
+        4u8 => "FAULT_BAD_FREE"
+        5u8 => "FAULT_DOUBLE_FREE"
+        6u8 => "FAULT_HEAP"
+        7u8 => "FAULT_STEP_LIMIT"
+        8u8 => "FAULT_NULL_DEREF"
+        9u8 => "FAULT_RO_WRITE"
+        10u8 => "FAULT_CANARY"
+        11u8 => "FAULT_BAD_JMP"
+        12u8 => "FAULT_UNREACHABLE"
+        _ => "FAULT_UNKNOWN"
+    }
+}
+
+/// WebAssembly-style calling-shape constants for runtime- and Blood-invoked C callbacks.
+pub const SHAPE_VOID_0: u32 = 0x40000000u32
+pub const SHAPE_VOID_1: u32 = 0x40000020u32
+pub const SHAPE_VOID_2: u32 = 0x40000040u32
+pub const SHAPE_VOID_I32_I64: u32 = 0x40000440u32
+pub const SHAPE_VOID_3: u32 = 0x40000060u32
+pub const SHAPE_VOID_5: u32 = 0x400000a0u32
+pub const SHAPE_I32_0: u32 = 0x40000001u32
+pub const SHAPE_I32_1: u32 = 0x40000021u32
+pub const SHAPE_I64_1: u32 = 0x40000022u32
+pub const SHAPE_CMP2: u32 = 0x40000041u32
+pub const SHAPE_I32_2: u32 = 0x40000041u32
+pub const SHAPE_I32_I64_I32: u32 = 0x40000141u32
+pub const SHAPE_CMP3: u32 = 0x40000061u32
+pub const SHAPE_I32_3: u32 = 0x40000061u32
+pub const SHAPE_I32_4: u32 = 0x40000081u32
+pub const SHAPE_I32_5: u32 = 0x400000a1u32
+pub const SHAPE_I32_6: u32 = 0x400000c1u32
+
+/// Packs `(expected_shape: u32) << 32 | f.to_u64()` for 8-register indirect dispatch.
+@inline(always) pub fn pack_call(f: u32, sig: u32) -> u64 {
+    (sig.to_u64() << 32u64) | f.to_u64()
+}
+
+/// One generation-tagged dynamic stack allocation (`VLA` or `alloca`) tracked on `Cx`.
+@derive(Copy)
+pub struct DynAlloc {
+    pub base: u32
+    pub end: u32
+    pub gen: u32
+    pub live: bool
+    pub frame: u32
+}
+
+/// Generation-checked handle identifying one `DynAlloc` slot on `Cx.dyn`.
+@derive(Copy, Eq)
+pub struct DynHandle {
+    pub idx: u32
+    pub gen: u32
+}
+
+/// Active activation-scoped `setjmp` mark tracked on `Cx.marks`.
+@derive(Copy)
+pub struct MarkSlot {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+}
+
+/// Value returned by `Cx.mark` and matched by `Cx.landed` / `Cx.try_land`.
+@derive(Copy)
+pub struct Mark {
+    pub env: u32
+    pub seq: u64
+    pub frame: u32
+    pub sp: u32
+    pub dyn_len: u64
+    pub idx: u32 = 0u32
+}
 
 pub struct Cx {
     /// The memory: always `MEMORY` bytes on POSIX; dynamically grown up to `MEMORY` on Windows.
@@ -37,16 +142,55 @@ pub struct Cx {
     pub brk: u64
     /// The top of the shadow stack.
     pub sp: u32
-    /// Something read or wrote outside memory.
+    /// Guest address associated with the first fault.
+    pub fault_addr: u32 = 0u32
+    /// Something read or wrote outside memory or tripped a guest fault.
     pub fault: bool
+    /// First structured fault code (`FAULT_*`), or `FAULT_NONE`.
+    pub fault_code: u8 = 0u8
+    /// C constructor execution state (`0` = pending, `1` = running, `2` = done).
+    pub ctor_state: u8 = 0u8
+    /// Monotonic 64-bit counter identifying each dynamic `setjmp` invocation.
+    pub jump_seq: u64 = 0u64
+    pub jump_target_seq: u64 = 0u64
     pub exc_group: u32
     pub exc_code: u32
     pub exc_msg: u32
     pub exc_data: u32
-    /// Functions to run, with their argument, when an exception passes.
-    pub cleanups: Vec<(u32, u32)>
+    /// Monotonic generation counter for `DynAlloc` handles (never 0 once incremented).
+    pub dyn_gen: u32 = 0u32
+    /// High-water shadow-stack pointer seen since creation.
+    pub sp_hi: u32 = STACK_LO
+    /// Active Tier-3 activation frame base pointers (unique per live Tier-3 activation).
+    pub frames: Vec<u32> = []
+    /// Starting `c.marks.len()` for each active Tier-3 frame (parallel to `frames`) for O(1) mark-cap checks.
+    pub frame_mark_bases: Vec<u64> = []
+    /// Generation-tagged dynamic stack allocations (`VLA` and `alloca`).
+    pub dyn: Vec<DynAlloc> = []
+    /// Active activation-scoped `setjmp` marks (released via `release_marks` on activation exit).
+    pub marks: Vec<MarkSlot> = []
     /// True when this machine was restored from a post-`epan_init` snapshot (`epan.snap`).
     pub restored: bool = false
+}
+
+/// Records a machine fault, preserving the first fault code and address.
+@cold pub fn Cx.trip(mut c: Cx, code: u8, addr: u32) {
+    if !c.fault {
+        c.fault = true
+        c.fault_code = code
+        c.fault_addr = addr
+    }
+}
+
+/// Centralized write barrier preflighting dynamic backing bounds on Windows.
+@inline(always) @overflow(wrap) pub fn Cx.write_ok(mut c: Cx, p: u32, width: u32) -> bool {
+    if width == 0u32 { return true }
+    let p64 = p.to_u64()
+    let end64 = p64 + width.to_u64()
+    if DYN_MEM || std.os.target() is .Windows {
+        if end64 > c.m.len() { c.trip(FAULT_OOB, p); return false }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -54,124 +198,336 @@ pub struct Cx {
 // ---------------------------------------------------------------------------
 
 /// Backing memory length: compile-time constant `MEMORY` on POSIX, dynamic `c.m.len()` on Windows.
-@inline pub fn Cx.mem_len(c: Cx) -> u64 {
-    if std.os.target() is .Windows { c.m.len() } else { MEMORY }
+@inline(always) pub fn Cx.mem_len(c: Cx) -> u64 {
+    if DYN_MEM || std.os.target() is .Windows { c.m.len() } else { MEMORY }
 }
 
 /// All of the memory, with a length that the compiler knows on POSIX (`MEMORY`) and `c.m.len()` on Windows.
-@inline pub fn Cx.all(c: Cx) -> [u8] from { c } {
-    if std.os.target() is .Windows { c.m[0u64..c.m.len()] } else { c.m[0u64..MEMORY] }
+@inline(always) pub fn Cx.all(c: Cx) -> [u8] from { c } {
+    if DYN_MEM || std.os.target() is .Windows { c.m[0u64..c.m.len()] } else { c.m[0u64..MEMORY] }
 }
 
 /// Mutable view of all backing memory (`MEMORY` on POSIX, `c.m.len()` on Windows).
-@inline pub fn Cx.all_mut(mut c: Cx) -> [u8] from { c } {
-    let n = if std.os.target() is .Windows { c.m.len() } else { MEMORY }
+@inline(always) pub fn Cx.all_mut(mut c: Cx) -> [u8] from { c } {
+    let n = if DYN_MEM || std.os.target() is .Windows { c.m.len() } else { MEMORY }
     c.m.slice_mut(0u64, n)
 }
 
-@inline pub fn Cx.u8(c: Cx, p: u32) -> u8 {
-    if std.os.target() is .Windows {
+@inline(always) pub fn Cx.u8(c: Cx, p: u32) -> u8 {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i < n { c.m[i] } else { 0u8 }
     }
     c.m[0u64..MEMORY][p.to_u64()]
 }
-@inline @overflow(wrap) pub fn Cx.u16(c: Cx, p: u32) -> u16 {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.u16(c: Cx, p: u32) -> u16 {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 2u64 <= n { std.bytes.load_u16_le(c.m[0u64..n], i) } else { 0u16 }
     }
     std.bytes.load_u16_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline @overflow(wrap) pub fn Cx.u32(c: Cx, p: u32) -> u32 {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.u32(c: Cx, p: u32) -> u32 {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 4u64 <= n { std.bytes.load_u32_le(c.m[0u64..n], i) } else { 0u32 }
     }
     std.bytes.load_u32_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline @overflow(wrap) pub fn Cx.u64(c: Cx, p: u32) -> u64 {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.u64(c: Cx, p: u32) -> u64 {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
         return if i + 8u64 <= n { std.bytes.load_u64_le(c.m[0u64..n], i) } else { 0u64 }
     }
     std.bytes.load_u64_le(c.m[0u64..MEMORY], p.to_u64())
 }
-@inline pub fn Cx.i8(c: Cx, p: u32) -> i8 { c.u8(p).to_i8() }
-@inline pub fn Cx.i16(c: Cx, p: u32) -> i16 { c.u16(p).to_i16() }
-@inline pub fn Cx.i32(c: Cx, p: u32) -> i32 { c.u32(p).to_i32() }
-@inline pub fn Cx.i64(c: Cx, p: u32) -> i64 { c.u64(p).to_i64() }
-@inline pub fn Cx.bool(c: Cx, p: u32) -> bool { c.u8(p) != 0u8 }
-@inline pub fn Cx.f32(c: Cx, p: u32) -> f32 { std.f32.from_bits(c.u32(p)) }
-@inline pub fn Cx.f64(c: Cx, p: u32) -> f64 { std.f64.from_bits(c.u64(p)) }
+@inline(always) pub fn Cx.i8(c: Cx, p: u32) -> i8 { c.u8(p).to_i8() }
+@inline(always) pub fn Cx.i16(c: Cx, p: u32) -> i16 { c.u16(p).to_i16() }
+@inline(always) pub fn Cx.i32(c: Cx, p: u32) -> i32 { c.u32(p).to_i32() }
+@inline(always) pub fn Cx.i64(c: Cx, p: u32) -> i64 { c.u64(p).to_i64() }
+@inline(always) pub fn Cx.bool(c: Cx, p: u32) -> bool { c.u8(p) != 0u8 }
+@inline(always) pub fn Cx.f32(c: Cx, p: u32) -> f32 { std.f32.from_bits(c.u32(p)) }
+@inline(always) pub fn Cx.f64(c: Cx, p: u32) -> f64 { std.f64.from_bits(c.u64(p)) }
 
-@inline priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
-@inline pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
-    if std.os.target() is .Windows {
+@inline(always) priv fn put_u8(mut m: [u8], i: u64, v: u8) { m[i] = v }
+@inline(always) pub fn Cx.set_u8(mut c: Cx, p: u32, v: u8) {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i < n { put_u8(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     put_u8(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.set_u16(mut c: Cx, p: u32, v: u16) {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 2u64 <= n { std.bytes.store_u16_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u16_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.set_u32(mut c: Cx, p: u32, v: u32) {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 4u64 <= n { std.bytes.store_u32_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u32_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
-    if std.os.target() is .Windows {
+@inline(always) @overflow(wrap) pub fn Cx.set_u64(mut c: Cx, p: u32, v: u64) {
+    if DYN_MEM || std.os.target() is .Windows {
         let i = p.to_u64()
         let n = c.m.len()
-        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.fault = true }
+        if i + 8u64 <= n { std.bytes.store_u64_le_slice(mut c.m[0u64..n], i, v) } else { c.trip(FAULT_OOB, p) }
         return
     }
     std.bytes.store_u64_le_slice(mut c.m[0u64..MEMORY], p.to_u64(), v)
 }
-@inline pub fn Cx.set_i8(mut c: Cx, p: u32, v: i8) { c.set_u8(p, v.to_u8()) }
-@inline pub fn Cx.set_i16(mut c: Cx, p: u32, v: i16) { c.set_u16(p, v.to_u16()) }
-@inline pub fn Cx.set_i32(mut c: Cx, p: u32, v: i32) { c.set_u32(p, v.to_u32()) }
-@inline pub fn Cx.set_i64(mut c: Cx, p: u32, v: i64) { c.set_u64(p, v.to_u64()) }
-@inline pub fn Cx.set_bool(mut c: Cx, p: u32, v: bool) { c.set_u8(p, if v { 1u8 } else { 0u8 }) }
-@inline pub fn Cx.set_f32(mut c: Cx, p: u32, v: f32) { c.set_u32(p, std.f32.to_bits(v)) }
-@inline pub fn Cx.set_f64(mut c: Cx, p: u32, v: f64) { c.set_u64(p, std.f64.to_bits(v)) }
+@inline(always) pub fn Cx.set_i8(mut c: Cx, p: u32, v: i8) { c.set_u8(p, v.to_u8()) }
+@inline(always) pub fn Cx.set_i16(mut c: Cx, p: u32, v: i16) { c.set_u16(p, v.to_u16()) }
+@inline(always) pub fn Cx.set_i32(mut c: Cx, p: u32, v: i32) { c.set_u32(p, v.to_u32()) }
+@inline(always) pub fn Cx.set_i64(mut c: Cx, p: u32, v: i64) { c.set_u64(p, v.to_u64()) }
+@inline(always) pub fn Cx.set_bool(mut c: Cx, p: u32, v: bool) { c.set_u8(p, if v { 1u8 } else { 0u8 }) }
+@inline(always) pub fn Cx.set_f32(mut c: Cx, p: u32, v: f32) { c.set_u32(p, std.f32.to_bits(v)) }
+@inline(always) pub fn Cx.set_f64(mut c: Cx, p: u32, v: f64) { c.set_u64(p, std.f64.to_bits(v)) }
+
+// ---------------------------------------------------------------------------
+// Hoisted-slice reading and writing (slice passed last so index/value eval first)
+// ---------------------------------------------------------------------------
+
+@inline(always) pub fn m_u8(p: u32, m: [u8]) -> u8 {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i < m.len() { m[i] } else { 0u8 }
+    }
+    m[p.to_u64()]
+}
+@inline(always) @overflow(wrap) pub fn m_u16(p: u32, m: [u8]) -> u16 {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 2u64 <= m.len() { std.bytes.load_u16_le(m, i) } else { 0u16 }
+    }
+    std.bytes.load_u16_le(m, p.to_u64())
+}
+@inline(always) @overflow(wrap) pub fn m_u32(p: u32, m: [u8]) -> u32 {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 4u64 <= m.len() { std.bytes.load_u32_le(m, i) } else { 0u32 }
+    }
+    std.bytes.load_u32_le(m, p.to_u64())
+}
+@inline(always) @overflow(wrap) pub fn m_u64(p: u32, m: [u8]) -> u64 {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        return if i + 8u64 <= m.len() { std.bytes.load_u64_le(m, i) } else { 0u64 }
+    }
+    std.bytes.load_u64_le(m, p.to_u64())
+}
+@inline(always) pub fn m_i8(p: u32, m: [u8]) -> i8 { m_u8(p, m).to_i8() }
+@inline(always) pub fn m_i16(p: u32, m: [u8]) -> i16 { m_u16(p, m).to_i16() }
+@inline(always) pub fn m_i32(p: u32, m: [u8]) -> i32 { m_u32(p, m).to_i32() }
+@inline(always) pub fn m_i64(p: u32, m: [u8]) -> i64 { m_u64(p, m).to_i64() }
+@inline(always) pub fn m_bool(p: u32, m: [u8]) -> bool { m_u8(p, m) != 0u8 }
+@inline(always) pub fn m_f32(p: u32, m: [u8]) -> f32 { std.f32.from_bits(m_u32(p, m)) }
+@inline(always) pub fn m_f64(p: u32, m: [u8]) -> f64 { std.f64.from_bits(m_u64(p, m)) }
+
+@inline(always) pub fn m_set_u8(p: u32, v: u8, mut m: [u8], mut fault: bool) {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i < m.len() { m[i] = v } else { fault = true }
+        return
+    }
+    m[p.to_u64()] = v
+}
+@inline(always) @overflow(wrap) pub fn m_set_u16(p: u32, v: u16, mut m: [u8], mut fault: bool) {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 2u64 <= m.len() { std.bytes.store_u16_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u16_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) @overflow(wrap) pub fn m_set_u32(p: u32, v: u32, mut m: [u8], mut fault: bool) {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 4u64 <= m.len() { std.bytes.store_u32_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u32_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) @overflow(wrap) pub fn m_set_u64(p: u32, v: u64, mut m: [u8], mut fault: bool) {
+    if DYN_MEM || std.os.target() is .Windows {
+        let i = p.to_u64()
+        if i + 8u64 <= m.len() { std.bytes.store_u64_le_slice(mut m, i, v) } else { fault = true }
+        return
+    }
+    std.bytes.store_u64_le_slice(mut m, p.to_u64(), v)
+}
+@inline(always) pub fn m_set_i8(p: u32, v: i8, mut m: [u8], mut fault: bool) { m_set_u8(p, v.to_u8(), mut m, mut fault) }
+@inline(always) pub fn m_set_i16(p: u32, v: i16, mut m: [u8], mut fault: bool) { m_set_u16(p, v.to_u16(), mut m, mut fault) }
+@inline(always) pub fn m_set_i32(p: u32, v: i32, mut m: [u8], mut fault: bool) { m_set_u32(p, v.to_u32(), mut m, mut fault) }
+@inline(always) pub fn m_set_i64(p: u32, v: i64, mut m: [u8], mut fault: bool) { m_set_u64(p, v.to_u64(), mut m, mut fault) }
+@inline(always) pub fn m_set_bool(p: u32, v: bool, mut m: [u8], mut fault: bool) { m_set_u8(p, if v { 1u8 } else { 0u8 }, mut m, mut fault) }
+@inline(always) pub fn m_set_f32(p: u32, v: f32, mut m: [u8], mut fault: bool) { m_set_u32(p, std.f32.to_bits(v), mut m, mut fault) }
+@inline(always) pub fn m_set_f64(p: u32, v: f64, mut m: [u8], mut fault: bool) { m_set_u64(p, std.f64.to_bits(v), mut m, mut fault) }
 
 // ---------------------------------------------------------------------------
 // The shadow stack
 // ---------------------------------------------------------------------------
 
+/// Validate a dynamic array bound before narrowing or multiplying it.
+@inline pub fn Cx.array_bytes(mut c: Cx, count: u64, width: u32) -> u32 fails { Thrown } {
+    if width == 0u32 || count == 0u64 || count > (STACK_HI - STACK_LO).to_u64() / width.to_u64() {
+        return c.stack_full()?
+    }
+    count.to_u32() * width
+}
+
+/// Drop a dynamic array at scope exit.
+@inline pub fn Cx.release_array(mut c: Cx, base: u32) {
+    if c.sp > base { c.sp = base }
+}
+
 /// Reserves `n` bytes (16-byte aligned, not cleared) and returns their address.
-@inline @overflow(wrap) pub fn Cx.enter(mut c: Cx, n: u32) -> u32 fails { Thrown } {
+@inline(always) @overflow(wrap) pub fn Cx.enter(mut c: Cx, n: u32) -> u32 fails { Thrown } {
     let fp = c.sp
+    if n > STACK_HI - STACK_LO { return c.stack_full()? }
     let top = fp + ((n + 15u32) & 0xfffffff0u32)
     if top > STACK_HI { return c.stack_full()? }
     c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
     fp
 }
-@inline pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
+@inline(always) pub fn Cx.leave(mut c: Cx, fp: u32) { c.sp = fp }
 
-/// The code of an exception for running out of stack (`DissectorError` in Wireshark's exceptions.h).
-@cold priv fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
-    c.exc_group = 1u32
-    c.exc_code = 6u32
+/// Reserves a Tier-3 activation frame (at least 16 bytes, 16-byte aligned so every nested
+/// activation owns a unique `fp`), pushing `fp` onto `c.frames`.
+@inline @overflow(wrap) pub fn Cx.enter_frame(mut c: Cx, bytes: u32) -> u32 fails { Thrown } {
+    let fp = c.sp
+    if fp < STACK_LO || fp > STACK_HI || bytes > STACK_HI - STACK_LO { return c.stack_full()? }
+    let rounded = (bytes + 15u32) & 0xfffffff0u32
+    let alloc = if rounded < 16u32 { 16u32 } else { rounded }
+    if alloc > STACK_HI - fp { return c.stack_full()? }
+    let top = fp + alloc
+    c.sp = top
+    if top > c.sp_hi { c.sp_hi = top }
+    c.frames.push(fp)
+    c.frame_mark_bases.push(c.marks.len())
+    fp
+}
+
+/// Leaves a Tier-3 activation frame: truncates `c.dyn` back to `dyn0`, pops `fp` from `c.frames`,
+/// and restores `c.sp = fp`.
+@inline pub fn Cx.leave_frame(mut c: Cx, fp: u32, dyn0: u64) {
+    if c.dyn.len() > dyn0 { c.dyn.truncate(dyn0) }
+    let flen = c.frames.len()
+    if flen > 0u64 && c.frames[flen - 1u64] == fp {
+        let _ = c.frames.pop() catch { std.NotFound { .. } => 0u32 }
+        if c.frame_mark_bases.len() >= flen {
+            c.frame_mark_bases.truncate(flen - 1u64)
+        }
+    } else {
+        while !c.frames.is_empty() {
+            let popped = c.frames.pop() catch { std.NotFound { .. } => { break } }
+            if popped == fp { break }
+        }
+        if c.frame_mark_bases.len() > c.frames.len() {
+            c.frame_mark_bases.truncate(c.frames.len())
+        }
+    }
+    c.sp = fp
+}
+
+/// Returns the active top Tier-3 activation frame pointer, if any.
+@inline pub fn frame_top(c: Cx) -> Option<u32> {
+    if c.frames.is_empty() { .None } else { .Some(c.frames[c.frames.len() - 1u64]) }
+}
+
+/// Captures the current mark stack depth for activation-scoped `setjmp` release.
+@inline(always) pub fn Cx.mark_floor(c: Cx) -> u64 { c.marks.len() }
+
+/// Releases all `setjmp` marks registered at or above `floor` when an activation exits.
+@inline pub fn Cx.release_marks(mut c: Cx, floor: u64) {
+    if c.marks.len() > floor { c.marks.truncate(floor) }
+}
+
+/// Validates a signed VLA element count and constant element width in 64-bit arithmetic.
+@inline pub fn Cx.vla_bytes(mut c: Cx, count: i64, elem_size: u64) -> u64 fails { Thrown } {
+    if count <= 0i64 || elem_size == 0u64 {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    let cnt = count.to_u64()
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if cnt > max_span / elem_size {
+        let _ = c.stack_full()?
+        return 0u64
+    }
+    cnt * elem_size
+}
+
+/// Reserves `n` dynamic stack bytes (16-byte aligned) and returns `(base, handle)`.
+@inline @overflow(wrap) pub fn Cx.enter_dyn_handle(mut c: Cx, n: u64) -> (u32, DynHandle) fails { Thrown } {
+    let max_span = (STACK_HI - STACK_LO).to_u64()
+    if c.sp < STACK_LO || c.sp > STACK_HI || n > max_span {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let aligned64 = if n == 0u64 { 0u64 } else { (n + 15u64) & ~15u64 }
+    let base = (c.sp + 15u32) & 0xfffffff0u32
+    if base < STACK_LO || base > STACK_HI || aligned64 > (STACK_HI - base).to_u64() {
+        let _ = c.stack_full()?
+        return (0u32, DynHandle { idx: 0u32, gen: 0u32 })
+    }
+    let end = base + aligned64.to_u32()
+    c.sp = end
+    if end > c.sp_hi { c.sp_hi = end }
+    c.dyn_gen = c.dyn_gen + 1u32
+    if c.dyn_gen == 0u32 { c.dyn_gen = 1u32 }
+    let gen = c.dyn_gen
+    let frame = match frame_top(c) {
+        .Some(f) => f
+        .None => base
+    }
+    let idx = c.dyn.len().to_u32()
+    c.dyn.push(DynAlloc { base, end, gen, live: true, frame })
+    (base, DynHandle { idx, gen })
+}
+
+/// Reserves `n` dynamic stack bytes for `alloca(n)` (reclaimed by `leave_frame`).
+@inline pub fn Cx.enter_dyn(mut c: Cx, n: u64) -> u32 fails { Thrown } {
+    let (base, _) = c.enter_dyn_handle(n)?
+    base
+}
+
+/// Generation-checked release of one dynamic stack slot (VLA scope exit).
+@inline pub fn Cx.release_dyn(mut c: Cx, h: DynHandle) {
+    let idx = h.idx.to_u64()
+    if idx >= c.dyn.len() { return }
+    if c.dyn[idx].gen != h.gen { return }
+    let owner_frame = c.dyn[idx].frame
+    c.dyn[idx].live = false
+    while !c.dyn.is_empty() {
+        let top_idx = c.dyn.len() - 1u64
+        if c.dyn[top_idx].live || c.dyn[top_idx].frame != owner_frame { break }
+        let popped = c.dyn.pop() catch { std.NotFound { .. } => { break } }
+        c.sp = popped.base
+    }
+}
+
+/// Report shadow stack exhaustion to the embedding caller.
+@cold pub fn Cx.stack_full(mut c: Cx) -> u32 fails { Thrown } {
+    c.trip(FAULT_STACK, c.sp)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_STACK.to_u32()
     c.exc_msg = 0u32
+    c.exc_data = c.sp
     fail Thrown {}
 }

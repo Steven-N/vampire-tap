@@ -1,12 +1,12 @@
 # How Wireshark is ported
 
-Wireshark 5.0.1 is 6.5 million lines, 5.4 million of them protocol code. Nobody can retype that. So a translator (`port/`,
-written in Blood) turns Wireshark's C into Blood, function by function, keeping names and comments. What the C stands on (libc,
+Wireshark 5.0.1 is 6.5 million lines, 5.4 million of them protocol code. Nobody can retype that. So [`c2blood`](https://github.com/Steven-N/c2blood)
+(with Vampire Tap's `port/` preprocessing and LP64 `long` widener) turns Wireshark's C into Blood, function by function, keeping names and comments. What the C stands on (libc,
 files, memory, processes, the network) is written by hand in `src/rt`. Wireshark's window is C++ with Qt; ours is written by hand
 in `src/gui`. Everything is compared with the real programs.
 
-    Wireshark's C ──clang──▶ syntax tree (JSON) ──port──▶ src/ws/*.blood + image.bin (linked static data & relocations)
-                                                              │ calls
+    Wireshark's C ──clang──▶ syntax tree (JSON) ──c2blood──▶ src/ws/*.blood + image.bin (linked static data & relocations)
+                                                                 │ calls
                                     src/rt, src/over (by hand: memory, libc, the system, what is faster or different here)
 
 3,183 C files are translated: all of Wireshark's own that its app for macOS has, and the parts of glib, libgcrypt, GnuTLS's
@@ -18,10 +18,11 @@ output); file dialogs are handled by Blood's `ui.desktop`.
 
 | | |
 |---|---|
-| `port/src` | the translator, a Blood package of its own |
+| `port/src` | LP64 `long`-to-`long long` source widener (`port widen`), a small Blood package of its own |
 | `port/cenv` | what makes clang read Wireshark's C without a system: headers, patches, options. See its `README.md` |
-| `port/all.sh` | does everything, from Wireshark's source archive to `src/ws` |
-| `src/ws/` | translated code. **Never edit it**: fix `port/`, or write the function by hand in `src/rt` or `src/over` |
+| `port/all.sh` | translates and links Wireshark's source into `src/ws`, `image.bin.gz`, and `at_of.blood` via `c2blood` |
+| `port/upgrade.sh` | isolated Wireshark upgrade & CVE triage pipeline (`--to <VERSION>`, `--dry-run`, `--keep-going`, `--apply`); also driven by `.github/workflows/port-wireshark.yml` |
+| `src/ws/` | translated code. **Never edit it**: fix `c2blood` or `port/`, or write the function by hand in `src/rt` or `src/over` |
 | `src/rt/` | the machine (`rt.Cx`) and libc |
 | `src/over/` | functions of Wireshark's that are written by hand: starting programs, filters on all processor cores |
 | `src/gui/desk/` | the library's side of the window |
@@ -33,11 +34,12 @@ output); file dialogs are handled by Blood's `ui.desktop`.
 
 ## Translating again
 
-    sh port/all.sh                      # from nothing: 15 minutes, 3 GB of disk
-    sh port/all.sh epan/tvbuff.c        # one file again, after a change to the translator
-    sh port/all.sh link                 # after a change to a function by hand that C calls
+    sh port/all.sh                      # from nothing: 15 minutes, 3 GB of disk (requires `c2blood` on PATH or C2BLOOD=...)
+    sh port/all.sh epan/tvbuff.c        # one file again, after a change to c2blood or patches
+    sh port/all.sh link                 # after a change to a function written by hand that C calls
+    sh port/upgrade.sh --to 5.0.2 --dry-run   # triage a new Wireshark release in an isolated work directory
 
-It uses a local cache directory (default `~/Library/Caches/vampire-tap`) and needs clang, flex, bison, and python3 for Wireshark's own generators. The result is the same
+It uses a local cache directory (default `~/Library/Caches/vampire-tap`) and needs `c2blood`, clang, flex, bison, and python3 for Wireshark's own generators. You can also trigger `.github/workflows/port-wireshark.yml` in GitHub Actions with a target Wireshark version to run `c2blood` + `port/upgrade.sh`, upload `upgrade-report.md` and logs, and open or update a draft PR on `port/wireshark-<version>`. The result is the same
 files, byte for byte, as the ones that are kept here.
 
 ## The machine
@@ -53,7 +55,7 @@ Translated code runs on a flat memory of 32-bit addresses, like WebAssembly's.
 - C locals are Blood locals. Those whose address is taken, and arrays and structs, live on the shadow
   stack: `let fp = c.enter(48u32)` at the start, `c.leave(fp)` before every return.
 - `image.bin` stores the linked static `.ro` and `.rw` data of all translated C units together with their static relocations
-  (built by `port link` and mapped into `rt.Cx` at startup). C constructors and protocol registration run at startup via
+  (built by `c2blood link` and mapped into `rt.Cx` at startup). C constructors and protocol registration run at startup via
   `run_constructors` and `epan_init`, and OS resources (files, sockets, times) are queried from `rt.Os` as needed.
 
 Every C function looks like this, translated or written by hand:
@@ -63,7 +65,7 @@ Every C function looks like this, translated or written by hand:
 
 - `extern` functions are methods of `rt.Cx`, called `c.tvb_get_ntohs(tvb, offset)?`. `static` ones are plain functions in the
   namespace of their file.
-- `rt.Thrown` is a C exception (`THROW` in Wireshark's `except.h`); its code and message are in `c.exc_*`. The link step finds out
+- `rt.Thrown` carries C non-local jumps (`setjmp`/`longjmp`, including Wireshark's real `epan/except.c` `TRY`/`CATCH`/`CLEANUP` machinery) and `exit()`. The link step finds out
   which functions can throw, and only those say `fails`.
 - `rt.Os` is the service for the outside world. Only `src/rt` and `src/over` use it.
 - Variadic functions take a last argument `va: u32`, the address of 8-byte slots, one for each argument.

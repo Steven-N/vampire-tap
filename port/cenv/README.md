@@ -16,9 +16,9 @@ This folder has what was written by hand. `sh port/all.sh` copies it to `$VT_REF
 | | |
 |---|---|
 | `include/` | small libc and POSIX headers with macOS's values. `glib-2.0` and `libs` are added by `tools/mklibheaders.sh` |
-| `overlay/` | stands in for files of Wireshark: `epan/exceptions.h` (see `TRY.md`), `wsutil/plugins.c` (plugins are built in), `wsutil/version_info.c`. `overlay.yaml`, `wide/` and `widegen/` are added by `tools/mkwide.sh`: Wireshark's sources with a `long` of 8 bytes |
+| `overlay/` | stands in for files of Wireshark: `wsutil/plugins.c` (plugins are built in), `wsutil/version_info.c`. `overlay.yaml`, `wide/` and `widegen/` are added by `tools/mkwide.sh`: Wireshark's sources with a `long` of 8 bytes |
 | `units.lib` | the files of the libraries that Wireshark reaches, with clang options. Found once by reading every tree, and kept as a list |
-| `window.c` | includes every header that the window needs places of members from (`port layout`) |
+| `window.c` | includes every header that the window needs places of members from (`c2blood layout`) |
 | `tools/port/` | C for functions of GnuTLS, Kerberos, iconv, snappy and POSIX that Wireshark calls and that are not translated from the original |
 | `tools/patches/` | small changes to Wireshark and the libraries |
 
@@ -75,7 +75,7 @@ signed. This differs from the real Mac in ways that code can see:
 - `file` and `line` are left out when they have not changed since the last printed place. Do not count the `file` inside
   `includedFrom`.
 - A missing child is `{}`. There is no newline after the last brace.
-- `OffsetOfExpr` does not say which member. `include/stddef.h` therefore writes `offsetof` as an address expression.
+- `OffsetOfExpr` does not say which member. `include/stddef.h` therefore wraps `__builtin_offsetof` in `sizeof(char[__builtin_offsetof(t, m) + 1]) - 1` so Clang folds it to a constant integer.
 - A record declared inside `sizeof` or `offsetof` is not in the tree at all. Three files had one; `tools/patches/` gives it a
   name (glib `gvariant-serialiser.c`, libpcap `sf-pcap.c` and `sf-pcapng.c`).
 - The size of an array of variable length is not in the tree, only its text in the type (`uint16_t[(len + 1) / 2]`). Two files of

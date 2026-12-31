@@ -94,7 +94,7 @@ Opening a 15,000-packet capture in the desk and applying `tcp.port == 80 && http
 ## How it was made
 
 Wireshark is 6.5 million lines of C, most of it protocols that hundreds of people wrote over 28 years. Nobody can retype that. So
-[`port/`](port) is a translator, written in Blood, that reads Wireshark's C and writes Blood: one file for each C file,
+[`c2blood`](https://github.com/Steven-N/c2blood) (driven by [`port/`](port)) reads Wireshark's C and writes Blood: one file for each C file,
 with the same names and comments. What the C stands on, from `malloc` to processes and the network, is written by hand in
 [`src/rt`](src/rt). The window, which is C++ in Wireshark, is written by hand in [`src/gui`](src/gui).
 

@@ -80,7 +80,7 @@ else
   derive_wide_list "$C/tmp/wide.derived.lst"
 fi
 
-grep -vE '^(wsutil/dtoa\.[ch]|wsutil/plugins\.c|wsutil/version_info\.c|epan/exceptions\.h|.*stdckdint.*)$' "$C/tmp/wide.derived.lst" > "$C/tmp/wide.list"
+grep -vE '^(wsutil/dtoa\.[ch]|wsutil/plugins\.c|wsutil/version_info\.c|.*stdckdint.*)$' "$C/tmp/wide.derived.lst" > "$C/tmp/wide.list"
 "$PORT" widen "$S" "$T/wide" "$C/tmp/wide.list" > "$T/wide.txt"
 
 # Small hand-maintained changes; a file without `long` is copied into wide/ before patching.
@@ -105,8 +105,6 @@ patch -s -d "$T/wide" -p1 < "$P"
   echo '{ "version": 0, "case-sensitive": "true", "roots": ['
   sed "s|$T/|$O/|g" "$T/wide.txt"
   cat <<Y
-  { "type": "directory", "name": "$S/epan", "contents": [
-    { "type": "file", "name": "exceptions.h", "external-contents": "$O/exceptions.h" } ] },
   { "type": "directory", "name": "$S/wsutil", "contents": [
     { "type": "file", "name": "plugins.c", "external-contents": "$O/plugins.c" },
     { "type": "file", "name": "version_info.c", "external-contents": "$O/version_info.c" } ] } ] }

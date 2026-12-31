@@ -5,7 +5,7 @@ C=$(pwd); S=$(dirname "$C")/src
 W=tmp/stage.f; rm -rf $W; mkdir -p $W/flags
 cat > $W/flags/base.rsp <<X
 -target wasm32-unknown-unknown -fsyntax-only -nostdinc -fno-builtin -ferror-limit=0
-'-Dvisibility(x)=' -U__SIZEOF_INT128__
+'-Dvisibility(x)=' -D__thread= -D_Thread_local= -U__SIZEOF_INT128__
 -isystem $C/include
 X
 cat > $W/flags/wireshark.rsp <<X

@@ -2,23 +2,31 @@
 # Vampire Tap - network capture viewer
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# From Wireshark's source to src/ws, share/vamptap/image.bin.gz and src/ws/at_of.blood:
+# From Wireshark's source to src/ws, share/vamptap/image.bin.gz and src/ws/at_of.blood
+# using `c2blood` (C-to-Blood translator & linker) and `port` (LP64 `long` widener):
 #
 #   sh port/all.sh          everything. 15 minutes and 3 GB of disk the first time
 #   sh port/all.sh link     only links again: after a change to a function written by hand that C calls
 #   sh port/all.sh UNIT…    translates these files again (epan/proto.c …) and links
 #
-# It works in $VT_REF (~/Library/Caches/vampire-tap), where it also puts what it downloads. It needs Apple's or LLVM's clang,
-# flex, bison and python3, which runs the generators in Wireshark's own source. How it works: docs/PORT.md, port/cenv/README.md.
+# It works in $VT_REF (~/Library/Caches/vampire-tap), where it also puts what it downloads.
+# Set C2BLOOD=/path/to/c2blood to use a specific c2blood binary (default: `c2blood` in PATH).
+# It needs Apple's or LLVM's clang, flex, bison, python3, and c2blood. How it works: docs/PORT.md, port/cenv/README.md.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 export VT_REF="${VT_REF:-$HOME/Library/Caches/vampire-tap}"
-export PORT="$VT_REF/port" VT_RT="$here/src/rt:$here/src/over:$here/src/gui/desk"
+export PORT="$VT_REF/port"
+export C2BLOOD="${C2BLOOD:-c2blood}"
+export VT_RT="$here/src/rt:$here/src/over:$here/src/gui/desk"
 parts=$VT_REF/parts
 manifest=$here/port/cenv/MANIFEST.txt
 SUM=$(awk -F'\t' '$1 == "upstream" && $2 == "wireshark" { print $4; exit }' "$manifest")
 URL=$(awk -F'\t' '$1 == "upstream" && $2 == "wireshark" { print $6; exit }' "$manifest")
 [ -n "$SUM" ] && [ -n "$URL" ] || { echo "all.sh: missing upstream wireshark entry in $manifest" >&2; exit 1; }
+
+C2BLOOD_BIN=$(command -v "$C2BLOOD" 2>/dev/null || true)
+[ -n "$C2BLOOD_BIN" ] && [ -x "$C2BLOOD_BIN" ] || { echo "all.sh: c2blood not found or not executable: $C2BLOOD" >&2; exit 1; }
+export C2BLOOD="$C2BLOOD_BIN"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -36,7 +44,7 @@ sources() {
   mv "$VT_REF/src.part" "$VT_REF/src"
 }
 
-translator() { (cd "$here/port" && blood build port.main --opt 2 -o "$PORT"); }
+widener() { (cd "$here/port" && blood build port.main --opt 2 -o "$PORT"); }
 
 # The C as clang has to see it, made in $VT_REF/cenv.
 environment() {
@@ -54,7 +62,7 @@ places() {
     exit 1
   fi
   rm -f "$parts/window.err"
-  "$PORT" layout "$parts/window.json" "$here/src/ws/at_of.blood"
+  "$C2BLOOD" layout "$parts/window.json" "$here/src/ws/at_of.blood" --ns ws.at_of --unsigned-enums
   rm "$parts/window.json"
 }
 
@@ -72,27 +80,34 @@ link() {
     printf 'all.sh: refusing to link with %d missing unit(s)\n' "$missing" >&2
     exit 1
   fi
-  mkdir -p "$here/src/ws" "$here/image"
-  "$PORT" link "$parts" "$parts/units.lst" "$here"
-  gzip -9 -n -c "$here/image/image.bin" > "$here/share/vamptap/image.bin.gz.part"
+  mkdir -p "$here/src/ws" "$here/share/vamptap"
+  PIN_DIRS=$(find "$here/src" -type d -not -path "$here/src/ws" -not -path "$here/src/ws/*" | LC_ALL=C sort | paste -sd: -):$here/tests
+  C2BLOOD_RUNTIME="$VT_RT" C2BLOOD_NEEDS="rt.Os,std.tasks.Tasks" \
+    "$C2BLOOD" link "$parts" "$parts/units.lst" "$here/src/ws" \
+    --gen-ns ws \
+    --max-static 268435456 \
+    --allow-native-overrides \
+    --relaxed-call-shapes \
+    --pin-dir "$PIN_DIRS" \
+    --prune-delivered \
+    --keep-file at_of.blood
+  gzip -9 -n -c "$parts/linked/image.bin" > "$here/share/vamptap/image.bin.gz.part"
   mv "$here/share/vamptap/image.bin.gz.part" "$here/share/vamptap/image.bin.gz"
-  mv "$here/image/image.bin" "$here/share/vamptap/image.bin"
-  rmdir "$here/image"
+  cp "$parts/linked/image.bin" "$here/share/vamptap/image.bin"
 }
 
 mkdir -p "$parts" "$here/src/ws"
 case ${1:-} in
   '')
     sources
-    translator
+    widener
     environment
     cut -f1 "$VT_REF/cenv/units.txt" > "$parts/all"
     sh "$here/port/run.sh" "$parts" "$parts/all"
     places
     link ;;
-  link) translator; link ;;
+  link) link ;;
   *)
-    translator
     printf '%s\n' "$@" > "$parts/some"
     sh "$here/port/run.sh" "$parts" "$parts/some"
     link ;;

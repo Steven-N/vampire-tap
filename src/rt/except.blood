@@ -1,112 +1,247 @@
 // Vampire Tap - network capture viewer
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Stands in for Wireshark's epan/except.c, which was written by Kaz Kylheku <kaz@ashi.footprints.net>.
 
 namespace rt
 
 // ============================================================================
-// C exceptions: Wireshark's THROW, TRY and CATCH on Blood's `fail` and `catch`
+// Non-local control flow (`setjmp`/`longjmp`), Lua errors, and guest faults
 // ============================================================================
 //
-// An `except_t` is the group and the code, eight bytes each, then the message and the data.
+// Wireshark's TRY/CATCH/FINALLY/CLEANUP now compiles directly from upstream
+// `epan/except.c` + `epan/exceptions.h` on top of c2blood's activation-scoped
+// `setjmp`/`longjmp` (`Cx.mark`, `Cx.try_land`, `Cx.landed`, `Cx.longjmp`).
 
-const DATA: u32 = 20u32
+/// Magic tag stored at offset 0 of a 16-byte guest `jmp_buf` header (`"JMP2"`).
+pub const JMP_MAGIC: u32 = 0x4a4d5032u32
+/// Hard cap on distinct active `setjmp` marks within a single activation.
+priv const MAX_MARKS_PER_FRAME: u64 = 256u64
 
-/// What a protected region goes back to: the top of the stack and the number of clean-ups.
+/// Saved Blood-boundary snapshot of shadow-stack and activation-frame state.
 @derive(Copy)
-pub struct Mark { sp: u32, clean: u64 }
-
-@inline pub fn Cx.mark(c: Cx) -> Mark { Mark { sp: c.sp, clean: c.cleanups.len() } }
-
-/// An exception has arrived at a handler: gives the stack back, runs the clean-ups that were
-/// pending, and writes what was thrown to `exc`.
-pub fn Cx.caught(mut c: Cx, k: Mark, exc: u32) needs { World } fails { Thrown } {
-    let what = (c.exc_group, c.exc_code, c.exc_msg, c.exc_data)
-    c.sp = k.sp
-    while c.cleanups.len() > k.clean {
-        let (f, a) = c.cleanups.pop() catch { std.NotFound { .. } => { break } }
-        c.call(f, [a.to_u64()])?
-    }
-    let (g, code, msg, data) = what
-    c.set_u64(exc, g.to_u64())
-    c.set_u64(exc + 8u32, code.to_u64())
-    c.set_u32(exc + 16u32, msg)
-    c.set_u32(exc + DATA, data)
+pub struct SaveMark {
+    pub sp: u32
+    pub frames: u64
+    pub marks: u64
+    pub dyn: u64
 }
 
-@inline pub fn Cx.exc_is(c: Cx, exc: u32, code: u32) -> bool { c.u32(exc + 8u32) == code }
+@inline pub fn Cx.save_mark(c: Cx) -> SaveMark {
+    SaveMark { sp: c.sp, frames: c.frames.len(), marks: c.marks.len(), dyn: c.dyn.len() }
+}
 
-pub fn Cx.except_rethrow(mut c: Cx, exc: u32) fails { Thrown } {
-    c.exc_group = c.u32(exc)
-    c.exc_code = c.u32(exc + 8u32)
-    c.exc_msg = c.u32(exc + 16u32)
-    c.exc_data = c.u32(exc + DATA)
+@inline pub fn Cx.restore_mark(mut c: Cx, k: SaveMark) {
+    c.sp = k.sp
+    if c.frames.len() > k.frames { c.frames.truncate(k.frames) }
+    if c.frame_mark_bases.len() > k.frames { c.frame_mark_bases.truncate(k.frames) }
+    if c.marks.len() > k.marks { c.marks.truncate(k.marks) }
+    if c.dyn.len() > k.dyn { c.dyn.truncate(k.dyn) }
+}
+
+@cold priv fn fail_bad_jmp(mut c: Cx, env: u32) fails { Thrown } {
+    c.trip(FAULT_BAD_JMP, env)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_BAD_JMP.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = env
+    c.stop_if_asked(1u32)
     fail Thrown {}
 }
 
-pub fn Cx.except_throwd(mut c: Cx, group: i64, code: i64, msg: u32, data: u32) fails { Thrown } {
-    c.exc_group = group.to_u32()
-    c.exc_code = code.to_u32()
-    c.exc_msg = msg
-    c.exc_data = data
+/// Arms an activation-scoped `setjmp` site, storing a 16-byte header
+/// (`JMP_MAGIC`, 64-bit `seq` low/high, reserved `0`) in `env[0..16]`.
+/// Re-arming the same `env` within the current activation supersedes its prior mark in-place.
+@overflow(wrap) pub fn Cx.mark(mut c: Cx, env: u32) -> Mark fails { Thrown } {
+    if env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) || !c.write_ok(env, 16u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => {
+            fail_bad_jmp(mut c, env)?
+            0u32
+        }
+    }
+    let base = if !c.frame_mark_bases.is_empty() {
+        let b = c.frame_mark_bases[c.frame_mark_bases.len() - 1u64]
+        if b <= c.marks.len() { b } else { c.marks.len() }
+    } else {
+        let b = c.marks.len()
+        while b > 0u64 && c.marks[b - 1u64].frame == top { b -= 1u64 }
+        b
+    }
+    let active = 0u64
+    let dead = 0u64
+    for mi in base..c.marks.len() {
+        let slot = c.marks[mi]
+        if slot.frame != top { continue }
+        if slot.seq == 0u64 {
+            dead += 1u64
+        } else if slot.env == env {
+            c.marks[mi].seq = 0u64
+            dead += 1u64
+        } else {
+            active += 1u64
+        }
+    }
+    if active >= MAX_MARKS_PER_FRAME {
+        let _ = c.stack_full()?
+    }
+    if dead > 0u64 && c.marks.len() - base >= MAX_MARKS_PER_FRAME {
+        let dst = base
+        for src in base..c.marks.len() {
+            let slot = c.marks[src]
+            if slot.seq != 0u64 {
+                if dst != src { c.marks[dst] = slot }
+                dst += 1u64
+            }
+        }
+        c.marks.truncate(dst)
+    } else {
+        while c.marks.len() > base && c.marks[c.marks.len() - 1u64].seq == 0u64 {
+            let _ = c.marks.pop() catch { std.NotFound { .. } => MarkSlot { env: 0u32, seq: 0u64, frame: 0u32, sp: 0u32, dyn_len: 0u64 } }
+        }
+    }
+    c.jump_seq = c.jump_seq + 1u64
+    if c.jump_seq == 0u64 { c.jump_seq = 1u64 }
+    let seq = c.jump_seq
+    {
+        let m = c.all_mut()
+        let base_off = env.to_u64()
+        std.bytes.store_u32_le_slice(mut m, base_off, JMP_MAGIC)
+        std.bytes.store_u32_le_slice(mut m, base_off + 4u64, (seq & 0xffffffffu64).to_u32())
+        std.bytes.store_u32_le_slice(mut m, base_off + 8u64, (seq >> 32u64).to_u32())
+        std.bytes.store_u32_le_slice(mut m, base_off + 12u64, 0u32)
+    }
+    let dyn_len = c.dyn.len()
+    let sp = c.sp
+    let idx = c.marks.len().to_u32()
+    c.marks.push(MarkSlot { env, seq, frame: top, sp, dyn_len })
+    Mark { env, seq, frame: top, sp, dyn_len, idx }
+}
+
+/// Attempts to match a `Thrown` exception against an active `setjmp` mark `k`.
+pub fn Cx.try_land(mut c: Cx, k: Mark, env: u32) -> Option<i32> {
+    let top = match frame_top(c) {
+        .Some(f) => f
+        .None => { return .None }
+    }
+    if c.exc_group != JUMP_GROUP || c.exc_data != env || c.jump_target_seq != k.seq
+        || k.env != env || k.frame != top || k.seq == 0u64 {
+        return .None
+    }
+    let found = false
+    let found_idx = 0u64
+    let mi = c.marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let slot = c.marks[mi]
+        if slot.frame != top { break }
+        if slot.seq == k.seq && slot.env == env {
+            found = true
+            found_idx = mi
+            break
+        }
+    }
+    if !found { return .None }
+    let val = c.exc_code.to_i32()
+    c.sp = k.sp
+    if c.dyn.len() > k.dyn_len { c.dyn.truncate(k.dyn_len) }
+    c.marks.truncate(found_idx + 1u64)
+    c.exc_group = 0u32
+    c.exc_code = 0u32
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
+    c.jump_target_seq = 0u64
+    .Some(if val == 0i32 { 1i32 } else { val })
+}
+
+/// Matches a `Thrown` exception against an active `setjmp` mark `k`, returning `longjmp`'s value (`0 -> 1`).
+pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) -> i32 fails { Thrown } {
+    match c.try_land(k, env) {
+        .Some(v) => v
+        .None => { fail Thrown {} }
+    }
+}
+
+@cold pub fn Cx.longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } {
+    if env < RT_LO || env.to_u64() + 16u64 > c.brk || !fits(c, env, 16u32) {
+        fail_bad_jmp(mut c, env)?
+    }
+    let magic = c.u32(env)
+    let lo = c.u32(env + 4u32).to_u64()
+    let hi = c.u32(env + 8u32).to_u64()
+    let resv = c.u32(env + 12u32)
+    let seq = lo | (hi << 32u64)
+    if magic != JMP_MAGIC || seq == 0u64 || resv != 0u32 {
+        fail_bad_jmp(mut c, env)?
+    }
+    let target_frame = 0u32
+    let found_mark = false
+    let mi = c.marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        let slot = c.marks[mi]
+        if slot.seq == seq && slot.env == env {
+            target_frame = slot.frame
+            found_mark = true
+            break
+        }
+    }
+    if !found_mark {
+        fail_bad_jmp(mut c, env)?
+    }
+    let frame_live = false
+    let fi = c.frames.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        if c.frames[fi] == target_frame {
+            frame_live = true
+            break
+        }
+    }
+    if !frame_live {
+        fail_bad_jmp(mut c, env)?
+    }
+    c.exc_group = JUMP_GROUP
+    c.exc_code = if value == 0i32 { 1u32 } else { value.to_u32() }
+    c.exc_data = env
+    c.exc_msg = (seq & 0xffffffffu64).to_u32()
+    c.jump_target_seq = seq
     c.stop_if_asked(2u32)
     fail Thrown {}
 }
-pub fn Cx.except_throw(mut c: Cx, group: i64, code: i64, msg: u32) fails { Thrown } { c.except_throwd(group, code, msg, 0u32)? }
-
-/// Throws with a message of its own, kept as the exception's data so that it can be freed.
-pub fn Cx.except_vthrowf(mut c: Cx, group: i64, code: i64, fmt: u32, va: u32) needs { Os } fails { Thrown } {
-    let buf = c.malloc(1024u32)
-    c.vsnprintf(buf, 1024u32, fmt, va)
-    c.except_throwd(group, code, buf, buf)?
-}
-pub fn Cx.except_throwf(mut c: Cx, group: i64, code: i64, fmt: u32, va: u32) needs { Os } fails { Thrown } { c.except_vthrowf(group, code, fmt, va)? }
-
-pub fn Cx.except_take_data(mut c: Cx, exc: u32) -> u32 {
-    let d = c.u32(exc + DATA)
-    c.set_u32(exc + DATA, 0u32)
-    d
-}
-pub fn Cx.except_alloc(mut c: Cx, size: u32) -> u32 { c.malloc(size) }
-pub fn Cx.except_free(mut c: Cx, p: u32) { c.free(p) }
-pub fn Cx.except_init(mut c: Cx) -> i32 { 1i32 }
-pub fn Cx.except_deinit(mut c: Cx) {}
-pub fn Cx.except_set_allocator(mut c: Cx, alloc: u32, dealloc: u32) {}
-pub fn Cx.except_unhandled_catcher(mut c: Cx, catcher: u32) -> u32 { 0u32 }
-
-pub fn Cx.cleanup_push(mut c: Cx, f: u32, a: u32) { c.cleanups.push((f, a)) }
-pub fn Cx.cleanup_pop(mut c: Cx, run: bool) needs { World } fails { Thrown } {
-    let (f, a) = c.cleanups.pop() catch { std.NotFound { .. } => { return } }
-    if run { let _ = c.call(f, [a.to_u64()])? }
-}
+@cold pub fn Cx._longjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
+@cold pub fn Cx.siglongjmp(mut c: Cx, env: u32, value: i32) fails { Thrown } { c.longjmp(env, value)? }
 
 /// For finding faults: when this word is not zero, a thrown exception stops the program with a list of
 /// the functions that led to it. `VAMPTAP_TRAP=1` sets it; 2 is for every exception, not only bad ones.
 pub const TRAP_AT_THROW: u32 = 0xf000u32
- priv fn Cx.stop_if_asked(c: Cx, level: u32) {
+priv fn Cx.stop_if_asked(c: Cx, level: u32) {
     if c.u32(TRAP_AT_THROW) < level { return }
     let none: Vec<u32> = []
     if none[c.exc_code.to_u64()] == 0u32 { return }
 }
 
 /// Code that C says is never reached.
-@cold pub fn Cx.unreachable(mut c: Cx) fails { Thrown } { c.stop_if_asked(1u32); c.except_throw(1i64, 6i64, 0u32)? }
-
-/// A call of a number that is no function.
-@cold pub fn Cx.bad_call(mut c: Cx) -> u64 fails { Thrown } {
+@cold pub fn Cx.unreachable(mut c: Cx) fails { Thrown } {
+    c.trip(FAULT_UNREACHABLE, 0u32)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_UNREACHABLE.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = 0u32
     c.stop_if_asked(1u32)
-    c.except_throw(1i64, 6i64, 0u32)?
-    0u64
+    fail Thrown {}
 }
 
-/// The end of a protected region: throws on what no handler took, frees what one did. When nothing was
-/// thrown, `exc` was never written, and what lies there is left over from another function.
-pub fn Cx.endtry(mut c: Cx, state: u32, exc: u32) fails { Thrown } {
-    if state == 1u32 { c.except_rethrow(exc)? }
-    if state == 0u32 { return }
-    let d = c.u32(exc + DATA)
-    if d != 0u32 { c.free(d) }
+/// A call of a function pointer that is invalid or whose calling shape does not match.
+@cold pub fn Cx.bad_call(mut c: Cx, f: u32) -> u64 fails { Thrown } {
+    c.trip(FAULT_CALL, f)
+    c.exc_group = FAULT_GROUP
+    c.exc_code = FAULT_CALL.to_u32()
+    c.exc_msg = 0u32
+    c.exc_data = f
+    c.stop_if_asked(1u32)
+    fail Thrown {}
 }
 
 /// Stands for a function that no file defines yet.
@@ -119,19 +254,11 @@ pub fn Cx.endtry(mut c: Cx, state: u32, exc: u32) fails { Thrown } {
     fail Thrown {}
 }
 
-/// Stands for a function that a small library leaves out (VT_SMALL): says so and goes on.
+/// Stands for a function that a small library leaves out: says so and goes on.
 @cold pub fn Cx.left_out(mut c: Cx, name: str) needs { Os } { let _ = Os.write(2i32, std.bytes.of_str("left out: $name\n")) }
 
-/// Where a protected region that began with `setjmp(env)` ends early: the leap to `env` gives the
-/// stack back. Whatever else was thrown goes on to its own handler.
-pub fn Cx.landed(mut c: Cx, k: Mark, env: u32) fails { Thrown } {
-    if !c.jumped_to(env) { fail Thrown {} }
-    c.sp = k.sp
-    c.cleanups.truncate(k.clean)
-}
-
-/// Never throws, but Blood does not know that: it stands in a protected region where nothing else can.
-@inline pub fn Cx.may_throw(c: Cx) fails { Thrown } { if c.exc_code == 0xffffffffu32 { fail Thrown {} } }
+/// Type-level throw witness for `try` regions whose body may not syntactically throw.
+@inline pub fn Cx.may_throw(c: Cx) fails { Thrown } { let _ = c }
 
 // ============================================================================
 // Lua's errors, which C does with longjmp
@@ -141,11 +268,14 @@ const LUA_GROUP: u32 = 0x4c7561u32
 
 /// Calls `f(state, ud)`; an error thrown to `to` ends the call. Others go on to their own handlers.
 pub fn Cx.port_lua_call(mut c: Cx, f: u32, state: u32, ud: u32, to: u32) needs { World } fails { Thrown } {
-    let k = c.mark()
-    let _ = c.call(f, [state.to_u64(), ud.to_u64()]) catch { Thrown { .. } => {
+    let k = c.save_mark()
+    let _ = c.call6(f, SHAPE_VOID_2, state.to_u64(), ud.to_u64(), 0u64, 0u64, 0u64, 0u64) catch { Thrown { .. } => {
         if c.exc_group != LUA_GROUP || c.exc_data != to { fail Thrown {} }
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        c.restore_mark(k)
+        c.exc_group = 0u32
+        c.exc_code = 0u32
+        c.exc_msg = 0u32
+        c.exc_data = 0u32
         0u64
     } }
 }

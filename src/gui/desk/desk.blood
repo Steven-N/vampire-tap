@@ -297,10 +297,26 @@ fn work(image: rt.Image, snap: Option<rt.Snap>, environ: [u8], args: Vec<str>, m
 /// The window may open.
 fn let_in(mut s: Lib, out: Post) { s.open = true; let _ = out.gate.send(true) }
 
+/// Saved Blood-boundary snapshot of shadow-stack, setjmp/VLA state, and `epan/except.c` stack top.
+pub struct DeskSave {
+    rt: rt.SaveMark
+    except_top: u32
+}
+
+pub fn desk_save(mut c: rt.Cx) -> DeskSave needs { rt.World } {
+    let top = try { c.except_get_top()? } catch { rt.Thrown { .. } => 0u32 }
+    DeskSave { rt: c.save_mark(), except_top: top }
+}
+
+pub fn desk_restore(mut c: rt.Cx, k: DeskSave) needs { rt.World } {
+    c.restore_mark(k.rt)
+    try { c.except_set_top(k.except_top)? } catch { rt.Thrown { .. } => {} }
+}
+
 /// Answers one question. Whatever is thrown on the way ends the question, not the desk.
 fn answer(mut c: rt.Cx, mut s: Lib, out: Post, move o: Order) needs { rt.World } {
     c.set_u32(vamptap.over.JOB, o.no)
-    let k = c.mark()
+    let k = desk_save(mut c)
     let no = o.no
     try {
         lua_hear(mut c, o.ask)?
@@ -328,8 +344,7 @@ fn answer(mut c: rt.Cx, mut s: Lib, out: Post, move o: Order) needs { rt.World }
         }
         after_library(mut c, mut s, out)?
     } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         failed(mut c, mut s, out)
     } }
 }
@@ -347,39 +362,35 @@ fn do_main(mut c: rt.Cx, mut s: Lib, out: Post, verb: str, keys: Vec<u64>, value
     }
 }
 fn guarded_read(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try { read_on(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         s.reading = .None
         failed(mut c, mut s, out)
     } }
 }
 
 fn guarded_taps(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try { run_taps(mut c, mut s, out)?; after_library(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         failed(mut c, mut s, out)
     } }
 }
 
 fn guarded_names(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try { name_on(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         s.naming = Naming {}
         failed(mut c, mut s, out)
     } }
 }
 
 fn guarded_save(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try { save_settings(mut c, mut s)? } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         failed(mut c, mut s, out)
     } }
 }
@@ -487,10 +498,9 @@ priv fn poll_names(mut c: rt.Cx, mut s: Lib, out: Post) -> bool needs { rt.World
 }
 
 priv fn guarded_poll_names(mut c: rt.Cx, mut s: Lib, out: Post) needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try { let _ = poll_names(mut c, mut s, out)? } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         failed(mut c, mut s, out)
     } }
 }
@@ -521,7 +531,7 @@ priv fn sleep_desk(mut c: rt.Cx, mut s: Lib, out: Post, door: i32) needs { rt.Wo
 /// Like [[sleep_on]], but through the machine's `poll` so its cooperative pthreads (e.g. mmdbresolve readers) wake too.
 @overflow(wrap)
 priv fn sleep_on_machine(mut c: rt.Cx, mut s: Lib, out: Post, files: [i32], ms: i32) -> Vec<bool> needs { rt.World } {
-    let k = c.mark()
+    let k = desk_save(mut c)
     try {
         let n = files.len().to_u32()
         let fp = c.enter(n * 8 + 8)?
@@ -536,8 +546,7 @@ priv fn sleep_on_machine(mut c: rt.Cx, mut s: Lib, out: Post, files: [i32], ms: 
         c.leave(fp)
         v
     } catch { rt.Thrown { .. } => {
-        c.sp = k.sp
-        c.cleanups.truncate(k.clean)
+        desk_restore(mut c, k)
         failed(mut c, mut s, out)
         Vec.filled<bool>(files.len(), false)
     } }
@@ -666,7 +675,8 @@ pub fn run_program_with_snap(image: rt.Image, snap: Option<rt.Snap>, environ: [u
         // abort() and a failed assertion have said theirs. The rest as unhandled_catcher in Wireshark's epan/except.c.
         if c.exc_msg != rt.LAST_WORDS {
             let what = if c.exc_msg == 0 { "" } else { "\"${text_at(c, c.exc_msg)}\", " }
-            let _ = rt.Os.write(2, std.bytes.of_str("Unhandled exception (${what}group=${c.exc_group}, code=${c.exc_code})\n"))
+            let extra = if c.exc_group == rt.FAULT_GROUP && c.exc_data != 0u32 { ", data=${c.exc_data}" } else { "" }
+            let _ = rt.Os.write(2, std.bytes.of_str("Unhandled exception (${what}group=${c.exc_group}, code=${c.exc_code}$extra)\n"))
         }
         134i32
     } }

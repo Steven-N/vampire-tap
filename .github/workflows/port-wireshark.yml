@@ -1,0 +1,315 @@
+name: Port Wireshark
+
+# Manually triggered workflow that uses c2blood + port/upgrade.sh to port Vampire Tap
+# to a new Wireshark release, verify the result, and open/update a draft PR.
+on:
+  workflow_dispatch:
+    inputs:
+      wireshark_version:
+        description: "Target Wireshark version (e.g. 5.0.2, 5.2.0)"
+        required: true
+        type: string
+      sha256:
+        description: "Optional expected SHA-256 hex digest of wireshark-<version>.tar.xz"
+        required: false
+        default: ""
+        type: string
+      c2blood_ref:
+        description: "Steven-N/c2blood git ref (branch, tag, or commit SHA) to use"
+        required: false
+        default: "main"
+        type: string
+      open_pr:
+        description: "Push port/wireshark-<version> branch and open/update a draft PR"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: port-wireshark-${{ inputs.wireshark_version }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  C2BLOOD_REPO: "https://github.com/Steven-N/c2blood.git"
+
+jobs:
+  port:
+    name: port-wireshark-${{ inputs.wireshark_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Validate inputs
+        id: inputs
+        env:
+          WS_VER: ${{ inputs.wireshark_version }}
+          WS_SHA: ${{ inputs.sha256 }}
+          C2_REF: ${{ inputs.c2blood_ref }}
+        run: |
+          set -euo pipefail
+          case "$WS_VER" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "Invalid wireshark_version '$WS_VER' (expected MAJOR.MINOR.PATCH)" >&2; exit 1 ;;
+          esac
+          if [ -n "$WS_SHA" ]; then
+            case "$WS_SHA" in
+              *[!0-9a-fA-F]*) echo "Invalid sha256 '$WS_SHA'" >&2; exit 1 ;;
+            esac
+            [ "${#WS_SHA}" -eq 64 ] || { echo "Invalid sha256 length (expected 64 hex chars)" >&2; exit 1; }
+          fi
+          case "$C2_REF" in
+            ""|-*|*[[:space:]]*) echo "Invalid c2blood_ref '$C2_REF'" >&2; exit 1 ;;
+          esac
+          echo "branch=port/wireshark-${WS_VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Free disk and add swap
+        run: sh .github/swap.sh
+
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 --max-time 120 \
+            -o "$tmp" "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$tmp" --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm flex bison pigz rsync python3 patch xz-utils libcap2-bin
+
+      - name: Resolve c2blood ref
+        id: c2blood-ref
+        env:
+          C2_REF: ${{ inputs.c2blood_ref }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "$C2BLOOD_REPO" "$C2_REF" "refs/heads/$C2_REF" "refs/tags/$C2_REF" | awk 'NR==1 {print $1}')
+          if [ -z "$sha" ]; then
+            sha="$C2_REF"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Resolved c2blood ($C2_REF) -> $sha"
+
+      - name: Cache c2blood binary
+        id: c2blood-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/c2blood-bin
+          key: c2blood-v1-linux-x86_64-blood-${{ env.BLOOD_VERSION }}-${{ steps.c2blood-ref.outputs.sha }}
+
+      - name: Build c2blood
+        if: steps.c2blood-cache.outputs.cache-hit != 'true'
+        env:
+          C2_REF: ${{ inputs.c2blood_ref }}
+          C2_SHA: ${{ steps.c2blood-ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/c2blood-src"
+          rm -rf "$src"
+          git clone --depth 1 "$C2BLOOD_REPO" "$src"
+          if ! git -C "$src" checkout "$C2_SHA" 2>/dev/null; then
+            git -C "$src" fetch --depth 1 origin "$C2_REF"
+            git -C "$src" checkout FETCH_HEAD
+          fi
+          (
+            cd "$src"
+            export C2BLOOD_BLOOD="$HOME/.blood/bin/blood"
+            export C2BLOOD_CLANG="$(command -v clang)"
+            ./c2blood --version
+          )
+          mkdir -p "${RUNNER_TEMP}/c2blood-bin"
+          cp "$src/.local/bin/c2blood" "${RUNNER_TEMP}/c2blood-bin/c2blood"
+          chmod 755 "${RUNNER_TEMP}/c2blood-bin/c2blood"
+          rm -rf "$src"
+
+      - name: Add c2blood to PATH
+        run: |
+          echo "${RUNNER_TEMP}/c2blood-bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/c2blood-bin/c2blood" --version
+
+      - name: Cache third-party library archives
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vt-ref/cenv/dl
+          key: vamptap-cenv-dl-v1-${{ hashFiles('port/cenv/tools/sources.txt') }}
+          restore-keys: |
+            vamptap-cenv-dl-v1-
+
+      - name: Translate and link Wireshark via c2blood
+        id: upgrade
+        env:
+          WS_VER: ${{ inputs.wireshark_version }}
+          WS_SHA: ${{ inputs.sha256 }}
+        run: |
+          set -uo pipefail
+          WORK="${RUNNER_TEMP}/vt-upgrade"
+          REF="${RUNNER_TEMP}/vt-ref"
+          mkdir -p "$REF/cenv/dl"
+          set -- --to "$WS_VER" --work "$WORK" --ref "$REF" \
+            --c2blood "${RUNNER_TEMP}/c2blood-bin/c2blood" \
+            --jobs "$(nproc)" --keep-going --apply
+          if [ -n "$WS_SHA" ]; then
+            set -- "$@" --sha256 "$WS_SHA"
+          fi
+          rc=0
+          sh port/upgrade.sh "$@" || rc=$?
+          # Populate third-party archive cache for future runs.
+          if [ -d "$WORK/cenv/dl" ]; then
+            for f in "$WORK/cenv/dl"/*; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              cp -n "$f" "$REF/cenv/dl/" || true
+            done
+          fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "work=$WORK" >> "$GITHUB_OUTPUT"
+          if [ -f "$WORK/upgrade-report.md" ]; then
+            cat "$WORK/upgrade-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify translated package
+        id: verify
+        if: steps.upgrade.outputs.rc == '0'
+        run: |
+          set -uo pipefail
+          WORK="${{ steps.upgrade.outputs.work }}"
+          check_status="skipped"
+          engine_status="skipped"
+          build_status="skipped"
+          parity_status="skipped"
+
+          blood pkg fetch > "$WORK/verify-fetch.log" 2>&1 || true
+
+          if blood check --all-errors > "$WORK/verify-check.log" 2>&1; then
+            check_status="passed"
+          else
+            check_status="failed (see verify-check.log)"
+          fi
+
+          if [ "$check_status" = "passed" ]; then
+            if sh make.sh test-engine \
+              tests/desk_tests.blood tests/settings_desk_tests.blood tests/rt_alloc.blood \
+              tests/rt_bytes.blood tests/rt_image.blood tests/rt_linux_capture.blood \
+              tests/rt_math.blood tests/rt_text.blood tests/rt_signals.blood tests/rt_time.blood \
+              --timeout='rt_tests.malloc storm=180' > "$WORK/verify-engine.log" 2>&1; then
+              engine_status="passed"
+            else
+              engine_status="failed (see verify-engine.log)"
+            fi
+
+            if sh make.sh pgo-check > "$WORK/verify-build.log" 2>&1 && \
+               sh make.sh dist >> "$WORK/verify-build.log" 2>&1; then
+              build_status="passed"
+            else
+              build_status="failed (see verify-build.log)"
+            fi
+
+            if [ "$build_status" = "passed" ]; then
+              if sh tests/parity.sh --saved > "$WORK/verify-parity.log" 2>&1; then
+                parity_status="passed"
+              else
+                parity_status="failed (see verify-parity.log)"
+              fi
+            fi
+          fi
+
+          {
+            echo ""
+            echo "## CI Verification"
+            echo ""
+            echo "| Check | Status |"
+            echo "|---|---|"
+            echo "| \`blood check --all-errors\` | $check_status |"
+            echo "| \`make.sh test-engine\` | $engine_status |"
+            echo "| \`make.sh dist\` | $build_status |"
+            echo "| \`tests/parity.sh --saved\` | $parity_status |"
+            if [ "$check_status" != "passed" ]; then
+              echo ""
+              echo "### \`blood check\` excerpt"
+              echo ""
+              echo '```text'
+              head -n 80 "$WORK/verify-check.log"
+              echo '```'
+            fi
+          } >> "$WORK/upgrade-report.md"
+
+          tail -n 30 "$WORK/upgrade-report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "check=$check_status" >> "$GITHUB_OUTPUT"
+          echo "engine=$engine_status" >> "$GITHUB_OUTPUT"
+          echo "build=$build_status" >> "$GITHUB_OUTPUT"
+          echo "parity=$parity_status" >> "$GITHUB_OUTPUT"
+
+      - name: Upload upgrade report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: port-wireshark-${{ inputs.wireshark_version }}-logs
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/vt-upgrade/upgrade-report.md
+            ${{ runner.temp }}/vt-upgrade/*.log
+            ${{ runner.temp }}/vt-upgrade/*.txt
+
+      - name: Push branch and open or update draft PR
+        if: inputs.open_pr && steps.upgrade.outputs.rc == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WS_VER: ${{ inputs.wireshark_version }}
+          BRANCH: ${{ steps.inputs.outputs.branch }}
+          WORK: ${{ steps.upgrade.outputs.work }}
+          C2_REF: ${{ inputs.c2blood_ref }}
+          C2_SHA: ${{ steps.c2blood-ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Remove untracked uncompressed image.bin (only image.bin.gz is checked in).
+          rm -f share/vamptap/image.bin
+          if git status --porcelain | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$BRANCH"
+            git add port/cenv/MANIFEST.txt port/cenv/tools/wide.lst share/vamptap/image.bin.gz src/ws
+            git commit -m "port: translate Wireshark ${WS_VER} via c2blood (${C2_SHA:0:8})"
+            git push --force origin "$BRANCH"
+
+            PR_TITLE="port: upgrade Wireshark to ${WS_VER}"
+            PR_BODY="$WORK/pr-body.md"
+            {
+              echo "Automated draft port of Wireshark **${WS_VER}** generated by \`port/upgrade.sh\` + \`c2blood\` (\`${C2_REF}\` @ \`${C2_SHA:0:12}\`)."
+              echo ""
+              echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              echo ""
+              cat "$WORK/upgrade-report.md"
+            } > "$PR_BODY"
+
+            existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              gh pr edit "$existing" --title "$PR_TITLE" --body-file "$PR_BODY"
+              echo "Updated draft PR #$existing"
+            else
+              gh pr create --draft --head "$BRANCH" --title "$PR_TITLE" --body-file "$PR_BODY"
+            fi
+          else
+            echo "No repository changes produced for Wireshark ${WS_VER}; skipping branch push and PR."
+          fi
+
+      - name: Check workflow result
+        run: |
+          if [ "${{ steps.upgrade.outputs.rc }}" != "0" ]; then
+            echo "port/upgrade.sh failed (exit ${{ steps.upgrade.outputs.rc }}). Inspect the uploaded upgrade-report.md and logs." >&2
+            exit 1
+          fi

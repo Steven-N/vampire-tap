@@ -35,8 +35,8 @@
 # Programs that use what Wireshark never does are in torture.skip, each with the reason.
 # Results: $OUT/set/$SET/results.tsv (name, verdict, reason). Translated code: package/src/ws/UNIT.
 #
-#   PORT   the translator (default: built from port/ into $OUT/port-bin when it is older than port/src)
-#   RT     the directory with Blood's libc (default: src/rt)
+#   C2BLOOD  the translator binary (default: `c2blood` in PATH)
+#   RT       the directory with Blood's libc (default: src/rt)
 #   SET    a name for this run; runs with different names can go on at the same time (default all).
 #          Take a new name after a file went away from src/rt
 #   JOBS   how many processes at a time (default 5)
@@ -100,62 +100,23 @@ sed -n 's|^rnd/\([0-9]*\)	.*|\1|p' "$W/chosen.tsv" | while read -r i; do
 	[ "$OUT/rnd/$i.c" -nt "$here/random.awk" ] || { awk -v seed="$i" -f "$here/random.awk" > "$OUT/rnd/.$i.$$" && mv "$OUT/rnd/.$i.$$" "$OUT/rnd/$i.c"; }
 done
 
-if [ -z "${PORT:-}" ] || [ ! -x "$PORT" ] || [ -n "$(find "$repo/port/src" -newer "$PORT" -name '*.blood')" ]; then
-	PORT=$OUT/port-bin
-	if [ ! -x "$PORT" ] || [ -n "$(find "$repo/port/src" -newer "$PORT" -name '*.blood')" ]; then
-		(cd "$repo/port" && blood build port.main --opt 2 -o "$PORT" 2>&1 | tail -5) || exit 1
-	fi
-fi
-export PORT
+C2BLOOD=${C2BLOOD:-c2blood}
+C2BLOOD_BIN=$(command -v "$C2BLOOD" 2>/dev/null || true)
+[ -n "$C2BLOOD_BIN" ] && [ -x "$C2BLOOD_BIN" ] || { echo "torture.sh: c2blood not found or not executable: $C2BLOOD" >&2; exit 1; }
+export C2BLOOD_BIN
 
-# Base clang flags for translating into the 32-bit target (works without $VT_REF/cenv).
-BASE_RSP="$VT_REF/cenv/flags/base.rsp"
-if [ ! -f "$BASE_RSP" ]; then
-	BASE_RSP="$W/base.rsp"
-	cat > "$BASE_RSP" <<X
+# Base clang flags for translating into the 32-bit target (always uses this repo's port/cenv/include).
+BASE_RSP="$W/base.rsp"
+cat > "$BASE_RSP" <<X
 -target wasm32-unknown-unknown -fsyntax-only -nostdinc -fno-builtin -ferror-limit=0
-'-Dvisibility(x)=' -U__SIZEOF_INT128__
+'-Dvisibility(x)=' -D__thread= -D_Thread_local= -U__SIZEOF_INT128__
 -isystem $repo/port/cenv/include
 X
-fi
 export BASE_RSP
 
-# Standalone TRY/CATCH headers and native reference when the Wireshark source cache is absent (e.g. CI).
-if [ ! -f "$VT_REF/cenv/flags/wireshark.rsp" ] || [ ! -f "$VT_REF/src/epan/except.c" ]; then
-	mkdir -p "$W/exc-port/epan" "$W/exc-port/wsutil" "$W/exc-nat/epan"
-	cp "$repo/port/cenv/overlay/exceptions.h" "$W/exc-port/epan/exceptions.h"
-	cat > "$W/exc-port/wsutil/ws_assert.h" <<'X'
-#pragma once
-#define WS_NORETURN __attribute__((noreturn))
-X
-	cat > "$W/exc-port/epan/except.h" <<'X'
-#pragma once
-#include <stdarg.h>
-#include <stddef.h>
-#define G_STMT_START do
-#define G_STMT_END while (0)
-#define WS_NORETURN __attribute__((noreturn))
-typedef struct {
-	unsigned long long except_group;
-	unsigned long long except_code;
-} except_id_t;
-typedef struct {
-	except_id_t volatile except_id;
-	const char *volatile except_message;
-	void *volatile except_dyndata;
-} except_t;
-struct except_stacknode { int dummy; };
-int except_init(void);
-WS_NORETURN void except_rethrow(except_t *except);
-WS_NORETURN void except_throw(long long group, long long code, const char *msg);
-WS_NORETURN void except_throwd(long long group, long long code, const char *msg, void *data);
-WS_NORETURN void except_vthrowf(long long group, long long code, const char *fmt, va_list vl);
-WS_NORETURN void except_throwf(long long group, long long code, const char *fmt, ...);
-#define except_code(E) ((E)->except_id.except_code)
-#define except_group(E) ((E)->except_id.except_group)
-#define except_message(E) ((E)->except_message)
-#define except_data(E) ((E)->except_dyndata)
-X
+# Standalone setjmp-backed TRY/CATCH headers and except.c for torture.sh's minimal src/rt sandbox
+# (real Wireshark epan/except.c depends on GLib/wsutil and is tested by the full vampire-tap build).
+mkdir -p "$W/exc-nat/epan"
 	cat > "$W/exc-nat/epan/exceptions.h" <<'X'
 #pragma once
 #include <setjmp.h>
@@ -300,7 +261,6 @@ void _vt_exc_free(except_t *e) {
 	if (e->except_dyndata) { free(e->except_dyndata); e->except_dyndata = NULL; }
 }
 X
-fi
 
 # ---------------------------------------------------------------------------
 # Blood's side of the program
@@ -321,7 +281,7 @@ X
 for f in "$RT"/*.blood "$repo"/src/rt/ops.blood "$repo"/src/rt/except.blood; do
 	cmp -s "$f" "$p/src/rt/$(basename "$f")" || cp "$f" "$p/src/rt/"
 done
-export VT_RT=$p/src/rt
+export C2BLOOD_RUNTIME=$p/src/rt
 
 # ---------------------------------------------------------------------------
 # Translate, and build and run with clang
@@ -336,15 +296,10 @@ while [ $# -ge 2 ]; do
 	std=-std=gnu17 more= nat=
 	if [ ! -f "$j.done" ] || [ ! -f "$n.code" ] || [ "$f" -nt "$j.done" ]; then
 		grep -qE 'fgnu89-inline|std=gnu89' "$f" && std=-std=gnu89
-		# TRY and CATCH: use Wireshark's own except.c when cached, else standalone fallback
+		# TRY and CATCH: standalone setjmp-backed except.c (mirrors Wireshark's epan/except.c without GLib/wsutil)
 		if grep -q '<epan/exceptions.h>' "$f"; then
-			if [ -f "$VT_REF/cenv/flags/wireshark.rsp" ] && [ -f "$VT_REF/src/epan/except.c" ]; then
-				more="@$VT_REF/cenv/flags/wireshark.rsp"
-				nat="-I$here/c/native -I$VT_REF/src -I$VT_REF/src/include $VT_REF/src/epan/except.c"
-			else
-				more="-isystem $W/exc-port"
-				nat="-I$W/exc-nat $W/exc-nat/except.c"
-			fi
+			more="-isystem $W/exc-nat"
+			nat="-I$W/exc-nat $W/exc-nat/except.c"
 		fi
 		# old programs call printf without a declaration: clang's own knowledge of it stands in
 		grep -q 'printf *(' "$f" && ! grep -q '<stdio.h>' "$f" && more="$more -fbuiltin"
@@ -355,10 +310,10 @@ while [ $# -ge 2 ]; do
 		clang -w $old $std "@$BASE_RSP" $more -Xclang -ast-dump=json "$f" > "$j.json" 2> "$j.clang" && rm -f "$j.clang" || rm -f "$j.json"
 		: > "$j.done"
 	fi
-	if [ ! -f "$t.done" ] || [ "$PORT" -nt "$t.done" ] || [ "$j.done" -nt "$t.done" ]; then
+	if [ ! -f "$t.done" ] || [ "$C2BLOOD_BIN" -nt "$t.done" ] || [ "$j.done" -nt "$t.done" ]; then
 		rm -f "$t.blood" "$t.link" "$t.err"
 		if [ -f "$j.json" ]; then
-			"$PORT" unit "$j.json" "$u" "$f" "$t" alone 2> "$t.err" || echo "translator failed with $?" >> "$t.err"
+			"$C2BLOOD_BIN" unit "$j.json" "$u" "$f" "$t" alone --gen-ns ws --allow-abs-sources --single-threaded-atomics 2> "$t.err" || echo "translator failed with $?" >> "$t.err"
 			[ -s "$t.err" ] || rm -f "$t.err"
 		fi
 		: > "$t.done"
@@ -413,6 +368,18 @@ X
 : > "$W/times.txt"; stage translate
 cut -f2,3 "$W/chosen.tsv" | tr '	' '\n' | xargs -P "$JOBS" -n 40 sh "$W/one.sh" 2>/dev/null
 
+# Translate the setjmp-backed exception helper unit (`o_ws_except`) when `o_except` is selected.
+EXTRA_EXC_UNIT=""
+if grep -q '	o_except	' "$W/chosen.tsv"; then
+	exc_src="$W/exc-nat/except.c"
+	exc_flags="-isystem $W/exc-nat"
+	if clang -w -std=gnu17 "@$BASE_RSP" $exc_flags -Xclang -ast-dump=json "$exc_src" > "$OUT/tree/o_ws_except.json" 2> "$W/tr/o_ws_except.err" && \
+	   "$C2BLOOD_BIN" unit "$OUT/tree/o_ws_except.json" o_ws_except "$exc_src" "$W/tr/o_ws_except" --gen-ns ws --allow-abs-sources --single-threaded-atomics 2>> "$W/tr/o_ws_except.err"; then
+		rm -f "$W/tr/o_ws_except.err"
+		EXTRA_EXC_UNIT="o_ws_except"
+	fi
+fi
+
 # ---------------------------------------------------------------------------
 # Link and check; what does not type-check is left out, and counts as a failure
 # ---------------------------------------------------------------------------
@@ -446,7 +413,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         c.set_u8(name + s.len().to_u32(), 0u8)
         c.set_u32(argv, name)
         c.set_u32(argv + 4u32, 0u32)
-        let r = try { program(mut c, args[1], [1u64, argv.to_u64()])? } catch { rt.Thrown { .. } => {
+        let r = try {
+            c.run_constructors()?
+            program(mut c, args[1], [1u64, argv.to_u64()])?
+        } catch { rt.Thrown { .. } => {
             if c.exc_group == rt.EXIT_GROUP { (c.exc_code & 255u32).to_u64() } else {
                 std.sys.Stdio.eprintln("unhandled exception ${c.exc_code}")
                 134u64
@@ -461,7 +431,19 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 fn program(mut c: rt.Cx, name: str, a: [u64]) -> u64 needs { rt.World } fails { rt.Thrown } {
     match name {
 X
-		while read -r u; do sed -n "s/^fn ${u}_main /        \"$u\" => /p" "$W/tr/$u.link"; done < "$W/units.lst"
+		while read -r u; do
+			awk -v u="$u" '$1 == "fn" && $2 == (u "_main") {
+				sig = $6
+				n = split(sig, p, ",")
+				ret = p[1]
+				args = ""
+				if (n == 3) args = "a[0].to_i32(), a[1].to_u32()"
+				else if (n == 2) args = "a[0].to_i32()"
+				if (ret == "()") printf "        \"%s\" => { c.%s_main(%s)?; 0u64 }\n", u, u, args
+				else printf "        \"%s\" => c.%s_main(%s)?.to_u64()\n", u, u, args
+				exit
+			}' "$W/tr/$u.link"
+		done < "$W/units.lst"
 		cat <<'X'
         _ => 97u64
     }
@@ -475,8 +457,13 @@ round=0
 while :; do
 	round=$((round + 1))
 	write_main
-	rm -f "$W/tr/linked"/call[0-9]*.blood
-	"$PORT" link "$W/tr" "$W/units.lst" "$p" 2> "$W/link.txt" || { cat "$W/link.txt"; exit 1; }
+	cp "$W/units.lst" "$W/units.link.lst"
+	if [ -n "$EXTRA_EXC_UNIT" ] && grep -qx 'o_except' "$W/units.lst"; then
+		echo "$EXTRA_EXC_UNIT" >> "$W/units.link.lst"
+	fi
+	C2BLOOD_NEEDS="rt.Os,std.tasks.Tasks" "$C2BLOOD_BIN" link "$W/tr" "$W/units.link.lst" "$p/src/ws" \
+		--gen-ns ws --allow-native-overrides --relaxed-call-shapes --pin-dir "$p/src/app:$p/src/rt" --prune-delivered 2> "$W/link.txt" || { cat "$W/link.txt"; exit 1; }
+	cp "$W/tr/linked/image.bin" "$PKG/image/image.bin"
 	(cd "$p" && blood check --all-errors > "$W/check.txt" 2>&1) && break
 	# the units that the messages are about
 	grep -oE "src/ws/[A-Za-z0-9_]+[/.]|ws\.[ogis]_[A-Za-z0-9_]+" "$W/check.txt" | sed 's|src/ws/||; s|^ws\.||; s|[/.]$||' | LC_ALL=C sort -u > "$W/bad.now"

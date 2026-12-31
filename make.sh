@@ -273,28 +273,41 @@ stage_engine_test() {
     over_list="$T/.over_cx.txt"
     grep -h '^pub fn rt\.Cx\.' src/over/*.blood 2>/dev/null | sed -n 's/^pub fn rt\.Cx\.\([A-Za-z0-9_]*\)(.*/\1/p' | LC_ALL=C sort -u > "$over_list"
     awk -v o="$T/src/ws" -v ov="$over_list" '
-BEGIN { while ((getline k < ov) > 0) skip[k] = 1; close(ov) }
+BEGIN { while ((getline k < ov) > 0) skip[k] = 1; close(ov); skip["except_throw"] = 1 }
 /^pub fn rt\.Cx\./ {
   name = $0
   sub(/^pub fn rt\.Cx\./, "", name)
   sub(/\(.*/, "", name)
   if (name in skip) next
-  sub(/ fails \{ rt\.Thrown \} \{.*$/, " fails { rt.Thrown } {")
-  sub(/ needs \{ rt\.World \} \{.*$/, " needs { rt.World } {")
-  if ($0 ~ /\{$/) {
+  line = $0
+  if (sub(/ fails \{ rt\.Thrown \} \{.*$/, " fails { rt.Thrown } {", line) ||
+      sub(/ needs \{ rt\.World \} \{.*$/, " needs { rt.World } {", line) ||
+      sub(/ needs \{ rt\.Calls \} \{.*$/, " needs { rt.Calls } {", line) ||
+      sub(/ \{.*$/, " {", line)) {
     k = int(n / 1000); n++; f = o "/stub" k ".blood"
     if (!(k in seen)) { seen[k] = 1; print "/// Empty stubs for engine unit tests.\nnamespace ws.stub\n" > f }
-    r = ""; if (match($0, /\) -> [a-z0-9]+/)) r = substr($0, RSTART + 5, RLENGTH - 5)
+    r = ""; if (match(line, /\) -> [a-z0-9]+/)) r = substr(line, RSTART + 5, RLENGTH - 5)
     v = r == "" ? "" : r == "bool" ? " false" : (r == "f64" || r == "f32") ? " 0.0" : " 0"
-    print $0 v " }" > f
+    print line v " }" > f
   }
 }' src/ws/*.blood
     rm -f "$over_list"
     cat > "$T/src/ws/call.blood" <<'Y'
-/// Empty calls layer for engine unit tests.
+/// Empty calls layer and test exception stub for engine unit tests.
 namespace ws.call
 
-pub layer All: rt.Calls needs { rt.Os, std.tasks.Tasks } { fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { c.bad_call()? } }
+pub layer All: rt.Calls needs { rt.Os, std.tasks.Tasks } {
+    fn call(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 fails { rt.Thrown } { let _ = a; c.bad_call((fs & 0xffffffffu64).to_u32())? }
+    fn call6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { let _ = (a0, a1, a2, a3, a4, a5); c.bad_call((fs & 0xffffffffu64).to_u32())? }
+}
+
+pub fn rt.Cx.except_throw(mut c: rt.Cx, a0: i64, a1: i64, a2: u32) needs { rt.World } fails { rt.Thrown } {
+    c.exc_group = a0.to_u32()
+    c.exc_code = a1.to_u32()
+    c.exc_msg = a2
+    c.exc_data = 0u32
+    fail rt.Thrown {}
+}
 Y
     printf '%s\n' "$wk" > .dist/.cache/engine-test.ws.key
   fi

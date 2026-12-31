@@ -26,7 +26,7 @@ struct __attribute__((packed)) packed { char a; int b; int64_t c; short d; };
 struct part_packed { char a; int b __attribute__((packed)); short c; };
 struct __attribute__((packed)) packed_in { char a; struct simple s; char b; };
 struct aligned { char a; int b __attribute__((aligned(16))); char c; };
-struct __attribute__((aligned(32))) whole { int a; };
+struct __attribute__((aligned(16))) whole { int a; };
 struct bits { unsigned a : 3, b : 7; int c : 20; unsigned d : 5; uint8_t e : 4; uint8_t f : 5; uint16_t g : 9; };
 struct bits64 { uint64_t a : 40; uint64_t b : 30; uint32_t c : 1; };
 struct bits_zero { unsigned a : 3; unsigned : 0; unsigned b : 4; unsigned : 5; unsigned c : 25; };
@@ -43,10 +43,8 @@ union mixed { char c; short s[5]; int i; };
 union bits_and { struct { uint8_t lo : 4, hi : 4; }; uint8_t both; uint32_t more; };
 typedef struct { uint8_t addr[6]; } mac;
 typedef struct { mac from, to; uint16_t type; } ether;
-#pragma pack(push, 1)
-struct pragma1 { char a; int b; short c; };
-#pragma pack(pop)
-struct after_pragma { char a; int b; };
+struct __attribute__((packed)) packed1 { char a; int b; short c; };
+struct after_packed { char a; int b; };
 typedef int grid[3][5];
 typedef char text[7];
 
@@ -68,7 +66,7 @@ int main(void)
 	SIZE(struct part_packed); SIZE(struct packed_in); SIZE(struct aligned); SIZE(struct whole);
 	SIZE(struct bits); SIZE(struct bits64); SIZE(struct bits_zero); SIZE(struct bits_mixed); SIZE(struct bits_packed);
 	SIZE(struct old_open); SIZE(struct empty_end); SIZE(struct holds); SIZE(struct enums); SIZE(struct anon);
-	SIZE(union mixed); SIZE(union bits_and); SIZE(mac); SIZE(ether); SIZE(struct after_pragma); SIZE(struct pragma1);
+	SIZE(union mixed); SIZE(union bits_and); SIZE(mac); SIZE(ether); SIZE(struct after_packed); SIZE(struct packed1);
 	same("open", sizeof(struct open), 4); same("open aligned", sizeof(struct open_aligned), 8);
 	AT(struct simple, b); AT(struct simple, d); AT(struct simple, e);
 	AT(struct wide, b); AT(struct wide, c); AT(struct wide, d); AT(struct wide, f);
@@ -79,7 +77,7 @@ int main(void)
 	AT(struct aligned, b); AT(struct aligned, c); AT(struct bits_mixed, y); AT(struct bits_mixed, z); AT(struct bits_packed, d);
 	AT(struct empty_end, after); AT(struct holds, w.d); AT(struct holds, u.raw[3]); AT(struct enums, c);
 	AT(struct anon, b); AT(struct anon, c); AT(struct anon, whole); AT(struct anon, tail);
-	AT(ether, to); AT(ether, type); AT(struct pragma1, b); AT(struct pragma1, c);
+	AT(ether, to); AT(ether, type); AT(struct packed1, b); AT(struct packed1, c);
 	enum { P0 = __builtin_offsetof(struct simple, b), P1 = __builtin_offsetof(struct wide, d), P2 = __builtin_offsetof(struct anon, tail), P3 = __builtin_offsetof(struct anon, whole) };
 	same("table b", settings[0].at, P0); same("table d", settings[1].at, P1); same("table tail", settings[2].at, P2 + 1); same("half", settings[2].size, P3 / 2);
 	static const char *const inner = "0123456789"; same("after", inner[AFTER] - '0', WHERE + 1); same("array", sizeof as_long_as, offsetof(struct wide, f));

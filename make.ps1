@@ -324,13 +324,26 @@ if prev_wk != wk or not os.path.exists(os.path.join(T, "src", "ws", "call.blood"
         shutil.copy2(os.path.join(ws_dir, fn), os.path.join(T, "src", "ws", fn))
     stubs = {}
     n = 0
+    over_cx.add("except_throw")
     for p in sorted(glob.glob(os.path.join(ws_dir, "*.blood"))):
         for line in open(p, encoding="utf-8"):
             m = re.match(r"^pub fn rt\.Cx\.([A-Za-z0-9_]*)\(", line)
             if not m or m.group(1) in over_cx: continue
-            s = re.sub(r" fails \{ rt\.Thrown \} \{.*$", " fails { rt.Thrown } {", line.rstrip("\r\n"))
-            s = re.sub(r" needs \{ rt\.World \} \{.*$", " needs { rt.World } {", s)
-            if s.endswith("{"):
+            raw = line.rstrip("\r\n")
+            s = raw
+            matched = False
+            for pat, repl in (
+                (r" fails \{ rt\.Thrown \} \{.*$", " fails { rt.Thrown } {"),
+                (r" needs \{ rt\.World \} \{.*$", " needs { rt.World } {"),
+                (r" needs \{ rt\.Calls \} \{.*$", " needs { rt.Calls } {"),
+                (r" \{.*$", " {"),
+            ):
+                ns, cnt = re.subn(pat, repl, s)
+                if cnt:
+                    s = ns
+                    matched = True
+                    break
+            if matched and s.endswith("{"):
                 k = n // 1000
                 n += 1
                 rm = re.search(r"\) -> ([a-z0-9]+)", s)
@@ -342,7 +355,21 @@ if prev_wk != wk or not os.path.exists(os.path.join(T, "src", "ws", "call.blood"
             f.write("/// Empty stubs for engine unit tests.\nnamespace ws.stub\n")
             f.writelines(lines)
     with open(os.path.join(T, "src", "ws", "call.blood"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("/// Empty calls layer for engine unit tests.\nnamespace ws.call\n\npub layer All: rt.Calls needs { rt.Os, std.tasks.Tasks } { fn call(mut c: rt.Cx, f: u32, a: [u64]) -> u64 fails { rt.Thrown } { c.bad_call()? } }\n")
+        f.write(
+            "/// Empty calls layer and test exception stub for engine unit tests.\n"
+            "namespace ws.call\n\n"
+            "pub layer All: rt.Calls needs { rt.Os, std.tasks.Tasks } {\n"
+            "    fn call(mut c: rt.Cx, fs: u64, a: [u64]) -> u64 fails { rt.Thrown } { let _ = a; c.bad_call((fs & 0xffffffffu64).to_u32())? }\n"
+            "    fn call6(mut c: rt.Cx, fs: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { rt.Thrown } { let _ = (a0, a1, a2, a3, a4, a5); c.bad_call((fs & 0xffffffffu64).to_u32())? }\n"
+            "}\n\n"
+            "pub fn rt.Cx.except_throw(mut c: rt.Cx, a0: i64, a1: i64, a2: u32) needs { rt.World } fails { rt.Thrown } {\n"
+            "    c.exc_group = a0.to_u32()\n"
+            "    c.exc_code = a1.to_u32()\n"
+            "    c.exc_msg = a2\n"
+            "    c.exc_data = 0u32\n"
+            "    fail rt.Thrown {}\n"
+            "}\n"
+        )
     open(wk_file, "w").write(wk + "\n")
 
 def sync_dir(src_rel, dst_rel, ext=".blood", exclude=()):

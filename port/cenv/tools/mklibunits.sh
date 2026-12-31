@@ -175,8 +175,10 @@ lib xxhash -DXXH_FORCE_MEMORY_ACCESS=0 -DXXH_VECTOR=0 "-isystem {L}/$XX"
 units xxhash $XX xxhash.c
 lib lz4 -DXXH_NAMESPACE=LZ4_ -DLZ4_FORCE_MEMORY_ACCESS=0 -DXXH_FORCE_MEMORY_ACCESS=0 "-isystem {L}/$L4/lib"
 units lz4 $L4/lib lz4.c lz4hc.c lz4frame.c xxhash.c
+mkdir -p gen/$ZS/lib/compress
+sed 's/__asm__("")/__asm__ volatile("" ::: "memory")/' lib/$ZS/lib/compress/zstd_fast.c > gen/$ZS/lib/compress/zstd_fast.c
 lib zstd -DXXH_NAMESPACE=ZSTD_ -DDEBUGLEVEL=0 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_DISABLE_ASM -DDYNAMIC_BMI2=0 -DZSTD_NO_INTRINSICS -DMEM_FORCE_MEMORY_ACCESS=0 -DXXH_FORCE_MEMORY_ACCESS=0 \
-  -DXXH_VECTOR=0 "-isystem {L}/$ZS/lib" "-isystem {L}/$ZS/lib/common"
+  -DXXH_VECTOR=0 "-isystem {L}/$ZS/lib" "-isystem {L}/$ZS/lib/common" "-isystem {L}/$ZS/lib/compress"
 units zstd $ZS/lib $( cd lib/$ZS/lib && ls common/*.c compress/*.c decompress/*.c | grep -Ev 'zstdmt|pool\.c|threading\.c')
 lib brotli -DBROTLI_BUILD_PORTABLE -DBROTLI_BUILD_32_BIT -DBROTLI_BUILD_LITTLE_ENDIAN "-isystem {L}/$BR/c/include" "-isystem {L}/$BR/c/dec"
 units brotli $BR/c $( cd lib/$BR/c && ls common/*.c dec/*.c )
@@ -260,6 +262,14 @@ X
 mkdir -p libcfg/libgcrypt/src libcfg/libgcrypt/mpi; cp lib/$GC/mpi/generic/mpi-asm-defs.h libcfg/libgcrypt/mpi/; echo '/* no assembly */' > libcfg/libgcrypt/asm-syntax.h
 echo 'static char mod_source_info[] = ":generic/mpih-add1.c:generic/mpih-sub1.c:generic/mpih-mul1.c:generic/mpih-mul2.c:generic/mpih-mul3.c:generic/mpih-lshift.c:generic/mpih-rshift.c";' > libcfg/libgcrypt/mod-source-info.h
 cc -w -o tmp/gost-s-box lib/$GC/cipher/gost-s-box.c && tmp/gost-s-box libcfg/libgcrypt/gost-sb.h
+mkdir -p gen/$GC/src
+awk '
+  /hwflist\[\] =/ { in_hwf = 1 }
+  in_hwf && /^#endif$/ { print "#else"; print "    { 0, NULL }"; print; in_hwf = 0; next }
+  /n2 = strlen \(hwflist\[i\]\.desc\);/ { print "              if (!hwflist[i].desc) continue;"; print; next }
+  /if \(idx < 0 \|\| idx >= DIM \(hwflist\)\)/ { print "  if (idx < 0 || idx >= DIM (hwflist) || !hwflist[idx].desc)"; next }
+  { print }
+' lib/$GC/src/hwfeatures.c > gen/$GC/src/hwfeatures.c
 lib libgcrypt -DHAVE_CONFIG_H "-isystem {C}/libgcrypt" "-isystem {C}/libgcrypt/src" "-isystem {C}/libgcrypt/mpi" "-isystem {L}/$GC/src" "-isystem {L}/$GC/mpi" "-isystem {L}/$GC/cipher" "-isystem {L}/$GC/random"
 units libgcrypt $GC/cipher $(lf $GC/cipher '*.c' | grep -Ev -- '-aesni|-arm|-aarch|-intel|-ppc|-p10|-padlock|-s390|-riscv|-vaes|-ssse3|-avx|-vp-|gost-s-box|kyber-kdep|kyber-common|dilithium-common|dilithium-dep')
 units libgcrypt $GC/mpi $(lf $GC/mpi '*.c' | grep -Ev 's390x|mpi-inline\.c')
